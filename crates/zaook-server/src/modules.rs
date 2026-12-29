@@ -216,6 +216,7 @@ static MODULES: &[&dyn PanelModule] = &[
     &Ssh,
     &Firewall,
     &Syslog,
+    &Toolbox,
     &Sample,
 ];
 
@@ -323,6 +324,38 @@ impl PanelModule for Network {
             None => t!("network.health_no_firewall"),
         };
         ModuleHealth::new("healthy", message)
+    }
+}
+
+struct Toolbox;
+
+impl PanelModule for Toolbox {
+    fn descriptor(&self) -> ModuleDescriptor {
+        static NAME: LazyLock<String> = LazyLock::new(|| t!("toolbox.name").to_string());
+        static DESCRIPTION: LazyLock<String> =
+            LazyLock::new(|| t!("toolbox.description").to_string());
+
+        ModuleDescriptor {
+            id: "toolbox",
+            name: &NAME,
+            description: &DESCRIPTION,
+            category: "ops",
+            version: VERSION,
+            core: false,
+            default_enabled: true,
+            dependencies: &["auth", "audit"],
+            supported_os: SUPPORTED_OS,
+            permissions: &["toolbox.read", "toolbox.manage"],
+            route_prefixes: &["/toolbox"],
+            page_slugs: &["toolbox"],
+        }
+    }
+
+    fn health_check(&self, _state: &AppState) -> ModuleHealth {
+        if crate::toolbox::supervisor_install_plan().is_none() {
+            return ModuleHealth::new("unavailable", "缺少 Supervisor 系统软件配方");
+        }
+        ModuleHealth::new("healthy", "工具箱已就绪")
     }
 }
 

@@ -36,6 +36,7 @@ pub mod ssh;
 pub mod syslog;
 pub mod tasks;
 pub mod terminal;
+pub mod toolbox;
 pub mod website;
 
 rust_i18n::i18n!("locales", fallback = "zh-CN");
@@ -182,6 +183,7 @@ pub fn api_router(state: api::AppState) -> Router {
         .merge(backup_center::routes())
         .merge(alert::routes())
         .merge(rbac::routes())
+        .merge(toolbox::routes())
         .fallback(api::api_not_found)
         .layer(middleware::from_fn_with_state(
             state.modules.clone(),

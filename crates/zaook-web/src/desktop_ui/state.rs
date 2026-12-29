@@ -32,12 +32,13 @@ pub enum AppId {
     Mail,
     Ftp,
     Backups,
+    Toolbox,
     Modules,
     Settings,
 }
 
 impl AppId {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Overview,
         Self::Monitor,
         Self::Files,
@@ -56,6 +57,7 @@ impl AppId {
         Self::Mail,
         Self::Ftp,
         Self::Backups,
+        Self::Toolbox,
         Self::Modules,
         Self::Settings,
     ];
@@ -91,6 +93,7 @@ impl AppId {
             Page::Mail => Self::Mail,
             Page::Ftp => Self::Ftp,
             Page::Backups => Self::Backups,
+            Page::Toolbox => Self::Toolbox,
             Page::Apps => Self::Modules,
             Page::Settings => Self::Settings,
         }
@@ -116,6 +119,7 @@ impl AppId {
             Self::Mail => Page::Mail,
             Self::Ftp => Page::Ftp,
             Self::Backups => Page::Backups,
+            Self::Toolbox => Page::Toolbox,
             Self::Modules => Page::Apps,
             Self::Settings => Page::Settings,
         }
@@ -158,6 +162,7 @@ impl AppId {
             Self::Mail => "mail",
             Self::Ftp => "ftp",
             Self::Backups => "backups",
+            Self::Toolbox => "toolbox",
             Self::Modules => "modules",
             Self::Settings => "settings",
         }
@@ -183,6 +188,7 @@ impl AppId {
             "mail" => Self::Mail,
             "ftp" => Self::Ftp,
             "backups" => Self::Backups,
+            "toolbox" => Self::Toolbox,
             "modules" => Self::Modules,
             "settings" => Self::Settings,
             _ => return None,

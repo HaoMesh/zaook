@@ -242,3 +242,18 @@ tasks:
 backups:
   kind_system: "面板系统"
   restored: "恢复完成，已自动创建恢复前快照"
+toolbox:
+  name: "工具箱"
+  description: "网络检测、系统清理与 Supervisor 进程管理"
+  invalid_host: "主机名或 IP 地址无效"
+  invalid_domain: "域名无效，请输入合法域名（不能为 IP 地址）"
+  invalid_port: "端口号必须在 1-65535 之间"
+  invalid_timeout: "超时时间必须在 1-10 秒之间"
+  invalid_hops: "最大跳数必须在 1-30 之间"
+  invalid_trace_timeout: "单跳超时必须在 1-5 秒之间"
+  traceroute_missing: "未安装 traceroute，无法执行路由追踪"
+  invalid_cleanup_item: "清理项无效，仅支持 apt_cache、tmp、var_log、journal、orphan_packages"
+  requires_root: "系统清理需要 root 权限"
+  invalid_program: "Supervisor 程序名称无效"
+  supervisor_not_installed: "未检测到 supervisorctl，请先安装 Supervisor"
+  supervisor_action_failed: "supervisorctl %{action} 失败：%{detail}"

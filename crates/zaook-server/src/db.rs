@@ -493,9 +493,9 @@ INSERT OR IGNORE INTO roles (name, description, permissions_json, builtin, creat
 VALUES
 ('admin', '内置管理员角色，拥有全部权限', '["*"]', 1,
  CAST(strftime('%s', 'now') AS INTEGER), CAST(strftime('%s', 'now') AS INTEGER)),
-('operator', '内置运维角色，可管理业务模块', '["system.read","audit.read","files.read","files.write","metrics.read","terminal.read","terminal.execute","recordings.manage","network.read","firewall.manage","docker.read","docker.manage","ops.read","processes.manage","ports.read","services.manage","cron.manage","cron.run","apps.read","apps.manage","websites.read","websites.manage","website.read","website.manage","certificates.read","certificates.manage","databases.read","databases.manage","firewalls.read","firewalls.manage","ssh.read","ssh.manage","syslog.read","syslog.manage","mail.read","mail.manage","ftp.read","ftp.manage","backups.read","backups.manage","tasks.manage","monitor.read","monitor.manage"]', 1,
+('operator', '内置运维角色，可管理业务模块', '["system.read","audit.read","files.read","files.write","metrics.read","terminal.read","terminal.execute","recordings.manage","network.read","firewall.manage","docker.read","docker.manage","ops.read","processes.manage","ports.read","services.manage","cron.manage","cron.run","apps.read","apps.manage","websites.read","websites.manage","website.read","website.manage","certificates.read","certificates.manage","databases.read","databases.manage","firewalls.read","firewalls.manage","ssh.read","ssh.manage","syslog.read","syslog.manage","mail.read","mail.manage","ftp.read","ftp.manage","backups.read","backups.manage","tasks.manage","monitor.read","monitor.manage","toolbox.read","toolbox.manage"]', 1,
  CAST(strftime('%s', 'now') AS INTEGER), CAST(strftime('%s', 'now') AS INTEGER)),
-('viewer', '内置只读角色，仅可查看', '["system.read","files.read","metrics.read","terminal.read","network.read","docker.read","ops.read","ports.read","apps.read","websites.read","website.read","certificates.read","databases.read","firewalls.read","ssh.read","syslog.read","mail.read","ftp.read","backups.read","monitor.read"]', 1,
+('viewer', '内置只读角色，仅可查看', '["system.read","files.read","metrics.read","terminal.read","network.read","docker.read","ops.read","ports.read","apps.read","websites.read","website.read","certificates.read","databases.read","firewalls.read","ssh.read","syslog.read","mail.read","ftp.read","backups.read","monitor.read","toolbox.read"]', 1,
  CAST(strftime('%s', 'now') AS INTEGER), CAST(strftime('%s', 'now') AS INTEGER));
 
 CREATE TABLE IF NOT EXISTS api_keys (
@@ -524,6 +524,18 @@ CREATE TABLE IF NOT EXISTS login_logs (
 CREATE INDEX IF NOT EXISTS idx_login_logs_created_at ON login_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_login_logs_result ON login_logs(result);
 CREATE INDEX IF NOT EXISTS idx_login_logs_ip ON login_logs(ip);
+CREATE TABLE IF NOT EXISTS toolbox_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    target      TEXT NOT NULL DEFAULT '',
+    result      TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    actor       TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_toolbox_runs_created_at ON toolbox_runs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_toolbox_runs_kind ON toolbox_runs(kind);
 "#,
     ),
 ];
@@ -708,6 +720,18 @@ pub struct SessionInfo {
     pub created_at: i64,
     pub last_active_at: i64,
     pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolboxRunRow {
+    pub id: i64,
+    pub kind: String,
+    pub action: String,
+    pub target: String,
+    pub result: String,
+    pub detail_json: String,
+    pub actor: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2537,6 +2561,56 @@ impl Db {
     // -----------------------------------------------------------------------
     // Audit logs
     // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_toolbox_run(
+        &self,
+        kind: String,
+        action: String,
+        target: String,
+        result: String,
+        detail_json: String,
+        actor: String,
+    ) -> Result<i64, AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO toolbox_runs
+                 (kind, action, target, result, detail_json, actor, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![kind, action, target, result, detail_json, actor, now_unix()],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+    }
+
+    pub async fn list_toolbox_runs(&self, limit: u32) -> Result<Vec<ToolboxRunRow>, AppError> {
+        let limit = i64::from(limit.clamp(1, 500));
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT id, kind, action, target, result, detail_json, actor, created_at
+                 FROM toolbox_runs ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], |row| {
+                Ok(ToolboxRunRow {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    action: row.get(2)?,
+                    target: row.get(3)?,
+                    result: row.get(4)?,
+                    detail_json: row.get(5)?,
+                    actor: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_audit(
