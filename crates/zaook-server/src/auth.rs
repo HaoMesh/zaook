@@ -184,7 +184,13 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "syslog.read",
             "syslog.manage",
             "mail.read",
+            "mail.write",
+            "mail.send",
             "mail.manage",
+            "agents.read",
+            "agents.run",
+            "agents.merge",
+            "agents.manage",
             "ftp.read",
             "ftp.manage",
             "backups.read",
@@ -213,6 +219,7 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "ssh.read",
             "syslog.read",
             "mail.read",
+            "agents.read",
             "ftp.read",
             "backups.read",
             "monitor.read",
@@ -634,10 +641,29 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
         };
     }
     if path == "/mail" || path.starts_with("/mail/") {
+        if !read && (path.ends_with("/send") || path.contains("/outbox/")) {
+            return Permission("mail.send");
+        }
+        if !read && (path.contains("/drafts") || path.contains("/flags") || path.contains("/messages/")) {
+            return Permission("mail.write");
+        }
         return if read {
             Permission("mail.read")
         } else {
             Permission("mail.manage")
+        };
+    }
+    if path == "/agents" || path.starts_with("/agents/") {
+        if !read && (path.contains("/merge") || path.ends_with("/approve") || path.ends_with("/reject")) {
+            return Permission("agents.merge");
+        }
+        if !read && (path.contains("/messages") || path.contains("/members") || path.ends_with("/sync")) {
+            return Permission("agents.run");
+        }
+        return if read {
+            Permission("agents.read")
+        } else {
+            Permission("agents.manage")
         };
     }
     if path == "/ftp" || path.starts_with("/ftp/") {
@@ -1543,6 +1569,23 @@ mod tests {
             Permission("databases.manage")
         );
         assert_eq!(route_access("/mail", &get), Permission("mail.read"));
+        assert_eq!(
+            route_access("/mail/send", &post),
+            Permission("mail.send")
+        );
+        assert_eq!(
+            route_access("/mail/drafts/1", &put),
+            Permission("mail.write")
+        );
+        assert_eq!(route_access("/agents", &get), Permission("agents.read"));
+        assert_eq!(
+            route_access("/agents/rooms/1/messages", &post),
+            Permission("agents.run")
+        );
+        assert_eq!(
+            route_access("/agents/merge/1/approve", &post),
+            Permission("agents.merge")
+        );
         assert_eq!(
             route_access("/mail/domains", &post),
             Permission("mail.manage")
