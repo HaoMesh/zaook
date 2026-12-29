@@ -3,10 +3,12 @@
 use std::{collections::BTreeMap, rc::Rc};
 
 use nsh_base::{SelectItem, button, select, theme};
+use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::app_icons;
 use crate::icons::{Icon, ui_icon};
 use crate::modules_ui::ModulesState;
 use crate::ui::{
@@ -594,25 +596,6 @@ fn format_ts(ts: i64) -> String {
     crate::pages::format_datetime_utc8(ms)
 }
 
-fn risk_label(risk: &str) -> String {
-    match risk {
-        "low" => t!("apps_ui.risk_low"),
-        "medium" => t!("apps_ui.risk_medium"),
-        "high" => t!("apps_ui.risk_high"),
-        "critical" => t!("apps_ui.risk_critical"),
-        other => other.to_owned(),
-    }
-}
-
-fn risk_tone(risk: &str) -> Tone {
-    match risk {
-        "low" => Tone::Success,
-        "medium" => Tone::Warning,
-        "high" | "critical" => Tone::Danger,
-        _ => Tone::Muted,
-    }
-}
-
 fn deployment_label(driver: &str) -> String {
     match driver {
         "builtin" => t!("apps_ui.deploy_builtin"),
@@ -962,12 +945,73 @@ fn category_tone(category: &str) -> Tone {
     }
 }
 
-fn app_icon(name: &str, category: &str, size: f32) -> View {
-    let ch = name
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".to_string());
+fn panel_icon(app_id: &str) -> Option<Icon> {
+    let module = app_id.strip_prefix("panel.")?;
+    Some(match module {
+        "overview" => Icon::Overview,
+        "monitor" => Icon::Monitor,
+        "processes" => Icon::Processes,
+        "files" => Icon::Files,
+        "terminal" => Icon::Terminal,
+        "services" => Icon::Services,
+        "cron" => Icon::Cron,
+        "logs" => Icon::Logs,
+        "syslog" => Icon::Syslog,
+        "docker" => Icon::Docker,
+        "network" => Icon::Network,
+        "website" => Icon::Website,
+        "certificate" => Icon::Shield,
+        "database" => Icon::Database,
+        "firewall" => Icon::Firewall,
+        "ssh" => Icon::Ssh,
+        "mail" => Icon::Mail,
+        "ftp" => Icon::Folder,
+        "backups" => Icon::FileArchive,
+        "toolbox" => Icon::PackageOpen,
+        "apps" => Icon::Modules,
+        "settings" => Icon::Settings,
+        _ => return None,
+    })
+}
+
+fn category_icon(category: &str) -> Icon {
+    match category {
+        "web" => Icon::Website,
+        "database" | "storage" => Icon::Database,
+        "security" | "network" => Icon::Firewall,
+        "container" => Icon::Docker,
+        "mail" => Icon::Mail,
+        "plugin" => Icon::Modules,
+        "example" => Icon::FileCode,
+        "core" | "monitor" | "system" => Icon::System,
+        _ => Icon::PackageOpen,
+    }
+}
+
+fn app_icon(app_id: &str, name: &str, category: &str, size: f32) -> View {
+    if let Some(icon) = panel_icon(app_id) {
+        return view()
+            .w(px(size))
+            .h(px(size))
+            .flex_none()
+            .child(ui_icon(icon, size).text_color(move || theme().primary));
+    }
+    if let Some(markup) = app_icons::brand_svg(app_id, name) {
+        return view()
+            .w(px(size))
+            .h(px(size))
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .rounded(px(size * 0.24))
+            .bg(move || theme().foreground.opacity(0.12))
+            .child(
+                svg(ImageSrc::svg_markup(markup))
+                    .w(px(size * 0.82))
+                    .h(px(size * 0.82)),
+            );
+    }
     let tone = category_tone(category);
     view()
         .w(px(size))
@@ -978,12 +1022,7 @@ fn app_icon(name: &str, category: &str, size: f32) -> View {
         .justify_center()
         .rounded(px(size * 0.26))
         .bg(move || tone_fg(tone).opacity(0.14))
-        .child(
-            text(SharedString::from(ch))
-                .text_size(px(size * 0.44))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || tone_fg(tone)),
-        )
+        .child(ui_icon(category_icon(category), size * 0.62).text_color(move || tone_fg(tone)))
 }
 
 fn primary_driver(app: &AppSummary) -> &str {
@@ -1153,15 +1192,6 @@ fn app_list_row(state: &AppsState, app: &AppSummary, last: bool) -> View {
         deployment_label(driver),
         category_label(&app.category)
     );
-    let risk_badge = if !app.risk.is_empty() && app.risk != "low" {
-        let tone = risk_tone(&app.risk);
-        Some(status_badge(
-            SharedString::from(risk_label(&app.risk)),
-            move || tone,
-        ))
-    } else {
-        None
-    };
     let detail_state = state.clone();
     let detail_id = app.id.clone();
     let name_text = view().min_w(px(0.0)).child(
@@ -1172,22 +1202,19 @@ fn app_list_row(state: &AppsState, app: &AppSummary, last: bool) -> View {
             .truncate()
             .on_press(move || detail_state.open_detail(detail_id.clone(), "overview")),
     );
-    let mut name_row = view()
+    let name_row = view()
         .w_full()
         .flex_row()
         .items_center()
         .gap(px(6.0))
         .child(name_text);
-    if let Some(badge) = risk_badge {
-        name_row = name_row.child(badge);
-    }
     let name_cell = view()
         .w(px(236.0))
         .flex_none()
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .child(app_icon(&app.name, &app.category, 32.0))
+        .child(app_icon(&app.id, &app.name, &app.category, 32.0))
         .child(
             view()
                 .flex_1()
@@ -1367,9 +1394,7 @@ fn plan_modal(state: AppsState, plan: PlanView) -> impl IntoElement {
         "restart" => t!("apps_ui.plan_title_restart", app = plan.app_id.clone()).to_string(),
         _ => format!("{}: {}", t!("apps_ui.plan_confirm_title"), plan.app_id),
     };
-    let plan_risk_tone = risk_tone(&plan.risk);
     let plan_driver_label = deployment_label(&plan.driver);
-    let plan_risk_label = risk_label(&plan.risk);
 
     let mut body = view()
         .w_full()
@@ -1382,10 +1407,7 @@ fn plan_modal(state: AppsState, plan: PlanView) -> impl IntoElement {
                 .items_center()
                 .flex_wrap()
                 .gap(px(8.0))
-                .child(status_badge(plan_driver_label.clone(), || Tone::Info))
-                .child(status_badge(plan_risk_label.clone(), move || {
-                    plan_risk_tone
-                })),
+                .child(status_badge(plan_driver_label.clone(), || Tone::Info)),
         );
 
     if !plan.conflicts.is_empty() {
@@ -2116,12 +2138,6 @@ fn detail_overview_tab(state: &AppsState, detail: &AppDetailView, install: &Vers
             .line_height(px(19.0))
             .text_color(move || theme().muted_foreground),
     );
-    if matches!(app.risk.as_str(), "high" | "critical") {
-        body = body.child(inline_alert(
-            SharedString::from(t!("apps_ui.detail_warn_high_risk")),
-            || Tone::Warning,
-        ));
-    }
     if app.ownership == "external" {
         body = body.child(inline_alert(
             SharedString::from(t!("apps_ui.detail_warn_external")),
@@ -2142,10 +2158,6 @@ fn detail_overview_tab(state: &AppsState, detail: &AppDetailView, install: &Vers
             .child(detail_info_box(
                 t!("apps_ui.field_category").to_string(),
                 category_label(&app.category),
-            ))
-            .child(detail_info_box(
-                t!("apps_ui.field_risk").to_string(),
-                risk_label(&app.risk),
             ))
             .child(detail_info_box(
                 t!("apps_ui.field_owner").to_string(),
@@ -2503,7 +2515,7 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
         .items_center()
         .flex_wrap()
         .gap(px(6.0))
-        .child(app_icon(&app.name, &app.category, 28.0))
+        .child(app_icon(&app.id, &app.name, &app.category, 28.0))
         .child(
             text(SharedString::from(category_label(&app.category)))
                 .text_size(px(12.0))
@@ -3422,16 +3434,8 @@ mod tests {
     }
 
     #[test]
-    fn risk_and_deployment_labels_are_stable() {
+    fn deployment_labels_are_stable() {
         crate::with_page_owner(|| {
-            assert_eq!(
-                risk_label("critical"),
-                nsh_core::t!("apps_ui.risk_critical").to_string()
-            );
-            assert_eq!(
-                risk_label("high"),
-                nsh_core::t!("apps_ui.risk_high").to_string()
-            );
             assert_eq!(
                 deployment_label("builtin"),
                 nsh_core::t!("apps_ui.deploy_builtin").to_string()

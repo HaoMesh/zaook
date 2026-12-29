@@ -68,6 +68,7 @@ desktop_ui:
 nav:
   section_core: "核心"
   section_ops: "运维"
+  section_security: "安全"
   section_container: "容器"
   section_web: "网站服务"
   section_data: "数据服务"
@@ -1508,10 +1509,6 @@ apps_ui:
   cat_container: "容器与虚拟化"
   cat_plugin: "扩展插件"
   cat_example: "示例"
-  risk_low: "低风险"
-  risk_medium: "中风险"
-  risk_high: "高风险"
-  risk_critical: "严重风险"
   health_healthy: "正常"
   health_degraded: "降级"
   health_unavailable: "不可用"
@@ -1568,7 +1565,6 @@ apps_ui:
   btn_detail: "详情"
   field_owner: "管理归属"
   field_category: "应用分类"
-  field_risk: "风险等级"
   field_status: "运行状态"
   field_health: "健康摘要"
   field_checked_at: "检查时间"
@@ -1658,7 +1654,6 @@ apps_ui:
   detail_initial_config_hint: "以下为内置配方 / manifest / 模块配置的初始值，安装、部署或启用前可先确认。"
   detail_config_empty: "暂无初始配置信息"
   detail_config_raw: "原始配置（JSON）"
-  detail_warn_high_risk: "高风险操作：安装、部署或卸载会修改宿主机软件包、systemd 服务或容器，请先阅读执行计划并确认。"
   detail_warn_external: "该软件已存在于宿主机，zaook 仅以只读方式展示，不会执行卸载或服务变更。"
 
 website:

@@ -3,6 +3,7 @@
 //! 阶段 2：账号、安全与引导 —— 首次启动引导、登录/登出、修改密码、
 //! 活跃会话与审计日志；鉴权态经 `/api/v1/auth/status` 恢复。
 
+mod app_icons;
 mod apps_ui;
 mod auth_pages;
 mod backup_ui;
@@ -941,7 +942,7 @@ pub(crate) fn navigate(slug: &str) {
     }
 }
 
-pub(crate) const NAV_GROUPS: [(&str, &[Page]); 6] = [
+pub(crate) const NAV_GROUPS: [(&str, &[Page]); 7] = [
     (
         "nav.section_core",
         &[Page::Overview, Page::Monitor, Page::Processes],
@@ -950,23 +951,27 @@ pub(crate) const NAV_GROUPS: [(&str, &[Page]); 6] = [
         "nav.section_ops",
         &[
             Page::Files,
-            Page::Terminal,
             Page::Services,
             Page::Cron,
+            Page::Toolbox,
+            Page::Backups,
+        ],
+    ),
+    (
+        "nav.section_security",
+        &[
             Page::Network,
             Page::Firewall,
+            Page::Terminal,
             Page::Ssh,
             Page::Syslog,
-            Page::Toolbox,
+            Page::Logs,
         ],
     ),
     ("nav.section_container", &[Page::Docker]),
     ("nav.section_web", &[Page::Website, Page::Certificate]),
     ("nav.section_data", &[Page::Database, Page::Mail, Page::Ftp]),
-    (
-        "nav.section_system",
-        &[Page::Apps, Page::Logs, Page::Backups, Page::Settings],
-    ),
+    ("nav.section_system", &[Page::Apps, Page::Settings]),
 ];
 
 fn hash_of(url: &str) -> String {
@@ -3576,6 +3581,34 @@ pub fn App() -> impl IntoElement {
     };
 
     app_window().id("main").content(content)
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::{NAV_GROUPS, Page};
+
+    #[test]
+    fn security_group_contains_all_security_pages() {
+        let (_, security) = NAV_GROUPS
+            .iter()
+            .find(|(key, _)| *key == "nav.section_security")
+            .expect("security nav section");
+        for page in [
+            Page::Network,
+            Page::Firewall,
+            Page::Terminal,
+            Page::Ssh,
+            Page::Syslog,
+            Page::Logs,
+        ] {
+            assert!(security.contains(&page), "missing {}", page.slug());
+        }
+        let all: Vec<Page> = NAV_GROUPS
+            .iter()
+            .flat_map(|(_, pages)| pages.iter().copied())
+            .collect();
+        assert_eq!(all.len(), 22, "every page appears exactly once");
+    }
 }
 
 /// 在真实的 NSH 运行时创建信号与任务，但不驱动网络请求。
