@@ -2367,7 +2367,7 @@ esac"#,
         // 全新安装：核心模块与全部内置应用默认启用（示例模块除外）。
         let app = App::new_fresh().await;
         let db = &app.state.db;
-        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 20);
+        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 21);
         assert_eq!(db.list_module_states().await.unwrap().len(), MODULES.len());
         let list = app.get("/modules", 200).await;
         let items = list["data"]["items"].as_array().unwrap();

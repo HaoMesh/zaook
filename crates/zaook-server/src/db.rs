@@ -538,6 +538,96 @@ CREATE INDEX IF NOT EXISTS idx_toolbox_runs_created_at ON toolbox_runs(created_a
 CREATE INDEX IF NOT EXISTS idx_toolbox_runs_kind ON toolbox_runs(kind);
 "#,
     ),
+    (
+        21,
+        r#"
+CREATE TABLE IF NOT EXISTS agent_repos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    root TEXT NOT NULL UNIQUE,
+    default_branch TEXT NOT NULL DEFAULT 'main',
+    worktree_root TEXT NOT NULL,
+    gate_command TEXT NOT NULL DEFAULT 'bash scripts/check.sh',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS rooms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id INTEGER NOT NULL REFERENCES agent_repos(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'p2p',
+    auto_merge INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at INTEGER NOT NULL,
+    UNIQUE(repo_id, branch),
+    UNIQUE(worktree_path)
+);
+
+CREATE TABLE IF NOT EXISTS room_members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    display_name TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    model TEXT NOT NULL,
+    role_prompt TEXT NOT NULL DEFAULT '',
+    isolated_worktree TEXT,
+    is_leader INTEGER NOT NULL DEFAULT 0,
+    native_session_id TEXT,
+    status TEXT NOT NULL DEFAULT 'idle',
+    budget_tokens INTEGER NOT NULL DEFAULT 0,
+    used_tokens INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    UNIQUE(room_id, display_name)
+);
+
+CREATE TABLE IF NOT EXISTS room_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    member_id INTEGER REFERENCES room_members(id) ON DELETE SET NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    mentions TEXT NOT NULL DEFAULT '[]',
+    parent_message_id INTEGER,
+    parent_task_id TEXT,
+    silent INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_room_messages_room ON room_messages(room_id, id);
+
+CREATE TABLE IF NOT EXISTS room_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS file_locks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    member_id INTEGER NOT NULL REFERENCES room_members(id) ON DELETE CASCADE,
+    path_glob TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(room_id, path_glob)
+);
+
+CREATE TABLE IF NOT EXISTS merge_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    repo_id INTEGER NOT NULL REFERENCES agent_repos(id) ON DELETE CASCADE,
+    branch TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    gate_output TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_merge_queue_status ON merge_queue(status, id);
+"#,
+    ),
 ];
 
 fn now_unix() -> i64 {
