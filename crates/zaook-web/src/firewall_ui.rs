@@ -1,7 +1,8 @@
 //! 独立防火墙页面。刷新只读取系统状态，重载与启停都需要明确确认。
+//! 页内子 Tab 承载端口规则、IP 封禁（含防误锁 dry-run）、端口转发与安全体检报告。
 use std::{net::IpAddr, rc::Rc};
 
-use nsh_base::{SelectEntry, SelectItem, select, theme};
+use nsh_base::{SelectEntry, SelectItem, checkbox, select, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -10,16 +11,18 @@ use crate::{
     icons::{Icon, ui_icon},
     ui::{
         ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
-        field_group, icon_button, icon_button_danger, inline_alert, modal_frame, status_badge,
-        text_field,
+        field_group, filter_chip, icon_button, icon_button_danger, inline_alert, modal_frame,
+        status_badge, text_field,
     },
     ui_layout::{
-        SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid, loading_state,
-        page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
+        SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
+        loading_state, page_shell, section, table_head, table_panel, table_row, td, td_mono,
+        td_muted, th, toolbar,
     },
 };
 
 const API: &str = "/api/v1/firewalls";
+const SECURITY: &str = "/api/v1";
 
 #[derive(Deserialize, PartialEq)]
 struct Status {
@@ -66,6 +69,141 @@ impl Rule {
             self.port.clone()
         }
     }
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct IpBan {
+    id: i64,
+    ip: String,
+    reason: String,
+    source: String,
+    failed_count: i64,
+    status: String,
+    #[serde(default)]
+    effective_status: String,
+    plan: String,
+    expires_at: Option<i64>,
+    created_at: i64,
+}
+
+impl IpBan {
+    fn state(&self) -> &str {
+        if self.effective_status.is_empty() {
+            &self.status
+        } else {
+            &self.effective_status
+        }
+    }
+
+    fn badge(&self) -> (String, Tone) {
+        match self.state() {
+            "pending" => (t!("firewall.ban_status_pending"), Tone::Warning),
+            "active" => (t!("firewall.ban_status_active"), Tone::Danger),
+            _ => (t!("firewall.ban_status_expired"), Tone::Muted),
+        }
+    }
+
+    fn source_label(&self) -> String {
+        match self.source.as_str() {
+            "login" => t!("firewall.ban_source_login"),
+            "ssh" => t!("firewall.ban_source_ssh"),
+            "firewall" => t!("firewall.ban_source_firewall"),
+            _ => t!("firewall.ban_source_manual"),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct BansData {
+    items: Vec<IpBan>,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct Forward {
+    id: i64,
+    listen_port: i64,
+    target_host: String,
+    target_port: i64,
+    protocol: String,
+    enabled: bool,
+    plan: String,
+    applied: bool,
+    created_at: i64,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct ForwardsData {
+    items: Vec<Forward>,
+    min_port: i64,
+    max_port: i64,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct ScanItem {
+    id: String,
+    title: String,
+    severity: String,
+    status: String,
+    detail: String,
+    advice: String,
+    suggestion: Option<Value>,
+}
+
+impl ScanItem {
+    fn badge(&self) -> (String, Tone) {
+        match self.status.as_str() {
+            "pass" => (t!("firewall.scan_status_pass"), Tone::Success),
+            "warning" => (t!("firewall.scan_status_warning"), Tone::Warning),
+            _ => (t!("firewall.scan_status_fail"), Tone::Danger),
+        }
+    }
+
+    fn severity(&self) -> String {
+        match self.severity.as_str() {
+            "critical" => t!("firewall.scan_severity_critical"),
+            "high" => t!("firewall.scan_severity_high"),
+            "medium" => t!("firewall.scan_severity_medium"),
+            "low" => t!("firewall.scan_severity_low"),
+            _ => t!("firewall.scan_severity_info"),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct ScanReport {
+    id: i64,
+    started_at: i64,
+    finished_at: i64,
+    score: i64,
+    status: String,
+    items: Vec<ScanItem>,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct ScansData {
+    items: Vec<ScanReport>,
+}
+
+#[cfg(target_arch = "wasm32")]
+fn format_ts(secs: i64) -> String {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(secs as f64 * 1000.0));
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        date.get_full_year(),
+        date.get_month() + 1,
+        date.get_date(),
+        date.get_hours(),
+        date.get_minutes()
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_ts(secs: i64) -> String {
+    format!("{secs}")
+}
+
+fn now_secs() -> i64 {
+    (nsh_core::time::unix_ms() / 1000.0) as i64
 }
 
 fn valid_port(value: &str) -> bool {
@@ -141,19 +279,125 @@ impl Editor {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct BanEditor {
+    ip: Signal<String>,
+    reason: Signal<String>,
+    minutes: Signal<String>,
+    confirm: Signal<bool>,
+}
+
+impl BanEditor {
+    fn new(ip: String) -> Self {
+        Self {
+            ip: signal(ip),
+            reason: signal(String::new()),
+            minutes: signal(String::new()),
+            confirm: signal(false),
+        }
+    }
+
+    fn payload(self) -> Result<Value, String> {
+        let ip = self.ip.get_untracked();
+        let reason = self.reason.get_untracked();
+        let minutes = self.minutes.get_untracked();
+        let minutes = minutes.trim();
+        if ip.trim().parse::<IpAddr>().is_err() {
+            return Err(t!("firewall.ban_invalid_ip"));
+        }
+        let expires_at = if minutes.is_empty() {
+            None
+        } else {
+            match minutes.parse::<i64>() {
+                Ok(n) if (1..=525_600).contains(&n) => Some(now_secs() + n * 60),
+                _ => return Err(t!("firewall.ban_invalid_duration")),
+            }
+        };
+        if reason.contains(char::is_control) || reason.trim().chars().count() > 128 {
+            return Err(t!("firewall.invalid_comment"));
+        }
+        Ok(json!({
+            "ip": ip.trim(),
+            "reason": reason.trim(),
+            "source": "manual",
+            "expires_at": expires_at,
+            "confirm": self.confirm.get_untracked(),
+        }))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ForwardEditor {
+    listen_port: Signal<String>,
+    target_host: Signal<String>,
+    target_port: Signal<String>,
+    protocol: Signal<SharedString>,
+}
+
+impl ForwardEditor {
+    fn new() -> Self {
+        Self {
+            listen_port: signal(String::new()),
+            target_host: signal(String::new()),
+            target_port: signal(String::new()),
+            protocol: signal("tcp".into()),
+        }
+    }
+
+    fn payload(self) -> Result<Value, String> {
+        let listen = self.listen_port.get_untracked();
+        let host = self.target_host.get_untracked();
+        let target = self.target_port.get_untracked();
+        let listen = listen.trim().parse::<u16>().ok();
+        let target = target.trim().parse::<u16>().ok();
+        if listen.is_none_or(|p| p == 0) || target.is_none_or(|p| p == 0) {
+            return Err(t!("firewall.fwd_invalid_port"));
+        }
+        if host.trim().parse::<IpAddr>().is_err() {
+            return Err(t!("firewall.fwd_invalid_host"));
+        }
+        Ok(json!({
+            "listen_port": listen.unwrap(),
+            "target_host": host.trim(),
+            "target_port": target.unwrap(),
+            "protocol": self.protocol.get_untracked().as_ref(),
+            "enabled": true,
+        }))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Rules,
+    Bans,
+    Forwards,
+    Security,
+}
+
 #[derive(Clone, PartialEq)]
 enum Dialog {
     Add(Editor),
     Delete { id: String, description: String },
     Toggle(bool),
     Reload,
+    BanAdd(BanEditor),
+    BanConfirm { id: i64, ip: String, plan: String },
+    BanDelete { id: i64, ip: String },
+    ForwardAdd(ForwardEditor),
+    ForwardDelete { id: i64, description: String },
 }
 
 #[derive(Clone, Copy)]
 struct State {
+    tab: Signal<Tab>,
     status: Signal<Option<Rc<Status>>>,
+    bans: Signal<Option<Rc<BansData>>>,
+    forwards: Signal<Option<Rc<ForwardsData>>>,
+    scans: Signal<Option<Rc<ScansData>>>,
+    selected_scan: Signal<Option<i64>>,
     loading: Signal<bool>,
     busy: Signal<bool>,
+    scan_busy: Signal<bool>,
     error: Signal<Option<SharedString>>,
     notice: Signal<Option<SharedString>>,
     dialog: Signal<Option<Dialog>>,
@@ -168,9 +412,15 @@ fn read_only() -> bool {
 impl State {
     fn new() -> Self {
         Self {
+            tab: signal(Tab::Rules),
             status: signal(None),
+            bans: signal(None),
+            forwards: signal(None),
+            scans: signal(None),
+            selected_scan: signal(None),
             loading: signal(false),
             busy: signal(false),
+            scan_busy: signal(false),
             error: signal(None),
             notice: signal(None),
             dialog: signal(None),
@@ -187,19 +437,58 @@ impl State {
                 .with(|s| s.as_ref().is_none_or(|s| !s.available))
     }
 
+    fn write_disabled(self) -> bool {
+        self.busy.get() || self.loading.get() || self.scan_busy.get() || read_only()
+    }
+
     fn load(self) {
         self.loading.set(true);
         self.error.set(None);
         self.notice.set(None);
+        let s = self;
         spawn(async move {
             match crate::api_get_authed::<Status>(API).await {
-                Ok(data) => self.status.set(Some(Rc::new(data))),
+                Ok(data) => s.status.set(Some(Rc::new(data))),
                 Err(e) => {
-                    self.status.set(None);
-                    self.error.set(Some(e.into()));
+                    s.status.set(None);
+                    s.error.set(Some(e.into()));
                 }
             }
-            self.loading.set(false);
+            s.loading.set(false);
+        });
+        self.load_bans();
+        self.load_forwards();
+        self.load_scans();
+    }
+
+    fn load_bans(self) {
+        spawn(async move {
+            let path = format!("{SECURITY}/firewall/ip-bans");
+            if let Ok(data) = crate::api_get_authed::<BansData>(&path).await {
+                self.bans.set(Some(Rc::new(data)));
+            }
+        });
+    }
+
+    fn load_forwards(self) {
+        spawn(async move {
+            let path = format!("{SECURITY}/firewall/forwards");
+            if let Ok(data) = crate::api_get_authed::<ForwardsData>(&path).await {
+                self.forwards.set(Some(Rc::new(data)));
+            }
+        });
+    }
+
+    fn load_scans(self) {
+        spawn(async move {
+            let path = format!("{SECURITY}/security/scans");
+            if let Ok(data) = crate::api_get_authed::<ScansData>(&path).await {
+                if self.selected_scan.get_untracked().is_none() {
+                    self.selected_scan
+                        .set(data.items.first().map(|scan| scan.id));
+                }
+                self.scans.set(Some(Rc::new(data)));
+            }
         });
     }
 
@@ -259,6 +548,7 @@ impl State {
                 None,
                 t!("firewall.reloaded"),
             ),
+            _ => return,
         };
         self.busy.set(true);
         self.dialog_error.set(None);
@@ -284,6 +574,153 @@ impl State {
             }
         });
     }
+
+    fn submit_ban(self, ed: BanEditor) {
+        if self.write_disabled() {
+            return;
+        }
+        let body = match ed.payload() {
+            Ok(data) => data,
+            Err(e) => {
+                self.dialog_error.set(Some(e.into()));
+                return;
+            }
+        };
+        self.busy.set(true);
+        self.dialog_error.set(None);
+        spawn(async move {
+            let path = format!("{SECURITY}/firewall/ip-bans");
+            let result = crate::api_post_authed::<Value>(&path, &body).await;
+            self.busy.set(false);
+            match result {
+                Ok(reply) => {
+                    let notice = if reply["dry_run"].as_bool().unwrap_or(true) {
+                        t!("firewall.ban_added")
+                    } else {
+                        t!("firewall.ban_applied")
+                    };
+                    self.close();
+                    self.notice.set(Some(notice.into()));
+                    self.load_bans();
+                }
+                Err(e) => self.dialog_error.set(Some(e.into())),
+            }
+        });
+    }
+
+    fn confirm_ban(self, id: i64) {
+        if self.write_disabled() {
+            return;
+        }
+        self.busy.set(true);
+        self.dialog_error.set(None);
+        spawn(async move {
+            let path = format!("{SECURITY}/firewall/ip-bans/{id}");
+            let result = crate::api_post_ok_authed(&path, &json!({})).await;
+            self.busy.set(false);
+            match result {
+                Ok(()) => {
+                    self.close();
+                    self.notice.set(Some(t!("firewall.ban_applied").into()));
+                    self.load_bans();
+                }
+                Err(e) => self.dialog_error.set(Some(e.into())),
+            }
+        });
+    }
+
+    fn delete_ban(self, id: i64) {
+        if self.write_disabled() {
+            return;
+        }
+        self.busy.set(true);
+        self.dialog_error.set(None);
+        spawn(async move {
+            let path = format!("{SECURITY}/firewall/ip-bans/{id}");
+            let result = crate::api_delete_ok_authed(&path).await;
+            self.busy.set(false);
+            match result {
+                Ok(()) => {
+                    self.close();
+                    self.notice.set(Some(t!("firewall.ban_removed").into()));
+                    self.load_bans();
+                }
+                Err(e) => self.dialog_error.set(Some(e.into())),
+            }
+        });
+    }
+
+    fn submit_forward(self, ed: ForwardEditor) {
+        if self.write_disabled() {
+            return;
+        }
+        let body = match ed.payload() {
+            Ok(data) => data,
+            Err(e) => {
+                self.dialog_error.set(Some(e.into()));
+                return;
+            }
+        };
+        self.busy.set(true);
+        self.dialog_error.set(None);
+        spawn(async move {
+            let path = format!("{SECURITY}/firewall/forwards");
+            let result = crate::api_post_authed::<Value>(&path, &body).await;
+            self.busy.set(false);
+            match result {
+                Ok(_) => {
+                    self.close();
+                    self.notice.set(Some(t!("firewall.fwd_added").into()));
+                    self.load_forwards();
+                }
+                Err(e) => self.dialog_error.set(Some(e.into())),
+            }
+        });
+    }
+
+    fn delete_forward(self, id: i64) {
+        if self.write_disabled() {
+            return;
+        }
+        self.busy.set(true);
+        self.dialog_error.set(None);
+        spawn(async move {
+            let path = format!("{SECURITY}/firewall/forwards/{id}");
+            let result = crate::api_delete_ok_authed(&path).await;
+            self.busy.set(false);
+            match result {
+                Ok(()) => {
+                    self.close();
+                    self.notice.set(Some(t!("firewall.fwd_deleted").into()));
+                    self.load_forwards();
+                }
+                Err(e) => self.dialog_error.set(Some(e.into())),
+            }
+        });
+    }
+
+    fn run_scan(self) {
+        if self.write_disabled() {
+            return;
+        }
+        self.scan_busy.set(true);
+        self.notice.set(None);
+        spawn(async move {
+            let path = format!("{SECURITY}/security/scan");
+            let result = crate::api_post_authed::<ScanReport>(&path, &json!({})).await;
+            self.scan_busy.set(false);
+            match result {
+                Ok(report) => {
+                    self.selected_scan.set(Some(report.id));
+                    self.notice
+                        .set(Some(t!("firewall.scan_done", score = report.score).into()));
+                    self.load_scans();
+                    self.load_bans();
+                }
+                Err(e) => self.error.set(Some(e.into())),
+            }
+        });
+    }
 }
 
 pub fn firewall_page() -> impl IntoElement {
@@ -293,49 +730,41 @@ pub fn firewall_page() -> impl IntoElement {
 }
 
 fn page_view(state: State) -> View {
+    let tabs = chip_group()
+        .child(filter_chip(
+            t!("firewall.tab_rules"),
+            move || state.tab.get() == Tab::Rules,
+            move || state.tab.set(Tab::Rules),
+        ))
+        .child(filter_chip(
+            t!("firewall.tab_bans"),
+            move || state.tab.get() == Tab::Bans,
+            move || state.tab.set(Tab::Bans),
+        ))
+        .child(filter_chip(
+            t!("firewall.tab_forwards"),
+            move || state.tab.get() == Tab::Forwards,
+            move || state.tab.set(Tab::Forwards),
+        ))
+        .child(filter_chip(
+            t!("firewall.tab_security"),
+            move || state.tab.get() == Tab::Security,
+            move || state.tab.set(Tab::Security),
+        ));
     let body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            dynamic(move || state.status.get().map(|status| badges(&status))),
-            action_group()
-                .max_w_full()
-                .child(icon_button(
-                    Icon::Refresh,
-                    t!("common.refresh"),
-                    || false,
-                    move || state.busy.get() || state.loading.get(),
-                    move || state.load(),
-                ))
-                .child(button_secondary_state(
-                    t!("firewall.reload"),
-                    move || state.disabled() || !active(state),
-                    move || state.open(Dialog::Reload),
-                ))
-                .child(button_secondary_state(
-                    move || {
-                        if active(state) {
-                            t!("firewall.disable")
-                        } else {
-                            t!("firewall.enable")
-                        }
-                    },
-                    move || state.disabled(),
-                    move || state.open(Dialog::Toggle(!active(state))),
-                ))
-                .child(button_primary_state(
-                    t!("firewall.add"),
-                    move || {
-                        state.disabled()
-                            || state.status.with(|s| {
-                                s.as_ref()
-                                    .is_some_and(|s| s.backend == "firewalld" && !s.active)
-                            })
-                    },
-                    move || state.open(Dialog::Add(Editor::new())),
-                )),
+            tabs,
+            action_group().child(icon_button(
+                Icon::Refresh,
+                t!("common.refresh"),
+                || false,
+                move || state.busy.get() || state.loading.get() || state.scan_busy.get(),
+                move || state.load(),
+            )),
         ))
         .child(dynamic(move || state.error.get().map(error_state)))
         .child(dynamic(move || {
@@ -344,11 +773,12 @@ fn page_view(state: State) -> View {
                 .get()
                 .map(|msg| inline_alert(msg, || Tone::Success))
         }))
-        .child(
-            table_panel()
-                .child(when(|| window().width.0 >= 680.0, header))
-                .child(dynamic(move || rows(state))),
-        );
+        .child(dynamic(move || match state.tab.get() {
+            Tab::Rules => rules_view(state),
+            Tab::Bans => bans_view(state),
+            Tab::Forwards => forwards_view(state),
+            Tab::Security => security_view(state),
+        }));
     view()
         .flex_1()
         .w_full()
@@ -392,7 +822,51 @@ fn col() -> View {
     view().flex_1().min_w(px(0.0)).flex_col()
 }
 
-fn header() -> View {
+fn rules_view(state: State) -> View {
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toolbar(
+            dynamic(move || state.status.get().map(|status| badges(&status))),
+            action_group()
+                .max_w_full()
+                .child(button_secondary_state(
+                    t!("firewall.reload"),
+                    move || state.disabled() || !active(state),
+                    move || state.open(Dialog::Reload),
+                ))
+                .child(button_secondary_state(
+                    move || {
+                        if active(state) {
+                            t!("firewall.disable")
+                        } else {
+                            t!("firewall.enable")
+                        }
+                    },
+                    move || state.disabled(),
+                    move || state.open(Dialog::Toggle(!active(state))),
+                ))
+                .child(button_primary_state(
+                    t!("firewall.add"),
+                    move || {
+                        state.disabled()
+                            || state.status.with(|s| {
+                                s.as_ref()
+                                    .is_some_and(|s| s.backend == "firewalld" && !s.active)
+                            })
+                    },
+                    move || state.open(Dialog::Add(Editor::new())),
+                )),
+        ))
+        .child(
+            table_panel()
+                .child(when(|| window().width.0 >= 680.0, rule_header))
+                .child(dynamic(move || rule_rows(state))),
+        )
+}
+
+fn rule_header() -> View {
     table_head()
         .child(fixed(76.0).child(th(t!("firewall.action"))))
         .child(fixed(62.0).child(th(t!("firewall.protocol"))))
@@ -402,7 +876,7 @@ fn header() -> View {
         .child(fixed(48.0).justify_end().child(th(t!("firewall.actions"))))
 }
 
-fn rows(state: State) -> View {
+fn rule_rows(state: State) -> View {
     if state.loading.get() {
         return loading_state(t!("firewall.loading"));
     }
@@ -424,13 +898,15 @@ fn rows(state: State) -> View {
         return empty_state(t!("firewall.empty"), Some(t!("firewall.empty_hint")), None);
     }
     let narrow = window().width.0 < 680.0;
-    view()
-        .w_full()
-        .flex_col()
-        .children(status.rules.iter().map(|rule| row(state, rule, narrow)))
+    view().w_full().flex_col().children(
+        status
+            .rules
+            .iter()
+            .map(|rule| rule_row(state, rule, narrow)),
+    )
 }
 
-fn row(state: State, rule: &Rule, narrow: bool) -> View {
+fn rule_row(state: State, rule: &Rule, narrow: bool) -> View {
     let (label, tone) = rule.action();
     let protocol = if rule.protocol.is_empty() {
         t!("common.unknown")
@@ -484,6 +960,389 @@ fn row(state: State, rule: &Rule, narrow: bool) -> View {
         .child(col().child(td_muted(source)))
         .child(col().child(td_muted(comment)))
         .child(delete)
+}
+
+// ---------------------------------------------------------------------------
+// IP 封禁
+// ---------------------------------------------------------------------------
+
+fn bans_view(state: State) -> View {
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toolbar(
+            action_group().child(status_badge(t!("firewall.tab_bans"), || Tone::Info)),
+            action_group().child(button_primary_state(
+                t!("firewall.ban_add"),
+                move || state.write_disabled(),
+                move || state.open(Dialog::BanAdd(BanEditor::new(String::new()))),
+            )),
+        ))
+        .child(inline_alert(t!("firewall.bans_hint"), || Tone::Info))
+        .child(
+            table_panel()
+                .child(when(|| window().width.0 >= 680.0, ban_header))
+                .child(dynamic(move || ban_rows(state))),
+        )
+}
+
+fn ban_header() -> View {
+    table_head()
+        .child(fixed(140.0).child(th(t!("firewall.ban_ip"))))
+        .child(col().child(th(t!("firewall.ban_reason"))))
+        .child(fixed(92.0).child(th(t!("firewall.ban_source"))))
+        .child(fixed(72.0).child(th(t!("firewall.ban_failed"))))
+        .child(fixed(130.0).child(th(t!("firewall.ban_expires"))))
+        .child(fixed(96.0).child(th(t!("firewall.ban_status"))))
+        .child(fixed(110.0).justify_end().child(th(t!("firewall.actions"))))
+}
+
+fn ban_expires(ban: &IpBan) -> String {
+    match ban.expires_at {
+        Some(at) => format_ts(at),
+        None => t!("firewall.ban_never"),
+    }
+}
+
+fn ban_rows(state: State) -> View {
+    let Some(data) = state.bans.get() else {
+        return loading_state(t!("firewall.loading"));
+    };
+    if data.items.is_empty() {
+        return empty_state(
+            t!("firewall.ban_empty"),
+            Some(t!("firewall.ban_empty_desc")),
+            None,
+        );
+    }
+    let narrow = window().width.0 < 680.0;
+    view()
+        .w_full()
+        .flex_col()
+        .children(data.items.iter().map(|ban| ban_row(state, ban, narrow)))
+}
+
+fn ban_row(state: State, ban: &IpBan, narrow: bool) -> View {
+    let (label, tone) = ban.badge();
+    let badge = status_badge(label, move || tone);
+    let ip = ban.ip.clone();
+    let reason = if ban.reason.is_empty() {
+        t!("common.unknown")
+    } else {
+        ban.reason.clone()
+    };
+    let source = ban.source_label();
+    let failed = ban.failed_count.to_string();
+    let expires = ban_expires(ban);
+    let id = ban.id;
+    let ip_actions = ban.ip.clone();
+    let mut actions = action_group();
+    if ban.state() == "pending" {
+        let plan = ban.plan.clone();
+        let ip_c = ip_actions.clone();
+        actions = actions.child(button_secondary_state(
+            t!("firewall.ban_confirm_apply"),
+            move || state.write_disabled(),
+            move || {
+                state.open(Dialog::BanConfirm {
+                    id,
+                    ip: ip_c.clone(),
+                    plan: plan.clone(),
+                })
+            },
+        ));
+    }
+    let ip_del = ip_actions.clone();
+    actions = actions.child(icon_button_danger(
+        Icon::Trash2,
+        t!("firewall.ban_unban"),
+        move || state.write_disabled(),
+        move || {
+            state.open(Dialog::BanDelete {
+                id,
+                ip: ip_del.clone(),
+            })
+        },
+    ));
+    let actions = fixed(110.0).justify_end().child(actions);
+    if narrow {
+        return table_row()
+            .flex_wrap()
+            .child(
+                col()
+                    .min_w(px(140.0))
+                    .gap(px(4.0))
+                    .child(
+                        action_group()
+                            .child(td_mono(ip))
+                            .child(badge)
+                            .child(td_muted(source)),
+                    )
+                    .child(td_muted(reason))
+                    .child(td_muted(format!("{failed} · {expires}"))),
+            )
+            .child(actions);
+    }
+    table_row()
+        .child(fixed(140.0).child(td_mono(ip)))
+        .child(col().child(td_muted(reason)))
+        .child(fixed(92.0).child(td(source)))
+        .child(fixed(72.0).child(td_muted(failed)))
+        .child(fixed(130.0).child(td_muted(expires)))
+        .child(fixed(96.0).child(badge))
+        .child(actions)
+}
+
+// ---------------------------------------------------------------------------
+// 端口转发
+// ---------------------------------------------------------------------------
+
+fn forwards_view(state: State) -> View {
+    let bounds = state.forwards.with(|data| {
+        data.as_ref()
+            .map(|d| (d.min_port, d.max_port))
+            .unwrap_or((1024, 65535))
+    });
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toolbar(
+            action_group().child(status_badge(t!("firewall.tab_forwards"), || Tone::Info)),
+            action_group().child(button_primary_state(
+                t!("firewall.fwd_add"),
+                move || state.write_disabled(),
+                move || state.open(Dialog::ForwardAdd(ForwardEditor::new())),
+            )),
+        ))
+        .child(inline_alert(
+            t!("firewall.fwd_hint", min = bounds.0, max = bounds.1),
+            || Tone::Info,
+        ))
+        .child(
+            table_panel()
+                .child(when(|| window().width.0 >= 680.0, forward_header))
+                .child(dynamic(move || forward_rows(state))),
+        )
+}
+
+fn forward_header() -> View {
+    table_head()
+        .child(fixed(110.0).child(th(t!("firewall.fwd_listen"))))
+        .child(col().child(th(t!("firewall.fwd_target_host"))))
+        .child(fixed(90.0).child(th(t!("firewall.fwd_target_port"))))
+        .child(fixed(68.0).child(th(t!("firewall.fwd_protocol"))))
+        .child(fixed(110.0).child(th(t!("firewall.fwd_status"))))
+        .child(fixed(48.0).justify_end().child(th(t!("firewall.actions"))))
+}
+
+fn forward_rows(state: State) -> View {
+    let Some(data) = state.forwards.get() else {
+        return loading_state(t!("firewall.loading"));
+    };
+    if data.items.is_empty() {
+        return empty_state(
+            t!("firewall.fwd_empty"),
+            Some(t!("firewall.fwd_empty_desc")),
+            None,
+        );
+    }
+    let narrow = window().width.0 < 680.0;
+    view()
+        .w_full()
+        .flex_col()
+        .children(data.items.iter().map(|row| forward_row(state, row, narrow)))
+}
+
+fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
+    let (label, tone) = if forward.applied {
+        (t!("firewall.fwd_applied"), Tone::Success)
+    } else {
+        (t!("firewall.fwd_planned"), Tone::Warning)
+    };
+    let badge = status_badge(label, move || tone);
+    let listen = forward.listen_port.to_string();
+    let target = forward.target_host.clone();
+    let target_port = forward.target_port.to_string();
+    let proto = forward.protocol.to_ascii_uppercase();
+    let id = forward.id;
+    let desc = format!(
+        "{}:{} -> {}:{}",
+        forward.protocol, forward.listen_port, forward.target_host, forward.target_port
+    );
+    let actions = fixed(48.0).justify_end().child(icon_button_danger(
+        Icon::Trash2,
+        t!("firewall.fwd_delete"),
+        move || state.write_disabled(),
+        move || {
+            state.open(Dialog::ForwardDelete {
+                id,
+                description: desc.clone(),
+            })
+        },
+    ));
+    if narrow {
+        return table_row()
+            .flex_wrap()
+            .child(
+                col()
+                    .min_w(px(140.0))
+                    .gap(px(4.0))
+                    .child(action_group().child(td_mono(listen)).child(badge))
+                    .child(td_muted(format!("{proto} · {target}:{target_port}"))),
+            )
+            .child(actions);
+    }
+    table_row()
+        .child(fixed(110.0).child(td_mono(listen)))
+        .child(col().child(td_mono(target)))
+        .child(fixed(90.0).child(td_muted(target_port)))
+        .child(fixed(68.0).child(td(proto)))
+        .child(fixed(110.0).child(badge))
+        .child(actions)
+}
+
+// ---------------------------------------------------------------------------
+// 安全体检报告
+// ---------------------------------------------------------------------------
+
+fn selected_report(state: State) -> Option<ScanReport> {
+    let id = state.selected_scan.get();
+    state.scans.with(|data| {
+        let items = &data.as_ref()?.items;
+        id.and_then(|id| items.iter().find(|s| s.id == id).cloned())
+            .or_else(|| items.first().cloned())
+    })
+}
+
+fn security_view(state: State) -> View {
+    let history = state.scans.with(|data| {
+        data.as_ref().map(|d| {
+            chip_group().children(d.items.iter().take(8).map(|scan| {
+                let id = scan.id;
+                filter_chip(
+                    format!("#{} · {}", scan.id, scan.score),
+                    move || state.selected_scan.with(|s| *s == Some(id)),
+                    move || state.selected_scan.set(Some(id)),
+                )
+            }))
+        })
+    });
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toolbar(
+            action_group().child(status_badge(t!("firewall.scan_title"), || Tone::Info)),
+            action_group().child(button_primary_state(
+                move || {
+                    if state.scan_busy.get() {
+                        t!("firewall.scan_running")
+                    } else {
+                        t!("firewall.scan_start")
+                    }
+                },
+                move || state.write_disabled(),
+                move || state.run_scan(),
+            )),
+        ))
+        .child(inline_alert(t!("firewall.scan_hint"), || Tone::Info))
+        .child(when(
+            move || {
+                state
+                    .scans
+                    .with(|d| d.as_ref().is_some_and(|d| !d.items.is_empty()))
+            },
+            move || {
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(text(t!("firewall.scan_history")).text_size(px(12.0)))
+                    .child(history.clone().unwrap_or_else(chip_group))
+            },
+        ))
+        .child(dynamic(move || {
+            if state.scan_busy.get() {
+                return loading_state(t!("firewall.scan_running"));
+            }
+            match selected_report(state) {
+                Some(report) => report_section(report),
+                None => empty_state(
+                    t!("firewall.scan_no_report"),
+                    Some(t!("firewall.scan_hint")),
+                    None,
+                ),
+            }
+        }))
+}
+
+fn report_section(report: ScanReport) -> View {
+    let tone = if report.score >= 80 {
+        Tone::Success
+    } else if report.score >= 55 {
+        Tone::Warning
+    } else {
+        Tone::Danger
+    };
+    let time = format_ts(report.finished_at);
+    section(
+        t!("firewall.scan_report"),
+        None,
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(10.0))
+            .child(toolbar(
+                action_group().child(status_badge(
+                    t!("firewall.scan_score", score = report.score),
+                    move || tone,
+                )),
+                action_group().child(td_muted(format!("{} · {}", t!("firewall.scan_time"), time))),
+            ))
+            .children(report.items.iter().map(scan_item_view)),
+    )
+}
+
+fn scan_item_view(item: &ScanItem) -> View {
+    let (label, tone) = item.badge();
+    let severity = item.severity();
+    let title = item.title.clone();
+    let detail = item.detail.clone();
+    let advice = item.advice.clone();
+    let suggestion = item.suggestion.clone();
+    let mut body = view()
+        .w_full()
+        .flex_col()
+        .gap(px(4.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(
+            action_group()
+                .child(status_badge(label, move || tone))
+                .child(td_muted(severity))
+                .child(td(title)),
+        )
+        .child(td_muted(format!(
+            "{}：{}",
+            t!("firewall.scan_detail"),
+            detail
+        )))
+        .child(td(format!("{}：{}", t!("firewall.scan_advice"), advice)));
+    if let Some(suggestion) = suggestion
+        && let Some(slug) = suggestion["page"].as_str()
+        && !slug.is_empty()
+    {
+        let slug = slug.to_string();
+        body = body.child(action_group().child(button_secondary_state(
+            t!("firewall.scan_suggestion"),
+            || false,
+            move || crate::navigate(&slug),
+        )));
+    }
+    body
 }
 
 fn choice(
@@ -597,6 +1456,91 @@ fn editor(state: State, ed: Editor) -> View {
         ))
 }
 
+fn ban_editor(state: State, ed: BanEditor) -> View {
+    let field = move |hint, value: Signal<String>| {
+        text_field(hint, value, move |v| value.set(v))
+            .readonly(move || state.busy.get())
+            .on_submit(move |_: &str| state.submit_ban(ed))
+    };
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(
+            form_grid()
+                .child(form_cell(field_group(
+                    t!("firewall.ban_ip"),
+                    field(t!("firewall.ban_ip_example"), ed.ip),
+                    None,
+                )))
+                .child(form_cell(field_group(
+                    t!("firewall.ban_duration"),
+                    field("60".into(), ed.minutes),
+                    Some(t!("firewall.ban_duration_hint")),
+                ))),
+        )
+        .child(field_group(
+            t!("firewall.ban_reason"),
+            field(t!("firewall.ban_reason_example"), ed.reason),
+            None,
+        ))
+        .child(inline_alert(t!("firewall.ban_dry_run_hint"), || {
+            Tone::Warning
+        }))
+        .child(
+            checkbox()
+                .checked(move || ed.confirm.get())
+                .on_change(move |checked: &bool| ed.confirm.set(*checked))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(t!("firewall.ban_confirm_label"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground),
+                ),
+        )
+}
+
+fn forward_editor(state: State, ed: ForwardEditor) -> View {
+    let field = move |hint, value: Signal<String>| {
+        text_field(hint, value, move |v| value.set(v))
+            .readonly(move || state.busy.get())
+            .on_submit(move |_: &str| state.submit_forward(ed))
+    };
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(
+            form_grid()
+                .child(form_cell(field_group(
+                    t!("firewall.fwd_listen"),
+                    field(t!("firewall.fwd_listen_example"), ed.listen_port),
+                    None,
+                )))
+                .child(form_cell(field_group(
+                    t!("firewall.fwd_target_host"),
+                    field(t!("firewall.fwd_target_example"), ed.target_host),
+                    None,
+                ))),
+        )
+        .child(
+            form_grid()
+                .child(form_cell(field_group(
+                    t!("firewall.fwd_target_port"),
+                    field(t!("firewall.fwd_target_port_example"), ed.target_port),
+                    None,
+                )))
+                .child(form_cell(choice(
+                    state,
+                    t!("firewall.fwd_protocol"),
+                    ed.protocol,
+                    [("tcp", t!("firewall.tcp")), ("udp", t!("firewall.udp"))],
+                ))),
+        )
+}
+
 fn modal(state: State, dialog: Dialog) -> impl IntoElement {
     let close = Rc::new(move || state.close());
     let mut body = view()
@@ -641,6 +1585,63 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
             }));
             (t!("firewall.reload"), t!("firewall.reload"), 480.0, false)
         }
+        Dialog::BanAdd(ed) => {
+            body = body.child(ban_editor(state, ed));
+            (
+                t!("firewall.ban_add_title"),
+                t!("firewall.ban_add"),
+                560.0,
+                false,
+            )
+        }
+        Dialog::BanConfirm { ip, plan, .. } => {
+            body = body
+                .child(inline_alert(t!("firewall.ban_dry_run_hint"), || {
+                    Tone::Warning
+                }))
+                .child(td_mono(format!("{ip}\n{plan}")));
+            (
+                t!("firewall.ban_confirm_apply"),
+                t!("firewall.ban_confirm_apply"),
+                480.0,
+                false,
+            )
+        }
+        Dialog::BanDelete { ip, .. } => {
+            body = body
+                .child(inline_alert(t!("firewall.ban_dry_run_hint"), || {
+                    Tone::Warning
+                }))
+                .child(td(ip));
+            (
+                t!("firewall.ban_unban"),
+                t!("firewall.ban_unban"),
+                420.0,
+                true,
+            )
+        }
+        Dialog::ForwardAdd(ed) => {
+            body = body.child(forward_editor(state, ed));
+            (
+                t!("firewall.fwd_add_title"),
+                t!("firewall.fwd_add"),
+                560.0,
+                false,
+            )
+        }
+        Dialog::ForwardDelete { description, .. } => {
+            body = body
+                .child(inline_alert(t!("firewall.fwd_delete_warning"), || {
+                    Tone::Warning
+                }))
+                .child(td_mono(description));
+            (
+                t!("firewall.fwd_delete"),
+                t!("firewall.confirm_delete"),
+                440.0,
+                true,
+            )
+        }
     };
     body = body.child(dynamic(move || state.dialog_error.get().map(error_state)));
     let disabled = move || state.busy.get();
@@ -651,7 +1652,14 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
             submit.clone()
         }
     };
-    let press = move || state.submit();
+    let press = move || match state.dialog.get_untracked() {
+        Some(Dialog::BanAdd(ed)) => state.submit_ban(ed),
+        Some(Dialog::BanConfirm { id, .. }) => state.confirm_ban(id),
+        Some(Dialog::BanDelete { id, .. }) => state.delete_ban(id),
+        Some(Dialog::ForwardAdd(ed)) => state.submit_forward(ed),
+        Some(Dialog::ForwardDelete { id, .. }) => state.delete_forward(id),
+        _ => state.submit(),
+    };
     let confirm = if danger {
         button_danger_outline(label, disabled, press)
     } else {
@@ -715,6 +1723,35 @@ mod tests {
             assert!(ed.payload().is_err());
             ed.comment.set("test\n".into());
             assert!(ed.payload().is_err());
+
+            let ban = BanEditor::new(" 198.51.100.7 ".into());
+            assert_eq!(ban.payload().unwrap()["ip"], "198.51.100.7");
+            assert_eq!(ban.payload().unwrap()["expires_at"], Value::Null);
+            assert_eq!(ban.payload().unwrap()["confirm"], false);
+            ban.minutes.set("60".into());
+            assert!(ban.payload().unwrap()["expires_at"].as_i64().unwrap() > now_secs());
+            ban.minutes.set("525601".into());
+            assert!(ban.payload().is_err());
+            ban.ip.set("10.0.0.1".into());
+            assert!(ban.payload().is_err());
+            ban.ip.set("198.51.100.7/32".into());
+            assert!(ban.payload().is_err());
+
+            let fwd = ForwardEditor::new();
+            assert!(fwd.payload().is_err());
+            fwd.listen_port.set("18080".into());
+            fwd.target_host.set("10.0.0.8".into());
+            fwd.target_port.set("80".into());
+            assert_eq!(
+                fwd.payload().unwrap(),
+                json!({"listen_port":18080,"target_host":"10.0.0.8","target_port":80,"protocol":"tcp","enabled":true})
+            );
+            fwd.listen_port.set("0".into());
+            assert!(fwd.payload().is_err());
+            fwd.listen_port.set("22".into());
+            assert!(fwd.payload().is_ok());
+            fwd.target_host.set("host.local".into());
+            assert!(fwd.payload().is_err());
         });
     }
 
@@ -734,6 +1771,54 @@ mod tests {
                 comment: "Private HTTPS".into(),
             }],
         })));
+        state.bans.set(Some(Rc::new(BansData {
+            items: vec![IpBan {
+                id: 3,
+                ip: "198.51.100.7".into(),
+                reason: "SSH 爆破".into(),
+                source: "ssh".into(),
+                failed_count: 12,
+                status: "pending".into(),
+                effective_status: "pending".into(),
+                plan: "ufw deny from 198.51.100.7".into(),
+                expires_at: None,
+                created_at: 1_700_000_000,
+            }],
+        })));
+        state.forwards.set(Some(Rc::new(ForwardsData {
+            items: vec![Forward {
+                id: 5,
+                listen_port: 18080,
+                target_host: "10.0.0.8".into(),
+                target_port: 80,
+                protocol: "tcp".into(),
+                enabled: true,
+                plan: "iptables -t nat".into(),
+                applied: false,
+                created_at: 1_700_000_000,
+            }],
+            min_port: 1024,
+            max_port: 65535,
+        })));
+        state.scans.set(Some(Rc::new(ScansData {
+            items: vec![ScanReport {
+                id: 9,
+                started_at: 1_700_000_000,
+                finished_at: 1_700_000_001,
+                score: 72,
+                status: "completed".into(),
+                items: vec![ScanItem {
+                    id: "ssh_root_login".into(),
+                    title: "SSH root 登录检查".into(),
+                    severity: "high".into(),
+                    status: "fail".into(),
+                    detail: "PermitRootLogin=yes".into(),
+                    advice: "改为 prohibit-password".into(),
+                    suggestion: Some(json!({"page":"ssh"})),
+                }],
+            }],
+        })));
+        state.selected_scan.set(Some(9));
         page_view(state)
     }
 
@@ -793,6 +1878,74 @@ mod tests {
                 let changes = core.commit().unwrap().items;
                 assert!(has(&changes, expected), "missing {expected}");
                 mounted.extend(changes);
+            }
+        }
+    }
+
+    #[test]
+    fn security_tabs_render_bans_forwards_and_report() {
+        for width in [1280.0, 390.0] {
+            let size = Size::new(Points(width), Points(800.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Web,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<FirewallSurface>(|| ()));
+            let mut mounted = core.commit().unwrap().items;
+            let has = |items: &[MountItem], key: &str| {
+                items.iter().any(
+                    |item| matches!(item, MountItem::Text { text, .. } if text.text.contains(key)),
+                )
+            };
+            let click = |core: &mut Core<ApproxTextEngine>,
+                         mounted: &mut Vec<MountItem>,
+                         label: &str,
+                         nth: usize| {
+                let mut matches: Vec<_> = mounted
+                    .iter()
+                    .rev()
+                    .filter_map(|item| match item {
+                        MountItem::Text { id, text, .. } if text.text.ends_with(label) => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
+                matches.sort();
+                let mut node = matches[nth.min(matches.len() - 1)];
+                while !core.listens(node, EventKind::Press) {
+                    node = mounted
+                        .iter()
+                        .rev()
+                        .find_map(|item| match item {
+                            MountItem::Insert { parent, child, .. } if *child == node => {
+                                Some(*parent)
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                }
+                core.component_event(node, EventKind::Press, &EventPayload::None);
+                let changes = core.commit().unwrap().items;
+                mounted.extend(changes);
+            };
+
+            click(&mut core, &mut mounted, "firewall.tab_bans", 0);
+            for text in ["198.51.100.7", "SSH 爆破", "firewall.ban_status_pending"] {
+                assert!(has(&mounted, text), "missing {text}");
+            }
+            click(&mut core, &mut mounted, "firewall.tab_forwards", 0);
+            for text in ["18080", "10.0.0.8", "firewall.fwd_planned"] {
+                assert!(has(&mounted, text), "missing {text}");
+            }
+            click(&mut core, &mut mounted, "firewall.tab_security", 0);
+            for text in [
+                "firewall.scan_score",
+                "SSH root 登录检查",
+                "PermitRootLogin=yes",
+                "firewall.scan_advice",
+            ] {
+                assert!(has(&mounted, text), "missing {text}");
             }
         }
     }

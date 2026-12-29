@@ -389,6 +389,44 @@ END;
         17,
         "ALTER TABLE websites ADD COLUMN settings TEXT NOT NULL DEFAULT '{}';",
     ),
+    (
+        18,
+        r#"
+CREATE TABLE IF NOT EXISTS ip_bans (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip           TEXT NOT NULL UNIQUE,
+    reason       TEXT NOT NULL DEFAULT '',
+    source       TEXT NOT NULL CHECK(source IN ('login','ssh','firewall','manual')),
+    failed_count INTEGER NOT NULL DEFAULT 1,
+    status       TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','active','expired')),
+    plan         TEXT NOT NULL DEFAULT '',
+    rule_ref     TEXT NOT NULL DEFAULT '',
+    expires_at   INTEGER,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ip_bans_status ON ip_bans(status, created_at DESC);
+CREATE TABLE IF NOT EXISTS security_scans (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at  INTEGER NOT NULL,
+    finished_at INTEGER,
+    score       INTEGER NOT NULL DEFAULT 0,
+    items_json  TEXT NOT NULL DEFAULT '[]',
+    status      TEXT NOT NULL CHECK(status IN ('completed','failed'))
+);
+CREATE TABLE IF NOT EXISTS firewall_forwards (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    listen_port  INTEGER NOT NULL,
+    target_host  TEXT NOT NULL,
+    target_port  INTEGER NOT NULL,
+    protocol     TEXT NOT NULL CHECK(protocol IN ('tcp','udp')),
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    plan         TEXT NOT NULL DEFAULT '',
+    applied      INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL,
+    UNIQUE(listen_port, protocol)
+);
+"#,
+    ),
 ];
 
 fn now_unix() -> i64 {

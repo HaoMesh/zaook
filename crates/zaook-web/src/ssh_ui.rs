@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use nsh_base::{SelectEntry, SelectItem, number_input, select, theme};
+use nsh_base::{SelectEntry, SelectItem, checkbox, number_input, select, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,8 +14,8 @@ use crate::ui::{
 };
 use crate::ui_layout::{
     PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
-    loading_state, page_shell, section, table_head, table_panel, table_row, td, td_muted, th,
-    toolbar,
+    loading_state, page_shell, section, table_head, table_panel, table_row, td, td_mono, td_muted,
+    th, toolbar,
 };
 
 const API: &str = "/api/v1/ssh";
@@ -64,6 +64,28 @@ struct Overview {
 #[derive(Deserialize)]
 struct SaveResult {
     reload_ok: bool,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct LoginFailures {
+    source: String,
+    available: bool,
+    total_failed: i64,
+    total_success: i64,
+    unique_ips: usize,
+    top_ips: Vec<SshIpStat>,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct SshIpStat {
+    ip: String,
+    failed: i64,
+    success: i64,
+    last_seen: String,
+    #[serde(default)]
+    banned: bool,
+    #[serde(default)]
+    pending: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -125,12 +147,17 @@ impl Form {
 enum Dialog {
     Add,
     Remove(usize),
+    Ban,
 }
 
 #[derive(Clone, Copy)]
 struct SshState {
     info: Signal<Option<Info>>,
     form: Form,
+    failures: Signal<Option<LoginFailures>>,
+    login_loading: Signal<bool>,
+    ban_target: Signal<String>,
+    ban_confirm: Signal<bool>,
     loading: Signal<bool>,
     busy: Signal<bool>,
     load_error: Signal<Option<String>>,
@@ -145,6 +172,10 @@ impl SshState {
         Self {
             info: signal(None),
             form: Form::new(),
+            failures: signal(None),
+            login_loading: signal(false),
+            ban_target: signal(String::new()),
+            ban_confirm: signal(false),
             loading: signal(false),
             busy: signal(false),
             load_error: signal(None),
@@ -185,6 +216,77 @@ impl SshState {
                 Err(e) => self.load_error.set(Some(e)),
             }
             self.loading.set(false);
+        });
+        self.load_login_failures();
+    }
+
+    fn load_login_failures(self) {
+        if self.login_loading.get_untracked() {
+            return;
+        }
+        self.login_loading.set(true);
+        spawn(async move {
+            if let Ok(data) =
+                crate::api_get_authed::<LoginFailures>("/api/v1/ssh/login-failures").await
+            {
+                self.failures.set(Some(data));
+            }
+            self.login_loading.set(false);
+        });
+    }
+
+    fn open_ban(self, ip: String) {
+        self.feedback.set(None);
+        self.dialog_error.set(None);
+        self.ban_target.set(ip);
+        self.ban_confirm.set(false);
+        self.dialog.set(Some(Dialog::Ban));
+    }
+
+    fn submit_ban(self) {
+        if self.disabled() || self.busy.get() {
+            return;
+        }
+        let ip = self.ban_target.get_untracked();
+        let failed = self
+            .failures
+            .with(|data| {
+                data.as_ref().and_then(|d| {
+                    d.top_ips
+                        .iter()
+                        .find(|item| item.ip == ip)
+                        .map(|item| item.failed)
+                })
+            })
+            .unwrap_or(1);
+        let body = json!({
+            "ip": ip,
+            "source": "ssh",
+            "reason": format!("SSH 登录失败 {failed} 次，疑似爆破"),
+            "failed_count": failed,
+            "confirm": self.ban_confirm.get_untracked(),
+        });
+        self.busy.set(true);
+        self.dialog_error.set(None);
+        spawn(async move {
+            let result = crate::api_post_authed::<Value>("/api/v1/firewall/ip-bans", &body).await;
+            self.busy.set(false);
+            match result {
+                Ok(reply) => {
+                    let applied = reply["dry_run"].as_bool() == Some(false);
+                    self.close();
+                    self.feedback.set(Some((
+                        if applied {
+                            t!("ssh.login_ban_applied")
+                        } else {
+                            t!("ssh.login_ban_ok")
+                        },
+                        Tone::Success,
+                    )));
+                    self.load_login_failures();
+                }
+                Err(e) => self.dialog_error.set(Some(e)),
+            }
         });
     }
 
@@ -230,6 +332,7 @@ impl SshState {
         if !self.busy.get_untracked() {
             self.dialog.set(None);
             self.draft.set(String::new());
+            self.ban_target.set(String::new());
         }
     }
 
@@ -239,6 +342,10 @@ impl SshState {
         }
         if dialog == Dialog::Add && !self.draft.with(|key| valid_line(key)) {
             self.dialog_error.set(Some(t!("ssh.err_key")));
+            return;
+        }
+        if dialog == Dialog::Ban {
+            self.submit_ban();
             return;
         }
         self.busy.set(true);
@@ -256,6 +363,7 @@ impl SshState {
                         .await
                         .map(|()| t!("ssh.removed"))
                 }
+                Dialog::Ban => Ok(String::new()),
             };
             self.busy.set(false);
             match result {
@@ -327,6 +435,7 @@ fn page_view(state: SshState) -> View {
                 }
             })
         }))
+        .child(login_stats_section(state))
         .child(when(
             move || state.info.with(Option::is_some),
             move || settings_section(state),
@@ -384,6 +493,125 @@ fn page_view(state: SshState) -> View {
         .child(dynamic(move || {
             state.dialog.get().map(|dialog| key_modal(state, dialog))
         }))
+}
+
+fn login_stats_section(state: SshState) -> View {
+    let content = dynamic(move || {
+        if state.login_loading.get() && state.failures.get().is_none() {
+            return loading_state(t!("ssh.loading"));
+        }
+        let Some(data) = state.failures.get() else {
+            return empty_state(t!("ssh.login_no_data"), None, None);
+        };
+        let mut summary = action_group()
+            .w_full()
+            .child(status_badge(
+                format!("{} {}", t!("ssh.login_failed_count"), data.total_failed),
+                || Tone::Danger,
+            ))
+            .child(status_badge(
+                format!("{} {}", t!("ssh.login_success_count"), data.total_success),
+                || Tone::Success,
+            ))
+            .child(status_badge(
+                format!("{} {}", t!("ssh.login_unique_ips"), data.unique_ips),
+                || Tone::Info,
+            ));
+        if !data.source.is_empty() {
+            summary = summary.child(td_muted(format!(
+                "{}：{}",
+                t!("ssh.login_source"),
+                data.source
+            )));
+        }
+        if data.top_ips.is_empty() {
+            return view()
+                .w_full()
+                .flex_col()
+                .gap(px(SECTION_GAP))
+                .child(summary)
+                .child(empty_state(t!("ssh.login_no_data"), None, None));
+        }
+        let narrow = window().width.0 < 680.0;
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(SECTION_GAP))
+            .child(summary)
+            .child(
+                table_panel()
+                    .child(when(move || !narrow, login_header))
+                    .children(
+                        data.top_ips
+                            .iter()
+                            .map(|item| login_row(state, item, narrow)),
+                    ),
+            )
+    });
+    section(
+        t!("ssh.login_stats"),
+        Some(t!("ssh.login_stats_hint")),
+        content,
+    )
+}
+
+fn login_header() -> View {
+    table_head()
+        .child(fixed(140.0).child(th(t!("ssh.login_top_ips"))))
+        .child(fixed(64.0).child(th(t!("ssh.login_failed_count"))))
+        .child(fixed(64.0).child(th(t!("ssh.login_success_count"))))
+        .child(fixed(140.0).child(th(t!("ssh.login_last_seen"))))
+        .child(fixed(96.0).child(th(t!("ssh.login_status"))))
+        .child(fixed(96.0).justify_end().child(th(t!("ssh.actions"))))
+}
+
+fn login_row(state: SshState, item: &SshIpStat, narrow: bool) -> View {
+    let ip = item.ip.clone();
+    let (label, tone) = if item.banned {
+        (t!("ssh.login_banned"), Tone::Danger)
+    } else if item.pending {
+        (t!("ssh.login_pending"), Tone::Warning)
+    } else {
+        (t!("ssh.login_normal"), Tone::Muted)
+    };
+    let blocked = item.banned || item.pending;
+    let ip_action = ip.clone();
+    let action = fixed(96.0).justify_end().child(button_secondary_state(
+        t!("ssh.login_ban"),
+        move || blocked || state.disabled(),
+        move || state.open_ban(ip_action.clone()),
+    ));
+    let failed = item.failed.to_string();
+    let success = item.success.to_string();
+    let last = if item.last_seen.is_empty() {
+        t!("common.unknown")
+    } else {
+        item.last_seen.clone()
+    };
+    if narrow {
+        return table_row()
+            .flex_wrap()
+            .child(
+                col()
+                    .min_w(px(140.0))
+                    .gap(px(4.0))
+                    .child(
+                        action_group()
+                            .child(td_mono(ip))
+                            .child(status_badge(label, move || tone))
+                            .child(td_muted(format!("{failed} / {success}"))),
+                    )
+                    .child(td_muted(last)),
+            )
+            .child(action);
+    }
+    table_row()
+        .child(fixed(140.0).child(td_mono(ip)))
+        .child(fixed(64.0).child(td_muted(failed)))
+        .child(fixed(64.0).child(td_muted(success)))
+        .child(fixed(140.0).child(td_muted(last)))
+        .child(fixed(96.0).child(status_badge(label, move || tone)))
+        .child(action)
 }
 
 fn settings_section(state: SshState) -> View {
@@ -585,6 +813,31 @@ fn key_modal(state: SshState, dialog: Dialog) -> impl IntoElement {
             ));
             t!("ssh.add")
         }
+        Dialog::Ban => {
+            let ip = state.ban_target.with(|v| v.clone());
+            body = body
+                .child(inline_alert(t!("ssh.login_ban_hint"), || Tone::Warning))
+                .child(td_mono(ip))
+                .child(
+                    checkbox()
+                        .checked(move || state.ban_confirm.get())
+                        .on_change(move |checked: &bool| state.ban_confirm.set(*checked))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text(t!("ssh.login_ban_confirm"))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                        ),
+                );
+            footer = footer.child(button_primary_state(
+                t!("ssh.login_ban"),
+                move || state.busy.get(),
+                move || state.submit_ban(),
+            ));
+            t!("ssh.login_ban_title")
+        }
         Dialog::Remove(index) => {
             body = body.child(
                 text(t!("ssh.confirm", line = index + 1))
@@ -690,6 +943,82 @@ mod tests {
         let state = SshState::new();
         state.populate(overview(), true);
         page_view(state)
+    }
+
+    #[component]
+    fn SshLoginSurface() -> impl IntoElement {
+        let state = SshState::new();
+        state.populate(overview(), true);
+        state.failures.set(Some(LoginFailures {
+            source: "/var/log/auth.log".into(),
+            available: true,
+            total_failed: 12,
+            total_success: 2,
+            unique_ips: 1,
+            top_ips: vec![SshIpStat {
+                ip: "198.51.100.7".into(),
+                failed: 12,
+                success: 0,
+                last_seen: "Dec 29 10:00".into(),
+                banned: false,
+                pending: false,
+            }],
+        }));
+        page_view(state)
+    }
+
+    #[test]
+    fn rendered_login_stats_show_ban_linkage_and_open_ban_modal() {
+        for width in [1280.0, 390.0] {
+            let size = Size::new(Points(width), Points(900.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Web,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<SshLoginSurface>(|| ()));
+            let mut mounted = core.commit().unwrap().items;
+            let has = |items: &[MountItem], key: &str| {
+                items.iter().any(
+                    |item| matches!(item, MountItem::Text { text, .. } if text.text.contains(key)),
+                )
+            };
+            for key in [
+                "ssh.login_stats",
+                "198.51.100.7",
+                "Dec 29 10:00",
+                "/var/log/auth.log",
+                "ssh.login_ban",
+            ] {
+                assert!(has(&mounted, key), "missing {key}");
+            }
+            let mut node = mounted
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Text { id, text, .. } if text.text.ends_with("ssh.login_ban") => {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            while !core.listens(node, EventKind::Press) {
+                node = mounted
+                    .iter()
+                    .rev()
+                    .find_map(|item| match item {
+                        MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                        _ => None,
+                    })
+                    .unwrap();
+            }
+            core.component_event(node, EventKind::Press, &EventPayload::None);
+            let changes = core.commit().unwrap().items;
+            for key in ["ssh.login_ban_hint", "ssh.login_ban_confirm"] {
+                assert!(has(&changes, key), "missing {key}");
+            }
+        }
     }
 
     #[test]

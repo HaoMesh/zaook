@@ -174,14 +174,21 @@ pub(crate) fn health() -> Option<String> {
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Settings {
-    port: u16,
-    permit_root_login: String,
-    password_authentication: String,
+pub(crate) struct Settings {
+    pub(crate) port: u16,
+    pub(crate) permit_root_login: String,
+    pub(crate) password_authentication: String,
     pubkey_authentication: String,
-    permit_empty_passwords: String,
+    pub(crate) permit_empty_passwords: String,
     max_auth_tries: u32,
     x11_forwarding: String,
+}
+
+pub(crate) fn current_settings() -> io::Result<Settings> {
+    let _guard = CONFIG_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    Ok(Settings::parse(
+        &read_optional(&Paths::from_env().config)?.0,
+    ))
 }
 
 impl Default for Settings {

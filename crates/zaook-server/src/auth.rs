@@ -349,6 +349,20 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
             Permission("certificates.manage")
         };
     }
+    if path == "/firewall" || path.starts_with("/firewall/") {
+        return if read {
+            Permission("firewalls.read")
+        } else {
+            Permission("firewalls.manage")
+        };
+    }
+    if path == "/security" || path.starts_with("/security/") {
+        return if read {
+            Permission("firewalls.read")
+        } else {
+            Permission("firewalls.manage")
+        };
+    }
     if path == "/firewalls" || path.starts_with("/firewalls/") {
         return if read {
             Permission("firewalls.read")
@@ -699,6 +713,17 @@ impl LoginLimiter {
         } else {
             None
         }
+    }
+
+    /// Current consecutive failure count for a key, or 0 when its lock expired.
+    pub fn failures(&self, key: &str, now: i64) -> u32 {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|map| map.get(key).cloned())
+            .filter(|a| a.locked_until == 0 || a.locked_until > now)
+            .map(|a| a.failures)
+            .unwrap_or(0)
     }
 
     pub fn clear(&self, key: &str) {
@@ -1074,6 +1099,27 @@ mod tests {
         assert_eq!(
             route_access("/firewalls/rules/3", &Method::DELETE),
             Permission("firewalls.manage")
+        );
+        assert_eq!(
+            route_access("/firewall/ip-bans", &get),
+            Permission("firewalls.read")
+        );
+        for (path, method) in [
+            ("/firewall/ip-bans", &post),
+            ("/firewall/ip-bans/1", &Method::DELETE),
+            ("/firewall/ip-bans/1", &post),
+            ("/firewall/forwards", &post),
+            ("/firewall/forwards/1", &Method::DELETE),
+            ("/security/scan", &post),
+        ] {
+            assert_eq!(route_access(path, method), Permission("firewalls.manage"));
+        }
+        for path in ["/firewall/forwards", "/security/scans", "/security/scans/1"] {
+            assert_eq!(route_access(path, &get), Permission("firewalls.read"));
+        }
+        assert_eq!(
+            route_access("/ssh/login-failures", &get),
+            Permission("ssh.read")
         );
         assert_eq!(route_access("/ssh", &get), Permission("ssh.read"));
         for (path, method) in [

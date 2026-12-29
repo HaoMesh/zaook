@@ -535,7 +535,7 @@ impl PanelModule for Firewall {
         ModuleDescriptor {
             id: "firewall",
             name: "防火墙管理",
-            description: "管理 UFW / firewalld 防火墙规则与启停",
+            description: "管理 UFW / firewalld 规则、IP 封禁联动、端口转发与安全体检",
             category: "network",
             version: VERSION,
             core: false,
@@ -543,7 +543,7 @@ impl PanelModule for Firewall {
             dependencies: &["auth", "audit"],
             supported_os: SUPPORTED_OS,
             permissions: &["firewalls.read", "firewalls.manage"],
-            route_prefixes: &["/firewalls"],
+            route_prefixes: &["/firewalls", "/firewall", "/security"],
             page_slugs: &["firewall"],
         }
     }
@@ -1238,7 +1238,7 @@ esac"#,
         app.post("/modules/firewall/disable", 200).await;
         assert_eq!(d.dependencies, ["auth", "audit"]);
         assert_eq!(d.permissions, ["firewalls.read", "firewalls.manage"]);
-        assert_eq!(d.route_prefixes, ["/firewalls"]);
+        assert_eq!(d.route_prefixes, ["/firewalls", "/firewall", "/security"]);
         assert_eq!(d.page_slugs, ["firewall"]);
         for path in ["/firewalls", "/firewalls/rules/7"] {
             assert_eq!(app.get(path, 403).await["error"]["code"], "module_disabled");
@@ -1354,6 +1354,270 @@ esac"#,
             "unavailable"
         );
     }
+
+    #[tokio::test]
+    async fn security_loop_routes_guard_dry_run_forwards_and_scan() {
+        // 独立子进程持有假防火墙命令与模拟 auth.log，绝不触碰宿主机规则。
+        if env::var_os("ZAOOK_TEST_SECURITY_DIR").is_none() {
+            let dir = env::temp_dir().join(format!("zaook-sec-cli-{}", crate::auth::random_hex(8)));
+            fs::create_dir(&dir).unwrap();
+            let script = |name: &str, body: &str| {
+                let path = dir.join(name);
+                fs::write(
+                    &path,
+                    format!("#!/bin/sh\nset -eu\ncd \"$(dirname \"$0\")\"\n{body}\n"),
+                )
+                .unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                path
+            };
+            let ufw = script(
+                "ufw",
+                r#"
+case "$*" in
+  "status numbered")
+    echo 'Status: active'
+    echo 'Default: deny (incoming), allow (outgoing)'
+    if test -f added; then echo '[ 7] 22/tcp ALLOW IN 198.51.100.7 # zaook-ban:1'; fi;;
+  "deny from 198.51.100.7 comment zaook-ban:1") touch added;;
+  "--force delete 7") rm -f added;;
+  *) exit 1;;
+esac"#,
+            );
+            let firewalld = script("firewall-cmd", "exit 1");
+            let journalctl = script("journalctl", "exit 1");
+            let iptables = script("iptables", "exit 1");
+            let auth_log = dir.join("auth.log");
+            fs::write(
+                &auth_log,
+                "Dec 29 10:00:01 host sshd[1]: Failed password for invalid user admin from 198.51.100.7 port 4444 ssh2\n\
+                 Dec 29 10:00:02 host sshd[1]: Failed password for root from 198.51.100.7 port 4445 ssh2\n\
+                 Dec 29 10:00:03 host sshd[2]: Accepted publickey for ops from 203.0.113.5 port 5000 ssh2\n",
+            )
+            .unwrap();
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "modules::tests::security_loop_routes_guard_dry_run_forwards_and_scan",
+                    "--nocapture",
+                ])
+                .env("ZAOOK_TEST_SECURITY_DIR", &dir)
+                .env("ZAOOK_UFW_BIN", ufw)
+                .env("ZAOOK_FIREWALLD_BIN", firewalld)
+                .env("ZAOOK_JOURNALCTL_BIN", journalctl)
+                .env("ZAOOK_IPTABLES_BIN", iptables)
+                .env("ZAOOK_AUTH_LOG", auth_log)
+                .status()
+                .unwrap();
+            fs::remove_dir_all(dir).unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let app = App::new().await;
+        add_user_session(&app, "sec_op", "operator", "opsess").await;
+        add_user_session(&app, "sec_view", "viewer", "viewsess").await;
+        assert_eq!(
+            app.request("POST", "/firewall/ip-bans", VIEW_SESSION, "{}", 403)
+                .await["error"]["code"],
+            "forbidden"
+        );
+
+        // 防误锁：回环地址与局域网地址一律拒绝，且不写入数据库。
+        for ip in ["127.0.0.1", "192.168.1.10", "10.0.0.5", "::1"] {
+            let body = format!(r#"{{"ip":"{ip}","confirm":true}}"#);
+            let err = app
+                .request("POST", "/firewall/ip-bans", OP_SESSION, &body, 400)
+                .await;
+            assert_eq!(err["error"]["code"], "lockout_guard", "{ip}");
+        }
+        assert!(
+            app.get("/firewall/ip-bans", 200).await["data"]["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 默认 dry-run：生成待确认计划，不调用系统防火墙。
+        let body = r#"{"ip":"198.51.100.7","source":"ssh","reason":"SSH 爆破","failed_count":5}"#;
+        let created = app
+            .request("POST", "/firewall/ip-bans", OP_SESSION, body, 200)
+            .await;
+        assert_eq!(created["data"]["dry_run"], true);
+        assert_eq!(created["data"]["status"], "pending");
+        assert_eq!(created["data"]["ban"]["ip"], "198.51.100.7");
+        assert_eq!(
+            created["data"]["ban"]["plan"],
+            "ufw deny from 198.51.100.7 comment \"zaook-ban:1\""
+        );
+        let id = created["data"]["ban"]["id"].as_i64().unwrap();
+
+        // 确认后才写入 ufw 规则并标记为 active。
+        let confirmed = app
+            .request(
+                "POST",
+                &format!("/firewall/ip-bans/{id}"),
+                OP_SESSION,
+                "",
+                200,
+            )
+            .await;
+        assert_eq!(confirmed["data"]["status"], "active");
+        assert_eq!(confirmed["data"]["applied"], true);
+        assert_eq!(confirmed["data"]["ban"]["rule_ref"], "ufw:7");
+
+        // SSH 登录失败统计与封禁状态联动。
+        let stats = app.get("/ssh/login-failures", 200).await;
+        assert_eq!(stats["data"]["total_failed"], 2);
+        assert_eq!(stats["data"]["total_success"], 1);
+        assert_eq!(stats["data"]["top_ips"][0]["ip"], "198.51.100.7");
+        assert_eq!(stats["data"]["top_ips"][0]["banned"], true);
+
+        // 端口转发：受控范围、保留端口与冲突检测。
+        assert_eq!(
+            app.request(
+                "POST",
+                "/firewall/forwards",
+                OP_SESSION,
+                r#"{"listen_port":22,"target_host":"10.0.0.8","target_port":22,"protocol":"tcp"}"#,
+                400
+            )
+            .await["error"]["code"],
+            "forward_port_out_of_range"
+        );
+        assert_eq!(
+            app.request(
+                "POST",
+                "/firewall/forwards",
+                OP_SESSION,
+                r#"{"listen_port":8080,"target_host":"10.0.0.8","target_port":80,"protocol":"tcp"}"#,
+                409
+            )
+            .await["error"]["code"],
+            "protected_port"
+        );
+        let forward = app
+            .request(
+                "POST",
+                "/firewall/forwards",
+                OP_SESSION,
+                r#"{"listen_port":18080,"target_host":"10.0.0.8","target_port":80,"protocol":"tcp"}"#,
+                200
+            )
+            .await;
+        assert_eq!(forward["data"]["listen_port"], 18080);
+        assert_eq!(forward["data"]["applied"], false);
+        assert!(
+            forward["data"]["plan"]
+                .as_str()
+                .unwrap()
+                .starts_with("iptables -t nat")
+        );
+        assert_eq!(
+            app.request(
+                "POST",
+                "/firewall/forwards",
+                OP_SESSION,
+                r#"{"listen_port":18080,"target_host":"10.0.0.8","target_port":81,"protocol":"tcp"}"#,
+                409
+            )
+            .await["error"]["code"],
+            "forward_conflict"
+        );
+        let fid = forward["data"]["id"].as_i64().unwrap();
+        app.request(
+            "DELETE",
+            &format!("/firewall/forwards/{fid}"),
+            OP_SESSION,
+            "",
+            200,
+        )
+        .await;
+        app.request(
+            "DELETE",
+            &format!("/firewall/ip-bans/{id}"),
+            OP_SESSION,
+            "",
+            200,
+        )
+        .await;
+        assert_eq!(
+            app.get("/firewall/ip-bans", 200).await["data"]["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // 安全体检：落库并输出评分与检查项。
+        let scan = app.post("/security/scan", 200).await;
+        assert_eq!(scan["data"]["status"], "completed");
+        assert!((0..=100).contains(&scan["data"]["score"].as_i64().unwrap()));
+        assert!(!scan["data"]["items"].as_array().unwrap().is_empty());
+        assert_eq!(
+            app.get("/security/scans", 200).await["data"]["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let audit = app
+            .state
+            .db
+            .list_audit(1, 50, Some("firewall.ban.".into()))
+            .await
+            .unwrap();
+        assert!(audit.0.iter().any(|row| row.action == "firewall.ban.add"));
+        assert!(
+            audit
+                .0
+                .iter()
+                .any(|row| row.action == "firewall.ban.confirm")
+        );
+        assert!(
+            audit
+                .0
+                .iter()
+                .any(|row| row.action == "firewall.ban.delete")
+        );
+    }
+
+    #[tokio::test]
+    async fn login_failures_reaching_threshold_create_pending_ban_plan() {
+        let app = App::new().await;
+        let headers = "X-Forwarded-For: 198.51.100.9\r\n";
+        let body = r#"{"username":"nobody","password":"wrong-password"}"#;
+        for attempt in 0..5 {
+            let expected = if attempt == 4 { 429 } else { 401 };
+            app.request("POST", "/auth/login", headers, body, expected)
+                .await;
+        }
+        let bans = app.get("/firewall/ip-bans", 200).await;
+        let plan = bans["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ban| ban["ip"] == "198.51.100.9")
+            .expect("auto ban plan");
+        assert_eq!(plan["source"], "login");
+        assert_eq!(plan["status"], "pending");
+        assert_eq!(plan["failed_count"], 5);
+        assert!(plan["plan"].as_str().unwrap().contains("198.51.100.9"));
+        let audit = app
+            .state
+            .db
+            .list_audit(1, 50, Some("firewall.ban.auto_plan".into()))
+            .await
+            .unwrap();
+        assert!(
+            audit
+                .0
+                .iter()
+                .any(|row| row.action == "firewall.ban.auto_plan")
+        );
+    }
+
     #[tokio::test]
     async fn ssh_routes_use_overrides_enforce_permissions_and_audit_only_changes() {
         // 只给独立测试进程传环境变量，不在多线程测试中修改进程环境。
@@ -2070,7 +2334,7 @@ esac"#,
         // 全新安装：核心模块与全部内置应用默认启用（示例模块除外）。
         let app = App::new_fresh().await;
         let db = &app.state.db;
-        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 17);
+        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 18);
         assert_eq!(db.list_module_states().await.unwrap().len(), MODULES.len());
         let list = app.get("/modules", 200).await;
         let items = list["data"]["items"].as_array().unwrap();
