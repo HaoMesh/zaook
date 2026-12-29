@@ -898,18 +898,18 @@ pub(crate) fn navigate(slug: &str) {
 }
 
 pub(crate) const NAV_GROUPS: [(&str, &[Page]); 6] = [
-    ("nav.section_core", &[Page::Overview]),
+    (
+        "nav.section_core",
+        &[Page::Overview, Page::Monitor, Page::Processes],
+    ),
     (
         "nav.section_ops",
         &[
-            Page::Monitor,
-            Page::Processes,
             Page::Files,
             Page::Terminal,
             Page::Services,
             Page::Cron,
             Page::Network,
-            Page::Logs,
             Page::Firewall,
             Page::Ssh,
             Page::Syslog,
@@ -918,7 +918,10 @@ pub(crate) const NAV_GROUPS: [(&str, &[Page]); 6] = [
     ("nav.section_container", &[Page::Docker]),
     ("nav.section_web", &[Page::Website, Page::Certificate]),
     ("nav.section_data", &[Page::Database, Page::Mail]),
-    ("nav.section_system", &[Page::Apps, Page::Settings]),
+    (
+        "nav.section_system",
+        &[Page::Apps, Page::Logs, Page::Settings],
+    ),
 ];
 
 fn hash_of(url: &str) -> String {
@@ -997,52 +1000,21 @@ fn sidebar_panel(
     active: Signal<Page>,
     mobile_open: Signal<bool>,
     current_url: Signal<SharedString>,
-    modules_state: ModulesState,
 ) -> View {
     let mut nav_children: Vec<AnyElement> = Vec::new();
     for (group_key, pages) in NAV_GROUPS {
-        let group_modules = modules_state.clone();
-        nav_children.push(
-            when(
-                move || {
-                    pages
-                        .iter()
-                        .any(|p| p.is_core() || group_modules.is_page_enabled(p.slug()))
-                },
-                move || section_label(nsh_core::t!(group_key), collapsed),
-            )
-            .into_element(),
-        );
+        nav_children.push(section_label(nsh_core::t!(group_key), collapsed).into_element());
         for &p in pages {
-            if p.is_core() {
-                nav_children.push(
-                    nav_item(
-                        nsh_core::t!(p.nav_key()),
-                        p.icon(),
-                        move || active.get() == p,
-                        collapsed,
-                        move || go(p, active, mobile_open, current_url),
-                    )
-                    .into_element(),
-                );
-            } else {
-                let item_modules = modules_state.clone();
-                nav_children.push(
-                    when(
-                        move || item_modules.is_page_enabled(p.slug()),
-                        move || {
-                            nav_item(
-                                nsh_core::t!(p.nav_key()),
-                                p.icon(),
-                                move || active.get() == p,
-                                collapsed,
-                                move || go(p, active, mobile_open, current_url),
-                            )
-                        },
-                    )
-                    .into_element(),
-                );
-            }
+            nav_children.push(
+                nav_item(
+                    nsh_core::t!(p.nav_key()),
+                    p.icon(),
+                    move || active.get() == p,
+                    collapsed,
+                    move || go(p, active, mobile_open, current_url),
+                )
+                .into_element(),
+            );
         }
     }
 
@@ -1503,7 +1475,6 @@ fn authed_shell(
     let monitor_enabled_for_overview = modules_state.clone();
     let monitor_for_desktop = monitor_for_bar.clone();
     let ops_for_overlays = ops_state.clone();
-    let sidebar_modules = modules_state.clone();
 
     let keyboard = terminal.clone();
     let terminal_active = computed(move || {
@@ -1655,6 +1626,7 @@ fn authed_shell(
         }
         let check = modules_state.clone();
         let disabled = modules_state.clone();
+        let disabled_for_card = disabled.clone();
         let enabled = content.clone();
         when(
             move || check.is_page_enabled(page.slug()),
@@ -1662,7 +1634,10 @@ fn authed_shell(
                 crate::ui_layout::with_page_heading(page.title(), page.subtitle(), || enabled(page))
             },
         )
-        .otherwise(move || module_disabled_card(disabled.clone(), page.slug(), || {}))
+        .otherwise(move || {
+            let card = module_disabled_card(disabled_for_card.clone(), page.slug(), || {});
+            crate::ui_layout::with_page_heading(page.title(), page.subtitle(), || card)
+        })
         .into_element()
     });
     let desktop_pages = render_page.clone();
@@ -1695,8 +1670,6 @@ fn authed_shell(
                 let topbar_palette = on_open_palette.clone();
                 let files = files_for_shell.clone();
                 let terminal = terminal_for_shell.clone();
-                let desktop_modules = sidebar_modules.clone();
-                let mobile_modules = sidebar_modules.clone();
                 let classic_pages = render_page.clone();
                 view()
                     .flex_1()
@@ -1709,15 +1682,7 @@ fn authed_shell(
                     .on_mouse_up(move |_: &MouseEvent| workspace.on_mouse_up())
                     .child(when(
                         move || desktop.get(),
-                        move || {
-                            sidebar_panel(
-                                collapsed,
-                                active,
-                                mobile_open,
-                                current_url,
-                                desktop_modules.clone(),
-                            )
-                        },
+                        move || sidebar_panel(collapsed, active, mobile_open, current_url),
                     ))
                     .child(
                         view()
@@ -1770,7 +1735,6 @@ fn authed_shell(
                                         active,
                                         mobile_open,
                                         current_url,
-                                        mobile_modules.clone(),
                                     ))
                                     .child(
                                         button()

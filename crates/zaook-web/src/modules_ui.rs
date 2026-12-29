@@ -13,8 +13,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::ui::{
-    Tone, button_danger_outline, button_primary_state, button_secondary, button_secondary_state,
-    card, filter_chip, inline_alert, kv_row, modal, status_badge, text_field,
+    ModalFrame, Tone, button_danger_outline, button_primary, button_primary_state,
+    button_secondary, button_secondary_state, card, filter_chip, inline_alert, kv_row, modal,
+    modal_frame, status_badge, text_field,
 };
 
 // ---------------------------------------------------------------------------
@@ -183,6 +184,102 @@ impl ModulesState {
                 None => true,
             }
         })
+    }
+
+    pub fn request_install(&self, slug: &'static str) {
+        let app_id = match install_app_id(slug) {
+            Some(id) => id,
+            None => return,
+        };
+        let owner = self.inner.owner;
+        let token = crate::session_token();
+        let csrf = crate::session_csrf();
+        let body = json!({ "app_id": app_id, "action": "install" });
+        crate::spawn_root(owner, async move {
+            let _ = crate::api_send(
+                "POST",
+                "/api/v1/apps/plans",
+                Some(&body),
+                token.as_deref(),
+                csrf.as_deref(),
+            )
+            .await;
+        });
+    }
+
+    pub fn confirm_install(&self, slug: &'static str, on_done: impl Fn(Option<String>) + 'static) {
+        let app_id = match install_app_id(slug) {
+            Some(id) => id,
+            None => {
+                on_done(Some(t!("modules_ui.err_install_unsupported").to_string()));
+                return;
+            }
+        };
+        let owner = self.inner.owner;
+        let token = crate::session_token();
+        let csrf = crate::session_csrf();
+        let state = self.clone();
+        crate::spawn_root(owner, async move {
+            let plan_res = crate::api_send(
+                "POST",
+                "/api/v1/apps/plans",
+                Some(&json!({ "app_id": app_id, "action": "install" })),
+                token.as_deref(),
+                csrf.as_deref(),
+            )
+            .await;
+            let (status, text) = match plan_res {
+                Ok(v) => v,
+                Err(e) => {
+                    on_done(Some(e));
+                    return;
+                }
+            };
+            let plan: serde_json::Value =
+                match crate::decode_api::<serde_json::Value>(status, &text) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        on_done(Some(decode_mapped_error(status, &text)));
+                        return;
+                    }
+                };
+            let plan = plan.get("data").cloned().unwrap_or(plan);
+            let plan_id = plan
+                .get("plan_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let digest = plan
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if plan_id.is_empty() {
+                on_done(Some(t!("modules_ui.err_install_unsupported").to_string()));
+                return;
+            }
+            let path = format!("/api/v1/apps/plans/{}/apply", encode_segment(&plan_id));
+            let res = crate::api_send(
+                "POST",
+                &path,
+                Some(&json!({ "digest": digest, "confirmed": true })),
+                token.as_deref(),
+                csrf.as_deref(),
+            )
+            .await;
+            match res {
+                Ok((status, text)) => {
+                    let ok = (200..300).contains(&status);
+                    state.load();
+                    on_done(if ok {
+                        None
+                    } else {
+                        Some(decode_mapped_error(status, &text))
+                    });
+                }
+                Err(e) => on_done(Some(e)),
+            }
+        });
     }
 
     pub fn module_for_page(&self, slug: &str) -> Option<ModuleView> {
@@ -1031,6 +1128,25 @@ fn module_card(state: ModulesState, item: ReadSignal<ModuleView>) -> impl IntoEl
 // 公共组件：已停用模块守卫卡片
 // ---------------------------------------------------------------------------
 
+fn install_app_id(slug: &str) -> Option<&'static str> {
+    match slug {
+        "monitor" => Some("panel.monitor"),
+        "services" | "cron" | "processes" => Some("panel.ops"),
+        "files" => Some("panel.files"),
+        "terminal" => Some("panel.terminal"),
+        "network" => Some("panel.network"),
+        "docker" => Some("panel.docker"),
+        "website" => Some("panel.website"),
+        "certificate" => Some("panel.certificate"),
+        "database" => Some("panel.database"),
+        "firewall" => Some("panel.firewall"),
+        "ssh" => Some("panel.ssh"),
+        "syslogs" => Some("panel.syslog"),
+        "mail" => Some("panel.mail"),
+        _ => None,
+    }
+}
+
 pub fn module_disabled_card(
     state: ModulesState,
     slug: &'static str,
@@ -1040,9 +1156,15 @@ pub fn module_disabled_card(
     let items = state.inner.items;
     let busy: Signal<bool> = signal(false);
     let re_error: Signal<Option<String>> = signal(None);
+    let install_open: Signal<bool> = signal(false);
+    let install_busy: Signal<bool> = signal(false);
+    let install_error: Signal<Option<String>> = signal(None);
 
     let name_state = state.clone();
+    let label_state = name_state.clone();
     let enable_state = state.clone();
+    let install_state = state.clone();
+    let modal_state = install_state.clone();
     let has_module =
         move || items.with(|list| list.iter().any(|m| m.page_slugs.iter().any(|s| s == slug)));
 
@@ -1141,6 +1263,113 @@ pub fn module_disabled_card(
                     },
                 )),
         )
+        // 未安装/停用时的安装入口：用应用安装计划直接部署，无需跳转应用中心
+        .child(when(
+            move || !has_module(),
+            move || {
+                let open_state = install_state.clone();
+                let open_modal = install_open;
+                let label_state = label_state.clone();
+                view()
+                    .gap(px(10.0))
+                    .items_center()
+                    .child(status_badge(t!("modules_ui.badge_not_installed"), || {
+                        Tone::Warning
+                    }))
+                    .child(
+                        text(move || {
+                            let label_state = label_state.clone();
+                            t!(
+                                "modules_ui.not_installed_card_desc",
+                                name = label_state
+                                    .module_for_page(slug)
+                                    .map(|m| if m.name.is_empty() { m.id } else { m.name })
+                                    .unwrap_or_else(|| slug.to_owned())
+                            )
+                            .to_string()
+                        })
+                        .text_size(px(13.0))
+                        .text_color(move || theme().muted_foreground),
+                    )
+                    .child(button_primary(
+                        t!("modules_ui.btn_install_module"),
+                        move || {
+                            open_modal.set(true);
+                            let st = open_state.clone();
+                            let slug = slug;
+                            st.request_install(slug);
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || install_open.get(),
+            move || {
+                let st = modal_state.clone();
+                let on_close: Rc<dyn Fn()> = Rc::new(move || {
+                    if !install_busy.get_untracked() {
+                        install_open.set(false);
+                    }
+                });
+                let cancel = on_close.clone();
+                let footer = view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .justify_end()
+                    .child(button_secondary(t!("modules_ui.close"), move || cancel()))
+                    .child(button_primary_state(
+                        move || {
+                            if install_busy.get() {
+                                t!("modules_ui.installing")
+                            } else {
+                                t!("modules_ui.btn_confirm_install_module")
+                            }
+                        },
+                        move || install_busy.get(),
+                        move || {
+                            if install_busy.get_untracked() {
+                                return;
+                            }
+                            let st = st.clone();
+                            let slug = slug;
+                            install_busy.set(true);
+                            install_error.set(None);
+                            st.confirm_install(slug, move |err| {
+                                install_busy.set(false);
+                                install_error.set(err);
+                            });
+                        },
+                    ));
+                let body = view()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(when(
+                        move || install_error.with(Option::is_some),
+                        move || {
+                            inline_alert(
+                                move || install_error.get().unwrap_or_default(),
+                                || Tone::Danger,
+                            )
+                        },
+                    ))
+                    .child(
+                        text(t!("modules_ui.install_confirm_desc"))
+                            .text_size(px(13.0))
+                            .text_color(move || theme().muted_foreground),
+                    );
+                modal_frame(
+                    ModalFrame::new(
+                        t!("modules_ui.install_confirm_title"),
+                        480.0,
+                        on_close,
+                        body,
+                    )
+                    .height(260.0)
+                    .footer(footer),
+                )
+                .into_element()
+            },
+        ))
 }
 
 // ---------------------------------------------------------------------------
