@@ -93,7 +93,7 @@ pub fn fixture_account_inputs() -> Vec<(AccountInput, &'static str)> {
                 cache_limit_mb: Some(200),
                 ..Default::default()
             },
-            "工作邮箱（演示数据）",
+            "",
         ),
         (
             AccountInput {
@@ -112,7 +112,7 @@ pub fn fixture_account_inputs() -> Vec<(AccountInput, &'static str)> {
                 cache_limit_mb: Some(100),
                 ..Default::default()
             },
-            "个人邮箱（演示数据）",
+            "",
         ),
         (
             AccountInput {

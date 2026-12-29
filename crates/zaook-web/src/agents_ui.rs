@@ -15,7 +15,7 @@ use crate::ui::{
     inline_alert, modal_frame, status_badge, text_field,
 };
 use crate::ui_layout::{
-    SECTION_GAP, empty_state, form_cell, form_grid, page_header, page_shell, td_muted,
+    SECTION_GAP, empty_state, form_cell, form_grid, page_shell, td_muted, toolbar,
 };
 
 const API: &str = "/api/v1/agents";
@@ -446,12 +446,13 @@ impl AgentsState {
         st.busy.set(true);
         st.clear_feedback();
         spawn(async move {
-            match crate::api_post_authed::<StatusData>(
+            let res = crate::api_post_authed::<StatusData>(
                 &format!("{API}/enabled"),
                 &json!({"enabled": on}),
             )
-            .await
-            {
+            .await;
+            st.busy.set(false);
+            match res {
                 Ok(status) => {
                     st.enabled.set(status.enabled);
                     st.toast.set(Some(if on {
@@ -462,7 +463,6 @@ impl AgentsState {
                 }
                 Err(err) => st.set_error(err),
             }
-            st.busy.set(false);
             st.loading.set(false);
         });
     }
@@ -490,12 +490,13 @@ impl AgentsState {
         st.clear_feedback();
         st.input.set(String::new());
         spawn(async move {
-            match crate::api_post_authed::<MessageRow>(
+            let res = crate::api_post_authed::<MessageRow>(
                 &format!("{API}/rooms/{room_id}/messages"),
                 &json!({"content": content}),
             )
-            .await
-            {
+            .await;
+            st.busy.set(false);
+            match res {
                 Ok(_) => {
                     st.load_room_inner().await;
                 }
@@ -504,7 +505,6 @@ impl AgentsState {
                     st.set_error(err);
                 }
             }
-            st.busy.set(false);
         });
     }
 
@@ -539,12 +539,13 @@ impl AgentsState {
         st.busy.set(true);
         st.clear_feedback();
         spawn(async move {
-            match crate::api_post_authed::<MergeRow>(
+            let res = crate::api_post_authed::<MergeRow>(
                 &format!("{API}/rooms/{room_id}/merge"),
                 &json!({}),
             )
-            .await
-            {
+            .await;
+            st.busy.set(false);
+            match res {
                 Ok(job) => {
                     st.toast.set(Some(nsh_core::t!(
                         "agents_ui.toast_merge_queued",
@@ -555,7 +556,6 @@ impl AgentsState {
                 }
                 Err(err) => st.set_error(err),
             }
-            st.busy.set(false);
         });
     }
 
@@ -659,7 +659,9 @@ impl AgentsState {
         st.busy.set(true);
         st.clear_feedback();
         spawn(async move {
-            match crate::api_post_authed::<Repo>(&format!("{API}/repos"), &body).await {
+            let res = crate::api_post_authed::<Repo>(&format!("{API}/repos"), &body).await;
+            st.busy.set(false);
+            match res {
                 Ok(repo) => {
                     st.modal.set(None);
                     st.toast.set(Some(nsh_core::t!(
@@ -670,7 +672,6 @@ impl AgentsState {
                 }
                 Err(err) => st.set_error(err),
             }
-            st.busy.set(false);
         });
     }
 
@@ -688,7 +689,9 @@ impl AgentsState {
         st.busy.set(true);
         st.clear_feedback();
         spawn(async move {
-            match crate::api_post_authed::<Room>(&format!("{API}/rooms"), &body).await {
+            let res = crate::api_post_authed::<Room>(&format!("{API}/rooms"), &body).await;
+            st.busy.set(false);
+            match res {
                 Ok(room) => {
                     st.modal.set(None);
                     st.room_name.set(String::new());
@@ -702,7 +705,6 @@ impl AgentsState {
                 }
                 Err(err) => st.set_error(err),
             }
-            st.busy.set(false);
         });
     }
 
@@ -724,9 +726,11 @@ impl AgentsState {
         st.busy.set(true);
         st.clear_feedback();
         spawn(async move {
-            match crate::api_post_authed::<Member>(&format!("{API}/rooms/{room_id}/members"), &body)
-                .await
-            {
+            let res =
+                crate::api_post_authed::<Member>(&format!("{API}/rooms/{room_id}/members"), &body)
+                    .await;
+            st.busy.set(false);
+            match res {
                 Ok(member) => {
                     st.modal.set(None);
                     st.member_name.set(String::new());
@@ -740,7 +744,6 @@ impl AgentsState {
                 }
                 Err(err) => st.set_error(err),
             }
-            st.busy.set(false);
         });
     }
 
@@ -903,15 +906,19 @@ pub fn agents_page() -> impl IntoElement {
     let adapters = state.adapters;
 
     view()
+        .flex_1()
+        .flex_col()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .child(page_shell(
             view()
                 .w_full()
                 .min_w(px(0.0))
                 .flex_col()
                 .gap(px(12.0))
-                .child(page_header(
-                    nsh_core::t!("pages.agents.title"),
-                    nsh_core::t!("pages.agents.subtitle"),
+                .child(toolbar(
+                    view(),
                     view()
                         .flex_row()
                         .flex_wrap()

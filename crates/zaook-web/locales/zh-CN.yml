@@ -55,7 +55,7 @@ desktop_ui:
   database: "数据库管理"
   firewall: "防火墙管理"
   syslog: "系统日志"
-  mail: "邮局管理"
+  mail: "邮局"
   ftp: "FTP / SFTP 管理"
   window_minimize: "最小化"
   window_maximize: "最大化"
@@ -103,6 +103,7 @@ nav:
   menu: "打开导航"
   footer: "v%{version}"
 common:
+  search: "搜索"
   close: "关闭"
   cancel: "取消"
   retry: "重试"
@@ -132,8 +133,8 @@ pages:
     title: "数据库管理"
     subtitle: "管理 MySQL / PostgreSQL / SQLite 实例与数据库"
   mail:
-    title: "邮局管理"
-    subtitle: "管理 Postfix / Dovecot 虚拟域名与邮箱"
+    title: "邮局"
+    subtitle: "聚合多个邮箱账号，并管理本机 Postfix / Dovecot 虚拟域名与邮箱"
   ftp:
     title: "FTP / SFTP 管理"
     subtitle: "管理 FTP/SFTP 账号、主目录权限与服务状态"

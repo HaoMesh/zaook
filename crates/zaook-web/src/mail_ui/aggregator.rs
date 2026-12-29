@@ -602,10 +602,11 @@ impl AggState {
     }
 
     fn refresh(self) {
-        self.loading.set(true);
+        // 二次刷新只更新 busy 态，避免与初始 load() 争用 loading 导致列表卡在加载中。
+        self.busy.set(true);
         spawn(async move {
             self.load_secondary().await;
-            self.loading.set(false);
+            self.busy.set(false);
         });
     }
 
@@ -1038,7 +1039,7 @@ pub fn aggregator_view(state: AggState) -> View {
                     Icon::Refresh,
                     nsh_core::t!("common.refresh"),
                     || false,
-                    move || state.loading.get(),
+                    move || state.loading.get() || state.busy.get(),
                     move || state.load(),
                 ))
                 .child(button_secondary_state(
@@ -1273,11 +1274,16 @@ fn message_list(state: AggState) -> View {
                     let id = m.id;
                     let unread = !m.flags.contains("\\Seen");
                     let starred = m.flags.contains("\\Flagged");
-                    let subject = if m.subject.trim().is_empty() {
-                        "(无主题)"
+                    let raw_subject = m.subject.trim();
+                    let short_subject: String = if raw_subject.is_empty() {
+                        "(无主题)".into()
+                    } else if raw_subject.chars().count() > 64 {
+                        let head: String = raw_subject.chars().take(60).collect();
+                        format!("{head}…")
                     } else {
-                        &m.subject
+                        raw_subject.to_string()
                     };
+                    let subject = short_subject.as_str();
                     nsh_base::button()
                         .w_full()
                         .flex_col()
@@ -1375,6 +1381,7 @@ fn reader(state: AggState) -> View {
                 .gap(px(8.0))
                 .child(
                     text(SharedString::from(subject))
+                        .w_full()
                         .text_size(px(16.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),

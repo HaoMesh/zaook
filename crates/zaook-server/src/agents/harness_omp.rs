@@ -10,13 +10,13 @@ use crate::agents::{
     AgentError,
     adapter::{
         AdapterCapabilities, AgentAdapter, AgentEvent, AgentHandle, AgentLaunchSpec, AgentTurn,
-        HarnessProbe, Usage, extract_text, extract_usage, kill_child, parse_json_line, run_cli,
+        HarnessProbe, Usage, extract_text, kill_child, parse_json_line, run_cli,
     },
     worktree::{canonical_no_symlink, run_argv},
 };
 
 pub const OMP_BIN: &str = "/mnt/c/Users/AAWU/AppData/Local/Tern/omp/bin/omp.exe";
-pub const DEFAULT_MODEL: &str = "opus";
+pub const DEFAULT_MODEL: &str = "codex-aeon/gpt-6.2-sol";
 
 #[derive(Debug, Clone, Default)]
 pub struct OmpAdapter;
@@ -33,6 +33,13 @@ impl OmpAdapter {
         native_session_id: Option<&str>,
         prompt: &str,
     ) -> Vec<String> {
+        // omp 的 `-p` 是布尔开关，提示词必须作为独立位置参数；
+        // 以 `@` 开头的位置参数会被 omp 当作文件路径，需要中和。
+        let safe_prompt = if prompt.trim_start().starts_with('@') {
+            format!("请处理：{}", prompt.trim())
+        } else {
+            prompt.to_string()
+        };
         let mut argv = vec![
             OMP_BIN.to_string(),
             "-p".into(),
@@ -45,10 +52,9 @@ impl OmpAdapter {
         if let Some(id) = native_session_id
             && !id.is_empty()
         {
-            argv.push("--session-id".into());
-            argv.push(id.to_string());
+            argv.push(format!("--session-id={id}"));
         }
-        argv.push(prompt.to_string());
+        argv.push(safe_prompt);
         argv
     }
 
@@ -82,7 +88,9 @@ pub async fn windows_path(linux_path: &Path) -> Result<String, AgentError> {
             "unexpected Windows path from wslpath: `{win}`"
         )));
     }
-    Ok(win)
+    // WSL -> Win32 参数传递会吞掉 UNC 的前导反斜杠；统一转成正斜杠，
+    // Windows/Node 的 chdir 同时接受 `//wsl.localhost/...` 与 `C:/...`。
+    Ok(win.replace('\\', "/"))
 }
 
 fn strip_ansi(line: &str) -> String {
@@ -110,11 +118,36 @@ pub fn consume_line(line: &str, turn: &mut AgentTurn, usage: &mut Usage) {
         return;
     }
     if let Some(v) = parse_json_line(trimmed) {
-        if let Some(u) = extract_usage(&v) {
-            usage.input_tokens = usage.input_tokens.max(u.input_tokens);
-            usage.output_tokens = usage.output_tokens.max(u.output_tokens);
-        }
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("event");
+        // omp `--mode=json` 的 usage 使用 input/output 键；同时兼容标准键名。
+        if let Some(u) = v.get("usage").or_else(|| v.get("token_usage")) {
+            let get = |key: &str| u.get(key).and_then(Value::as_i64).unwrap_or(0);
+            usage.input_tokens = usage
+                .input_tokens
+                .max(get("input_tokens").max(get("input")));
+            usage.output_tokens = usage
+                .output_tokens
+                .max(get("output_tokens").max(get("output")));
+        }
+        if kind == "message_end" {
+            // 只包含 assistant 的完整消息，避免把 user 回显与 message_update 增量重复计入。
+            if let Some(msg) = v.get("message")
+                && msg.get("role").and_then(Value::as_str) == Some("assistant")
+                && let Some(text) = extract_text(&v)
+            {
+                append_text(turn, "text", &text);
+            }
+            return;
+        }
+        if kind == "message_update" || kind == "session" {
+            return;
+        }
+        if kind == "message_start" || kind == "turn_end" {
+            if let Some(msg) = v.get("errorMessage").and_then(Value::as_str) {
+                append_text(turn, "error", msg);
+            }
+            return;
+        }
         if let Some(text) = extract_text(&v) {
             append_text(turn, kind, &text);
         } else if let Some(text) = v.get("result").and_then(Value::as_str)
@@ -281,7 +314,10 @@ mod tests {
         assert_eq!(argv[1], "-p");
         assert!(argv.contains(&"--mode=json".to_string()));
         assert!(argv.contains(&"--cwd".to_string()));
+        assert!(argv.contains(&"--session-id=00000000-0000-4000-8000-000000000001".to_string()));
         assert_eq!(argv.last().unwrap(), "hello");
+        let mention = OmpAdapter::build_argv("opus", "C:/repo", None, "@Alpha 汇报");
+        assert_eq!(mention.last().unwrap(), "请处理：@Alpha 汇报");
         assert_eq!(
             OmpAdapter::session_id(1),
             "00000000-0000-4000-8000-000000000001"
@@ -293,19 +329,25 @@ mod tests {
         let mut turn = AgentTurn::default();
         let mut usage = Usage::default();
         consume_line(
-            r#"{"type":"text","text":"hello","usage":{"input_tokens":4,"output_tokens":2}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"收到"}]},"usage":{"input":14887,"output":5}}"#,
             &mut turn,
             &mut usage,
         );
         consume_line("plain result", &mut turn, &mut usage);
-        assert_eq!(turn.text, "hello\nplain result");
-        assert_eq!(usage.total(), 6);
+        assert_eq!(usage.input_tokens, 14887);
+        assert_eq!(usage.output_tokens, 5);
+        assert_eq!(turn.text, "收到\nplain result");
+        assert_eq!(usage.total(), 14892);
         assert_eq!(strip_ansi("\u{1b}[32mok\u{1b}[0m"), "ok");
     }
 
     #[tokio::test]
     async fn converts_wsl_path_to_windows() {
         let win = windows_path(Path::new("/root/zaook")).await.unwrap();
-        assert!(win.starts_with("\\\\wsl.localhost\\") || win.contains(":\\"));
+        assert!(win.starts_with("//wsl.localhost/") || win.contains(":/"));
+        assert!(
+            !win.contains('\\'),
+            "WSL->Win32 argv needs forward slashes: {win}"
+        );
     }
 }
