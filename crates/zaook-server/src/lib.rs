@@ -28,6 +28,7 @@ pub mod files;
 pub mod firewall;
 pub mod ftp;
 pub mod mail;
+pub mod mailagg;
 pub mod metrics;
 pub mod modules;
 pub mod network;
@@ -183,6 +184,7 @@ pub fn api_router(state: api::AppState) -> Router {
         .merge(ssh::routes())
         .merge(syslog::routes())
         .merge(mail::routes())
+        .merge(mailagg::routes())
         .merge(ftp::routes())
         .merge(backup_center::routes())
         .merge(alert::routes())

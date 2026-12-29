@@ -1,6 +1,7 @@
 //! 邮局管理页：Postfix / Dovecot 虚拟域名与邮箱的增删改。
 //!
 //! 布局遵循 `docs/ui-spec.md`：`page_shell` + `toolbar` + 双表格 + `modal_frame`。
+#![allow(dead_code)] // 本机邮局视图保留完整能力，供「本机邮局」Tab 与原有单测使用
 
 use std::rc::Rc;
 
@@ -20,7 +21,49 @@ use crate::ui_layout::{
     loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
 };
 
+mod aggregator;
+mod attachment_picker;
+
 const API: &str = "/api/v1/mail";
+
+#[derive(Clone, Copy, PartialEq)]
+enum MailTab {
+    Aggregated,
+    Local,
+}
+
+fn tabbed_page() -> impl IntoElement {
+    let tab = signal(MailTab::Aggregated);
+    let local = MailState::new();
+    local.load();
+    let agg = aggregator::AggState::new();
+    agg.load();
+    view()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .flex_col()
+        .child(toolbar(
+            chip_group()
+                .child(filter_chip(
+                    nsh_core::t!("mailagg_ui.tab_aggregated"),
+                    move || tab.get() == MailTab::Aggregated,
+                    move || tab.set(MailTab::Aggregated),
+                ))
+                .child(filter_chip(
+                    nsh_core::t!("mailagg_ui.tab_local"),
+                    move || tab.get() == MailTab::Local,
+                    move || tab.set(MailTab::Local),
+                )),
+            view(),
+        ))
+        .child(dynamic(move || match tab.get() {
+            MailTab::Aggregated => aggregator::aggregator_view(agg).into_element(),
+            MailTab::Local => body_view(local).into_element(),
+        }))
+}
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -378,9 +421,7 @@ impl MailState {
 }
 
 pub fn mail_page() -> impl IntoElement {
-    let state = MailState::new();
-    state.load();
-    page_view(state)
+    tabbed_page()
 }
 
 fn page_view(state: MailState) -> View {

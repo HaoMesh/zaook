@@ -45,6 +45,8 @@ use crate::{
     notify::{self, AlertEventRow, Channel, NotifyConfig},
 };
 
+pub(crate) mod mailagg;
+
 pub const THEME_KEY: &str = "ui.theme";
 pub const THEMES: [&str; 3] = ["system", "light", "dark"];
 

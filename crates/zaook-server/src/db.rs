@@ -628,6 +628,132 @@ CREATE TABLE IF NOT EXISTS merge_queue (
 CREATE INDEX IF NOT EXISTS idx_merge_queue_status ON merge_queue(status, id);
 "#,
     ),
+    (
+        22,
+        r#"
+CREATE TABLE IF NOT EXISTS mail_accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT 'custom',
+  imap_host TEXT NOT NULL DEFAULT '', imap_port INTEGER NOT NULL DEFAULT 993,
+  imap_tls TEXT NOT NULL DEFAULT 'tls',
+  smtp_host TEXT NOT NULL DEFAULT '', smtp_port INTEGER NOT NULL DEFAULT 465,
+  smtp_tls TEXT NOT NULL DEFAULT 'tls',
+  pop3_host TEXT NOT NULL DEFAULT '', pop3_port INTEGER NOT NULL DEFAULT 995,
+  username TEXT NOT NULL,
+  password_enc TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  sync_interval_sec INTEGER NOT NULL DEFAULT 60,
+  cache_limit_mb INTEGER NOT NULL DEFAULT 200,
+  last_sync_at INTEGER, last_error TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mail_folders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, special_use TEXT NOT NULL DEFAULT '',
+  uidvalidity INTEGER NOT NULL DEFAULT 0, uidnext INTEGER NOT NULL DEFAULT 0,
+  unread INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+  last_synced_at INTEGER, UNIQUE(account_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_mail_folders_account ON mail_folders(account_id);
+
+CREATE TABLE IF NOT EXISTS mail_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+  folder_id INTEGER NOT NULL REFERENCES mail_folders(id) ON DELETE CASCADE,
+  uid INTEGER NOT NULL, message_id TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '', from_addr TEXT NOT NULL DEFAULT '',
+  to_addrs TEXT NOT NULL DEFAULT '', cc_addrs TEXT NOT NULL DEFAULT '',
+  date_ts INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0,
+  snippet TEXT NOT NULL DEFAULT '',
+  flags TEXT NOT NULL DEFAULT '',
+  has_attachments INTEGER NOT NULL DEFAULT 0,
+  body_state TEXT NOT NULL DEFAULT 'none',
+  body_path TEXT NOT NULL DEFAULT '',
+  headers_json TEXT NOT NULL DEFAULT '{}',
+  created_at INTEGER NOT NULL,
+  UNIQUE(account_id, folder_id, uid)
+);
+CREATE INDEX IF NOT EXISTS idx_mail_messages_folder_date ON mail_messages(folder_id, date_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_mail_messages_account ON mail_messages(account_id);
+
+CREATE TABLE IF NOT EXISTS mail_attachments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id INTEGER NOT NULL REFERENCES mail_messages(id) ON DELETE CASCADE,
+  filename TEXT NOT NULL DEFAULT '', mime TEXT NOT NULL DEFAULT '',
+  size INTEGER NOT NULL DEFAULT 0, cid TEXT NOT NULL DEFAULT '',
+  storage_path TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_mail_attachments_message ON mail_attachments(message_id);
+
+CREATE TABLE IF NOT EXISTS mail_drafts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id INTEGER NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+  in_reply_to TEXT NOT NULL DEFAULT '', to_addrs TEXT NOT NULL DEFAULT '',
+  cc_addrs TEXT NOT NULL DEFAULT '', bcc_addrs TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '', body_text TEXT NOT NULL DEFAULT '',
+  body_html TEXT NOT NULL DEFAULT '', attachments_json TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mail_drafts_account ON mail_drafts(account_id);
+
+CREATE TABLE IF NOT EXISTS mail_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  draft_id INTEGER REFERENCES mail_drafts(id) ON DELETE SET NULL,
+  account_id INTEGER NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'queued',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  scheduled_at INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '', sent_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mail_outbox_status ON mail_outbox(status, scheduled_at);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS mail_messages_fts USING fts5(
+  subject, from_addr, to_addrs, snippet,
+  content='mail_messages', content_rowid='id'
+);
+CREATE TRIGGER IF NOT EXISTS mail_messages_ai AFTER INSERT ON mail_messages BEGIN
+  INSERT INTO mail_messages_fts(rowid, subject, from_addr, to_addrs, snippet)
+  VALUES (new.id, new.subject, new.from_addr, new.to_addrs, new.snippet);
+END;
+CREATE TRIGGER IF NOT EXISTS mail_messages_ad AFTER DELETE ON mail_messages BEGIN
+  INSERT INTO mail_messages_fts(mail_messages_fts, rowid, subject, from_addr, to_addrs, snippet)
+  VALUES ('delete', old.id, old.subject, old.from_addr, old.to_addrs, old.snippet);
+END;
+CREATE TRIGGER IF NOT EXISTS mail_messages_au AFTER UPDATE ON mail_messages BEGIN
+  INSERT INTO mail_messages_fts(mail_messages_fts, rowid, subject, from_addr, to_addrs, snippet)
+  VALUES ('delete', old.id, old.subject, old.from_addr, old.to_addrs, old.snippet);
+  INSERT INTO mail_messages_fts(rowid, subject, from_addr, to_addrs, snippet)
+  VALUES (new.id, new.subject, new.from_addr, new.to_addrs, new.snippet);
+END;
+"#,
+    ),
+    (
+        23,
+        r#"
+CREATE TABLE IF NOT EXISTS mail_uploads (
+  token TEXT PRIMARY KEY NOT NULL,
+  filename TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  storage_path TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+ALTER TABLE mail_outbox ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';
+"#,
+    ),
+    (
+        24,
+        r#"
+UPDATE roles SET permissions_json = '["system.read","audit.read","files.read","files.write","metrics.read","terminal.read","terminal.execute","recordings.manage","network.read","firewall.manage","docker.read","docker.manage","ops.read","processes.manage","ports.read","services.manage","cron.manage","cron.run","apps.read","apps.manage","websites.read","websites.manage","website.read","website.manage","certificates.read","certificates.manage","databases.read","databases.manage","firewalls.read","firewalls.manage","ssh.read","ssh.manage","syslog.read","syslog.manage","mail.read","mail.write","mail.send","mail.manage","agents.read","agents.run","agents.merge","agents.manage","ftp.read","ftp.manage","backups.read","backups.manage","tasks.manage","monitor.read","monitor.manage","toolbox.read","toolbox.manage"]', updated_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE name = 'operator' AND builtin = 1;
+UPDATE roles SET permissions_json = '["system.read","files.read","metrics.read","terminal.read","network.read","docker.read","ops.read","ports.read","apps.read","websites.read","website.read","certificates.read","databases.read","firewalls.read","ssh.read","syslog.read","mail.read","agents.read","ftp.read","backups.read","monitor.read","toolbox.read"]', updated_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE name = 'viewer' AND builtin = 1;
+"#,
+    ),
 ];
 
 fn now_unix() -> i64 {
