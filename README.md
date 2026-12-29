@@ -16,6 +16,7 @@
 - **系统软件配方**：Nginx、Caddy、Redis、MariaDB、PostgreSQL、Fail2ban、Docker Engine；`apt-get install --no-install-recommends` + `systemctl enable --now`，卸载保留配置与数据。
 - **Docker 应用模板**：Uptime Kuma、ntfy、Gitea、FreshRSS、MySQL 及双模的 Nginx / Caddy / Redis / MariaDB / PostgreSQL；固定镜像 tag、默认仅绑定 `127.0.0.1`、实例目录持久化、内存上限与 `io.zaook.*` 归属标签。
 - **第三方插件运行时**：`manifest.toml` + 独立子进程 + stdin/stdout JSON-RPC（`health` / `ui` / `action`），能力白名单默认拒绝；插件 UI 由宿主按声明式 Schema 渲染，不注入插件前端代码。参见 [插件规范](docs/plugin-spec.md)。
+- **目录视觉**：应用卡片使用内置真实品牌图标，并移除风险等级标签以保持列表简洁清晰。
 
 ### 系统监控与告警
 
@@ -76,12 +77,23 @@
 - 默认经典侧栏面板；保留实验性 WebOS 桌面模式（顶栏「桌面实验模式」显式开启）
 - 浅色 / 深色 / 跟随系统主题；全局简约统一的紧凑界面风格
 
+### 网站、数据与安全服务模块
+
+- **网站与证书**：Nginx 站点管理、TLS 证书扫描与自签管理（侧栏「网站服务」分组）。
+- **数据服务**：数据库（MySQL / PostgreSQL / SQLite）、FTP 与邮局管理（当前邮局模块为 Postfix / Dovecot 虚拟域名管理，侧栏「数据服务」分组）。
+- **安全与运维聚合**：侧栏「安全」分组统一聚合网络、防火墙、终端、SSH（`sshd_config` 校验回滚与授权公钥）、系统日志（`journald` / `/var/log`）与审计日志；「运维」分组聚合文件、服务、计划任务、工具箱与备份中心。
+
+### 规划中能力（未完成）
+
+- **多 Agent 协作工作台**：当前 `main` 分支仅预留侧栏「Agent」分组占位页面（`crates/zaook-web/src/agents_ui.rs`）、RBAC 权限位与后端 `secret.rs` 凭据加密共享底座，核心工作台功能仍在规划与分支开发中，尚未完成。
+- **聚合邮箱 / 邮局改造**：当前邮局模块仅提供 Postfix / Dovecot 虚拟域名管理；面向多账号聚合邮箱的改造处于规划与分支开发中，尚未完成。
+
 ## 技术栈
 
 **后端**
 
 - Rust `1.101.0`（Edition 2024）+ `tokio` + `axum`
-- `rusqlite`（bundled SQLite，WAL 模式，迁移版本 12）
+- `rusqlite`（bundled SQLite，WAL 模式，迁移版本 20）
 - `tracing` / `rust-i18n` / `portable-pty` / `argon2` / `ureq` / `libc`
 
 **前端**
@@ -94,13 +106,28 @@
 crates/
   zaook-server/          后端服务（axum HTTP/WS API + 内嵌前端静态资源）
     src/apps/            统一应用中心（目录/计划/执行/APT/Docker/插件）
+    src/website/         Nginx 网站管理模块
+    src/certificate/     TLS 证书管理模块
     src/docker/          Docker 与 Compose 后端模块
     src/files/           文件操作后端模块
     src/metrics/         指标、历史与告警
+    src/rbac.rs          多用户角色与权限矩阵
+    src/secret.rs        AES-256-GCM 凭据加密共享底座
+    src/database.rs      数据库管理模块
+    src/mail.rs          邮局管理（当前为 Postfix/Dovecot 虚拟域名）
+    src/ftp.rs           FTP 管理模块
+    src/firewall.rs      防火墙管理模块
+    src/ssh.rs           SSH 配置与公钥管理模块
+    src/syslog.rs        系统日志查询模块
+    src/backup_center.rs 备份中心模块
+    src/toolbox.rs       系统工具箱模块
     assets/plugins/      内置示例插件
     locales/             后端国际化文案
   zaook-web/             前端应用（NSH 纯 Rust Web / WASM）
     src/apps_ui.rs       应用中心界面
+    src/app_icons.rs     应用中心内置品牌图标
+    src/ui_layout.rs     统一页面骨架与布局原语
+    src/agents_ui.rs     多 Agent 协作页面（占位，规划中）
     src/desktop_ui/      WebOS 桌面模式界面（实验性）
     src/docker_ui/       Docker 管理界面
     src/files_ui/        文件管理与磁盘分析界面
@@ -168,14 +195,36 @@ cargo run --release -p zaook-server
 nsh run --target web --port 8790 --auto-reload crates/zaook-web
 ```
 
+### WSL 开发与统一校验
+
+在 WSL2 开发环境中，仓库主副本位于 `/root/zaook`，推荐使用以下脚本：
+
+```bash
+# 启动并复用常驻 systemd 服务（zaook-dev-server 8080、zaook-dev-nsh 8791、nginx 8790）
+# 脚本会等待 8080 health ok 且 8791/8790 返回 200（跳过 nsh 编译过渡期的 502）
+bash /root/zaook/scripts/wsl-dev.sh [--no-sync] [--restart-nsh]
+
+# 单向同步源码镜像：WSL /root/zaook -> Windows /mnt/e/ROOT/zaook
+# 严格保护 Windows 侧的 zaook-*.md 参考文档与 .workbuddy/
+bash /root/zaook/scripts/wsl-sync.sh [--dry-run]
+
+# 统一 6 项校验门禁（fmt、双端 --lib 单测、wasm check、双端 clippy -D warnings）
+bash /root/zaook/scripts/check.sh
+```
+
+> **提示**：从 Windows 通过 UNC 路径（`\\wsl.localhost\Ubuntu\root\zaook\...`）直接修改前端文件不会触发 WSL `inotify`，若热更新未生效，请执行 `systemctl restart zaook-dev-nsh` 或 `bash /root/zaook/scripts/wsl-dev.sh --no-sync --restart-nsh`。
+
 ### 测试与检查
+
+推荐直接运行 `bash /root/zaook/scripts/check.sh`（分阶段输出耗时与独立退出码），也可手动执行等价命令：
 
 ```bash
 cargo fmt --all -- --check
-cargo test -p zaook-server
-cargo test -p zaook-web --lib
-cargo clippy -p zaook-server -- -D warnings
-cargo clippy -p zaook-web --lib --target wasm32-unknown-unknown -- -D warnings
+cargo test --locked -p zaook-web --lib
+cargo test --locked -p zaook-server --lib
+cargo check --locked -p zaook-web --lib --target wasm32-unknown-unknown
+cargo clippy --locked -p zaook-web --lib --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --locked -p zaook-server --all-targets -- -D warnings
 ```
 
 ### 发布打包
