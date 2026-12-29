@@ -5,6 +5,7 @@ pub mod apt;
 pub mod catalog;
 pub mod docker;
 pub mod model;
+mod parameters;
 pub mod plugin;
 pub mod service;
 pub mod supervisor;

@@ -3364,6 +3364,261 @@ esac"#,
         }
     }
 
+    #[tokio::test]
+    async fn apps_new_one_click_templates_validate_parameters_and_plans() {
+        let app = App::new_fresh().await;
+        let list = app.get("/apps?include_core=true", 200).await;
+        let items = list["data"]["items"].as_array().unwrap();
+
+        let new_templates = [
+            ("docker.wordpress", "web", true),
+            ("docker.halo", "web", true),
+            ("docker.nginx-proxy-manager", "web", true),
+            ("docker.mongodb", "database", true),
+            ("docker.valkey", "database", true),
+            ("docker.grafana", "monitor", false),
+            ("docker.jenkins", "development", false),
+            ("docker.registry", "development", true),
+        ];
+        for (id, category, has_data_dir) in new_templates {
+            let item = items
+                .iter()
+                .find(|app| app["id"] == id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(item["category"], category, "{id}");
+            let variant = &item["variants"][0];
+            assert_eq!(variant["driver"], "docker", "{id}");
+            assert!(!variant["versions"].as_array().unwrap().is_empty(), "{id}");
+            assert!(
+                !variant["requirements"].as_array().unwrap().is_empty(),
+                "{id}"
+            );
+            let permissions = variant["permissions"].as_array().unwrap();
+            assert!(permissions.contains(&json!("apps.manage")), "{id}");
+            assert!(permissions.contains(&json!("docker.manage")), "{id}");
+            let schema = variant["parameter_schema"].as_array().unwrap();
+            for (key, kind) in [
+                ("version", "select"),
+                ("port", "port"),
+                ("timezone", "select"),
+            ] {
+                assert!(
+                    schema
+                        .iter()
+                        .any(|spec| spec["key"] == key && spec["kind"] == kind),
+                    "{id} missing {key}/{kind}"
+                );
+            }
+            if has_data_dir {
+                assert!(
+                    schema
+                        .iter()
+                        .any(|spec| spec["key"] == "data_dir" && spec["kind"] == "text"),
+                    "{id} missing data_dir"
+                );
+            }
+            assert!(!item["changelog_url"].as_str().unwrap().is_empty(), "{id}");
+        }
+        let wordpress = items
+            .iter()
+            .find(|app| app["id"] == "docker.wordpress")
+            .unwrap();
+        let schema = wordpress["variants"][0]["parameter_schema"]
+            .as_array()
+            .unwrap();
+        assert!(schema.iter().any(|spec| spec["key"] == "domain"));
+        assert!(
+            schema
+                .iter()
+                .any(|spec| spec["key"] == "admin_user" && spec["kind"] == "text")
+        );
+        assert!(
+            schema
+                .iter()
+                .any(|spec| spec["key"] == "admin_password" && spec["kind"] == "password")
+        );
+        assert!(items.iter().any(|app| app["id"] == "sys.memcached"));
+        assert!(items.iter().any(|app| app["id"] == "sys.supervisor"));
+
+        let plan = app
+            .request(
+                "POST",
+                "/apps/plans",
+                SESSION,
+                &json!({
+                    "app_id": "docker.wordpress",
+                    "variant_id": "docker",
+                    "action": "deploy",
+                    "parameters": {
+                        "version": "6.8-php8.3-apache",
+                        "port": "8099",
+                        "domain": " Blog.Example.com ",
+                        "admin_user": "wp_admin",
+                        "admin_password": "Str0ng-pass!",
+                        "data_dir": "./data/site",
+                        "timezone": "Asia/Shanghai"
+                    }
+                })
+                .to_string(),
+                200,
+            )
+            .await;
+        let data = &plan["data"];
+        assert_eq!(data["driver"], "docker");
+        assert_eq!(data["parameters"]["version"], "6.8-php8.3-apache");
+        assert_eq!(data["parameters"]["port"], "8099");
+        assert_eq!(data["parameters"]["domain"], "blog.example.com");
+        assert_eq!(data["parameters"]["admin_user"], "wp_admin");
+        assert_eq!(data["parameters"]["admin_password"], "***");
+        assert_eq!(data["parameters"]["data_dir"], "./data/site");
+        assert_eq!(data["parameters"]["timezone"], "Asia/Shanghai");
+        assert!(data["steps"].as_array().unwrap().iter().any(|step| {
+            step.as_str()
+                .unwrap()
+                .contains("wordpress:6.8-php8.3-apache")
+        }));
+        let plan_id = data["plan_id"].as_str().unwrap();
+        let digest = data["digest"].as_str().unwrap();
+        let saved = app.get(&format!("/apps/plans/{plan_id}"), 200).await;
+        assert_eq!(saved["data"]["parameters"], data["parameters"]);
+        // apply 请求体不允许夹带参数（参数只能随计划确认并校验）。
+        let tampered = app
+            .request(
+                "POST",
+                &format!("/apps/plans/{plan_id}/apply"),
+                SESSION,
+                &json!({
+                    "digest": digest,
+                    "confirmed": true,
+                    "parameters": {"port": "9999"}
+                })
+                .to_string(),
+                400,
+            )
+            .await;
+        assert_eq!(tampered["error"]["code"], "bad_request");
+
+        let bad_port = app
+            .request(
+                "POST",
+                "/apps/plans",
+                SESSION,
+                &json!({
+                    "app_id": "docker.wordpress",
+                    "action": "deploy",
+                    "parameters": {"port": "22"}
+                })
+                .to_string(),
+                200,
+            )
+            .await;
+        assert_eq!(bad_port["data"]["executable"], false);
+        assert!(
+            bad_port["data"]["conflicts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|conflict| conflict.as_str().unwrap().contains("1024-65535"))
+        );
+
+        for key in ["image", "command", "volumes", "privileged"] {
+            let mut parameters = serde_json::Map::new();
+            parameters.insert(key.to_string(), json!("evil"));
+            let rejected = app
+                .request(
+                    "POST",
+                    "/apps/plans",
+                    SESSION,
+                    &json!({
+                        "app_id": "docker.wordpress",
+                        "action": "deploy",
+                        "parameters": parameters
+                    })
+                    .to_string(),
+                    422,
+                )
+                .await;
+            assert_eq!(rejected["error"]["code"], "dangerous_parameter", "{key}");
+        }
+        for parameters in [
+            json!({"domain": "evil.com; rm -rf /"}),
+            json!({"data_dir": "./data/../etc"}),
+            json!({"admin_user": "root$(id)"}),
+            json!({"admin_password": "abc$defgh"}),
+        ] {
+            let rejected = app
+                .request(
+                    "POST",
+                    "/apps/plans",
+                    SESSION,
+                    &json!({
+                        "app_id": "docker.wordpress",
+                        "action": "deploy",
+                        "parameters": parameters
+                    })
+                    .to_string(),
+                    422,
+                )
+                .await;
+            assert_eq!(rejected["error"]["code"], "dangerous_parameter");
+        }
+        let unknown = app
+            .request(
+                "POST",
+                "/apps/plans",
+                SESSION,
+                &json!({
+                    "app_id": "docker.wordpress",
+                    "action": "deploy",
+                    "parameters": {"unknown": "x"}
+                })
+                .to_string(),
+                422,
+            )
+            .await;
+        assert_eq!(unknown["error"]["code"], "invalid_parameters");
+        let apt_params = app
+            .request(
+                "POST",
+                "/apps/plans",
+                SESSION,
+                &json!({
+                    "app_id": "sys.memcached",
+                    "action": "install",
+                    "parameters": {"port": "11211"}
+                })
+                .to_string(),
+                422,
+            )
+            .await;
+        assert_eq!(apt_params["error"]["code"], "invalid_parameters");
+
+        // 升级与卸载计划均可生成并携带受控步骤。
+        let update = app
+            .request(
+                "POST",
+                "/apps/plans",
+                SESSION,
+                &json!({"app_id": "docker.wordpress", "action": "update"}).to_string(),
+                200,
+            )
+            .await;
+        assert_eq!(update["data"]["action"], "update");
+        assert_eq!(update["data"]["steps"].as_array().unwrap().len(), 4);
+        assert_eq!(update["data"]["parameters"]["version"], "6.9-php8.3-apache");
+        let remove = app
+            .request(
+                "POST",
+                "/apps/plans",
+                SESSION,
+                &json!({"app_id": "docker.wordpress", "action": "remove"}).to_string(),
+                200,
+            )
+            .await;
+        assert_eq!(remove["data"]["action"], "remove");
+        assert_eq!(remove["data"]["steps"].as_array().unwrap().len(), 3);
+    }
+
     const OP_SESSION: &str = "Cookie: zaook_session=opsess\r\nX-CSRF-Token: csrf\r\n";
     const VIEW_SESSION: &str = "Cookie: zaook_session=viewsess\r\nX-CSRF-Token: csrf\r\n";
     const TOTP_SESSION: &str = "Cookie: zaook_session=totpsess\r\nX-CSRF-Token: csrf\r\n";

@@ -88,6 +88,7 @@ pub fn builtin_descriptor(d: &ModuleDescriptor) -> AppDescriptor {
         resources: ResourceRequirements::default(),
         cardinality: Cardinality::Singleton,
         versions: Vec::new(),
+        parameter_schema: Vec::new(),
     };
     AppDescriptor {
         id: app_id_for_module(d.id),

@@ -28,6 +28,30 @@ pub struct Recipe {
 
 const RECIPES: &[Recipe] = &[
     Recipe {
+        id: "memcached",
+        name: "Memcached",
+        description: "分布式内存缓存服务，使用发行版的 memcached 配置与 systemd 单元",
+        category: "database",
+        package: "memcached",
+        service: Some("memcached"),
+        ports: &[11211],
+        risk: RiskLevel::Medium,
+        min_memory_mb: 96,
+        min_disk_mb: 20,
+    },
+    Recipe {
+        id: "supervisor",
+        name: "Supervisor",
+        description: "管理后台进程，支持自动启动、故障重启与日志轮转",
+        category: "development",
+        package: "supervisor",
+        service: Some("supervisor"),
+        ports: &[],
+        risk: RiskLevel::High,
+        min_memory_mb: 64,
+        min_disk_mb: 60,
+    },
+    Recipe {
         id: "nginx",
         name: "Nginx",
         description: "高性能 Web 服务器与反向代理（系统安装，systemd 服务 nginx）",
@@ -179,6 +203,7 @@ pub fn descriptor(recipe: &Recipe) -> AppDescriptor {
         },
         cardinality: Cardinality::Singleton,
         versions: Vec::new(),
+        parameter_schema: super::parameters::apt_schema(),
     }];
     if let Some(docker_recipe) = crate::apps::docker::find_recipe(recipe.id) {
         variants.push(crate::apps::docker::docker_variant(docker_recipe));
@@ -270,6 +295,8 @@ pub fn changelog_url(recipe: &Recipe) -> &'static str {
         "postgresql" => "https://www.postgresql.org/docs/release/",
         "fail2ban" => "https://github.com/fail2ban/fail2ban/releases",
         "docker-engine" => "https://docs.docker.com/engine/release-notes/",
+        "supervisor" => "https://github.com/Supervisor/supervisor/releases",
+        "memcached" => "https://github.com/memcached/memcached/wiki/ReleaseNotes",
         _ => "",
     }
 }

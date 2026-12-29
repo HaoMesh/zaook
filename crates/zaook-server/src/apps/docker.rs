@@ -18,6 +18,7 @@ use crate::apps::{
         AppDescriptor, AppVariant, Cardinality, Delivery, DriverKind, Requirement,
         ResourceRequirements, RiskLevel,
     },
+    parameters::{self, DockerParams},
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -31,7 +32,7 @@ pub struct DockerRecipe {
     pub versions: &'static [&'static str],
     /// (host_port, container_port)，仅绑定 127.0.0.1。
     pub ports: &'static [(&'static str, &'static str)],
-    /// (instance relative host dir, container path)。
+    /// (实例相对目录或 Compose 项目内命名卷, 容器路径)。
     pub volumes: &'static [(&'static str, &'static str)],
     pub env: &'static [(&'static str, &'static str)],
     /// 需要生成随机值并写入 .env 的键。
@@ -42,7 +43,181 @@ pub struct DockerRecipe {
     pub min_disk_mb: u32,
 }
 
+/// 随主应用一起部署的固定辅助服务（如 WordPress 的独立 MariaDB）。
+#[derive(Debug, Clone, Copy)]
+pub struct Sidecar {
+    pub name: &'static str,
+    pub image: &'static str,
+    pub tag: &'static str,
+    /// 以 `$` 开头的值引用主应用解析后的同名环境变量。
+    pub env: &'static [(&'static str, &'static str)],
+    pub secrets: &'static [&'static str],
+    pub volumes: &'static [(&'static str, &'static str)],
+    pub memory: &'static str,
+}
+
+const NO_SIDECARS: &[Sidecar] = &[];
+const WORDPRESS_DB: &[Sidecar] = &[Sidecar {
+    name: "db",
+    image: "mariadb",
+    tag: "11.4",
+    env: &[
+        ("MARIADB_DATABASE", "wordpress"),
+        ("MARIADB_USER", "$WORDPRESS_DB_USER"),
+        ("MARIADB_PASSWORD", "${WORDPRESS_DB_PASSWORD}"),
+        ("MARIADB_ROOT_PASSWORD", "${WORDPRESS_DB_ROOT_PASSWORD}"),
+    ],
+    secrets: &[],
+    volumes: &[("./data/db", "/var/lib/mysql")],
+    memory: "512m",
+}];
+
+pub fn sidecars(recipe: &DockerRecipe) -> &'static [Sidecar] {
+    match recipe.id {
+        "wordpress" => WORDPRESS_DB,
+        _ => NO_SIDECARS,
+    }
+}
+
 const RECIPES: &[DockerRecipe] = &[
+    DockerRecipe {
+        id: "wordpress",
+        name: "WordPress",
+        description: "博客与内容管理系统，随实例部署独立 MariaDB，首次访问站点完成管理员设置",
+        category: "web",
+        image: "wordpress",
+        versions: &["6.9-php8.3-apache", "6.8-php8.3-apache"],
+        ports: &[("8090", "80")],
+        volumes: &[("./data/html", "/var/www/html")],
+        env: &[
+            ("WORDPRESS_DB_HOST", "db:3306"),
+            ("WORDPRESS_DB_NAME", "wordpress"),
+            ("WORDPRESS_DB_USER", "wordpress"),
+        ],
+        secrets: &["WORDPRESS_DB_PASSWORD", "WORDPRESS_DB_ROOT_PASSWORD"],
+        memory: "384m",
+        risk: RiskLevel::High,
+        min_memory_mb: 896,
+        min_disk_mb: 1600,
+    },
+    DockerRecipe {
+        id: "halo",
+        name: "Halo",
+        description: "使用内置 H2 数据库的个人博客，首次访问 /console 初始化站点",
+        category: "web",
+        image: "halohub/halo",
+        versions: &["2.21.0", "2.20.0"],
+        ports: &[("8091", "8090")],
+        volumes: &[("./data", "/root/.halo2")],
+        env: &[],
+        secrets: &[],
+        memory: "1024m",
+        risk: RiskLevel::High,
+        min_memory_mb: 1024,
+        min_disk_mb: 1200,
+    },
+    DockerRecipe {
+        id: "nginx-proxy-manager",
+        name: "Nginx Proxy Manager",
+        description: "图形化反向代理与证书管理，管理台、HTTP、HTTPS 分别映射到本机端口",
+        category: "web",
+        image: "jc21/nginx-proxy-manager",
+        versions: &["2.13.4", "2.13.3"],
+        ports: &[("8181", "81"), ("8180", "80"), ("8444", "443")],
+        volumes: &[
+            ("./data/config", "/data"),
+            ("./data/certs", "/etc/letsencrypt"),
+        ],
+        env: &[("DISABLE_IPV6", "true")],
+        secrets: &[],
+        memory: "512m",
+        risk: RiskLevel::High,
+        min_memory_mb: 512,
+        min_disk_mb: 1200,
+    },
+    DockerRecipe {
+        id: "mongodb",
+        name: "MongoDB",
+        description: "文档数据库，使用管理员账号初始化独立数据卷（x86 主机需支持 AVX）",
+        category: "database",
+        image: "mongo",
+        versions: &["7.0.21", "7.0.20"],
+        ports: &[("27017", "27017")],
+        volumes: &[
+            ("./data/db", "/data/db"),
+            ("./data/config", "/data/configdb"),
+        ],
+        env: &[("MONGO_INITDB_ROOT_USERNAME", "zaook")],
+        secrets: &["MONGO_INITDB_ROOT_PASSWORD"],
+        memory: "768m",
+        risk: RiskLevel::High,
+        min_memory_mb: 768,
+        min_disk_mb: 1200,
+    },
+    DockerRecipe {
+        id: "valkey",
+        name: "Valkey",
+        description: "兼容 Redis 协议的键值存储与缓存，数据持久化到实例目录，仅限本机访问",
+        category: "database",
+        image: "valkey/valkey",
+        versions: &["8.1-alpine", "8.0-alpine"],
+        ports: &[("6381", "6379")],
+        volumes: &[("./data", "/data")],
+        env: &[],
+        secrets: &[],
+        memory: "256m",
+        risk: RiskLevel::Medium,
+        min_memory_mb: 128,
+        min_disk_mb: 150,
+    },
+    DockerRecipe {
+        id: "grafana",
+        name: "Grafana",
+        description: "可视化监控仪表盘与告警通知，管理员凭据仅首次初始化生效",
+        category: "monitor",
+        image: "grafana/grafana",
+        versions: &["12.3.0", "12.2.0"],
+        ports: &[("3002", "3000")],
+        volumes: &[("data", "/var/lib/grafana")],
+        env: &[("GF_SECURITY_ADMIN_USER", "admin")],
+        secrets: &["GF_SECURITY_ADMIN_PASSWORD"],
+        memory: "512m",
+        risk: RiskLevel::Medium,
+        min_memory_mb: 256,
+        min_disk_mb: 800,
+    },
+    DockerRecipe {
+        id: "jenkins",
+        name: "Jenkins",
+        description: "持续集成与构建服务，首次解锁密码位于数据卷 secrets/initialAdminPassword",
+        category: "development",
+        image: "jenkins/jenkins",
+        versions: &["2.516.3-lts-jdk21", "2.516.2-lts-jdk21"],
+        ports: &[("8082", "8080")],
+        volumes: &[("data", "/var/jenkins_home")],
+        env: &[],
+        secrets: &[],
+        memory: "1536m",
+        risk: RiskLevel::High,
+        min_memory_mb: 1024,
+        min_disk_mb: 2048,
+    },
+    DockerRecipe {
+        id: "registry",
+        name: "Distribution Registry",
+        description: "本机 Docker 镜像仓库，不含认证，请勿直接暴露到公网",
+        category: "development",
+        image: "registry",
+        versions: &["3.0.0", "2.8.3"],
+        ports: &[("5000", "5000")],
+        volumes: &[("./data", "/var/lib/registry")],
+        env: &[],
+        secrets: &[],
+        memory: "256m",
+        risk: RiskLevel::High,
+        min_memory_mb: 128,
+        min_disk_mb: 1024,
+    },
     DockerRecipe {
         id: "nginx",
         name: "Nginx",
@@ -287,7 +462,8 @@ pub fn docker_variant(recipe: &DockerRecipe) -> AppVariant {
         recommends: Vec::new(),
         conflicts: Vec::new(),
         provides: vec![format!("container.{}", recipe.id)],
-        permissions: vec!["docker.manage".to_string()],
+        permissions: vec!["apps.manage".to_string(), "docker.manage".to_string()],
+        parameter_schema: super::parameters::docker_schema(recipe),
         resources: ResourceRequirements {
             min_memory_mb: recipe.min_memory_mb,
             recommended_memory_mb: recipe.min_memory_mb,
@@ -323,12 +499,89 @@ pub fn descriptor(recipe: &DockerRecipe) -> AppDescriptor {
     }
 }
 
+fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
+    if let Some((_, current)) = env.iter_mut().find(|(name, _)| name == key) {
+        *current = value.to_string();
+    } else {
+        env.push((key.to_string(), value.to_string()));
+    }
+}
+
+fn render_host_path(host: &str, data_root: &str) -> String {
+    if host == "./data" {
+        data_root.to_string()
+    } else if let Some(rest) = host.strip_prefix("./data/") {
+        format!("{data_root}/{rest}")
+    } else {
+        host.to_string()
+    }
+}
+
+fn render_env_lines(out: &mut String, env: &[(String, String)], secrets: &[&str]) {
+    if env.is_empty() && secrets.is_empty() {
+        return;
+    }
+    out.push_str("    environment:\n");
+    for (key, value) in env {
+        out.push_str(&format!("      {key}: \"{value}\"\n"));
+    }
+    for key in secrets {
+        out.push_str(&format!("      {key}: \"${{{key}}}\"\n"));
+    }
+}
+
 pub fn compose_yaml_with_tag(
     recipe: &DockerRecipe,
     app_id: &str,
     instance_id: &str,
     tag: &str,
 ) -> String {
+    compose_yaml_with_params(recipe, app_id, instance_id, tag, &DockerParams::default())
+}
+
+pub fn compose_yaml_with_params(
+    recipe: &DockerRecipe,
+    app_id: &str,
+    instance_id: &str,
+    tag: &str,
+    params: &DockerParams,
+) -> String {
+    let data_root = params
+        .data_dir
+        .as_deref()
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or(parameters::DEFAULT_DATA_DIR);
+    let port_override = params
+        .port
+        .as_deref()
+        .filter(|port| port.parse::<u16>().is_ok());
+    let domain = params.domain.as_deref().filter(|value| !value.is_empty());
+    let mut env: Vec<(String, String)> = recipe
+        .env
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect();
+    if let Some((user_env, _, _)) = parameters::admin_binding(recipe.id)
+        && let Some(user) = params
+            .admin_user
+            .as_deref()
+            .filter(|value| !value.is_empty())
+    {
+        set_env(&mut env, user_env, user);
+    }
+    if let Some(domain_env) = parameters::domain_env(recipe.id)
+        && let Some(domain) = domain
+    {
+        set_env(&mut env, domain_env, domain);
+    }
+    if let Some(timezone) = params
+        .timezone
+        .as_deref()
+        .filter(|value| !value.is_empty() && *value != "UTC")
+    {
+        set_env(&mut env, "TZ", timezone);
+    }
+
     let mut out = String::new();
     out.push_str("services:\n  app:\n");
     out.push_str(&format!("    image: {}:{tag}\n", recipe.image));
@@ -338,34 +591,86 @@ pub fn compose_yaml_with_tag(
     out.push_str(&format!("      io.zaook.app: \"{app_id}\"\n"));
     out.push_str(&format!("      io.zaook.instance: \"{instance_id}\"\n"));
     out.push_str(&format!("      io.zaook.template: \"{}\"\n", recipe.id));
+    if let Some(domain) = domain {
+        out.push_str(&format!("      io.zaook.domain: \"{domain}\"\n"));
+    }
     if !recipe.ports.is_empty() {
         out.push_str("    ports:\n");
-        for (host, container) in recipe.ports {
+        for (index, (host, container)) in recipe.ports.iter().enumerate() {
+            let host = if index == 0 {
+                port_override.unwrap_or(host)
+            } else {
+                host
+            };
             out.push_str(&format!("      - \"127.0.0.1:{host}:{container}\"\n"));
         }
     }
     if !recipe.volumes.is_empty() {
         out.push_str("    volumes:\n");
         for (host, container) in recipe.volumes {
-            out.push_str(&format!("      - \"{host}:{container}\"\n"));
+            out.push_str(&format!(
+                "      - \"{}:{container}\"\n",
+                render_host_path(host, data_root)
+            ));
         }
     }
-    if !recipe.env.is_empty() || !recipe.secrets.is_empty() {
-        out.push_str("    environment:\n");
-        for (key, value) in recipe.env {
-            out.push_str(&format!("      {key}: \"{value}\"\n"));
-        }
-        for key in recipe.secrets {
-            out.push_str(&format!("      {key}: \"${{{key}}}\"\n"));
-        }
-    }
+    render_env_lines(&mut out, &env, recipe.secrets);
     out.push_str(&format!("    mem_limit: {}\n", recipe.memory));
+
+    for sidecar in sidecars(recipe) {
+        out.push_str(&format!("  {}:\n", sidecar.name));
+        out.push_str(&format!("    image: {}:{}\n", sidecar.image, sidecar.tag));
+        out.push_str(&format!(
+            "    container_name: zaook-{}-{}\n",
+            recipe.id, sidecar.name
+        ));
+        out.push_str("    restart: unless-stopped\n");
+        out.push_str("    labels:\n");
+        out.push_str(&format!("      io.zaook.app: \"{app_id}\"\n"));
+        out.push_str(&format!("      io.zaook.instance: \"{instance_id}\"\n"));
+        out.push_str(&format!("      io.zaook.template: \"{}\"\n", recipe.id));
+        if let Some(domain) = domain {
+            out.push_str(&format!("      io.zaook.domain: \"{domain}\"\n"));
+        }
+        if !sidecar.volumes.is_empty() {
+            out.push_str("    volumes:\n");
+            for (host, container) in sidecar.volumes {
+                out.push_str(&format!(
+                    "      - \"{}:{container}\"\n",
+                    render_host_path(host, data_root)
+                ));
+            }
+        }
+        let sidecar_env: Vec<(String, String)> = sidecar
+            .env
+            .iter()
+            .map(|(key, value)| {
+                let value = if !value.starts_with("${")
+                    && let Some(ref_key) = value.strip_prefix('$')
+                {
+                    env.iter()
+                        .find(|(name, _)| name == ref_key)
+                        .map(|(_, value)| value.clone())
+                        .unwrap_or_default()
+                } else {
+                    (*value).to_string()
+                };
+                ((*key).to_string(), value)
+            })
+            .collect();
+        render_env_lines(&mut out, &sidecar_env, sidecar.secrets);
+        out.push_str(&format!("    mem_limit: {}\n", sidecar.memory));
+    }
     out.push_str("  \n");
     out
 }
 
 /// 仅补充缺少的密钥，不改写已有值、其他配置或注释。
 fn merge_env(existing: &str, secrets: &[&str]) -> Option<String> {
+    merge_env_with(existing, secrets, &[])
+}
+
+fn merge_env_with(existing: &str, secrets: &[&str], provided: &[(&str, String)]) -> Option<String> {
     let mut merged: Option<String> = None;
     for key in secrets {
         let present = existing.lines().any(|line| {
@@ -381,7 +686,12 @@ fn merge_env(existing: &str, secrets: &[&str]) -> Option<String> {
             }
             out.push_str(key);
             out.push('=');
-            out.push_str(&crate::auth::random_hex(16));
+            let value = provided
+                .iter()
+                .find(|(name, _)| *name == *key)
+                .map(|(_, value)| value.clone())
+                .unwrap_or_else(|| crate::auth::random_hex(16));
+            out.push_str(&value);
             out.push('\n');
         }
     }
@@ -432,7 +742,16 @@ pub fn prepare_instance_files_with_tag(
     app_id: &str,
     tag: &str,
 ) -> Result<PreparedInstance, String> {
-    prepare_instance_files(&instance_dir(recipe), recipe, app_id, tag)
+    prepare_instance_files_with_params(recipe, app_id, tag, &DockerParams::default())
+}
+
+pub fn prepare_instance_files_with_params(
+    recipe: &DockerRecipe,
+    app_id: &str,
+    tag: &str,
+    params: &DockerParams,
+) -> Result<PreparedInstance, String> {
+    prepare_instance_files(&instance_dir(recipe), recipe, app_id, tag, params)
 }
 
 fn prepare_instance_files(
@@ -440,14 +759,31 @@ fn prepare_instance_files(
     recipe: &DockerRecipe,
     app_id: &str,
     tag: &str,
+    params: &DockerParams,
 ) -> Result<PreparedInstance, String> {
+    let data_root = params
+        .data_dir
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(parameters::DEFAULT_DATA_DIR);
     fs::create_dir_all(dir.join("data")).map_err(|e| format!("创建实例数据目录失败: {e}"))?;
-    for (host, _) in recipe.volumes {
-        if let Some(rel) = host.strip_prefix("./")
-            && rel.split('/').next() == Some("data")
+    let mut volume_hosts: Vec<&str> = recipe.volumes.iter().map(|(host, _)| *host).collect();
+    for sidecar in sidecars(recipe) {
+        volume_hosts.extend(sidecar.volumes.iter().map(|(host, _)| *host));
+    }
+    for host in volume_hosts {
+        let rendered = render_host_path(host, data_root);
+        let Some(rel) = rendered.strip_prefix("./") else {
+            continue;
+        };
+        if rel.is_empty()
+            || rel
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
         {
-            fs::create_dir_all(dir.join(rel)).map_err(|e| format!("创建卷目录失败: {e}"))?;
+            return Err("数据卷路径不合法".to_string());
         }
+        fs::create_dir_all(dir.join(rel)).map_err(|e| format!("创建卷目录失败: {e}"))?;
     }
 
     let compose = dir.join("compose.yaml");
@@ -455,7 +791,26 @@ fn prepare_instance_files(
         read_optional(&compose).map_err(|e| format!("读取 compose 文件失败: {e}"))?;
     let env = dir.join(".env");
     let existing = read_optional(&env).map_err(|e| format!("读取环境变量文件失败: {e}"))?;
-    if let Some(merged) = merge_env(existing.as_deref().unwrap_or_default(), recipe.secrets) {
+    let mut secrets: Vec<&str> = recipe.secrets.to_vec();
+    for sidecar in sidecars(recipe) {
+        for &key in sidecar.secrets {
+            if !secrets.contains(&key) {
+                secrets.push(key);
+            }
+        }
+    }
+    let mut provided: Vec<(&str, String)> = Vec::new();
+    if let Some(password) = params
+        .admin_password
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        && let Some((_, password_env, _)) = parameters::admin_binding(recipe.id)
+    {
+        provided.push((password_env, password.to_string()));
+    }
+    if let Some(merged) =
+        merge_env_with(existing.as_deref().unwrap_or_default(), &secrets, &provided)
+    {
         write_instance_file(&env, &merged).map_err(|e| format!("写入环境变量文件失败: {e}"))?;
     } else if existing.is_none() {
         write_instance_file(&env, "").map_err(|e| format!("写入环境变量文件失败: {e}"))?;
@@ -463,7 +818,7 @@ fn prepare_instance_files(
         fs::set_permissions(&env, fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("保护环境变量文件失败: {e}"))?;
     }
-    let yaml = compose_yaml_with_tag(recipe, app_id, &instance_id(recipe), tag);
+    let yaml = compose_yaml_with_params(recipe, app_id, &instance_id(recipe), tag, params);
     write_instance_file(&compose, &yaml).map_err(|e| format!("写入 compose 文件失败: {e}"))?;
     Ok(PreparedInstance {
         compose,
@@ -671,6 +1026,16 @@ pub fn changelog_url(recipe: &DockerRecipe) -> &'static str {
         "ntfy" => "https://github.com/binwiederhier/ntfy/releases",
         "gitea" => "https://github.com/go-gitea/gitea/releases",
         "freshrss" => "https://github.com/FreshRSS/FreshRSS/releases",
+        "wordpress" => "https://wordpress.org/news/category/releases/",
+        "halo" => "https://github.com/halo-dev/halo/releases",
+        "nginx-proxy-manager" => {
+            "https://github.com/NginxProxyManager/nginx-proxy-manager/releases"
+        }
+        "mongodb" => "https://www.mongodb.com/docs/manual/release-notes/",
+        "valkey" => "https://github.com/valkey-io/valkey/releases",
+        "grafana" => "https://github.com/grafana/grafana/releases",
+        "jenkins" => "https://www.jenkins.io/changelog-stable/",
+        "registry" => "https://github.com/distribution/distribution/releases",
         _ => "",
     }
 }
@@ -786,6 +1151,28 @@ pub fn validate_recipes() -> bool {
             && r.ports.iter().all(|(h, c)| {
                 h.parse::<u16>().is_ok_and(|p| p >= 1024) && c.parse::<u16>().is_ok_and(|p| p > 0)
             })
+            && sidecars(r).iter().all(|sidecar| {
+                !sidecar.name.is_empty()
+                    && sidecar
+                        .name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                    && !sidecar.image.is_empty()
+                    && sidecar
+                        .image
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+                    && valid_tag(sidecar.tag)
+                    && release_parts(sidecar.tag).is_some()
+                    && !sidecar.memory.is_empty()
+            })
+            && {
+                let schema = parameters::docker_schema(r);
+                let mut keys: Vec<&str> = schema.iter().map(|spec| spec.key.as_str()).collect();
+                keys.sort_unstable();
+                keys.dedup();
+                keys.len() == schema.len()
+            }
     })
 }
 
@@ -964,7 +1351,14 @@ mod tests {
         let original = compose_yaml_with_tag(recipe, "sys.mariadb", &instance_id(recipe), "11.2");
         fs::write(dir.join("compose.yaml"), &original).unwrap();
 
-        let prepared = prepare_instance_files(&dir, recipe, "sys.mariadb", "11.4").unwrap();
+        let prepared = prepare_instance_files(
+            &dir,
+            recipe,
+            "sys.mariadb",
+            "11.4",
+            &DockerParams::default(),
+        )
+        .unwrap();
         let changed = fs::read_to_string(dir.join("compose.yaml")).unwrap();
         assert_eq!(parse_compose_tag(&changed, recipe.image), Some("11.4"));
         prepared.restore_compose().unwrap();
@@ -977,6 +1371,125 @@ mod tests {
             fs::read_to_string(dir.join("data/db")).unwrap(),
             "existing data"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_one_click_templates_are_complete_and_parameterized() {
+        for (id, category) in [
+            ("wordpress", "web"),
+            ("halo", "web"),
+            ("nginx-proxy-manager", "web"),
+            ("mongodb", "database"),
+            ("valkey", "database"),
+            ("grafana", "monitor"),
+            ("jenkins", "development"),
+            ("registry", "development"),
+        ] {
+            let recipe = find_recipe(id).unwrap_or_else(|| panic!("missing recipe {id}"));
+            assert_eq!(recipe.category, category, "{id}");
+            assert!(!recipe.versions.is_empty(), "{id}");
+            assert!(!recipe.ports.is_empty(), "{id}");
+            assert!(!changelog_url(recipe).is_empty(), "{id}");
+            let variant = docker_variant(recipe);
+            assert_eq!(variant.driver, DriverKind::Docker);
+            assert!(variant.permissions.contains(&"apps.manage".to_string()));
+            assert!(variant.permissions.contains(&"docker.manage".to_string()));
+            assert!(variant.requirements.iter().any(
+                |req| matches!(req, Requirement::Capability { id } if id == "cap.docker.api")
+            ));
+            let keys: Vec<&str> = variant
+                .parameter_schema
+                .iter()
+                .map(|spec| spec.key.as_str())
+                .collect();
+            assert!(keys.contains(&"version"), "{id}");
+            assert!(keys.contains(&"port"), "{id}");
+            assert!(keys.contains(&"timezone"), "{id}");
+        }
+        let wp = find_recipe("wordpress").unwrap();
+        assert_eq!(sidecars(wp).len(), 1);
+        assert_eq!(sidecars(wp)[0].image, "mariadb");
+        assert!(wp.secrets.contains(&"WORDPRESS_DB_ROOT_PASSWORD"));
+    }
+
+    #[test]
+    fn compose_renders_parameters_and_wordpress_sidecar() {
+        let recipe = find_recipe("wordpress").unwrap();
+        let params = DockerParams {
+            version: "6.9-php8.3-apache".to_string(),
+            port: Some("8099".to_string()),
+            domain: Some("blog.example.com".to_string()),
+            admin_user: Some("wp_admin".to_string()),
+            admin_password: Some("Str0ng-pass!".to_string()),
+            data_dir: Some("./data/site".to_string()),
+            timezone: Some("Asia/Shanghai".to_string()),
+        };
+        let yaml = compose_yaml_with_params(
+            recipe,
+            "docker.wordpress",
+            &instance_id(recipe),
+            &params.version,
+            &params,
+        );
+        assert!(yaml.contains("image: wordpress:6.9-php8.3-apache"));
+        assert!(yaml.contains("127.0.0.1:8099:80"));
+        assert!(yaml.contains("\"./data/site/html:/var/www/html\""));
+        assert!(yaml.contains("\"./data/site/db:/var/lib/mysql\""));
+        assert!(yaml.contains("io.zaook.domain: \"blog.example.com\""));
+        assert!(yaml.contains("WORDPRESS_DB_USER: \"wp_admin\""));
+        assert!(yaml.contains("WORDPRESS_DB_PASSWORD: \"${WORDPRESS_DB_PASSWORD}\""));
+        assert!(yaml.contains("image: mariadb:11.4"));
+        assert!(yaml.contains("container_name: zaook-wordpress-db"));
+        assert!(yaml.contains("MARIADB_USER: \"wp_admin\""));
+        assert!(yaml.contains("MARIADB_PASSWORD: \"${WORDPRESS_DB_PASSWORD}\""));
+        assert!(yaml.contains("MARIADB_ROOT_PASSWORD: \"${WORDPRESS_DB_ROOT_PASSWORD}\""));
+        assert!(yaml.contains("TZ: \"Asia/Shanghai\""));
+        assert!(!yaml.contains("privileged"));
+        // 未传入参数时保持默认端口与数据目录。
+        let default_yaml = compose_yaml_with_tag(
+            recipe,
+            "docker.wordpress",
+            &instance_id(recipe),
+            recipe.versions[0],
+        );
+        assert!(default_yaml.contains("127.0.0.1:8090:80"));
+        assert!(default_yaml.contains("\"./data/html:/var/www/html\""));
+    }
+
+    #[test]
+    fn prepare_files_uses_provided_password_and_custom_data_dir() {
+        let dir = env::temp_dir().join(format!("zaook-app-{}", crate::auth::random_hex(8)));
+        fs::create_dir(&dir).unwrap();
+        let recipe = find_recipe("wordpress").unwrap();
+        let params = DockerParams {
+            version: "6.9-php8.3-apache".to_string(),
+            port: Some("8099".to_string()),
+            domain: None,
+            admin_user: Some("wp_admin".to_string()),
+            admin_password: Some("Str0ng-pass!".to_string()),
+            data_dir: Some("./data/site".to_string()),
+            timezone: Some("UTC".to_string()),
+        };
+        let prepared =
+            prepare_instance_files(&dir, recipe, "docker.wordpress", &params.version, &params)
+                .unwrap();
+        let env = fs::read_to_string(dir.join(".env")).unwrap();
+        assert!(env.contains("WORDPRESS_DB_PASSWORD=Str0ng-pass!"));
+        assert!(env.contains("WORDPRESS_DB_ROOT_PASSWORD="));
+        let compose = fs::read_to_string(dir.join("compose.yaml")).unwrap();
+        assert!(compose.contains("127.0.0.1:8099:80"));
+        assert!(compose.contains("\"./data/site/html:/var/www/html\""));
+        assert!(compose.contains("\"./data/site/db:/var/lib/mysql\""));
+        assert!(dir.join("data/site/html").is_dir());
+        assert!(dir.join("data/site/db").is_dir());
+        // 已有 .env 不被覆盖，保留既有密钥。
+        prepared.restore_compose().unwrap();
+        let again =
+            prepare_instance_files(&dir, recipe, "docker.wordpress", &params.version, &params)
+                .unwrap();
+        let _ = again;
+        assert_eq!(fs::read_to_string(dir.join(".env")).unwrap(), env);
         fs::remove_dir_all(dir).unwrap();
     }
 }

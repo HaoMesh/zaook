@@ -198,6 +198,30 @@ pub struct ResourceRequirements {
     pub min_disk_mb: u32,
 }
 
+/// 仅描述用户可以填写的值；镜像、环境变量名、挂载目标和命令始终由配方提供。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParameterSpec {
+    pub key: String,
+    pub default: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(flatten)]
+    pub kind: ParameterKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ParameterKind {
+    Text,
+    Port { min: u16, max: u16 },
+    Password,
+    Select { options: Vec<String> },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppVariant {
     pub id: String,
@@ -214,6 +238,8 @@ pub struct AppVariant {
     /// 该部署方案可选版本（由新到旧）；为空表示无版本选择。
     #[serde(default)]
     pub versions: Vec<String>,
+    #[serde(default)]
+    pub parameter_schema: Vec<ParameterSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,6 +398,7 @@ pub struct PlanView {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApplyPlanRequest {
     pub digest: String,
     #[serde(default)]

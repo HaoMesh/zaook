@@ -25,7 +25,7 @@ use crate::{
             OperationState, OperationStepView, OperationView, Ownership, PlanRequest, PlanView,
             ProfilesListData, RiskLevel,
         },
-        plugin,
+        parameters, plugin,
     },
     audit::write_audit,
     auth::{now_unix, random_hex, sha256_hex},
@@ -112,6 +112,10 @@ fn docker_config(
         .iter()
         .map(|key| (*key).to_string())
         .collect::<Vec<_>>();
+    let parameter_keys = parameters::docker_schema(recipe)
+        .into_iter()
+        .map(|spec| spec.key)
+        .collect::<Vec<_>>();
     let entries = vec![
         config_entry("镜像", image.clone()),
         config_entry(
@@ -132,6 +136,7 @@ fn docker_config(
         ),
         config_entry("环境变量", join_list(&env_keys)),
         config_entry("自动生成密钥", join_list(&secrets)),
+        config_entry("部署参数", join_list(&parameter_keys)),
         config_entry("内存上限", recipe.memory.to_string()),
         config_entry(
             "资源需求",
@@ -681,6 +686,7 @@ impl AppService {
         let mut view: PlanView = serde_json::from_str(&row.plan_json)
             .map_err(|e| AppError::Internal(format!("decode plan: {e}")))?;
         view.expires_in = (row.expires_at - now_unix()).max(0);
+        parameters::redact_parameters(&mut view.parameters);
         Ok(view)
     }
 
@@ -964,7 +970,7 @@ impl AppService {
         &self,
         state: &AppState,
         actor: &str,
-        req: PlanRequest,
+        mut req: PlanRequest,
     ) -> Result<PlanView, AppError> {
         let recipe = apt::recipe_from_app_id(&req.app_id).ok_or_else(|| {
             AppError::api(
@@ -996,6 +1002,14 @@ impl AppService {
                 "系统软件仅支持安装、卸载、更新与 systemd 服务启停操作".to_string(),
             ));
         }
+        if let Err(err) = parameters::validate_apt_parameters(&req.parameters) {
+            return Err(AppError::api(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err.code,
+                err.message,
+            ));
+        }
+        req.parameters = Value::Null;
         let probe = tokio::task::spawn_blocking(move || apt::probe_one(recipe))
             .await
             .map_err(|e| AppError::Internal(format!("apt probe: {e}")))?;
@@ -1122,6 +1136,13 @@ impl AppService {
     ) -> Result<ApplyPlanResponse, AppError> {
         let recipe = apt::recipe_from_app_id(&row.app_id)
             .ok_or_else(|| AppError::Internal("invalid system app_id in plan".into()))?;
+        if let Err(err) = parameters::validate_apt_parameters(&plan_view.parameters) {
+            return Err(AppError::api(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err.code,
+                err.message,
+            ));
+        }
         let now = now_unix();
         let title = format!("{}：{}", sys_task_title(plan_view.action), recipe.name);
         let task = state.tasks.start("app_system", title, &row.app_id);
@@ -1224,23 +1245,52 @@ impl AppService {
         let mut warnings = Vec::new();
         let mut conflicts = Vec::new();
         let versioned = matches!(req.action, AppAction::Deploy | AppAction::Update);
-        let target_tag = if versioned {
-            let resolved = if req.parameters.is_null() || req.parameters.is_object() {
-                docker::resolve_tag(recipe, req.parameters.get("version"))
-            } else {
-                Err("Docker 部署或更新的参数必须为对象")
-            };
-            match resolved {
-                Ok(tag) => {
-                    // 把默认值和去除空白后的值都固定在已确认计划中。
-                    req.parameters["version"] = Value::from(tag);
-                    Some(tag)
+        if versioned {
+            let mut raw = req.parameters.clone();
+            if req.action == AppAction::Update {
+                let existing = rows
+                    .iter()
+                    .find(|row| row.id == docker::instance_id(recipe))
+                    .and_then(|row| serde_json::from_str::<Value>(&row.config_json).ok())
+                    .and_then(|config| config.get("parameters").cloned());
+                raw = parameters::merge_update_parameters(&raw, existing.as_ref());
+            }
+            match parameters::validate_docker(recipe, req.action, &raw) {
+                Ok(validated) => {
+                    conflicts.extend(validated.conflicts);
+                    req.parameters = validated.value;
                 }
                 Err(err) => {
-                    conflicts.push(err.to_owned());
-                    None
+                    return Err(AppError::api(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        err.code,
+                        err.message,
+                    ));
                 }
             }
+        } else if let Err(err) = parameters::validate_docker(recipe, req.action, &req.parameters) {
+            return Err(AppError::api(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err.code,
+                err.message,
+            ));
+        } else {
+            req.parameters = Value::Null;
+        }
+        let target_tag = if versioned {
+            let valid = req
+                .parameters
+                .get("version")
+                .and_then(Value::as_str)
+                .filter(|tag| recipe.versions.contains(tag));
+            if valid.is_none()
+                && !conflicts
+                    .iter()
+                    .any(|conflict| conflict.contains("受控镜像版本"))
+            {
+                conflicts.push("所选版本不在受控镜像版本列表中".to_string());
+            }
+            valid
         } else {
             None
         };
@@ -1268,12 +1318,31 @@ impl AppService {
         match req.action {
             AppAction::Deploy => {
                 if !recipe.ports.is_empty() {
+                    let port_override = req.parameters.get("port").and_then(Value::as_str);
                     let ports: Vec<String> = recipe
                         .ports
                         .iter()
-                        .map(|(host, _)| format!("127.0.0.1:{host}"))
+                        .enumerate()
+                        .map(|(index, (host, _))| {
+                            let host = if index == 0 {
+                                port_override.unwrap_or(host)
+                            } else {
+                                host
+                            };
+                            format!("127.0.0.1:{host}")
+                        })
                         .collect();
                     warnings.push(format!("部署后仅在本地回环监听：{}", ports.join(", ")));
+                }
+                if let Some(domain) = req
+                    .parameters
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .filter(|domain| !domain.is_empty())
+                {
+                    warnings.push(format!(
+                        "访问域名已记录为 {domain}，请将反向代理指向本机端口"
+                    ));
                 }
                 warnings.push(format!(
                     "实例目录将创建在 {}，数据与随机密钥文件会保留在该目录",
@@ -1319,7 +1388,7 @@ impl AppService {
             probe.deployed,
             probe.running
         ));
-        let view = PlanView {
+        let stored_view = PlanView {
             plan_id: plan_id.clone(),
             app_id,
             variant_id: variant_id.clone(),
@@ -1335,14 +1404,14 @@ impl AppService {
             digest: digest.clone(),
             parameters: req.parameters,
         };
-        let plan_json = serde_json::to_string(&view)
+        let plan_json = serde_json::to_string(&stored_view)
             .map_err(|e| AppError::Internal(format!("serialize plan: {e}")))?;
         state
             .db
             .insert_app_plan(AppPlanRow {
                 id: plan_id,
                 actor: actor.to_string(),
-                app_id: view.app_id.clone(),
+                app_id: stored_view.app_id.clone(),
                 variant_id,
                 driver: DriverKind::Docker.as_str().to_string(),
                 action: req.action.as_str().to_string(),
@@ -1353,7 +1422,9 @@ impl AppService {
                 created_at: now,
             })
             .await?;
-        Ok(view)
+        let mut response = stored_view;
+        parameters::redact_parameters(&mut response.parameters);
+        Ok(response)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1369,6 +1440,11 @@ impl AppService {
     ) -> Result<ApplyPlanResponse, AppError> {
         let recipe = docker::recipe_for_app(&row.app_id)
             .ok_or_else(|| AppError::Internal("invalid docker app_id in plan".into()))?;
+        let resolved =
+            parameters::validate_docker_stored(recipe, plan_view.action, &plan_view.parameters)
+                .map_err(|err| {
+                    AppError::api(StatusCode::UNPROCESSABLE_ENTITY, err.code, err.message)
+                })?;
         let now = now_unix();
         let title = if plan_view.action == AppAction::Update {
             format!("更新 Docker 应用：{}", recipe.name)
@@ -1416,11 +1492,11 @@ impl AppService {
         let bg_app = row.app_id.clone();
         let bg_plan = plan_id.to_string();
         let action = plan_view.action;
-        let bg_version = plan_view.parameters.get("version").cloned();
+        let bg_params = resolved;
         let started = Instant::now();
         tokio::spawn(async move {
             run_docker_operation(
-                bg_state, bg_op, bg_task, bg_actor, bg_ip, bg_app, recipe.id, action, bg_version,
+                bg_state, bg_op, bg_task, bg_actor, bg_ip, bg_app, recipe.id, action, bg_params,
                 steps_init, started, bg_plan,
             )
             .await;
@@ -2746,7 +2822,7 @@ fn docker_summary(
         observed_state: observed,
         health: health.clone(),
         version: current.map_or_else(String::new, |tag| format!("{}:{tag}", recipe.image)),
-        config: docker_instance_config(recipe, current),
+        config: docker_instance_config(recipe, current, None),
         updated_at: now_unix(),
     });
     let summary = AppSummaryView {
@@ -2768,6 +2844,19 @@ fn docker_summary(
 }
 
 fn docker_instance_row(recipe: &docker::DockerRecipe, app_id: &str, tag: &str) -> AppInstanceRow {
+    let params = parameters::DockerParams {
+        version: tag.to_string(),
+        ..Default::default()
+    };
+    docker_instance_row_with_params(recipe, app_id, tag, &params)
+}
+
+fn docker_instance_row_with_params(
+    recipe: &docker::DockerRecipe,
+    app_id: &str,
+    tag: &str,
+    params: &parameters::DockerParams,
+) -> AppInstanceRow {
     let now = now_unix();
     AppInstanceRow {
         id: docker::instance_id(recipe),
@@ -2777,20 +2866,28 @@ fn docker_instance_row(recipe: &docker::DockerRecipe, app_id: &str, tag: &str) -
         ownership: "managed".to_string(),
         display_name: recipe.name.to_string(),
         version: format!("{}:{tag}", recipe.image),
-        config_json: docker_instance_config(recipe, Some(tag)).to_string(),
+        config_json: docker_instance_config(recipe, Some(tag), Some(params)).to_string(),
         created_at: now,
         updated_at: now,
     }
 }
 
-fn docker_instance_config(recipe: &docker::DockerRecipe, tag: Option<&str>) -> Value {
-    json!({
+fn docker_instance_config(
+    recipe: &docker::DockerRecipe,
+    tag: Option<&str>,
+    params: Option<&parameters::DockerParams>,
+) -> Value {
+    let mut config = json!({
         "template": recipe.id,
         "image": recipe.image,
         "tag": tag,
         "ports": recipe.ports,
         "instance_dir": docker::instance_dir(recipe).display().to_string(),
-    })
+    });
+    if let Some(params) = params {
+        config["parameters"] = params.public_value();
+    }
+    config
 }
 
 fn augment_dual_docker(
@@ -2864,7 +2961,7 @@ async fn run_docker_operation(
     app_id: String,
     recipe_id: &'static str,
     action: AppAction,
-    version: Option<Value>,
+    params: parameters::DockerParams,
     mut steps: Vec<OperationStepView>,
     started: Instant,
     plan_id: String,
@@ -2883,9 +2980,18 @@ async fn run_docker_operation(
         return;
     };
     let _app_lock = state.apps.lock_operation(recipe.id).await;
-    let resolved_tag = matches!(action, AppAction::Deploy | AppAction::Update)
-        .then(|| docker::resolve_tag(recipe, version.as_ref()))
-        .transpose();
+    let resolved_tag: Result<Option<&'static str>, &'static str> =
+        if matches!(action, AppAction::Deploy | AppAction::Update) {
+            recipe
+                .versions
+                .iter()
+                .copied()
+                .find(|tag| *tag == params.version)
+                .map(Some)
+                .ok_or("所选版本不在受控镜像版本列表中")
+        } else {
+            Ok(None)
+        };
     let mut current: usize = 0;
     let result: Result<(), String> = async {
         set_op_step(&state.db, &op_id, &mut steps, 0, "running", "", "").await;
@@ -2942,8 +3048,14 @@ async fn run_docker_operation(
                     },
                 );
                 let app_owned = app_id.clone();
+                let prepare_params = params.clone();
                 let prepared = tokio::task::spawn_blocking(move || {
-                    docker::prepare_instance_files_with_tag(recipe, &app_owned, tag)
+                    docker::prepare_instance_files_with_params(
+                        recipe,
+                        &app_owned,
+                        tag,
+                        &prepare_params,
+                    )
                 })
                 .await
                 .map_err(|e| format!("worker: {e}"))??;
@@ -2985,7 +3097,7 @@ async fn run_docker_operation(
                 set_op_step(&state.db, &op_id, &mut steps, 3, "running", "", "").await;
                 save_managed_instance(
                     &state.db,
-                    docker_instance_row(recipe, &app_id, tag),
+                    docker_instance_row_with_params(recipe, &app_id, tag, &params),
                     managed,
                 )
                 .await
@@ -3092,6 +3204,7 @@ async fn run_docker_operation(
     .await;
 
     let audit_action = docker_audit_action(action);
+    let audit_parameters = parameters::redacted(&params.to_value());
     match result {
         Ok(()) => {
             let _ = state
@@ -3122,6 +3235,7 @@ async fn run_docker_operation(
                     "image": recipe.image,
                     "tag": resolved_tag.ok().flatten(),
                     "action": action.as_str(),
+                    "parameters": audit_parameters.clone(),
                 }),
                 started.elapsed().as_millis() as i64,
             )
@@ -3166,6 +3280,7 @@ async fn run_docker_operation(
                     "image": recipe.image,
                     "tag": resolved_tag.ok().flatten(),
                     "action": action.as_str(),
+                    "parameters": audit_parameters.clone(),
                     "error": err,
                 }),
                 started.elapsed().as_millis() as i64,

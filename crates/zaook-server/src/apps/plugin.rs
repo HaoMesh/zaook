@@ -261,6 +261,7 @@ pub fn descriptor(plugin: &InstalledPlugin) -> AppDescriptor {
             resources: ResourceRequirements::default(),
             cardinality: Cardinality::Singleton,
             versions: Vec::new(),
+            parameter_schema: Vec::new(),
         }],
     }
 }

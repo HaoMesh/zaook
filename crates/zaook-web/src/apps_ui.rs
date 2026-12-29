@@ -1,17 +1,18 @@
 //! 统一应用中心：按需启用、安装、更新与操作计划确认。
 
-use std::rc::Rc;
+use std::{collections::BTreeMap, rc::Rc};
 
-use nsh_base::{button, theme};
+use nsh_base::{SelectItem, button, select, theme};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::icons::{Icon, ui_icon};
 use crate::modules_ui::ModulesState;
 use crate::ui::{
     ModalFrame, Tone, button_primary, button_primary_state, button_secondary,
-    button_secondary_state, filter_chip, inline_alert, kv_row, modal_frame, status_badge,
-    text_field, tone_fg,
+    button_secondary_state, field_group, filter_chip, inline_alert, kv_row, modal_frame,
+    password_field, status_badge, text_field, tone_fg,
 };
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -22,6 +23,28 @@ pub struct AppHealth {
     pub message: String,
     #[serde(default)]
     pub checked_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ParameterSpec {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub default: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub min: Option<u16>,
+    #[serde(default)]
+    pub max: Option<u16>,
+    #[serde(default)]
+    pub options: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -36,6 +59,8 @@ pub struct AppVariant {
     pub permissions: Vec<String>,
     #[serde(default)]
     pub versions: Vec<String>,
+    #[serde(default)]
+    pub parameter_schema: Vec<ParameterSpec>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -341,7 +366,7 @@ impl AppsState {
         app_id: String,
         action: &'static str,
         variant_id: Option<String>,
-        version: Option<String>,
+        parameters: Value,
     ) {
         let i = &self.inner;
         if i.busy.get_untracked() || i.plan.with_untracked(Option::is_some) {
@@ -361,7 +386,7 @@ impl AppsState {
         let token = crate::session_token();
         let csrf = crate::session_csrf();
         crate::spawn_root(i.owner, async move {
-            let body = plan_payload(&app_id, action, variant_id, version);
+            let body = plan_payload(&app_id, action, variant_id, parameters);
             let res = crate::api_send(
                 "POST",
                 "/api/v1/apps/plans",
@@ -521,14 +546,14 @@ fn plan_payload(
     app_id: &str,
     action: &str,
     variant_id: Option<String>,
-    version: Option<String>,
+    parameters: Value,
 ) -> Value {
     let mut body = json!({ "app_id": app_id, "action": action });
     if let Some(id) = variant_id {
         body["variant_id"] = Value::String(id);
     }
-    if let Some(version) = version {
-        body["parameters"] = json!({ "version": version });
+    if parameters.as_object().is_some_and(|map| !map.is_empty()) {
+        body["parameters"] = parameters;
     }
     body
 }
@@ -1004,7 +1029,7 @@ fn plan_button(
     label: SharedString,
     primary: bool,
     variant_id: Option<String>,
-    version: Option<String>,
+    parameters: Value,
 ) -> nsh_base::ButtonElement {
     let s = state.clone();
     let target = id.to_string();
@@ -1013,7 +1038,12 @@ fn plan_button(
         if busy.get_untracked() {
             return;
         }
-        s.request_plan(target.clone(), action, variant_id.clone(), version.clone());
+        s.request_plan(
+            target.clone(),
+            action,
+            variant_id.clone(),
+            parameters.clone(),
+        );
     };
     if primary {
         button_primary_state(label, move || busy.get(), press)
@@ -1095,7 +1125,7 @@ fn management_actions(state: &AppsState, app: &AppSummary, on_update: impl Fn() 
             SharedString::from(label),
             action == "enable",
             None,
-            None,
+            Value::Null,
         ));
     }
     row
@@ -1644,12 +1674,14 @@ fn mode_row(label: String, chips: View) -> View {
         .child(chips)
 }
 
-/// 一个部署方式的版本来源。安装与更新分开保存选择，切换标签不互相覆盖。
+/// 一个部署方式的版本与参数来源。安装与更新分开保存选择，切换标签不互相覆盖。
+#[derive(Clone)]
 struct VersionMode {
     variant_id: String,
     driver: String,
     current: String,
     versions: Vec<String>,
+    schema: Vec<ParameterSpec>,
 }
 
 fn install_modes(app: &AppSummary) -> Vec<VersionMode> {
@@ -1673,6 +1705,7 @@ fn install_modes(app: &AppSummary) -> Vec<VersionMode> {
             } else {
                 v.versions.clone()
             },
+            schema: v.parameter_schema.clone(),
         })
         .collect()
 }
@@ -1729,9 +1762,130 @@ fn update_modes(detail: &AppDetailView) -> Vec<VersionMode> {
                 driver: v.driver.clone(),
                 current: current.to_owned(),
                 versions,
+                schema: Vec::new(),
             })
         })
         .collect()
+}
+
+#[derive(Clone)]
+struct ParameterForm {
+    fields: Rc<BTreeMap<String, Signal<String>>>,
+}
+
+impl ParameterForm {
+    fn new(modes: &[VersionMode]) -> Self {
+        let mut fields = BTreeMap::new();
+        for mode in modes {
+            for spec in &mode.schema {
+                if spec.key == "version" {
+                    continue;
+                }
+                fields
+                    .entry(spec.key.clone())
+                    .or_insert_with(|| signal(spec.default.clone()));
+            }
+        }
+        Self {
+            fields: Rc::new(fields),
+        }
+    }
+
+    fn reset_for(&self, schema: &[ParameterSpec]) {
+        for spec in schema {
+            if spec.key == "version" {
+                continue;
+            }
+            if let Some(field) = self.fields.get(&spec.key) {
+                field.set(spec.default.clone());
+            }
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Signal<String>> {
+        self.fields.get(key).copied()
+    }
+}
+
+fn param_label(spec: &ParameterSpec) -> String {
+    match spec.key.as_str() {
+        "version" => t!("apps_ui.param_version").to_string(),
+        "port" => t!("apps_ui.param_port").to_string(),
+        "domain" => t!("apps_ui.param_domain").to_string(),
+        "admin_user" => t!("apps_ui.param_admin_user").to_string(),
+        "admin_password" => t!("apps_ui.param_admin_password").to_string(),
+        "data_dir" => t!("apps_ui.param_data_dir").to_string(),
+        "timezone" => t!("apps_ui.param_timezone").to_string(),
+        _ if !spec.label.is_empty() => spec.label.clone(),
+        _ => spec.key.clone(),
+    }
+}
+
+fn param_hint(spec: &ParameterSpec) -> String {
+    match spec.key.as_str() {
+        "port" => t!(
+            "apps_ui.param_port_hint",
+            min = spec.min.unwrap_or(1024),
+            max = spec.max.unwrap_or(65535)
+        )
+        .to_string(),
+        "domain" => t!("apps_ui.param_domain_hint").to_string(),
+        "admin_user" => t!("apps_ui.param_admin_user_hint").to_string(),
+        "admin_password" => t!("apps_ui.param_admin_password_hint").to_string(),
+        "data_dir" => t!("apps_ui.param_data_dir_hint").to_string(),
+        "timezone" => t!("apps_ui.param_timezone_hint").to_string(),
+        _ if !spec.description.is_empty() => spec.description.clone(),
+        _ => String::new(),
+    }
+}
+
+fn param_select_field(
+    label: String,
+    value: Signal<String>,
+    options: Vec<String>,
+) -> impl IntoElement {
+    let items: Vec<SelectItem> = options
+        .into_iter()
+        .map(|option| SelectItem::new(option.clone(), option))
+        .collect();
+    let titles = items.clone();
+    let trigger = view()
+        .w_full()
+        .h(px(32.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || theme().input)
+        .bg(move || theme().background)
+        .child(
+            text(move || {
+                let current = value.get();
+                titles
+                    .iter()
+                    .find(|item| item.value.as_ref() == current.as_str())
+                    .map(|item| item.title.clone())
+                    .unwrap_or_else(|| SharedString::from(current))
+            })
+            .text_size(px(13.0))
+            .text_color(move || theme().foreground),
+        )
+        .child(ui_icon(Icon::ChevronDown, 15.0).text_color(move || theme().muted_foreground));
+    select()
+        .w_full()
+        .accessibility_label(label)
+        .items(items)
+        .trigger(trigger)
+        .popup_class("rounded-md border border-border bg-card p-1")
+        .item_class("rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent selected:bg-muted")
+        .value(move || value.get())
+        .on_change(move |selected: &Option<SharedString>| {
+            if let Some(selected) = selected {
+                value.set(selected.to_string());
+            }
+        })
 }
 
 struct VersionPicker {
@@ -1739,6 +1893,7 @@ struct VersionPicker {
     update: bool,
     // 模式与版本索引一次写入，渲染和生成计划共用同一份只读选项。
     selection: Signal<(usize, usize)>,
+    form: ParameterForm,
 }
 
 impl VersionPicker {
@@ -1751,10 +1906,15 @@ impl VersionPicker {
         } else {
             0
         };
+        let form = ParameterForm::new(&modes);
+        if let Some(selected) = modes.get(mode) {
+            form.reset_for(&selected.schema);
+        }
         Self {
             modes,
             update,
             selection: signal((mode, 0)),
+            form,
         }
     }
 
@@ -1762,6 +1922,99 @@ impl VersionPicker {
         let (index, version) = self.selection.get();
         let mode = self.modes.get(index)?;
         Some((mode, mode.versions.get(version).map(String::as_str)))
+    }
+
+    fn parameters(&self) -> Value {
+        let Some((mode, version)) = self.selected() else {
+            return Value::Null;
+        };
+        let mut map = serde_json::Map::new();
+        if !self.update {
+            for spec in &mode.schema {
+                if spec.key == "version" {
+                    continue;
+                }
+                let Some(field) = self.form.get(&spec.key) else {
+                    continue;
+                };
+                let value = field.get_untracked();
+                if !value.is_empty() || spec.required {
+                    map.insert(spec.key.clone(), Value::String(value));
+                }
+            }
+        }
+        let versioned =
+            mode.driver == "docker" || mode.schema.iter().any(|spec| spec.key == "version");
+        if versioned && let Some(version) = version {
+            map.insert("version".to_string(), Value::String(version.to_owned()));
+        }
+        if map.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(map)
+        }
+    }
+
+    fn parameter_form(&self) -> View {
+        if self.update {
+            return view();
+        }
+        let Some((mode, _)) = self.selected() else {
+            return view();
+        };
+        let specs: Vec<ParameterSpec> = mode
+            .schema
+            .iter()
+            .filter(|spec| spec.key != "version")
+            .cloned()
+            .collect();
+        if specs.is_empty() {
+            return view();
+        }
+        let mut grid = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_start()
+            .gap(px(8.0));
+        for spec in specs {
+            let Some(field) = self.form.get(&spec.key) else {
+                continue;
+            };
+            let label = param_label(&spec);
+            let hint = param_hint(&spec);
+            let placeholder = t!("apps_ui.param_placeholder", label = label.clone()).to_string();
+            let control: AnyElement = match spec.kind.as_str() {
+                "password" => {
+                    password_field(placeholder, field, move |value| field.set(value)).into_element()
+                }
+                "select" => {
+                    param_select_field(label.clone(), field, spec.options.clone()).into_element()
+                }
+                _ => text_field(placeholder, field, move |value| field.set(value)).into_element(),
+            };
+            let display_label = if spec.required {
+                format!("{label} *")
+            } else {
+                label
+            };
+            grid = grid.child(view().w(px(320.0)).max_w_full().child(field_group(
+                display_label,
+                control,
+                (!hint.is_empty()).then_some(hint),
+            )));
+        }
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                text(t!("apps_ui.install_params"))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().card_foreground),
+            )
+            .child(grid)
     }
 
     fn controls(&self) -> View {
@@ -1781,12 +2034,15 @@ impl VersionPicker {
                 } else {
                     0
                 };
+                let form = self.form.clone();
+                let target_schema = other.schema.clone();
                 chips = chips.child(filter_chip(
                     deployment_label(&other.driver),
                     move || index == i,
                     move || {
                         if index != i {
                             selection.set((i, next));
+                            form.reset_for(&target_schema);
                         }
                     },
                 ));
@@ -1842,7 +2098,7 @@ fn version_action(state: &AppsState, app: &AppSummary, picker: &VersionPicker) -
         SharedString::from(label),
         true,
         Some(mode.variant_id.clone()),
-        version.map(str::to_owned),
+        picker.parameters(),
     ))
 }
 
@@ -1915,6 +2171,7 @@ fn detail_overview_tab(state: &AppsState, detail: &AppDetailView, install: &Vers
                         .text_color(move || theme().card_foreground),
                 )
                 .child(install.controls())
+                .child(install.parameter_form())
                 .child(version_action(state, app, install)),
         );
     }
@@ -2591,7 +2848,7 @@ mod tests {
                 &app.id,
                 "deploy",
                 Some(modes[1].variant_id.clone()),
-                Some(modes[1].versions[1].clone())
+                json!({"version": modes[1].versions[1].clone()})
             ),
             json!({"app_id":"sys.dual","action":"deploy","variant_id":"image","parameters":{"version":"1.8"}})
         );
@@ -2601,6 +2858,181 @@ mod tests {
         app.enabled = true;
         assert!(is_installed_system(&app));
         assert!(install_modes(&app).is_empty());
+    }
+
+    fn parameter_app() -> AppSummary {
+        serde_json::from_value(json!({
+            "id": "docker.wordpress",
+            "name": "WordPress",
+            "variants": [{
+                "id": "docker",
+                "driver": "docker",
+                "versions": ["6.9-php8.3-apache", "6.8-php8.3-apache"],
+                "parameter_schema": [
+                    {"key":"version","default":"6.9-php8.3-apache","label":"镜像版本","description":"","required":true,"kind":"select","options":["6.9-php8.3-apache","6.8-php8.3-apache"]},
+                    {"key":"port","default":"8090","label":"访问端口","description":"","required":true,"kind":"port","min":1024,"max":65535},
+                    {"key":"domain","default":"","label":"访问域名","description":"","required":false,"kind":"text"},
+                    {"key":"admin_user","default":"wordpress","label":"管理员账号","description":"","required":true,"kind":"text"},
+                    {"key":"admin_password","default":"","label":"管理员密码","description":"","required":false,"kind":"password"},
+                    {"key":"data_dir","default":"./data","label":"数据目录","description":"","required":true,"kind":"text"},
+                    {"key":"timezone","default":"UTC","label":"时区","description":"","required":false,"kind":"select","options":["UTC","Asia/Shanghai"]}
+                ]
+            }],
+            "available_actions": ["deploy"],
+            "available_versions": ["6.9-php8.3-apache", "6.8-php8.3-apache"]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn parameter_form_builds_submission_payload() {
+        crate::with_page_owner(|| {
+            let app = parameter_app();
+            let modes = install_modes(&app);
+            assert_eq!(modes.len(), 1);
+            assert_eq!(modes[0].schema.len(), 7);
+            let picker = VersionPicker::new(modes, false);
+            picker.form.get("port").unwrap().set("8099".into());
+            picker
+                .form
+                .get("domain")
+                .unwrap()
+                .set("blog.example.com".into());
+            picker
+                .form
+                .get("admin_password")
+                .unwrap()
+                .set("Str0ng-pass!".into());
+            picker
+                .form
+                .get("timezone")
+                .unwrap()
+                .set("Asia/Shanghai".into());
+            let parameters = picker.parameters();
+            assert_eq!(parameters["version"], "6.9-php8.3-apache");
+            assert_eq!(parameters["port"], "8099");
+            assert_eq!(parameters["domain"], "blog.example.com");
+            assert_eq!(parameters["admin_user"], "wordpress");
+            assert_eq!(parameters["admin_password"], "Str0ng-pass!");
+            assert_eq!(parameters["data_dir"], "./data");
+            assert_eq!(parameters["timezone"], "Asia/Shanghai");
+            let payload = plan_payload(&app.id, "deploy", Some("docker".to_string()), parameters);
+            assert_eq!(payload["app_id"], "docker.wordpress");
+            assert_eq!(payload["action"], "deploy");
+            assert_eq!(payload["parameters"]["port"], "8099");
+            picker.selection.set((0, 1));
+            assert_eq!(picker.parameters()["version"], "6.8-php8.3-apache");
+            assert_eq!(picker.parameters()["port"], "8099");
+        });
+    }
+
+    #[component]
+    fn ParameterSurface() -> impl IntoElement {
+        let state = AppsState::new(ModulesState::new());
+        let detail = state.inner.detail;
+        detail.set(Some(Rc::new(AppDetailView {
+            app: parameter_app(),
+            ..Default::default()
+        })));
+        let s = state.clone();
+        view().flex_1().child(dynamic(move || {
+            detail.get().map(|d| detail_modal(s.clone(), d))
+        }))
+    }
+
+    #[test]
+    fn parameter_form_renders_fields_and_updates_values() {
+        let size = Size::new(Points(1280.), Points(800.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<ParameterSurface>(|| ()));
+        let init = core.commit().unwrap().items;
+        let has_text = |items: &[MountItem], key: &str| {
+            items
+                .iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. } if text.text.contains(key)))
+        };
+        for key in [
+            "apps_ui.install_params",
+            "apps_ui.param_port",
+            "apps_ui.param_domain",
+            "apps_ui.param_admin_password",
+            "apps_ui.param_timezone",
+            "apps_ui.btn_deploy_now",
+        ] {
+            assert!(has_text(&init, key), "missing {key}");
+        }
+        let inputs: Vec<NodeId> = init
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Create { id, .. } if core.listens(*id, EventKind::ChangeText) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inputs.len(), 5);
+        let secure_id = init
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Input { id, config } if config.secure => Some(*id),
+                _ => None,
+            })
+            .expect("password input");
+        let filled: Vec<NodeId> = init
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::InputValue { id, text, .. } if !text.is_empty() => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let port_input = *inputs
+            .iter()
+            .find(|id| {
+                filled.contains(*id)
+                    && init.iter().any(|item| {
+                        matches!(
+                            item,
+                            MountItem::InputValue { id: input_id, text, .. }
+                                if input_id == *id && text == "8090"
+                        )
+                    })
+            })
+            .unwrap();
+        let domain_input = *inputs
+            .iter()
+            .find(|id| !filled.contains(*id) && **id != secure_id)
+            .unwrap();
+        assert!(has_text(&init, "UTC"));
+        core.component_event(
+            port_input,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "8099".into(),
+                count: 1,
+            },
+        );
+        core.component_event(
+            domain_input,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "blog.example.com".into(),
+                count: 1,
+            },
+        );
+        let changed = core.commit().unwrap().items;
+        assert!(changed.iter().any(|item| matches!(
+            item,
+            MountItem::InputValue { id, text, .. } if *id == port_input && text == "8099"
+        )));
+        assert!(changed.iter().any(|item| matches!(
+            item,
+            MountItem::InputValue { id, text, .. } if *id == domain_input && text == "blog.example.com"
+        )));
     }
 
     #[test]
