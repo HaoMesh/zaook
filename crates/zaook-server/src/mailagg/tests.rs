@@ -308,6 +308,84 @@ async fn contract_passes_on_fixture_and_real_imap_smtp_stubs() {
 }
 
 #[tokio::test]
+async fn upload_canonicalization_and_download_roundtrip() {
+    use crate::{
+        db::Db,
+        mailagg::{
+            model::{DraftInput, SendInput},
+            outbox,
+            store::MailStore,
+        },
+    };
+    let dir = std::env::temp_dir().join(format!("zaook-upload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("panel.db");
+    let db = Db::open(&path).unwrap();
+    let store = MailStore::new(db.clone(), dir.clone());
+    let secrets = SecretStore::from_hex(&hex::encode([3u8; 32])).unwrap();
+    let backend = std::sync::Arc::new(fixtures::FixtureBackend::new());
+    let service = super::MailService {
+        db: db.clone(),
+        store: store.clone(),
+        secrets,
+        backend,
+        data_dir: dir.clone(),
+        fixtures: true,
+    };
+    let data = b"%PDF-1.4\nattachment test\n";
+    let meta = store
+        .save_upload("../../report.pdf", "application/pdf", data)
+        .await
+        .unwrap();
+    assert_eq!(meta.filename, "report.pdf");
+    let refs = serde_json::to_string(&std::slice::from_ref(&meta)).unwrap();
+    let canonical = store.canonicalize_attachment_refs(&refs).await.unwrap();
+    assert_eq!(canonical, refs);
+    let (_, downloaded) = store.get_upload(&meta.token).await.unwrap().unwrap();
+    assert_eq!(downloaded, data);
+    let loaded = store.load_upload_attachments(&canonical).await.unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].data, data);
+
+    let (mut input, _) = fixtures::fixture_account_inputs().remove(0);
+    input.validate().unwrap();
+    let acc = store.create_account(&input, "").await.unwrap();
+    let draft = store
+        .create_draft(&DraftInput {
+            account_id: acc.id,
+            to_addrs: "team@example.com".into(),
+            subject: "带附件".into(),
+            body_text: "正文".into(),
+            attachments_json: canonical.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let item = outbox::enqueue(
+        &service,
+        &SendInput {
+            account_id: acc.id,
+            draft_id: Some(draft.id),
+            idempotency_key: "upload-idem".into(),
+            to_addrs: "team@example.com".into(),
+            subject: "带附件".into(),
+            body_text: "正文".into(),
+            attachments_json: canonical.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(item.attachments_json, canonical);
+    outbox::process_once(&service, item.id).await.unwrap();
+    let final_item = store.get_outbox_item(item.id).await.unwrap().unwrap();
+    assert_eq!(final_item.status, "accepted");
+    assert_eq!(final_item.attachments_json, canonical);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn fixtures_disabled_in_release_and_controlled_by_env() {
     let enabled = super::fixtures_enabled();
     assert_eq!(

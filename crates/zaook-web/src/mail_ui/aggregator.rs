@@ -1,10 +1,10 @@
 //! 聚合邮箱前端：账号 + 文件夹树、邮件列表与搜索、纯文本读信、写信/草稿/发送队列。
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::icons::Icon;
@@ -115,7 +115,22 @@ pub struct Draft {
     pub cc_addrs: String,
     pub subject: String,
     pub body_text: String,
+    pub attachments_json: String,
     pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AttachmentRef {
+    pub token: String,
+    pub filename: String,
+    pub mime: String,
+    pub size: i64,
+}
+
+#[derive(Deserialize)]
+struct UploadsData {
+    items: Vec<AttachmentRef>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -124,6 +139,8 @@ pub struct OutboxItem {
     pub id: i64,
     pub account_id: i64,
     pub account_name: String,
+    #[serde(default)]
+    pub attachments_json: String,
     pub status: String,
     pub attempts: i64,
     pub can_cancel: bool,
@@ -346,6 +363,8 @@ pub struct ComposeEditor {
     pub cc_addrs: Signal<String>,
     pub subject: Signal<String>,
     pub body_text: Signal<String>,
+    pub attachments: Signal<Vec<AttachmentRef>>,
+    pub autosave_gen: Signal<u64>,
     pub error: Message,
 }
 
@@ -380,6 +399,9 @@ impl ComposeEditor {
                 String::new(),
             )
         };
+        let attachments = draft
+            .and_then(|d| serde_json::from_str::<Vec<AttachmentRef>>(&d.attachments_json).ok())
+            .unwrap_or_default();
         Self {
             account_id: signal(account_id),
             draft_id: signal(draft_id),
@@ -387,8 +409,35 @@ impl ComposeEditor {
             cc_addrs: signal(cc),
             subject: signal(subject),
             body_text: signal(body),
+            attachments: signal(attachments),
+            autosave_gen: signal(0),
             error: signal(None),
         }
+    }
+
+    fn schedule_autosave(&self, state: AggState) {
+        let generation = self.autosave_gen.get_untracked().wrapping_add(1);
+        self.autosave_gen.set(generation);
+        let ed = *self;
+        set_timeout(Duration::from_secs(2), move || {
+            if ed.autosave_gen.get_untracked() == generation {
+                state.save_draft_inner(ed, true);
+            }
+        });
+    }
+
+    fn edit(&self, state: AggState, apply: impl FnOnce(&ComposeEditor)) {
+        apply(self);
+        self.schedule_autosave(state);
+    }
+
+    fn cancel_autosave(&self) {
+        self.autosave_gen
+            .set(self.autosave_gen.get_untracked().wrapping_add(1));
+    }
+
+    fn attachments_json(&self) -> String {
+        serde_json::to_string(&self.attachments.get_untracked()).unwrap_or_else(|_| "[]".into())
     }
 
     fn payload(&self) -> Result<Value, String> {
@@ -403,7 +452,7 @@ impl ComposeEditor {
             "cc_addrs": self.cc_addrs.get().trim(),
             "subject": self.subject.get(),
             "body_text": self.body_text.get(),
-            "attachments_json": "[]"
+            "attachments_json": self.attachments_json()
         }))
     }
 }
@@ -746,17 +795,30 @@ impl AggState {
     }
 
     fn save_draft(self, ed: ComposeEditor) {
+        ed.cancel_autosave();
+        self.save_draft_inner(ed, false);
+    }
+
+    fn save_draft_inner(self, ed: ComposeEditor, quiet: bool) {
         if read_only() {
+            return;
+        }
+        // 尚未填写收件人或主题时仅缓存正文，不强制报错打断输入。
+        if quiet
+            && ed.to_addrs.get_untracked().trim().is_empty()
+            && ed.body_text.get_untracked().trim().is_empty()
+        {
             return;
         }
         let body = match ed.payload() {
             Ok(body) => body,
             Err(e) => {
-                ed.error.set(Some(e.into()));
+                if !quiet {
+                    ed.error.set(Some(e.into()));
+                }
                 return;
             }
         };
-        self.busy.set(true);
         spawn(async move {
             let result = match ed.draft_id.get_untracked() {
                 Some(id) => {
@@ -764,7 +826,6 @@ impl AggState {
                 }
                 None => crate::api_post_authed::<Value>(&format!("{API}/drafts"), &body).await,
             };
-            self.busy.set(false);
             match result {
                 Ok(v) => {
                     if let Some(id) = v
@@ -774,11 +835,63 @@ impl AggState {
                     {
                         ed.draft_id.set(Some(id));
                     }
-                    self.notice
-                        .set(Some(SharedString::from(t("mailagg_ui.draft_saved"))));
+                    if !quiet {
+                        self.notice
+                            .set(Some(SharedString::from(t("mailagg_ui.draft_saved"))));
+                    }
                     self.refresh();
                 }
-                Err(e) => ed.error.set(Some(e.into())),
+                Err(e) => ed.error.set(Some(
+                    format!("{}{}", t("mailagg_ui.error_prefix"), e).into(),
+                )),
+            }
+        });
+    }
+
+    /// 选择本地文件并以 base64 JSON 上传，返回附件引用写入写信器状态。
+    fn upload_attachments(self, ed: ComposeEditor) {
+        if read_only() {
+            return;
+        }
+        spawn(async move {
+            let picked = match super::attachment_picker::pick_attachments().await {
+                Ok(files) => files,
+                Err(e) => {
+                    ed.error.set(Some(
+                        format!("{}{}", t("mailagg_ui.attachment_upload_failed"), e).into(),
+                    ));
+                    return;
+                }
+            };
+            if picked.is_empty() {
+                return;
+            }
+            let files: Vec<Value> = picked
+                .iter()
+                .map(|f| {
+                    json!({
+                        "filename": f.filename,
+                        "mime": if f.mime.is_empty() { "application/octet-stream" } else { &f.mime },
+                        "data_base64": super::attachment_picker::base64_encode(&f.bytes),
+                    })
+                })
+                .collect();
+            match crate::api_post_authed::<UploadsData>(
+                &format!("{API}/uploads"),
+                &json!({"files": files}),
+            )
+            .await
+            {
+                Ok(data) => {
+                    let mut items = ed.attachments.get_untracked();
+                    items.extend(data.items);
+                    items.truncate(10);
+                    ed.attachments.set(items);
+                    ed.schedule_autosave(self);
+                }
+                Err(e) => ed.error.set(Some(
+                    format!("{}{}", t("mailagg_ui.attachment_upload_failed"), e).into(),
+                )),
             }
         });
     }
@@ -787,6 +900,7 @@ impl AggState {
         if read_only() {
             return;
         }
+        ed.cancel_autosave();
         let body = match ed.payload() {
             Ok(body) => body,
             Err(e) => {
@@ -794,16 +908,6 @@ impl AggState {
                 return;
             }
         };
-        let body = json!({
-            "account_id": body["account_id"],
-            "draft_id": body["draft_id"],
-            "idempotency_key": format!("ui-{}", nsh_core::time::unix_ms()),
-            "to_addrs": body["to_addrs"],
-            "cc_addrs": body["cc_addrs"],
-            "subject": body["subject"],
-            "body_text": body["body_text"],
-            "attachments_json": "[]"
-        });
         self.busy.set(true);
         spawn(async move {
             let result = crate::api_post_authed::<Value>(&format!("{API}/send"), &body).await;
@@ -1527,6 +1631,33 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
         .iter()
         .map(|a| nsh_base::SelectItem::new(a.id.to_string(), format!("{} <{}>", a.name, a.email)))
         .collect();
+    let attach_list = dynamic(move || {
+        let items = ed.attachments.get();
+        if items.is_empty() {
+            return view();
+        }
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(4.0))
+            .child(label(t("mailagg_ui.attached")))
+            .children(items.into_iter().map(|att| {
+                let token = att.token.clone();
+                let remove_ed = ed;
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(label(format!("{} ({} B)", att.filename, att.size)))
+                    .child(button_secondary(t("mailagg_ui.remove"), move || {
+                        let mut current = remove_ed.attachments.get_untracked();
+                        current.retain(|a| a.token != token);
+                        remove_ed.attachments.set(current);
+                        remove_ed.schedule_autosave(state);
+                    }))
+            }))
+    });
     let body = view()
         .w_full()
         .min_w(px(0.0))
@@ -1541,7 +1672,7 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
                 move || false,
                 move |v| {
                     if let Ok(id) = v.parse::<i64>() {
-                        ed.account_id.set(id);
+                        ed.edit(state, move |e| e.account_id.set(id));
                     }
                 },
             ),
@@ -1550,27 +1681,35 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
         .child(field_group(
             t("mailagg_ui.to"),
             input("alice@example.com", ed.to_addrs, move |v| {
-                ed.to_addrs.set(v)
+                ed.edit(state, move |e| e.to_addrs.set(v));
             }),
             None,
         ))
         .child(field_group(
             t("mailagg_ui.cc"),
-            input("", ed.cc_addrs, move |v| ed.cc_addrs.set(v)),
+            input("", ed.cc_addrs, move |v| {
+                ed.edit(state, move |e| e.cc_addrs.set(v))
+            }),
             None,
         ))
         .child(field_group(
             t("mailagg_ui.subject"),
-            input("", ed.subject, move |v| ed.subject.set(v)),
+            input("", ed.subject, move |v| {
+                ed.edit(state, move |e| e.subject.set(v))
+            }),
             None,
         ))
         .child(field_group(
             t("mailagg_ui.body_plain"),
             input(&t("mailagg_ui.plain_only_hint"), ed.body_text, move |v| {
-                ed.body_text.set(v)
+                ed.edit(state, move |e| e.body_text.set(v));
             }),
-            Some(t("mailagg_ui.plain_only_hint")),
+            Some(t("mailagg_ui.autosave_hint")),
         ))
+        .child(attach_list)
+        .child(button_secondary(t("mailagg_ui.attach_file"), move || {
+            state.upload_attachments(ed)
+        }))
         .child(dynamic(move || {
             ed.error.get().map(|msg| inline_alert(msg, || Tone::Danger))
         }));
@@ -1578,6 +1717,7 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
         .w_full()
         .justify_end()
         .child(button_secondary(nsh_core::t!("common.cancel"), move || {
+            ed.cancel_autosave();
             state.dialog.set(None)
         }))
         .child(button_secondary_state(
@@ -1591,6 +1731,26 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
             move || state.send(ed),
         ));
     modal_shell(state, t("mailagg_ui.compose"), 600.0, body, footer)
+}
+
+fn attachment_downloads(raw: &str) -> View {
+    let Ok(refs) = serde_json::from_str::<Vec<AttachmentRef>>(raw) else {
+        return view();
+    };
+    if refs.is_empty() {
+        return view();
+    }
+    view()
+        .w_full()
+        .flex_row()
+        .gap(px(4.0))
+        .children(refs.into_iter().map(|att| {
+            let url = format!("{}/api/v1/mail/uploads/{}", crate::api_base(), att.token);
+            button_secondary(
+                format!("📎 {} ({} B)", att.filename, att.size),
+                move || open_url(&url),
+            )
+        }))
 }
 
 fn drafts_modal(state: AggState) -> impl IntoElement {
@@ -1610,6 +1770,7 @@ fn drafts_modal(state: AggState) -> impl IntoElement {
                 .gap(px(6.0))
                 .children(items.into_iter().map(|d| {
                     let id = d.id;
+                    let downloads = attachment_downloads(&d.attachments_json);
                     let title = format!(
                         "{} → {}",
                         if d.subject.is_empty() {
@@ -1621,27 +1782,35 @@ fn drafts_modal(state: AggState) -> impl IntoElement {
                     );
                     view()
                         .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(button_secondary(title, move || {
-                            let ed = ComposeEditor::new(d.account_id, Some(&d), None);
-                            state.dialog.set(Some(AggDialog::Compose(ed)));
-                        }))
-                        .child(icon_button(
-                            Icon::Trash2,
-                            t("mailagg_ui.delete_draft"),
-                            || false,
-                            read_only,
-                            move || {
-                                spawn(async move {
-                                    let _ =
-                                        crate::api_delete_ok_authed(&format!("{API}/drafts/{id}"))
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(button_secondary(title, move || {
+                                    let ed = ComposeEditor::new(d.account_id, Some(&d), None);
+                                    state.dialog.set(Some(AggDialog::Compose(ed)));
+                                }))
+                                .child(icon_button(
+                                    Icon::Trash2,
+                                    t("mailagg_ui.delete_draft"),
+                                    || false,
+                                    read_only,
+                                    move || {
+                                        spawn(async move {
+                                            let _ = crate::api_delete_ok_authed(&format!(
+                                                "{API}/drafts/{id}"
+                                            ))
                                             .await;
-                                    state.refresh();
-                                });
-                            },
-                        ))
+                                            state.refresh();
+                                        });
+                                    },
+                                )),
+                        )
+                        .child(downloads)
                 }))
         }));
     let footer = action_group()
@@ -1706,6 +1875,7 @@ fn outbox_modal(state: AggState) -> impl IntoElement {
                                     state.cancel_outbox(id)
                                 })),
                         )
+                        .child(attachment_downloads(&item.attachments_json))
                         .child(dynamic(move || {
                             if item.last_error.is_empty() {
                                 return view();

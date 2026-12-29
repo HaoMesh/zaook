@@ -599,7 +599,7 @@ pub async fn seed_fixtures(
             })
             .await?;
         let item = store
-            .create_outbox(Some(draft.id), 1, key, scheduled_at)
+            .create_outbox(Some(draft.id), 1, key, scheduled_at, "[]")
             .await?;
         let sent_at = if status == "accepted" {
             Some(scheduled_at)

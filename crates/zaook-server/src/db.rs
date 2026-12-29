@@ -643,6 +643,20 @@ CREATE TRIGGER IF NOT EXISTS mail_messages_au AFTER UPDATE ON mail_messages BEGI
 END;
 "#,
     ),
+    (
+        23,
+        r#"
+CREATE TABLE IF NOT EXISTS mail_uploads (
+  token TEXT PRIMARY KEY NOT NULL,
+  filename TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  storage_path TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+ALTER TABLE mail_outbox ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';
+"#,
+    ),
 ];
 
 fn now_unix() -> i64 {

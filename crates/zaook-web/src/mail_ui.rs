@@ -22,6 +22,7 @@ use crate::ui_layout::{
 };
 
 mod aggregator;
+mod attachment_picker;
 
 const API: &str = "/api/v1/mail";
 

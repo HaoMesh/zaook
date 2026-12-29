@@ -24,9 +24,9 @@ use crate::{
     mailagg::{
         self, MailService,
         model::{
-            Account, AccountInput, Draft, DraftInput, FlagsInput, MessageDetail, MessageItem,
-            MessageQuery, OutboxItem, Paged, ProviderPreset, SendInput, TestResult, forbidden,
-            invalid, not_found, sanitize_filename,
+            Account, AccountInput, AttachmentRef, Draft, DraftInput, FlagsInput, MessageDetail,
+            MessageItem, MessageQuery, OutboxItem, Paged, ProviderPreset, SendInput, TestResult,
+            UploadsInput, forbidden, invalid, not_found, sanitize_filename,
         },
         outbox, providers, sync,
     },
@@ -58,6 +58,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/mail/messages/{id}/flags", post(set_message_flags))
         .route("/mail/messages/{id}", delete(delete_message))
         .route("/mail/attachments/{id}", get(download_attachment))
+        .route("/mail/uploads", post(upload_attachments))
+        .route("/mail/uploads/{token}", get(download_upload))
         .route("/mail/drafts", get(list_drafts).post(create_draft))
         .route("/mail/drafts/{id}", put(update_draft).delete(delete_draft))
         .route("/mail/send", post(send_message))
@@ -158,6 +160,11 @@ pub struct AccountsData {
 #[derive(Serialize)]
 pub struct FoldersData {
     items: Vec<mailagg::model::Folder>,
+}
+
+#[derive(Serialize)]
+pub struct UploadsData {
+    pub items: Vec<AttachmentRef>,
 }
 
 #[derive(Serialize)]
@@ -481,6 +488,101 @@ pub async fn download_attachment(
     Ok((headers, data).into_response())
 }
 
+/// 上传写信附件；base64 解码后写入本地缓存，返回可写入 drafts/outbox 的引用。
+pub async fn upload_attachments(
+    access: FileAccess,
+    payload: Result<Json<UploadsInput>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<ApiResponse<UploadsData>>, AppError> {
+    require_write(&access)?;
+    let input = json_body(payload)?;
+    if input.files.is_empty() || input.files.len() > 10 {
+        return Err(invalid(
+            "mail_invalid_attachments",
+            "一次最多上传 10 个附件",
+        ));
+    }
+    let svc = service(&access)?;
+    audited(
+        &access,
+        "mail.attachment_upload",
+        "uploads",
+        json!({"count": input.files.len()}),
+        async move {
+            let mut items = Vec::with_capacity(input.files.len());
+            for file in &input.files {
+                use base64::Engine as _;
+                let data = base64::engine::general_purpose::STANDARD
+                    .decode(file.data_base64.trim())
+                    .map_err(|_| {
+                        invalid("mail_invalid_attachments", "附件内容不是合法的 base64")
+                    })?;
+                if data.is_empty() || data.len() > crate::mailagg::MAX_ATTACHMENT_BYTES {
+                    return Err(invalid(
+                        "mail_attachment_too_large",
+                        "附件需非空且不超过 20 MiB",
+                    ));
+                }
+                items.push(
+                    svc.store
+                        .save_upload(&file.filename, &file.mime, &data)
+                        .await?,
+                );
+            }
+            Ok(Json(ApiResponse {
+                data: UploadsData { items },
+            }))
+        },
+    )
+    .await
+}
+
+/// 下载已上传附件（草稿 / 发送队列引用）。
+pub async fn download_upload(
+    access: FileAccess,
+    Path(token): Path<String>,
+) -> Result<Response, AppError> {
+    require_read(&access)?;
+    let svc = service(&access)?;
+    let Some((meta, data)) = svc.store.get_upload(&token).await? else {
+        return Err(not_found("mail_upload_not_found", "附件不存在或已过期"));
+    };
+    let safe = sanitize_filename(&meta.filename);
+    let ascii = safe.chars().filter(|c| c.is_ascii()).collect::<String>();
+    let fallback = if ascii.is_empty() {
+        "attachment".to_string()
+    } else {
+        ascii
+    };
+    let encoded = utf8_percent_encode(&safe, FILENAME_ENCODE_SET).to_string();
+    let disposition = format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        fallback.replace('"', ""),
+        encoded
+    );
+    let mime = if meta.mime.contains('/') {
+        &meta.mime
+    } else {
+        "application/octet-stream"
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(mime)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disposition)
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"attachment\"")),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((headers, data).into_response())
+}
+
 pub async fn list_drafts(
     access: FileAccess,
     Query(query): Query<std::collections::HashMap<String, String>>,
@@ -502,9 +604,13 @@ pub async fn create_draft(
     payload: Result<Json<DraftInput>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<ApiResponse<Draft>>, AppError> {
     require_write(&access)?;
-    let input = json_body(payload)?;
+    let mut input = json_body(payload)?;
     input.validate()?;
     let svc = service(&access)?;
+    input.attachments_json = svc
+        .store
+        .canonicalize_attachment_refs(&input.attachments_json)
+        .await?;
     let account_id = input.account_id;
     audited(
         &access,
@@ -525,9 +631,13 @@ pub async fn update_draft(
     payload: Result<Json<DraftInput>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<ApiResponse<Draft>>, AppError> {
     require_write(&access)?;
-    let input = json_body(payload)?;
+    let mut input = json_body(payload)?;
     input.validate()?;
     let svc = service(&access)?;
+    input.attachments_json = svc
+        .store
+        .canonicalize_attachment_refs(&input.attachments_json)
+        .await?;
     audited(
         &access,
         "mail.draft_update",

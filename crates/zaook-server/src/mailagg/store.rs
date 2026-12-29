@@ -906,6 +906,127 @@ impl MailStore {
     }
 
     // -----------------------------------------------------------------------
+    // 上传附件（草稿 / 待发邮件引用 token）
+    // -----------------------------------------------------------------------
+
+    fn upload_dir(&self) -> PathBuf {
+        self.data_dir.join("mail").join("uploads")
+    }
+
+    pub async fn save_upload(
+        &self,
+        filename: &str,
+        mime: &str,
+        data: &[u8],
+    ) -> Result<super::model::AttachmentRef, AppError> {
+        let token = crate::auth::random_hex(16);
+        let name = super::model::sanitize_filename(filename);
+        let mime = if mime.contains('/') {
+            mime.to_string()
+        } else {
+            "application/octet-stream".to_string()
+        };
+        let dir = self.upload_dir();
+        fs::create_dir_all(&dir)?;
+        let storage_path = format!("{token}.bin");
+        fs::write(dir.join(&storage_path), data)?;
+        let size = data.len() as i64;
+        let token_key = token.clone();
+        let name_key = name.clone();
+        let mime_key = mime.clone();
+        self.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO mail_uploads (token, filename, mime, size, storage_path, created_at)
+                     VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![token_key, name_key, mime_key, size, storage_path, now_unix()],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(super::model::AttachmentRef {
+            token,
+            filename: name,
+            mime,
+            size,
+        })
+    }
+
+    pub async fn get_upload(
+        &self,
+        token: &str,
+    ) -> Result<Option<(super::model::AttachmentRef, Vec<u8>)>, AppError> {
+        if token.is_empty() || token.len() > 128 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let store = self.clone();
+        let token = token.to_string();
+        self.db
+            .with_conn(move |conn| {
+                let row = conn
+                    .query_row(
+                        "SELECT token, filename, mime, size, storage_path FROM mail_uploads WHERE token=?1",
+                        params![token],
+                        |r| {
+                            Ok((
+                                super::model::AttachmentRef {
+                                    token: r.get(0)?,
+                                    filename: r.get(1)?,
+                                    mime: r.get(2)?,
+                                    size: r.get(3)?,
+                                },
+                                r.get::<_, String>(4)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let Some((meta, storage_path)) = row else {
+                    return Ok(None);
+                };
+                let data = fs::read(store.upload_dir().join(super::model::sanitize_filename(&storage_path)))?;
+                Ok(Some((meta, data)))
+            })
+            .await
+    }
+
+    /// 将客户端提交的附件引用规范化为数据库已登记的 token / 文件名 / 大小。
+    pub async fn canonicalize_attachment_refs(&self, raw: &str) -> Result<String, AppError> {
+        let refs = super::model::parse_attachment_refs(raw)?;
+        let mut canonical = Vec::with_capacity(refs.len());
+        for r in refs {
+            let Some((meta, _)) = self.get_upload(&r.token).await? else {
+                return Err(super::model::invalid(
+                    "mail_upload_not_found",
+                    "附件不存在或已过期，请重新上传",
+                ));
+            };
+            canonical.push(meta);
+        }
+        serde_json::to_string(&canonical)
+            .map_err(|e| AppError::Internal(format!("serialize attachments: {e}")))
+    }
+
+    pub async fn load_upload_attachments(
+        &self,
+        raw: &str,
+    ) -> Result<Vec<super::model::ParsedAttachment>, AppError> {
+        let refs = super::model::parse_attachment_refs(raw)?;
+        let mut out = Vec::with_capacity(refs.len());
+        for r in refs {
+            if let Some((meta, data)) = self.get_upload(&r.token).await? {
+                out.push(super::model::ParsedAttachment {
+                    filename: meta.filename,
+                    mime: meta.mime,
+                    size: meta.size,
+                    cid: String::new(),
+                    data,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
     // 发送队列
     // -----------------------------------------------------------------------
 
@@ -914,7 +1035,7 @@ impl MailStore {
         self.db
             .with_conn(move |conn| {
                 let base = "SELECT o.id, o.draft_id, o.account_id, a.name, o.idempotency_key,
-                                  o.status, o.attempts, o.scheduled_at, o.last_error, o.sent_at,
+                                  o.attachments_json, o.status, o.attempts, o.scheduled_at, o.last_error, o.sent_at,
                                   o.created_at, COALESCE(d.to_addrs, ''), COALESCE(d.subject, ''),
                                   COALESCE(d.body_text, '')
                            FROM mail_outbox o
@@ -945,7 +1066,7 @@ impl MailStore {
             .with_conn(move |conn| {
                 conn.query_row(
                     "SELECT o.id, o.draft_id, o.account_id, a.name, o.idempotency_key,
-                            o.status, o.attempts, o.scheduled_at, o.last_error, o.sent_at,
+                            o.attachments_json, o.status, o.attempts, o.scheduled_at, o.last_error, o.sent_at,
                             o.created_at, COALESCE(d.to_addrs, ''), COALESCE(d.subject, ''),
                             COALESCE(d.body_text, '')
                      FROM mail_outbox o
@@ -967,7 +1088,7 @@ impl MailStore {
             .with_conn(move |conn| {
                 conn.query_row(
                     "SELECT o.id, o.draft_id, o.account_id, a.name, o.idempotency_key,
-                            o.status, o.attempts, o.scheduled_at, o.last_error, o.sent_at,
+                            o.attachments_json, o.status, o.attempts, o.scheduled_at, o.last_error, o.sent_at,
                             o.created_at, COALESCE(d.to_addrs, ''), COALESCE(d.subject, ''),
                             COALESCE(d.body_text, '')
                      FROM mail_outbox o
@@ -989,18 +1110,20 @@ impl MailStore {
         account_id: i64,
         idempotency_key: &str,
         scheduled_at: i64,
+        attachments_json: &str,
     ) -> Result<OutboxItem, AppError> {
         let idempotency_key = idempotency_key.to_string();
+        let attachments_json = attachments_json.to_string();
         let id = self
             .db
             .with_conn(move |conn| {
                 let now = now_unix();
                 conn.execute(
                     "INSERT INTO mail_outbox
-                     (draft_id, account_id, idempotency_key, status, attempts, scheduled_at,
+                     (draft_id, account_id, idempotency_key, attachments_json, status, attempts, scheduled_at,
                       last_error, sent_at, created_at)
-                     VALUES (?1,?2,?3,'queued',0,?4,'',NULL,?5)",
-                    params![draft_id, account_id, idempotency_key, scheduled_at, now],
+                     VALUES (?1,?2,?3,?4,'queued',0,?5,'',NULL,?6)",
+                    params![draft_id, account_id, idempotency_key, attachments_json, scheduled_at, now],
                 )?;
                 let id = conn.last_insert_rowid();
                 Ok(id)
@@ -1011,7 +1134,7 @@ impl MailStore {
             .with_conn(move |conn| {
                 conn.query_row(
                     "SELECT o.id, o.draft_id, o.account_id, a.name, o.idempotency_key,
-                            o.status, o.attempts, o.scheduled_at, o.last_error, o.sent_at,
+                            o.attachments_json, o.status, o.attempts, o.scheduled_at, o.last_error, o.sent_at,
                             o.created_at, COALESCE(d.to_addrs, ''), COALESCE(d.subject, ''),
                             COALESCE(d.body_text, '')
                      FROM mail_outbox o
@@ -1186,24 +1309,25 @@ fn draft_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Draft> {
 }
 
 fn outbox_from_row(r: &rusqlite::Row<'_>, undo: i64) -> rusqlite::Result<OutboxItem> {
-    let status: String = r.get(5)?;
-    let scheduled_at: i64 = r.get(7)?;
+    let status: String = r.get(6)?;
+    let scheduled_at: i64 = r.get(8)?;
     Ok(OutboxItem {
         id: r.get(0)?,
         draft_id: r.get(1)?,
         account_id: r.get(2)?,
         account_name: r.get(3)?,
         idempotency_key: r.get(4)?,
+        attachments_json: r.get(5)?,
         status: status.clone(),
-        attempts: r.get(6)?,
+        attempts: r.get(7)?,
         scheduled_at,
         can_cancel: status == "queued" && scheduled_at > now_unix(),
-        last_error: r.get(8)?,
-        sent_at: r.get(9)?,
-        created_at: r.get(10)?,
-        to_addrs: r.get(11)?,
-        subject: r.get(12)?,
-        body_text: r.get(13)?,
+        last_error: r.get(9)?,
+        sent_at: r.get(10)?,
+        created_at: r.get(11)?,
+        to_addrs: r.get(12)?,
+        subject: r.get(13)?,
+        body_text: r.get(14)?,
         undo_window_sec: undo,
     })
 }

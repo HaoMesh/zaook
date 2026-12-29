@@ -36,6 +36,10 @@ pub async fn enqueue(service: &MailService, input: &SendInput) -> Result<OutboxI
         ));
     }
 
+    let attachments_json = service
+        .store
+        .canonicalize_attachment_refs(&input.attachments_json)
+        .await?;
     let draft_input = DraftInput {
         account_id: input.account_id,
         in_reply_to: String::new(),
@@ -44,10 +48,9 @@ pub async fn enqueue(service: &MailService, input: &SendInput) -> Result<OutboxI
         bcc_addrs: input.bcc_addrs.clone(),
         subject: input.subject.clone(),
         body_text: input.body_text.clone(),
-        attachments_json: input.attachments_json.clone(),
+        attachments_json: attachments_json.clone(),
     };
     draft_input.validate()?;
-
     let draft_id = if let Some(id) = input.draft_id {
         if let Some(draft) = service.store.get_draft(id).await? {
             let merged = DraftInput {
@@ -78,10 +81,10 @@ pub async fn enqueue(service: &MailService, input: &SendInput) -> Result<OutboxI
                 } else {
                     input.body_text.clone()
                 },
-                attachments_json: if input.attachments_json == "[]" {
+                attachments_json: if attachments_json == "[]" {
                     draft.attachments_json
                 } else {
-                    input.attachments_json.clone()
+                    attachments_json.clone()
                 },
             };
             service.store.update_draft(id, &merged).await?;
@@ -99,7 +102,13 @@ pub async fn enqueue(service: &MailService, input: &SendInput) -> Result<OutboxI
         .clamp(0, 60);
     service
         .store
-        .create_outbox(draft_id, input.account_id, &key, now_unix() + window)
+        .create_outbox(
+            draft_id,
+            input.account_id,
+            &key,
+            now_unix() + window,
+            &attachments_json,
+        )
         .await
 }
 
@@ -189,7 +198,10 @@ async fn process_item(service: &MailService, id: i64) -> Result<(), AppError> {
         bcc_addrs: draft.bcc_addrs.clone(),
         subject: draft.subject.clone(),
         body_text: draft.body_text.clone(),
-        attachments: Vec::new(),
+        attachments: service
+            .store
+            .load_upload_attachments(&item.attachments_json)
+            .await?,
         idempotency_key: item.idempotency_key.clone(),
     };
     let outcome = match service.backend.send(&account, &outgoing).await {

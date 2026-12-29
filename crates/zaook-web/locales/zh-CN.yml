@@ -2758,3 +2758,8 @@ mailagg_ui:
   delete_account_desc: "确认删除账号「%{name}」？本地缓存邮件将一并清除。"
   page_prev: "上一页"
   page_next: "下一页"
+  attach_file: "添加附件"
+  attached: "已附加文件"
+  remove: "移除"
+  autosave_hint: "停止输入 2 秒后自动保存草稿"
+  attachment_upload_failed: "附件上传失败："

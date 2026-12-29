@@ -393,6 +393,48 @@ pub struct FlagsInput {
     pub flagged: Option<bool>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentRef {
+    pub token: String,
+    pub filename: String,
+    pub mime: String,
+    pub size: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UploadItem {
+    pub filename: String,
+    #[serde(default)]
+    pub mime: String,
+    pub data_base64: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UploadsInput {
+    pub files: Vec<UploadItem>,
+}
+
+/// 解析并校验草稿/队列中的附件引用列表（最多 10 个附件）。
+pub fn parse_attachment_refs(raw: &str) -> Result<Vec<AttachmentRef>, AppError> {
+    if raw.trim().is_empty() || raw.trim() == "[]" {
+        return Ok(Vec::new());
+    }
+    let refs: Vec<AttachmentRef> = serde_json::from_str(raw)
+        .map_err(|_| invalid("mail_invalid_attachments", "附件列表格式不正确"))?;
+    if refs.len() > 10 {
+        return Err(invalid(
+            "mail_too_many_attachments",
+            "单封邮件最多 10 个附件",
+        ));
+    }
+    for r in &refs {
+        if r.token.is_empty() || r.token.len() > 128 {
+            return Err(invalid("mail_invalid_attachments", "附件引用无效"));
+        }
+    }
+    Ok(refs)
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct DraftInput {
@@ -450,6 +492,8 @@ pub struct OutboxItem {
     pub account_id: i64,
     pub account_name: String,
     pub idempotency_key: String,
+    #[serde(default)]
+    pub attachments_json: String,
     pub status: String,
     pub attempts: i64,
     pub scheduled_at: i64,
