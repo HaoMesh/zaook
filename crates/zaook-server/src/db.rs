@@ -339,6 +339,10 @@ CREATE TABLE IF NOT EXISTS cron_run_logs (
 CREATE INDEX IF NOT EXISTS idx_cron_run_logs_job_id ON cron_run_logs(job_id, id DESC);
 "#,
     ),
+    (
+        16,
+        "ALTER TABLE websites ADD COLUMN settings TEXT NOT NULL DEFAULT '{}';",
+    ),
 ];
 
 fn now_unix() -> i64 {

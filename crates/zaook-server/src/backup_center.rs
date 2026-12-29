@@ -32,7 +32,7 @@ use crate::{
     backup,
     config::{ResolvedConfig, ensure_dir, parent_dir, private_file},
     error::AppError,
-    website::{self, Website, WebsitePaths},
+    website::{self, Website, WebsitePaths, load_website},
 };
 
 const KINDS: [&str; 3] = ["system", "website", "database"];
@@ -160,7 +160,7 @@ struct DbInstanceSnapshot {
 
 enum TargetData {
     System,
-    Website(Website),
+    Website(Box<Website>),
     Database(DbInstanceSnapshot),
 }
 
@@ -273,35 +273,6 @@ fn delete_job(conn: &Connection, id: i64) -> Result<bool, AppError> {
     Ok(conn.execute("DELETE FROM backup_jobs WHERE id = ?1", [id])? > 0)
 }
 
-fn row_to_website(row: &rusqlite::Row<'_>) -> rusqlite::Result<Website> {
-    Ok(Website {
-        id: row.get("id")?,
-        name: row.get("name")?,
-        domains: serde_json::from_str(&row.get::<_, String>("domains")?).unwrap_or_default(),
-        kind: row.get("kind")?,
-        root_dir: row.get("root_dir")?,
-        upstream: row.get("upstream")?,
-        listen_port: row.get::<_, i64>("listen_port")? as u16,
-        ssl_cert: row.get("ssl_cert")?,
-        ssl_key: row.get("ssl_key")?,
-        enabled: row.get::<_, i64>("enabled")? != 0,
-        created_at: row.get("created_at")?,
-        updated_at: row.get("updated_at")?,
-    })
-}
-
-fn load_website(conn: &Connection, id: i64) -> Result<Option<Website>, AppError> {
-    Ok(conn
-        .query_row(
-            "SELECT id, name, domains, kind, root_dir, upstream, listen_port, ssl_cert,
-                    ssl_key, enabled, created_at, updated_at
-             FROM websites WHERE id = ?1",
-            [id],
-            row_to_website,
-        )
-        .optional()?)
-}
-
 fn row_to_db_instance(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbInstanceSnapshot> {
     Ok(DbInstanceSnapshot {
         id: row.get("id")?,
@@ -333,7 +304,7 @@ fn load_target(conn: &Connection, kind: &str, target_id: &str) -> Result<TargetD
         "website" => {
             let site = load_website(conn, parse_id(target_id.to_string())?)?
                 .ok_or_else(|| invalid("backup_target_missing", "站点不存在"))?;
-            Ok(TargetData::Website(site))
+            Ok(TargetData::Website(Box::new(site)))
         }
         "database" => {
             let instance = load_db_instance(conn, parse_id(target_id.to_string())?)?
@@ -342,35 +313,6 @@ fn load_target(conn: &Connection, kind: &str, target_id: &str) -> Result<TargetD
         }
         _ => Err(invalid("backup_invalid_kind", "不支持的备份类型")),
     }
-}
-
-fn upsert_website(conn: &Connection, site: &Website) -> Result<(), AppError> {
-    conn.execute(
-        "INSERT INTO websites (id, name, domains, kind, root_dir, upstream, listen_port,
-                               ssl_cert, ssl_key, enabled, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-         ON CONFLICT(id) DO UPDATE SET
-             name = excluded.name, domains = excluded.domains, kind = excluded.kind,
-             root_dir = excluded.root_dir, upstream = excluded.upstream,
-             listen_port = excluded.listen_port, ssl_cert = excluded.ssl_cert,
-             ssl_key = excluded.ssl_key, enabled = excluded.enabled,
-             created_at = excluded.created_at, updated_at = excluded.updated_at",
-        params![
-            site.id,
-            site.name,
-            serde_json::to_string(&site.domains).unwrap_or_else(|_| "[]".into()),
-            site.kind,
-            site.root_dir,
-            site.upstream,
-            site.listen_port as i64,
-            site.ssl_cert,
-            site.ssl_key,
-            i64::from(site.enabled),
-            site.created_at,
-            site.updated_at,
-        ],
-    )?;
-    Ok(())
 }
 
 fn upsert_db_instance(conn: &Connection, db: &DbInstanceSnapshot) -> Result<(), AppError> {
@@ -1144,16 +1086,25 @@ async fn perform_restore(
         "website" => {
             let bytes = fs::read(staging.join("website.json"))
                 .map_err(|e| AppError::Validation(format!("站点配置缺失：{e}")))?;
-            let site: Website = serde_json::from_slice(&bytes)
+            #[derive(Deserialize)]
+            struct SiteBackup {
+                #[serde(flatten)]
+                input: website::WebsiteInput,
+                created_at: i64,
+                updated_at: i64,
+            }
+            let snapshot: SiteBackup = serde_json::from_slice(&bytes)
                 .map_err(|_| AppError::Validation("无法解析站点配置".into()))?;
             let id = parse_id(job.target_id.clone())?;
-            if site.id != id
-                || site.name.is_empty()
-                || site.name.contains(['/', '\\', '\0'])
-                || site.name.contains("..")
-            {
+            if snapshot.input.id != id {
                 return Err(AppError::Validation("站点备份与目标不匹配".into()));
             }
+            let site = Website {
+                id,
+                created_at: snapshot.created_at,
+                updated_at: snapshot.updated_at,
+                ..website::validate_input(&snapshot.input)?
+            };
             let prev = load_website(&conn, id)?;
             if prev.is_some() {
                 let snap = build_backup(
@@ -1167,18 +1118,7 @@ async fn perform_restore(
                 rollback_job_id = Some(snap.job.id);
                 rollback_snapshot = Some(snap.job.filename);
             }
-            upsert_website(&conn, &site)?;
-            if let Err(err) = website::apply_site(&paths, &site) {
-                match &prev {
-                    Some(old) => {
-                        let _ = upsert_website(&conn, old);
-                    }
-                    None => {
-                        let _ = conn.execute("DELETE FROM websites WHERE id = ?1", [id]);
-                    }
-                }
-                return Err(err);
-            }
+            website::save_site(&conn, &paths, id, |_| Ok(site))?;
         }
         "database" => {
             let bytes = fs::read(staging.join("database.json"))
@@ -1777,6 +1717,10 @@ mod tests {
     async fn website_and_database_backups_restore_target_and_snapshot() {
         let app = App::new().await;
         let site = Website {
+            settings: website::Settings {
+                extra: "client_max_body_size 25m;".into(),
+                ..Default::default()
+            },
             id: 7,
             name: "demo".into(),
             domains: vec!["demo.example".into()],
@@ -1791,7 +1735,7 @@ mod tests {
             updated_at: now_unix(),
         };
         let conn = open_conn(&app.state).unwrap();
-        upsert_website(&conn, &site).unwrap();
+        website::upsert_website(&conn, &site).unwrap();
         let db_file = app.root.join("data/sqlite/app.db");
         ensure_dir(parent_dir(&db_file), 0o700).unwrap();
         fs::write(&db_file, b"sqlite-database-content").unwrap();
@@ -1837,7 +1781,8 @@ mod tests {
         let conn = open_conn(&app.state).unwrap();
         let mut changed = site.clone();
         changed.domains = vec!["changed.example".into()];
-        upsert_website(&conn, &changed).unwrap();
+        changed.settings = Default::default();
+        website::upsert_website(&conn, &changed).unwrap();
         let result = perform_restore(
             app.state.clone(),
             get_job(&conn, site_id).unwrap().unwrap(),
@@ -1859,6 +1804,10 @@ mod tests {
         assert_eq!(
             load_website(&conn, 7).unwrap().unwrap().domains,
             vec!["demo.example"]
+        );
+        assert_eq!(
+            load_website(&conn, 7).unwrap().unwrap().settings,
+            site.settings
         );
         assert!(
             fs::read_to_string(app.root.join("nginx/zaook-demo.conf"))

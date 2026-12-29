@@ -1,0 +1,670 @@
+//! Per-site drafts live as long as the editor, not the selected tab.
+use super::*;
+use crate::ui::{choice_field, mono_font};
+use nsh_base::SelectItem;
+use nsh_core::t;
+use std::{collections::BTreeMap, time::Duration};
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(super) struct Settings {
+    template: String,
+    rewrite: String,
+    php_fpm: String,
+    proxies: Vec<Proxy>,
+    redirects: Vec<Redirect>,
+    hotlink: Hotlink,
+    access_log: bool,
+    error_log: bool,
+    extra: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+struct Proxy {
+    path: String,
+    target: String,
+    host: String,
+    websocket: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct Redirect {
+    path: String,
+    target: String,
+    code: u16,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct Hotlink {
+    enabled: bool,
+    suffixes: Vec<String>,
+    referers: Vec<String>,
+    allow_empty: bool,
+    code: u16,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ProxyDraft {
+    path: Signal<String>,
+    target: Signal<String>,
+    host: Signal<String>,
+    websocket: Signal<bool>,
+}
+
+impl From<Proxy> for ProxyDraft {
+    fn from(p: Proxy) -> Self {
+        Self {
+            path: signal(p.path),
+            target: signal(p.target),
+            host: signal(p.host),
+            websocket: signal(p.websocket),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RedirectDraft {
+    path: Signal<String>,
+    target: Signal<String>,
+    code: Signal<u16>,
+}
+
+impl From<Redirect> for RedirectDraft {
+    fn from(r: Redirect) -> Self {
+        Self {
+            path: signal(r.path),
+            target: signal(r.target),
+            code: signal(r.code),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Draft {
+    owner: Owner,
+    template: Signal<String>,
+    rewrite: Signal<String>,
+    php_fpm: Signal<String>,
+    proxies: Signal<Vec<ProxyDraft>>,
+    redirects: Signal<Vec<RedirectDraft>>,
+    protect: Signal<bool>,
+    suffixes: Signal<String>,
+    referers: Signal<String>,
+    allow_empty: Signal<bool>,
+    deny_code: Signal<u16>,
+    access_log: Signal<bool>,
+    error_log: Signal<bool>,
+    extra: Signal<String>,
+}
+
+fn tokens(input: String) -> Vec<String> {
+    input
+        .split(|c: char| c.is_whitespace() || ",;|".contains(c))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+impl Draft {
+    pub(super) fn new(settings: Option<&Settings>) -> Self {
+        let s = settings.cloned().unwrap_or_else(|| Settings {
+            template: String::new(),
+            rewrite: String::new(),
+            php_fpm: String::new(),
+            proxies: Vec::new(),
+            redirects: Vec::new(),
+            hotlink: Hotlink {
+                enabled: false,
+                suffixes: tokens("jpg jpeg png gif webp".into()),
+                referers: Vec::new(),
+                allow_empty: true,
+                code: 403,
+            },
+            access_log: true,
+            error_log: true,
+            extra: String::new(),
+        });
+        Self {
+            owner: Owner::current(),
+            template: signal(s.template),
+            rewrite: signal(s.rewrite),
+            php_fpm: signal(s.php_fpm),
+            proxies: signal(s.proxies.into_iter().map(ProxyDraft::from).collect()),
+            redirects: signal(s.redirects.into_iter().map(RedirectDraft::from).collect()),
+            protect: signal(s.hotlink.enabled),
+            suffixes: signal(s.hotlink.suffixes.join(", ")),
+            referers: signal(s.hotlink.referers.join(", ")),
+            allow_empty: signal(s.hotlink.allow_empty),
+            deny_code: signal(s.hotlink.code),
+            access_log: signal(s.access_log),
+            error_log: signal(s.error_log),
+            extra: signal(s.extra),
+        }
+    }
+
+    pub(super) fn payload(self) -> Value {
+        let proxies = self.proxies.with_untracked(|rows| {
+            rows.iter().map(|r| json!({
+            "path":r.path.get_untracked().trim(),"target":r.target.get_untracked().trim(),
+            "host":r.host.get_untracked().trim(),"websocket":r.websocket.get_untracked(),
+        })).collect::<Vec<_>>()
+        });
+        let redirects = self.redirects.with_untracked(|rows|rows.iter().map(|r| json!({
+            "path":r.path.get_untracked().trim(),"target":r.target.get_untracked().trim(),"code":r.code.get_untracked(),
+        })).collect::<Vec<_>>());
+        json!({
+            "template":self.template.get_untracked(),"rewrite":self.rewrite.get_untracked(),
+            "php_fpm":self.php_fpm.get_untracked().trim(),
+            "proxies":proxies,"redirects":redirects,
+            "hotlink":{"enabled":self.protect.get_untracked(),"suffixes":tokens(self.suffixes.get_untracked()),
+                "referers":tokens(self.referers.get_untracked()),"allow_empty":self.allow_empty.get_untracked(),
+                "code":self.deny_code.get_untracked()},
+            "access_log":self.access_log.get_untracked(),"error_log":self.error_log.get_untracked(),
+            "extra":self.extra.get_untracked(),
+        })
+    }
+
+    fn rewrite_tab(self, kind: Signal<String>) -> View {
+        let templates = signal(Vec::<(String, String)>::new());
+        let error = signal(None::<String>);
+        spawn(async move {
+            match crate::api_get_authed("/api/v1/website/templates").await {
+                Ok(data) => templates.set(data),
+                Err(e) => error.set(Some(e)),
+            }
+        });
+        stack()
+            .child(dynamic(move || {
+                let mut items = vec![SelectItem::new("", t!("website.no_template"))];
+                templates.with(|list| {
+                    items.extend(
+                        list.iter()
+                            .map(|(key, _)| SelectItem::new(key.clone(), key.clone())),
+                    )
+                });
+                items.push(SelectItem::new("custom", t!("website.custom")));
+                choice_field(
+                    t!("website.template"),
+                    self.template,
+                    items,
+                    || false,
+                    move |key| {
+                        if key.is_empty() {
+                            self.rewrite.set(String::new());
+                        } else if let Some(rule) = templates.with_untracked(|list| {
+                            list.iter().find(|(k, _)| k == &key).map(|(_, v)| v.clone())
+                        }) {
+                            self.rewrite.set(rule);
+                        }
+                    },
+                )
+            }))
+            .child(dynamic(move || error.get().map(error_state)))
+            .child(field_group(
+                t!("website.rewrite_rule"),
+                text_field(
+                    "try_files $uri $uri/ /index.php?$args;".into(),
+                    self.rewrite,
+                    move |v| {
+                        self.template.set(if v.is_empty() {
+                            String::new()
+                        } else {
+                            "custom".into()
+                        });
+                        self.rewrite.set(v);
+                    },
+                )
+                .multiline(true)
+                .h(px(140.0)),
+                Some(t!("website.rewrite_hint")),
+            ))
+            .child(when(
+                move || kind.get() == "static",
+                move || {
+                    field_group(
+                        t!("website.php_fpm"),
+                        text_field("127.0.0.1:9000".into(), self.php_fpm, move |v| {
+                            self.php_fpm.set(v)
+                        }),
+                        Some(t!("website.php_hint")),
+                    )
+                },
+            ))
+    }
+
+    fn proxy_tab(self) -> View {
+        rules(
+            self.owner,
+            self.proxies,
+            t!("website.proxy_add"),
+            t!("website.proxy_hint"),
+            || Proxy::default().into(),
+            |p| {
+                stack()
+                    .child(
+                        form_grid()
+                            .child(form_cell(field(t!("website.path"), "/api/", p.path)))
+                            .child(form_cell(field(
+                                t!("website.target"),
+                                "http://127.0.0.1:8080/",
+                                p.target,
+                            ))),
+                    )
+                    .child(field(t!("website.host"), "$host", p.host))
+                    .child(chip_group().child(toggle("WebSocket".into(), p.websocket)))
+            },
+        )
+    }
+
+    fn redirect_tab(self) -> View {
+        rules(
+            self.owner,
+            self.redirects,
+            t!("website.redirect_add"),
+            t!("website.redirect_hint"),
+            || {
+                Redirect {
+                    path: String::new(),
+                    target: String::new(),
+                    code: 301,
+                }
+                .into()
+            },
+            |r| {
+                stack()
+                    .child(
+                        form_grid()
+                            .child(form_cell(field(t!("website.path"), "/old", r.path)))
+                            .child(form_cell(field(
+                                t!("website.target"),
+                                "https://example.com/new",
+                                r.target,
+                            ))),
+                    )
+                    .child(codes(r.code, [301, 302]))
+            },
+        )
+    }
+
+    fn hotlink_tab(self) -> View {
+        stack()
+            .child(
+                chip_group()
+                    .child(toggle(t!("website.protect"), self.protect))
+                    .child(toggle(t!("website.empty_referer"), self.allow_empty)),
+            )
+            .child(field(
+                t!("website.suffixes"),
+                "jpg, png, mp4",
+                self.suffixes,
+            ))
+            .child(field(
+                t!("website.referers"),
+                "*.example.com, cdn.example.org",
+                self.referers,
+            ))
+            .child(field_group(
+                t!("website.deny_code"),
+                codes(self.deny_code, [403, 404]),
+                Some(t!("website.hotlink_hint")),
+            ))
+    }
+}
+
+fn stack() -> View {
+    view().w_full().min_w(px(0.0)).flex_col().gap(px(12.0))
+}
+
+fn field(label: String, hint: &str, value: Signal<String>) -> View {
+    field_group(
+        label,
+        text_field(hint.into(), value, move |v| value.set(v)),
+        None,
+    )
+}
+
+fn toggle(label: String, flag: Signal<bool>) -> impl IntoElement {
+    filter_chip(label, move || flag.get(), move || flag.update(|v| *v = !*v))
+}
+
+fn codes(value: Signal<u16>, options: [u16; 2]) -> View {
+    chip_group().children(options.map(move |code| {
+        filter_chip(
+            code.to_string(),
+            move || value.get() == code,
+            move || value.set(code),
+        )
+    }))
+}
+
+fn hint(label: String) -> impl IntoElement {
+    text(label)
+        .w_full()
+        .text_size(px(12.0))
+        .text_color(|| theme().muted_foreground)
+}
+
+fn rules<T: Copy + PartialEq + 'static>(
+    owner: Owner,
+    rows: Signal<Vec<T>>,
+    add: String,
+    description: String,
+    new: fn() -> T,
+    fields: fn(T) -> View,
+) -> View {
+    stack()
+        .child(hint(description))
+        .child(dynamic(move || {
+            stack().children(rows.get().into_iter().enumerate().map(move |(i, row)| {
+                stack()
+                    .border_1()
+                    .border_color(|| theme().border)
+                    .rounded(px(8.0))
+                    .p(px(12.0))
+                    .child(toolbar(
+                        td(t!("website.rule", index = i + 1)),
+                        button_danger(t!("website.btn_delete"), move || {
+                            rows.update(|list| {
+                                list.remove(i);
+                            })
+                        }),
+                    ))
+                    .child(fields(row))
+            }))
+        }))
+        .child(action_group().child(button_secondary_state(
+            add,
+            move || rows.with(|list| list.len() >= 64),
+            move || {
+                let next = owner.run(new);
+                rows.update(|list| list.push(next));
+            },
+        )))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Tab {
+    Basic,
+    Rewrite,
+    Proxy,
+    Redirect,
+    Hotlink,
+    Logs,
+    Config,
+}
+
+pub(super) fn tabs(ed: WebsiteEditor) -> View {
+    use Tab::*;
+    let tab = signal(Basic);
+    let draft = ed.draft;
+    let labels = [
+        (Basic, t!("website.basic")),
+        (Rewrite, t!("website.rewrite")),
+        (Proxy, t!("website.kind_proxy")),
+        (Redirect, t!("website.redirect")),
+        (Hotlink, t!("website.hotlink")),
+        (Logs, t!("website.logs")),
+        (Config, t!("website.config")),
+    ];
+    stack()
+        .child(
+            chip_group().children(labels.into_iter().map(move |(key, label)| {
+                filter_chip(label, move || tab.get() == key, move || tab.set(key))
+            })),
+        )
+        .child(dynamic(move || match tab.get() {
+            Basic => basic_tab(ed),
+            Rewrite => draft.rewrite_tab(ed.kind),
+            Proxy => draft.proxy_tab(),
+            Redirect => draft.redirect_tab(),
+            Hotlink => draft.hotlink_tab(),
+            Logs => logs_tab(ed),
+            Config => config_tab(ed),
+        }))
+}
+
+fn code_block(content: impl IntoReactive<SharedString> + 'static) -> impl IntoElement {
+    scroll().w_full().h(px(224.0)).min_w(px(0.0)).child(
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .p(px(10.0))
+            .bg(|| theme().muted)
+            .child(
+                text(content)
+                    .w_full()
+                    .font_family(mono_font)
+                    .text_size(px(12.0))
+                    .text_color(|| theme().foreground),
+            ),
+    )
+}
+
+fn config_tab(ed: WebsiteEditor) -> View {
+    let extra = ed.draft.extra;
+    let preview = signal(String::new());
+    let loading = signal(false);
+    let owner = Owner::current();
+    let refresh = move || {
+        let body = match ed.payload() {
+            Ok(body) => body,
+            Err(e) => {
+                preview.set(e);
+                return;
+            }
+        };
+        loading.set(true);
+        crate::spawn_root(owner, async move {
+            let result = crate::api_post_authed::<String>("/api/v1/website/preview", &body).await;
+            preview.set(result.unwrap_or_else(|err| err));
+            loading.set(false);
+        });
+    };
+    refresh();
+    stack()
+        .child(field_group(
+            t!("website.extra"),
+            text_field("client_max_body_size 64m;".into(), extra, move |v| {
+                extra.set(v)
+            })
+            .multiline(true)
+            .h(px(104.0)),
+            Some(t!("website.extra_hint")),
+        ))
+        .child(toolbar(
+            th(t!("website.preview")),
+            button_secondary_state(t!("common.refresh"), move || loading.get(), refresh),
+        ))
+        .child(code_block(move || preview.get()))
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+struct Logs {
+    access: Vec<String>,
+    error: Vec<String>,
+    traffic: BTreeMap<u16, Traffic>,
+}
+
+#[derive(Deserialize, PartialEq)]
+struct Traffic {
+    requests: u64,
+    bytes: u64,
+}
+
+impl Logs {
+    fn filtered(&self, errors: bool, keyword: &str) -> String {
+        let lines = if errors { &self.error } else { &self.access };
+        let key = keyword.trim().to_lowercase();
+        let mut out = String::new();
+        for line in lines
+            .iter()
+            .rev()
+            .filter(|s| key.is_empty() || s.to_lowercase().contains(&key))
+        {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        if out.is_empty() {
+            t!("website.no_lines")
+        } else {
+            out
+        }
+    }
+}
+
+fn traffic_table(data: &Logs) -> View {
+    let row = |code: String, hits: String, bytes: String| {
+        table_row()
+            .child(view().flex_1().child(td(code)))
+            .child(view().flex_1().child(td(hits)))
+            .child(view().flex_1().child(td(bytes)))
+    };
+    let mut table = table_panel().child(
+        table_head()
+            .child(view().flex_1().child(th(t!("website.status_code"))))
+            .child(view().flex_1().child(th(t!("website.requests"))))
+            .child(view().flex_1().child(th(t!("website.bytes")))),
+    );
+    let mut total = 0;
+    let mut size = 0_u64;
+    for (code, group) in &data.traffic {
+        total += group.requests;
+        size = size.saturating_add(group.bytes);
+        table = table.child(row(
+            code.to_string(),
+            group.requests.to_string(),
+            group.bytes.to_string(),
+        ));
+    }
+    table.child(row(
+        t!("website.total"),
+        total.to_string(),
+        size.to_string(),
+    ))
+}
+
+fn logs_tab(ed: WebsiteEditor) -> View {
+    let controls = stack().child(
+        chip_group()
+            .child(toggle(t!("website.access_switch"), ed.draft.access_log))
+            .child(toggle(t!("website.error_switch"), ed.draft.error_log)),
+    );
+    let Some(id) = ed.id else {
+        return controls.child(hint(t!("website.create_logs")));
+    };
+    let logs = signal(Logs::default());
+    let owner = Owner::current();
+    let live = signal(true);
+    let loading = signal(false);
+    let failure = signal(None::<String>);
+    let errors = signal(false);
+    let query = signal(String::new());
+    let fetch = move || {
+        if loading.get_untracked() {
+            return;
+        }
+        loading.set(true);
+        crate::spawn_root(owner, async move {
+            match crate::api_get_authed(&format!("/api/v1/website/{id}/logs")).await {
+                Ok(data) => {
+                    logs.set(data);
+                    failure.set(None);
+                }
+                Err(e) => failure.set(Some(e)),
+            }
+            loading.set(false);
+        });
+    };
+    fetch();
+    set_interval(Duration::from_secs(3), move || {
+        if live.get_untracked() {
+            fetch();
+        }
+    });
+    controls
+        .child(hint(t!("website.log_hint")))
+        .child(dynamic(move || logs.with(traffic_table)))
+        .child(toolbar(
+            chip_group()
+                .child(filter_chip(
+                    t!("website.access"),
+                    move || !errors.get(),
+                    move || errors.set(false),
+                ))
+                .child(filter_chip(
+                    t!("website.error"),
+                    move || errors.get(),
+                    move || errors.set(true),
+                )),
+            action_group()
+                .child(toggle(t!("website.live"), live))
+                .child(button_secondary_state(
+                    t!("common.refresh"),
+                    move || loading.get(),
+                    fetch,
+                )),
+        ))
+        .child(text_field(t!("website.filter"), query, move |v| {
+            query.set(v)
+        }))
+        .child(dynamic(move || failure.get().map(error_state)))
+        .child(code_block(move || {
+            logs.with(|data| data.filtered(errors.get(), &query.get()))
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_filter_switches_streams_without_changing_statistics() {
+        let logs: Logs = serde_json::from_value(json!({
+            "access":["GET /blog","POST /form","GET /docs"],"error":["timeout"],
+            "traffic":{"200":{"requests":2,"bytes":170},"404":{"requests":1,"bytes":10}}
+        }))
+        .unwrap();
+        assert_eq!(logs.filtered(false, "get"), "GET /docs\nGET /blog");
+        assert_eq!(logs.filtered(true, "TIME"), "timeout");
+        assert_eq!(logs.traffic[&200].bytes, 170);
+    }
+
+    #[test]
+    fn editing_preserves_nested_settings_and_normalizes_lists() {
+        crate::with_page_owner(|| {
+            let draft = Draft::new(None);
+            draft.suffixes.set("jpg, png | mp4".into());
+            draft.referers.set("cdn.test\n*.test".into());
+            draft.proxies.set(vec![
+                Proxy {
+                    path: "/chat".into(),
+                    target: "http://127.0.0.1:8080".into(),
+                    websocket: true,
+                    ..Default::default()
+                }
+                .into(),
+            ]);
+            draft.redirects.set(vec![
+                Redirect {
+                    path: "/old".into(),
+                    target: "/new".into(),
+                    code: 302,
+                }
+                .into(),
+            ]);
+            draft.error_log.set(false);
+            let payload = draft.payload();
+            assert_eq!(payload["hotlink"]["suffixes"], json!(["jpg", "png", "mp4"]));
+            assert_eq!(
+                payload["hotlink"]["referers"],
+                json!(["cdn.test", "*.test"])
+            );
+            assert_eq!(payload["proxies"][0]["websocket"], true);
+            assert_eq!(payload["redirects"][0]["code"], 302);
+            assert_eq!(payload["error_log"], false);
+            let settings = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(Draft::new(Some(&settings)).payload(), payload);
+        });
+    }
+}

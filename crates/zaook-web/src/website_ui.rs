@@ -6,9 +6,11 @@
 use std::rc::Rc;
 
 use nsh_base::theme;
-use nsh_core::prelude::*;
+use nsh_core::{prelude::*, t};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
+
+mod details;
 
 use crate::ui::{
     ModalFrame, Tone, button_danger, button_primary_state, button_secondary,
@@ -42,6 +44,8 @@ pub struct WebsiteItem {
     pub ssl_key: String,
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    settings: Option<details::Settings>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -68,8 +72,9 @@ pub struct DeleteTarget {
     pub name: String,
 }
 
-#[derive(Clone, PartialEq)]
-pub struct WebsiteEditor {
+#[derive(Clone, Copy, PartialEq)]
+struct WebsiteEditor {
+    draft: details::Draft,
     pub id: Option<i64>,
     pub name: Signal<String>,
     pub domains: Signal<String>,
@@ -113,6 +118,7 @@ impl WebsiteEditor {
             ),
         };
         Self {
+            draft: details::Draft::new(item.and_then(|s| s.settings.as_ref())),
             id,
             name: signal(name),
             domains: signal(domains),
@@ -127,17 +133,66 @@ impl WebsiteEditor {
             error: signal(None),
         }
     }
+
+    fn payload(self) -> Result<Value, String> {
+        let name = self.name.get_untracked().trim().to_ascii_lowercase();
+        if !(2..=32).contains(&name.len())
+            || name.starts_with('-')
+            || name.ends_with('-')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(t!("website.err_name"));
+        }
+        let domains: Vec<String> = self
+            .domains
+            .get_untracked()
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if domains.is_empty() {
+            return Err(t!("website.err_domains"));
+        }
+        let raw = self.port.get_untracked();
+        let port = if raw.trim().is_empty() {
+            80
+        } else {
+            raw.trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| t!("website.err_port"))?
+        };
+        let kind = self.kind.get_untracked();
+        let root = self.root_dir.get_untracked();
+        let upstream = self.upstream.get_untracked();
+        if kind == "static" && !root.trim().starts_with('/') {
+            return Err(t!("website.err_root"));
+        }
+        if kind == "proxy" && !upstream.contains(':') {
+            return Err(t!("website.err_upstream"));
+        }
+        Ok(json!({
+            "id":self.id.unwrap_or_default(),"name":name,"domains":domains,"kind":kind,
+            "root_dir":root.trim(),"upstream":upstream.trim(),"listen_port":port,
+            "ssl_cert":self.ssl_cert.get_untracked().trim(),"ssl_key":self.ssl_key.get_untracked().trim(),
+            "enabled":self.enabled.get_untracked(),"settings":self.draft.payload(),
+        }))
+    }
 }
 
 #[derive(Clone, Copy)]
 pub struct WebsiteState {
+    owner: Owner,
     pub items: Signal<Vec<WebsiteItem>>,
     pub nginx: Signal<NginxInfo>,
     pub loading: Signal<bool>,
     pub error: Signal<Option<SharedString>>,
     pub notice: Signal<Option<SharedString>>,
     pub loaded: Signal<bool>,
-    pub editor: Signal<Option<WebsiteEditor>>,
+    editor: Signal<Option<Rc<WebsiteItem>>>,
     pub confirm: Signal<Option<Rc<DeleteTarget>>>,
     pub busy_id: Signal<i64>,
 }
@@ -145,6 +200,7 @@ pub struct WebsiteState {
 impl WebsiteState {
     pub fn new() -> Self {
         Self {
+            owner: Owner::current(),
             items: signal(Vec::new()),
             nginx: signal(NginxInfo::default()),
             loading: signal(false),
@@ -160,7 +216,7 @@ impl WebsiteState {
     pub fn load(self) {
         self.loading.set(true);
         self.error.set(None);
-        spawn(async move {
+        crate::spawn_root(self.owner, async move {
             match crate::api_get_authed::<WebsiteListData>("/api/v1/websites").await {
                 Ok(data) => {
                     self.nginx.set(data.nginx);
@@ -175,19 +231,16 @@ impl WebsiteState {
 
     fn open_create(self) {
         self.notice.set(None);
-        self.editor.set(Some(WebsiteEditor::new(None)));
+        self.editor.set(Some(Rc::new(WebsiteItem::default())));
     }
 
-    fn open_edit(self, item: WebsiteItem) {
+    fn open_edit(self, item: Rc<WebsiteItem>) {
         self.notice.set(None);
-        self.editor.set(Some(WebsiteEditor::new(Some(&item))));
+        self.editor.set(Some(item));
     }
 
-    fn ask_delete(self, item: WebsiteItem) {
-        self.confirm.set(Some(Rc::new(DeleteTarget {
-            id: item.id,
-            name: item.name,
-        })));
+    fn ask_delete(self, target: Rc<DeleteTarget>) {
+        self.confirm.set(Some(target));
     }
 
     fn toggle(self, id: i64, enable: bool) {
@@ -196,7 +249,7 @@ impl WebsiteState {
         }
         self.busy_id.set(id);
         self.notice.set(None);
-        spawn(async move {
+        crate::spawn_root(self.owner, async move {
             let path = format!(
                 "/api/v1/websites/{id}/{}",
                 if enable { "enable" } else { "disable" }
@@ -225,7 +278,7 @@ impl WebsiteState {
         let id = target.id;
         self.busy_id.set(id);
         self.confirm.set(None);
-        spawn(async move {
+        crate::spawn_root(self.owner, async move {
             let path = format!("/api/v1/websites/{id}");
             let res = crate::api_delete_ok_authed(&path).await;
             self.busy_id.set(0);
@@ -245,82 +298,28 @@ impl WebsiteState {
         if ed.busy.get_untracked() {
             return;
         }
-        let name = ed.name.get_untracked().trim().to_ascii_lowercase();
-        let name_ok = (2..=32).contains(&name.len())
-            && !name.starts_with('-')
-            && !name.ends_with('-')
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        if !name_ok {
-            ed.error
-                .set(Some(SharedString::from(nsh_core::t!("website.err_name"))));
-            return;
-        }
-        let domains: Vec<String> = ed
-            .domains
-            .get_untracked()
-            .split(|c: char| c == ',' || c == ';' || c == '\n' || c.is_whitespace())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if domains.is_empty() {
-            ed.error.set(Some(SharedString::from(nsh_core::t!(
-                "website.err_domains"
-            ))));
-            return;
-        }
-        let port_raw = ed.port.get_untracked().trim().to_string();
-        let port: u16 = if port_raw.is_empty() {
-            80
-        } else {
-            match port_raw.parse::<u16>() {
-                Ok(p) if p > 0 => p,
-                _ => {
-                    ed.error
-                        .set(Some(SharedString::from(nsh_core::t!("website.err_port"))));
-                    return;
-                }
+        let body = match ed.payload() {
+            Ok(body) => body,
+            Err(e) => {
+                ed.error.set(Some(e.into()));
+                return;
             }
         };
-        let kind = ed.kind.get_untracked();
-        let root_dir = ed.root_dir.get_untracked().trim().to_string();
-        let upstream = ed.upstream.get_untracked().trim().to_string();
-        if kind == "static" && !root_dir.starts_with('/') {
-            ed.error
-                .set(Some(SharedString::from(nsh_core::t!("website.err_root"))));
-            return;
-        }
-        if kind == "proxy" && !upstream.contains(':') {
-            ed.error.set(Some(SharedString::from(nsh_core::t!(
-                "website.err_upstream"
-            ))));
-            return;
-        }
         ed.busy.set(true);
         ed.error.set(None);
-        let body = json!({
-            "name": name,
-            "domains": domains,
-            "kind": kind,
-            "root_dir": root_dir,
-            "upstream": upstream,
-            "listen_port": port,
-            "ssl_cert": ed.ssl_cert.get_untracked().trim(),
-            "ssl_key": ed.ssl_key.get_untracked().trim(),
-            "enabled": ed.enabled.get_untracked(),
-        });
         let id = ed.id;
-        let ed_done = ed.clone();
-        spawn(async move {
+        crate::spawn_root(self.owner, async move {
             let res: Result<WebsiteItem, String> = match id {
                 Some(id) => {
-                    crate::api_put_authed::<WebsiteItem>(&format!("/api/v1/websites/{id}"), &body)
-                        .await
+                    crate::api_put_authed::<WebsiteItem>(
+                        &format!("/api/v1/website/{id}/config"),
+                        &body,
+                    )
+                    .await
                 }
                 None => crate::api_post_authed::<WebsiteItem>("/api/v1/websites", &body).await,
             };
-            ed_done.busy.set(false);
+            ed.busy.set(false);
             match res {
                 Ok(_) => {
                     self.editor.set(None);
@@ -331,7 +330,7 @@ impl WebsiteState {
                     })));
                     self.load();
                 }
-                Err(e) => ed_done.error.set(Some(SharedString::from(e))),
+                Err(e) => ed.error.set(Some(SharedString::from(e))),
             }
         });
     }
@@ -354,6 +353,10 @@ fn kind_label(kind: &str) -> SharedString {
 pub fn website_page() -> impl IntoElement {
     let state = WebsiteState::new();
     state.load();
+    page_view(state)
+}
+
+fn page_view(state: WebsiteState) -> impl IntoElement {
     view()
         .flex_1()
         .w_full()
@@ -363,7 +366,10 @@ pub fn website_page() -> impl IntoElement {
         .flex_col()
         .child(page_shell(body_view(state)))
         .child(dynamic(move || {
-            state.editor.get().map(|ed| editor_modal(state, ed))
+            state.editor.get().map(|item| {
+                let ed = WebsiteEditor::new((item.id != 0).then_some(item.as_ref()));
+                editor_modal(state, ed)
+            })
         }))
         .child(dynamic(move || {
             state
@@ -415,43 +421,49 @@ fn body_view(state: WebsiteState) -> View {
         }
     });
 
-    let header = table_head()
-        .child(
-            view()
-                .w(px(180.0))
-                .flex_none()
-                .child(th(nsh_core::t!("website.col_name"))),
-        )
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(160.0))
-                .child(th(nsh_core::t!("website.col_domains"))),
-        )
-        .child(
-            view()
-                .w(px(96.0))
-                .flex_none()
-                .child(th(nsh_core::t!("website.col_kind"))),
-        )
-        .child(
-            view()
-                .w(px(96.0))
-                .flex_none()
-                .child(th(nsh_core::t!("website.col_listen"))),
-        )
-        .child(
-            view()
-                .w(px(88.0))
-                .flex_none()
-                .child(th(nsh_core::t!("website.col_status"))),
-        )
-        .child(
-            view()
-                .w(px(196.0))
-                .flex_none()
-                .child(th(nsh_core::t!("website.col_actions"))),
-        );
+    let compact = computed(|| window().width.0 < 1240.0);
+    let header = when(
+        move || !compact.get(),
+        move || {
+            table_head()
+                .child(
+                    view()
+                        .w(px(180.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("website.col_name"))),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(160.0))
+                        .child(th(nsh_core::t!("website.col_domains"))),
+                )
+                .child(
+                    view()
+                        .w(px(96.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("website.col_kind"))),
+                )
+                .child(
+                    view()
+                        .w(px(96.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("website.col_listen"))),
+                )
+                .child(
+                    view()
+                        .w(px(88.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("website.col_status"))),
+                )
+                .child(
+                    view()
+                        .w(px(196.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("website.col_actions"))),
+                )
+        },
+    );
 
     let table = table_panel().child(header).child(dynamic(move || {
         let list = items.get();
@@ -468,11 +480,10 @@ fn body_view(state: WebsiteState) -> View {
             }
             return view();
         }
-        view()
-            .w_full()
-            .min_w(px(0.0))
-            .flex_col()
-            .children(list.into_iter().map(|item| site_row(state, item)))
+        view().w_full().min_w(px(0.0)).flex_col().children(
+            list.into_iter()
+                .map(|item| site_row(state, item, compact.get())),
+        )
     }));
 
     view()
@@ -509,11 +520,39 @@ fn body_view(state: WebsiteState) -> View {
         .child(table)
 }
 
-fn site_row(state: WebsiteState, item: WebsiteItem) -> View {
+fn site_row(state: WebsiteState, item: WebsiteItem, compact: bool) -> View {
+    let item = Rc::new(item);
     let id = item.id;
     let enabled = item.enabled;
     let edit_item = item.clone();
-    let delete_item = item.clone();
+    let delete_item = Rc::new(DeleteTarget {
+        id,
+        name: item.name.clone(),
+    });
+    let actions = action_group()
+        .child(button_secondary_state(
+            if enabled {
+                t!("website.btn_disable")
+            } else {
+                t!("website.btn_enable")
+            },
+            move || state.busy_id.get() == id,
+            move || state.toggle(id, !enabled),
+        ))
+        .child(button_secondary(t!("website.btn_edit"), move || {
+            state.open_edit(edit_item.clone())
+        }))
+        .child(button_danger(t!("website.btn_delete"), move || {
+            state.ask_delete(delete_item.clone())
+        }));
+    let status = status_badge(
+        if enabled {
+            t!("website.status_enabled")
+        } else {
+            t!("website.status_disabled")
+        },
+        move || if enabled { Tone::Success } else { Tone::Muted },
+    );
     let domains = if item.domains.is_empty() {
         "—".to_string()
     } else {
@@ -524,6 +563,21 @@ fn site_row(state: WebsiteState, item: WebsiteItem) -> View {
     } else {
         item.root_dir.clone()
     };
+    if compact {
+        return table_row()
+            .flex_col()
+            .items_start()
+            .gap(px(6.0))
+            .child(action_group().child(td(item.name.clone())).child(status))
+            .child(td_muted(format!(
+                "{} · {} :{}",
+                kind_label(&item.kind),
+                domains,
+                item.listen_port
+            )))
+            .child(td_muted(root_hint))
+            .child(actions);
+    }
     let name_col = view()
         .w(px(180.0))
         .flex_none()
@@ -547,246 +601,148 @@ fn site_row(state: WebsiteState, item: WebsiteItem) -> View {
                 .flex_none()
                 .child(td(format!(":{}", item.listen_port))),
         )
-        .child(view().w(px(88.0)).flex_none().child(status_badge(
-            if enabled {
-                nsh_core::t!("website.status_enabled")
-            } else {
-                nsh_core::t!("website.status_disabled")
-            },
-            move || {
-                if enabled { Tone::Success } else { Tone::Muted }
-            },
-        )))
-        .child(
-            view()
-                .w(px(196.0))
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(button_secondary_state(
-                    if enabled {
-                        nsh_core::t!("website.btn_disable")
-                    } else {
-                        nsh_core::t!("website.btn_enable")
-                    },
-                    move || state.busy_id.get() == id,
-                    move || state.toggle(id, !enabled),
-                ))
-                .child(button_secondary(
-                    nsh_core::t!("website.btn_edit"),
-                    move || state.open_edit(edit_item.clone()),
-                ))
-                .child(button_danger(
-                    nsh_core::t!("website.btn_delete"),
-                    move || state.ask_delete(delete_item.clone()),
-                )),
-        )
+        .child(view().w(px(88.0)).flex_none().child(status))
+        .child(view().w(px(196.0)).flex_none().child(actions))
 }
 
 fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
-    let closing = state;
-    let ed_close = ed.clone();
+    let busy = ed.busy;
     let on_close: Rc<dyn Fn()> = Rc::new(move || {
-        if !ed_close.busy.get_untracked() {
-            closing.editor.set(None);
+        if !busy.get_untracked() {
+            state.editor.set(None);
         }
     });
     let cancel_btn = on_close.clone();
     let title = if ed.id.is_some() {
-        nsh_core::t!("website.editor_edit")
+        format!(
+            "{} · {}",
+            t!("website.editor_edit"),
+            ed.name.get_untracked()
+        )
     } else {
-        nsh_core::t!("website.editor_create")
+        t!("website.editor_create")
     };
 
-    let kind_row = chip_group()
+    let footer = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(dynamic(move || ed.error.get().map(error_state)))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(button_secondary_state(
+                    t!("common.cancel"),
+                    move || busy.get(),
+                    move || cancel_btn(),
+                ))
+                .child(button_primary_state(
+                    move || {
+                        if busy.get() {
+                            t!("website.saving")
+                        } else if ed.id.is_some() {
+                            t!("website.btn_save")
+                        } else {
+                            t!("website.btn_create")
+                        }
+                    },
+                    move || busy.get(),
+                    move || state.submit(ed),
+                )),
+        );
+    modal_frame(
+        ModalFrame::new(title, 780.0, on_close, details::tabs(ed))
+            .subtitle(t!("website.editor_hint"))
+            .footer(footer),
+    )
+}
+
+fn basic_tab(ed: WebsiteEditor) -> View {
+    let input = |label: String, placeholder: String, value: Signal<String>| {
+        form_cell(field_group(
+            label,
+            text_field(placeholder, value, move |v| value.set(v)),
+            None,
+        ))
+    };
+    let kinds = chip_group()
         .child(filter_chip(
-            nsh_core::t!("website.kind_static").to_string(),
-            {
-                let kind = ed.kind;
-                move || kind.get() == "static"
-            },
-            {
-                let kind = ed.kind;
-                move || kind.set("static".to_string())
-            },
+            t!("website.kind_static"),
+            move || ed.kind.get() == "static",
+            move || ed.kind.set("static".into()),
         ))
         .child(filter_chip(
-            nsh_core::t!("website.kind_proxy").to_string(),
-            {
-                let kind = ed.kind;
-                move || kind.get() == "proxy"
-            },
-            {
-                let kind = ed.kind;
-                move || kind.set("proxy".to_string())
-            },
+            t!("website.kind_proxy"),
+            move || ed.kind.get() == "proxy",
+            move || ed.kind.set("proxy".into()),
         ));
-
-    let kind_is_static = ed.kind;
-    let kind_is_proxy = ed.kind;
-    let ed_enabled = ed.clone();
-    let body = view()
+    view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(12.0))
         .child(
             form_grid()
-                .child(form_cell(field_group(
-                    nsh_core::t!("website.field_name"),
-                    text_field(
-                        nsh_core::t!("website.field_name_placeholder"),
-                        ed_enabled.name,
-                        {
-                            let name = ed_enabled.name;
-                            move |v| name.set(v)
-                        },
-                    ),
-                    None,
-                )))
-                .child(form_cell(field_group(
-                    nsh_core::t!("website.field_port"),
-                    text_field(
-                        nsh_core::t!("website.field_port_placeholder"),
-                        ed_enabled.port,
-                        {
-                            let port = ed_enabled.port;
-                            move |v| port.set(v)
-                        },
-                    ),
-                    None,
-                ))),
-        )
-        .child(field_group(
-            nsh_core::t!("website.field_domains"),
-            text_field(
-                nsh_core::t!("website.field_domains_placeholder"),
-                ed_enabled.domains,
-                {
-                    let domains = ed_enabled.domains;
-                    move |v| domains.set(v)
-                },
-            ),
-            Some(nsh_core::t!("website.field_domains_hint")),
-        ))
-        .child(field_group(
-            nsh_core::t!("website.field_kind"),
-            kind_row,
-            None,
-        ))
-        .child(when(
-            move || kind_is_static.get() == "static",
-            move || {
-                form_grid().child(form_cell(field_group(
-                    nsh_core::t!("website.field_root"),
-                    text_field(
-                        nsh_core::t!("website.field_root_placeholder"),
-                        ed_enabled.root_dir,
-                        {
-                            let root = ed_enabled.root_dir;
-                            move |v| root.set(v)
-                        },
-                    ),
-                    None,
-                )))
-            },
-        ))
-        .child(when(
-            move || kind_is_proxy.get() == "proxy",
-            move || {
-                form_grid().child(form_cell(field_group(
-                    nsh_core::t!("website.field_upstream"),
-                    text_field(
-                        nsh_core::t!("website.field_upstream_placeholder"),
-                        ed_enabled.upstream,
-                        {
-                            let upstream = ed_enabled.upstream;
-                            move |v| upstream.set(v)
-                        },
-                    ),
-                    None,
-                )))
-            },
-        ))
-        .child(
-            form_grid()
-                .child(form_cell(field_group(
-                    nsh_core::t!("website.field_ssl_cert"),
-                    text_field("/etc/ssl/fullchain.pem".to_string(), ed_enabled.ssl_cert, {
-                        let cert = ed_enabled.ssl_cert;
-                        move |v| cert.set(v)
-                    }),
-                    None,
-                )))
-                .child(form_cell(field_group(
-                    nsh_core::t!("website.field_ssl_key"),
-                    text_field("/etc/ssl/privkey.pem".to_string(), ed_enabled.ssl_key, {
-                        let key = ed_enabled.ssl_key;
-                        move |v| key.set(v)
-                    }),
-                    None,
-                ))),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(filter_chip(
-                    nsh_core::t!("website.field_enabled").to_string(),
-                    move || ed_enabled.enabled.get(),
-                    move || ed_enabled.enabled.set(!ed_enabled.enabled.get_untracked()),
+                .child(input(
+                    t!("website.field_name"),
+                    t!("website.field_name_placeholder"),
+                    ed.name,
+                ))
+                .child(input(
+                    t!("website.field_port"),
+                    t!("website.field_port_placeholder"),
+                    ed.port,
                 )),
         )
-        .child(when(
-            {
-                let err = ed.error;
-                move || err.get().is_some()
-            },
-            {
-                let err = ed.error;
-                move || {
-                    inline_alert(
-                        move || err.get().map(|e| e.to_string()).unwrap_or_default(),
-                        || Tone::Danger,
-                    )
-                }
-            },
-        ));
-
-    let busy = ed.busy;
-    let save_ed = ed;
-    let footer = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0))
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || busy.get(),
-            move || cancel_btn(),
+        .child(field_group(
+            t!("website.field_domains"),
+            text_field(
+                t!("website.field_domains_placeholder"),
+                ed.domains,
+                move |v| ed.domains.set(v),
+            ),
+            Some(t!("website.field_domains_hint")),
         ))
-        .child(button_primary_state(
-            move || {
-                if busy.get() {
-                    nsh_core::t!("website.saving")
-                } else if save_ed.id.is_some() {
-                    nsh_core::t!("website.btn_save")
-                } else {
-                    nsh_core::t!("website.btn_create")
-                }
-            },
-            move || busy.get(),
-            move || state.submit(save_ed.clone()),
-        ));
-
-    modal_frame(
-        ModalFrame::new(title, 640.0, on_close, body)
-            .subtitle(SharedString::from("配置会写入 Nginx conf.d 并自动校验重载"))
-            .footer(footer),
-    )
+        .child(field_group(t!("website.field_kind"), kinds, None))
+        .child(dynamic(move || {
+            form_grid().child(if ed.kind.get() == "static" {
+                input(
+                    t!("website.field_root"),
+                    t!("website.field_root_placeholder"),
+                    ed.root_dir,
+                )
+            } else {
+                input(
+                    t!("website.field_upstream"),
+                    t!("website.field_upstream_placeholder"),
+                    ed.upstream,
+                )
+            })
+        }))
+        .child(
+            form_grid()
+                .child(input(
+                    t!("website.field_ssl_cert"),
+                    "/etc/ssl/fullchain.pem".into(),
+                    ed.ssl_cert,
+                ))
+                .child(input(
+                    t!("website.field_ssl_key"),
+                    "/etc/ssl/privkey.pem".into(),
+                    ed.ssl_key,
+                )),
+        )
+        .child(chip_group().child(filter_chip(
+            t!("website.field_enabled"),
+            move || ed.enabled.get(),
+            move || ed.enabled.update(|v| *v = !*v),
+        )))
 }
 
 fn delete_modal(state: WebsiteState, target: Rc<DeleteTarget>) -> impl IntoElement {
@@ -829,4 +785,79 @@ fn delete_modal(state: WebsiteState, target: Rc<DeleteTarget>) -> impl IntoEleme
     modal_frame(
         ModalFrame::new(nsh_core::t!("website.delete_title"), 440.0, on_close, body).footer(footer),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+
+    #[component]
+    fn WebsiteSurface() -> impl IntoElement {
+        let state = WebsiteState::new();
+        state.items.set(vec![WebsiteItem {
+            id: 7,
+            name: "demo".into(),
+            domains: vec!["demo.test".into()],
+            root_dir: "/srv/www".into(),
+            listen_port: 80,
+            kind: "static".into(),
+            ..WebsiteItem::default()
+        }]);
+        page_view(state)
+    }
+
+    #[test]
+    fn detail_tabs_and_rule_controls_work_at_both_widths() {
+        for width in [390.0, 1366.0] {
+            let size = Size::new(Points(width), Points(800.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Web,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<WebsiteSurface>(|| ()));
+            let mut mounted = core.commit().unwrap().items;
+            for (button, expected) in [
+                ("website.btn_edit", "website.field_domains"),
+                ("website.rewrite", "website.rewrite_rule"),
+                ("website.kind_proxy", "website.proxy_add"),
+                ("website.proxy_add", "website.host"),
+                ("website.redirect", "website.redirect_add"),
+                ("website.redirect_add", "302"),
+                ("website.hotlink", "website.deny_code"),
+                ("website.logs", "website.access_switch"),
+                ("website.config", "website.extra"),
+                ("website.basic", "website.field_ssl_cert"),
+            ] {
+                let mut node = mounted
+                    .iter()
+                    .rev()
+                    .find_map(|item| match item {
+                        MountItem::Text { id, text, .. } if text.text.ends_with(button) => {
+                            Some(*id)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {button} at {width}"));
+                while !core.listens(node, EventKind::Press) {
+                    node = mounted
+                        .iter()
+                        .rev()
+                        .find_map(|item| match item {
+                            MountItem::Insert { parent, child, .. } if *child == node => {
+                                Some(*parent)
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                }
+                core.component_event(node, EventKind::Press, &EventPayload::None);
+                let changes = core.commit().unwrap().items;
+                assert!(changes.iter().any(|item|matches!(item,MountItem::Text{text,..} if text.text.contains(expected))),"{button} -> {expected} at {width}");
+                mounted.extend(changes);
+            }
+        }
+    }
 }
