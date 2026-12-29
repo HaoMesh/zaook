@@ -1,6 +1,6 @@
 //! 告警通知：多通道推送、消息渲染、投递与事件历史。
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, io, time::Duration};
 
 use axum::http::StatusCode;
 use futures_util::future::join_all;
@@ -15,6 +15,7 @@ const MAX_TEXT_CHARS: usize = 512;
 const MAX_URL_CHARS: usize = 2048;
 const MAX_EVENTS_PER_BATCH: usize = 8;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 
 pub fn invalid_config() -> AppError {
     AppError::api(
@@ -86,16 +87,23 @@ pub struct Channel {
 
 impl Channel {
     fn normalize(&mut self) {
-        self.id = self.id.trim().to_owned();
-        self.name = self.name.trim().to_owned();
-        self.url = self.url.trim().to_owned();
-        self.token = self.token.trim().to_owned();
-        self.target = self.target.trim().to_owned();
+        for field in [
+            &mut self.id,
+            &mut self.name,
+            &mut self.url,
+            &mut self.token,
+            &mut self.target,
+        ] {
+            field.truncate(field.trim_end().len());
+            let prefix = field.len() - field.trim_start().len();
+            if prefix != 0 {
+                field.drain(..prefix);
+            }
+        }
     }
 
     pub fn parse_for_test(value: &Value) -> Result<Self, AppError> {
-        let mut channel: Self =
-            serde_json::from_value(value.clone()).map_err(|_| invalid_config())?;
+        let mut channel = Self::deserialize(value).map_err(|_| invalid_config())?;
         channel.normalize();
         if channel.id.is_empty() {
             channel.id = "test".to_owned();
@@ -134,33 +142,37 @@ impl Default for NotifyConfig {
 
 impl NotifyConfig {
     pub fn parse(value: &Value) -> Result<Self, AppError> {
-        let mut config: Self =
-            serde_json::from_value(value.clone()).map_err(|_| invalid_config())?;
-        if config.repeat_secs > 86_400 || config.duration_secs > 3_600 {
+        Self::deserialize(value)
+            .map_err(|_| invalid_config())?
+            .validated()
+    }
+
+    fn validated(mut self) -> Result<Self, AppError> {
+        if self.repeat_secs > 86_400
+            || self.duration_secs > 3_600
+            || self.channels.len() > MAX_CHANNELS
+        {
             return Err(invalid_config());
         }
-        if config.channels.len() > MAX_CHANNELS {
-            return Err(invalid_config());
-        }
-        let mut ids = HashSet::new();
-        for (index, channel) in config.channels.iter_mut().enumerate() {
+        let mut ids = HashSet::with_capacity(self.channels.len());
+        for (index, channel) in self.channels.iter_mut().enumerate() {
             channel.normalize();
             if channel.id.is_empty() {
                 channel.id = format!("ch{}", index + 1);
             }
             validate_channel(channel)?;
-            if !ids.insert(channel.id.clone()) {
+            if !ids.insert(channel.id.as_str()) {
                 return Err(invalid_config());
             }
         }
-        Ok(config)
+        Ok(self)
     }
 
     pub async fn load(db: &Db) -> Self {
         match db.get_setting(CONFIG_KEY).await {
             Ok(Some(raw)) => {
-                if let Ok(value) = serde_json::from_str::<Value>(&raw)
-                    && let Ok(config) = Self::parse(&value)
+                if let Ok(config) = serde_json::from_str::<Self>(&raw)
+                    && let Ok(config) = config.validated()
                 {
                     return config;
                 }
@@ -313,6 +325,18 @@ pub struct Outgoing {
     pub body: String,
 }
 
+#[derive(Serialize)]
+struct WebhookPayload<'a> {
+    source: &'static str,
+    event: &'a str,
+    title: &'a str,
+    message: &'a str,
+    kind: Option<&'a str>,
+    value: Option<f64>,
+    threshold: Option<f64>,
+    ts: Option<i64>,
+}
+
 pub fn compose(
     channel: &Channel,
     event: &str,
@@ -326,17 +350,17 @@ pub fn compose(
             url: channel.url.clone(),
             content_type: json_type,
             title_header: None,
-            body: json!({
-                "source": "zaook",
-                "event": event,
-                "title": message.title,
-                "message": message.body,
-                "kind": alert.map(|a| a.kind.clone()),
-                "value": alert.map(|a| a.value),
-                "threshold": alert.map(|a| a.threshold),
-                "ts": alert.map(|a| a.ts),
+            body: serde_json::to_string(&WebhookPayload {
+                source: "zaook",
+                event,
+                title: &message.title,
+                message: &message.body,
+                kind: alert.map(|a| a.kind.as_str()),
+                value: alert.map(|a| a.value),
+                threshold: alert.map(|a| a.threshold),
+                ts: alert.map(|a| a.ts),
             })
-            .to_string(),
+            .expect("serializable webhook payload"),
         },
         ChannelKind::Telegram => {
             let base = if channel.url.is_empty() {
@@ -439,55 +463,71 @@ pub fn compose(
     }
 }
 
-fn sanitize(url: &str, token: &str, message: &str) -> String {
-    let mut text = message.replace(url, "<url>");
-    if !token.is_empty() {
-        text = text.replace(token, "***");
+fn request_error(error: ureq::Error) -> String {
+    // Transport errors may contain request URLs, including credentials.
+    match error {
+        ureq::Error::StatusCode(code) => return format!("HTTP {code}"),
+        ureq::Error::Timeout(_) => "notification request timed out",
+        ureq::Error::Io(error) if error.kind() == io::ErrorKind::TimedOut => {
+            "notification request timed out"
+        }
+        ureq::Error::BodyExceedsLimit(_) => "notification response is too large",
+        ureq::Error::BadUri(_) | ureq::Error::Http(_) => "invalid notification request",
+        ureq::Error::HostNotFound => "notification host could not be resolved",
+        ureq::Error::Io(_) => "notification connection or response failed",
+        ureq::Error::Protocol(_) => "invalid notification HTTP response",
+        _ => "notification request failed",
     }
-    text.chars().take(160).collect()
+    .into()
 }
 
 fn check_business(kind: ChannelKind, text: &str) -> Result<(), String> {
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return Ok(());
-    };
-    match kind {
-        ChannelKind::Telegram => {
-            if value["ok"].as_bool() == Some(false) {
-                let detail = value["description"].as_str().unwrap_or("rejected");
-                return Err(format!("telegram: {detail}"));
-            }
-        }
-        ChannelKind::Dingtalk | ChannelKind::Wecom => {
-            if let Some(code) = value["errcode"].as_i64()
-                && code != 0
-            {
-                let detail = value["errmsg"].as_str().unwrap_or("");
-                return Err(format!("errcode {code}: {detail}"));
-            }
-        }
-        ChannelKind::Feishu | ChannelKind::Serverchan => {
-            if let Some(code) = value["code"].as_i64()
-                && code != 0
-            {
-                let detail = value["msg"]
-                    .as_str()
-                    .or(value["message"].as_str())
-                    .unwrap_or("");
-                return Err(format!("code {code}: {detail}"));
-            }
-        }
-        ChannelKind::Bark => {
-            if let Some(code) = value["code"].as_i64()
-                && code != 200
-            {
-                let detail = value["message"].as_str().unwrap_or("");
-                return Err(format!("bark code {code}: {detail}"));
-            }
-        }
-        ChannelKind::Webhook | ChannelKind::Ntfy | ChannelKind::Gotify => {}
+    #[derive(Deserialize)]
+    struct TelegramStatus {
+        ok: Option<bool>,
     }
-    Ok(())
+
+    #[derive(Deserialize)]
+    struct ErrorCode {
+        errcode: Option<i64>,
+    }
+
+    #[derive(Deserialize)]
+    struct Code {
+        code: Option<i64>,
+    }
+
+    // Only return structured statuses; provider strings can echo arbitrary secrets.
+    let error = match kind {
+        ChannelKind::Telegram => serde_json::from_str::<TelegramStatus>(text)
+            .ok()
+            .and_then(|status| (status.ok == Some(false)).then(|| "telegram: rejected".into())),
+        ChannelKind::Dingtalk | ChannelKind::Wecom => serde_json::from_str::<ErrorCode>(text)
+            .ok()
+            .and_then(|status| status.errcode.filter(|code| *code != 0))
+            .map(|code| format!("errcode {code}")),
+        ChannelKind::Feishu | ChannelKind::Serverchan => serde_json::from_str::<Code>(text)
+            .ok()
+            .and_then(|status| status.code.filter(|code| *code != 0))
+            .map(|code| format!("code {code}")),
+        ChannelKind::Bark => serde_json::from_str::<Code>(text)
+            .ok()
+            .and_then(|status| status.code.filter(|code| *code != 200))
+            .map(|code| format!("bark code {code}")),
+        ChannelKind::Webhook | ChannelKind::Ntfy | ChannelKind::Gotify => None,
+    };
+    error.map_or(Ok(()), Err)
+}
+
+fn notification_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            // A redirect can change the POST to a GET. Never retry a delivery
+            // whose outcome is unknown or send it to a different URL.
+            .max_redirects(0)
+            .build(),
+    )
 }
 
 pub fn deliver(
@@ -497,28 +537,37 @@ pub fn deliver(
     alert: Option<&AlertEvent>,
 ) -> Result<(), String> {
     let out = compose(channel, event, message, alert);
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .timeout_global(Some(REQUEST_TIMEOUT))
-            .build(),
-    );
+    send(&notification_agent(REQUEST_TIMEOUT), channel.kind, &out)
+}
+
+fn send(agent: &ureq::Agent, kind: ChannelKind, out: &Outgoing) -> Result<(), String> {
     let mut request = agent
         .post(&out.url)
         .header("Content-Type", out.content_type);
     if let Some(title) = out.title_header.as_deref() {
         request = request.header("Title", title);
     }
-    let mut response = match request.send(out.body.as_str()) {
-        Ok(response) => response,
-        Err(ureq::Error::StatusCode(code)) => return Err(format!("HTTP {code}")),
-        Err(error) => return Err(sanitize(&out.url, &channel.token, &error.to_string())),
-    };
+    let mut response = request.send(out.body.as_str()).map_err(request_error)?;
     let status = response.status().as_u16();
-    let text = response.body_mut().read_to_string().unwrap_or_default();
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
     }
-    check_business(channel.kind, &text)
+    let body = response.body_mut().with_config().limit(MAX_RESPONSE_BYTES);
+    if matches!(
+        kind,
+        ChannelKind::Webhook | ChannelKind::Ntfy | ChannelKind::Gotify
+    ) {
+        // Drain the bounded acknowledgement without allocating a response string.
+        io::copy(&mut body.reader(), &mut io::sink())
+            .map_err(|error| request_error(error.into()))?;
+        Ok(())
+    } else {
+        let text = body
+            .lossy_utf8(true)
+            .read_to_string()
+            .map_err(request_error)?;
+        check_business(kind, &text)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -549,43 +598,59 @@ pub fn spawn_dispatch(db: Db, config: NotifyConfig, events: Vec<AlertEvent>) {
     });
 }
 
-pub async fn dispatch(db: Db, config: NotifyConfig, events: Vec<AlertEvent>) {
+pub async fn dispatch(db: Db, mut config: NotifyConfig, events: Vec<AlertEvent>) {
+    if events.is_empty() {
+        return;
+    }
+    config.channels.retain(|channel| channel.enabled);
+    let agent = (!config.channels.is_empty()).then(|| notification_agent(REQUEST_TIMEOUT));
     for event in events.into_iter().take(MAX_EVENTS_PER_BATCH) {
-        dispatch_event(&db, &config, event).await;
+        dispatch_event(&db, &config.channels, agent.as_ref(), event).await;
     }
 }
 
-async fn dispatch_event(db: &Db, config: &NotifyConfig, event: AlertEvent) {
-    let message = render(&event);
-    let channels: Vec<Channel> = config
-        .channels
-        .iter()
-        .filter(|channel| channel.enabled)
-        .cloned()
-        .collect();
-    let jobs = channels.into_iter().map(|channel| {
-        let message = message.clone();
-        let event = event.clone();
-        async move {
-            let name = channel.name.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
-                deliver(&channel, &event.event, &message, Some(&event))
-            })
-            .await;
-            let error = match outcome {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(error),
-                Err(error) => Some(format!("worker: {error}")),
-            };
-            (name, error)
-        }
-    });
+#[derive(Serialize)]
+struct DeliveryFailure<'a> {
+    channel: &'a str,
+    error: String,
+}
+
+#[derive(Serialize)]
+struct DeliverySummary<'a> {
+    sent: i64,
+    failed: i64,
+    errors: Vec<DeliveryFailure<'a>>,
+}
+
+async fn dispatch_event(
+    db: &Db,
+    channels: &[Channel],
+    agent: Option<&ureq::Agent>,
+    event: AlertEvent,
+) {
     let mut sent = 0i64;
     let mut errors = Vec::new();
-    for (name, error) in join_all(jobs).await {
-        match error {
-            None => sent += 1,
-            Some(error) => errors.push(json!({ "channel": name, "error": error })),
+    if let Some(agent) = agent {
+        let message = render(&event);
+        let jobs = channels.iter().map(|channel| {
+            let out = compose(channel, &event.event, &message, Some(&event));
+            let kind = channel.kind;
+            let agent = agent.clone();
+            tokio::task::spawn_blocking(move || send(&agent, kind, &out))
+        });
+        for (channel, outcome) in channels.iter().zip(join_all(jobs).await) {
+            let error = match outcome {
+                Ok(Ok(())) => {
+                    sent += 1;
+                    continue;
+                }
+                Ok(Err(error)) => error,
+                Err(_) => "notification worker failed".into(),
+            };
+            errors.push(DeliveryFailure {
+                channel: &channel.name,
+                error,
+            });
         }
     }
     let failed = errors.len() as i64;
@@ -597,7 +662,12 @@ async fn dispatch_event(db: &Db, config: &NotifyConfig, event: AlertEvent) {
             "alert notification failed"
         );
     }
-    let detail = json!({ "sent": sent, "failed": failed, "errors": errors }).to_string();
+    let detail = serde_json::to_string(&DeliverySummary {
+        sent,
+        failed,
+        errors,
+    })
+    .expect("serializable delivery summary");
     if let Err(e) = db.insert_alert_event(&event, sent, failed, &detail).await {
         tracing::warn!(error = %e, "failed to record alert event");
     }
@@ -606,6 +676,55 @@ async fn dispatch_event(db: &Db, config: &NotifyConfig, event: AlertEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+
+    async fn read_request(socket: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 2048];
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "connection closed before complete request");
+            bytes.extend_from_slice(&buf[..n]);
+            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&bytes[..end]).unwrap();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                if bytes.len() >= end + 4 + length {
+                    return String::from_utf8(bytes).unwrap();
+                }
+            }
+        }
+    }
+
+    async fn serve_response(
+        status: &'static str,
+        body: String,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+            request
+        });
+        (addr, server)
+    }
 
     fn channel(kind: ChannelKind) -> Channel {
         Channel {
@@ -737,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn business_error_detection_and_sanitizing() {
+    fn business_error_detection() {
         assert!(check_business(ChannelKind::Dingtalk, r#"{"errcode":0}"#).is_ok());
         assert!(
             check_business(
@@ -762,13 +881,12 @@ mod tests {
         assert!(check_business(ChannelKind::Serverchan, r#"{"code":40001}"#).is_err());
         assert!(check_business(ChannelKind::Webhook, r#"{"errcode":5}"#).is_ok());
         assert!(check_business(ChannelKind::Webhook, "ok").is_ok());
-        let text = sanitize(
-            "https://api.telegram.org/bottok/sendMessage",
-            "tok",
-            "failed https://api.telegram.org/bottok/sendMessage tok",
+        assert_eq!(
+            request_error(ureq::Error::BadUri(
+                "https://example.org/private-hook".into()
+            )),
+            "invalid notification request"
         );
-        assert!(!text.contains("tok"));
-        assert!(text.contains("<url>"));
     }
 
     #[test]
@@ -796,54 +914,9 @@ mod tests {
 
     #[tokio::test]
     async fn delivers_webhook_payload_over_http_and_reports_http_errors() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            // HTTP 头与正文可能分多次到达：读到完整头与 Content-Length 正文。
-            let mut data = Vec::new();
-            let mut buf = [0u8; 2048];
-            loop {
-                let n = socket.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                data.extend_from_slice(&buf[..n]);
-                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&data[..pos]);
-                    let content_length = head
-                        .lines()
-                        .find_map(|line| {
-                            let (key, value) = line.split_once(':')?;
-                            key.trim()
-                                .eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    if data.len() >= pos + 4 + content_length {
-                        break;
-                    }
-                }
-            }
-            let request = String::from_utf8_lossy(&data).to_string();
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                .await
-                .unwrap();
-            request
-        });
-        let channel = Channel {
-            id: "hook".into(),
-            name: "hook".into(),
-            kind: ChannelKind::Webhook,
-            enabled: true,
-            url: format!("http://{addr}/hook"),
-            token: String::new(),
-            target: String::new(),
-        };
+        let (addr, server) = serve_response("200 OK", "{}".into()).await;
+        let mut hook = channel(ChannelKind::Webhook);
+        hook.url = format!("http://{addr}/hook");
         let message = Message {
             title: "T".into(),
             body: "B".into(),
@@ -855,11 +928,10 @@ mod tests {
             threshold: 90.0,
             ts: 7,
         };
-        let outcome = tokio::task::spawn_blocking(move || {
-            deliver(&channel, "firing", &message, Some(&event))
-        })
-        .await
-        .unwrap();
+        let outcome =
+            tokio::task::spawn_blocking(move || deliver(&hook, "firing", &message, Some(&event)))
+                .await
+                .unwrap();
         assert_eq!(outcome, Ok(()));
         let request = server.await.unwrap();
         assert!(request.starts_with("POST /hook HTTP/1.1"), "{request}");
@@ -867,41 +939,207 @@ mod tests {
         assert!(request.contains("\"event\":\"firing\""));
         assert!(request.contains("\"kind\":\"cpu\""));
 
-        // 500 响应必须被识别为失败，且错误信息里不得包含 URL 或令牌。
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = socket.read(&mut buf).await;
-            let _ = socket
-                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await;
+        let (addr, server) = serve_response("500 Internal Server Error", String::new()).await;
+        let mut failing = channel(ChannelKind::Webhook);
+        failing.url = format!("http://{addr}/secret-hook");
+        failing.token = "super-secret-token".into();
+        let result = tokio::task::spawn_blocking(move || test_channel(&failing))
+            .await
+            .unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.error.as_deref(), Some("HTTP 500"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_errors_do_not_expose_payload_text_or_secrets() {
+        let response = json!({
+            "ok": false,
+            "description": "rejected https://private.example/endpoint%2Ftoken private-token device-key"
         });
-        let failing = Channel {
-            id: "hook".into(),
-            name: "hook".into(),
-            kind: ChannelKind::Webhook,
-            enabled: true,
-            url: format!("http://{addr}/secret-hook"),
-            token: "super-secret-token".into(),
-            target: String::new(),
-        };
+        let (addr, server) = serve_response("200 OK", response.to_string()).await;
+        let mut telegram = channel(ChannelKind::Telegram);
+        telegram.url = format!("http://{addr}/endpoint");
+        telegram.token = "private-token".into();
+        telegram.target = "device-key".into();
+        let result = tokio::task::spawn_blocking(move || test_channel(&telegram))
+            .await
+            .unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.error.as_deref(), Some("telegram: rejected"));
+        assert!(
+            server
+                .await
+                .unwrap()
+                .starts_with("POST /endpoint/botprivate-token/sendMessage ")
+        );
+    }
+
+    #[tokio::test]
+    async fn header_and_body_timeouts_fail_without_reposting() {
+        for partial_body in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(read_request(&mut socket).await.starts_with("POST /hook "));
+                if partial_body {
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n{")
+                        .await
+                        .unwrap();
+                }
+                let mut buf = [0u8; 1];
+                assert_eq!(
+                    timeout(Duration::from_secs(2), socket.read(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    0
+                );
+                listener.into_std().unwrap()
+            });
+            let mut hook = channel(ChannelKind::Webhook);
+            hook.url = format!("http://{addr}/hook");
+            let error = tokio::task::spawn_blocking(move || {
+                let out = compose(&hook, "test", &test_message(), None);
+                send(
+                    &notification_agent(Duration::from_millis(300)),
+                    hook.kind,
+                    &out,
+                )
+                .unwrap_err()
+            })
+            .await
+            .unwrap();
+            assert_eq!(error, "notification request timed out");
+            let listener = server.await.unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn notification_posts_do_not_follow_redirects() {
+        let redirect_target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        redirect_target.set_nonblocking(true).unwrap();
+        let target = redirect_target.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(read_request(&mut socket).await.starts_with("POST /hook "));
+            socket.write_all(format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target}/secret\r\nContent-Length: 0\r\n\r\n"
+            ).as_bytes()).await.unwrap();
+        });
+        let mut hook = channel(ChannelKind::Webhook);
+        hook.url = format!("http://{addr}/hook");
         let result = tokio::task::spawn_blocking(move || {
-            deliver(
-                &failing,
-                "test",
-                &Message {
-                    title: "T".into(),
-                    body: "B".into(),
-                },
-                None,
+            send(
+                &notification_agent(Duration::from_millis(300)),
+                hook.kind,
+                &compose(&hook, "test", &test_message(), None),
             )
         })
         .await
         .unwrap();
-        let error = result.unwrap_err();
-        assert_eq!(error, "HTTP 500");
-        assert!(!error.contains("secret"));
+        assert_eq!(result, Err("HTTP 302".into()));
+        assert_eq!(
+            redirect_target.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn response_limit_is_enforced_for_both_acknowledgements_and_business_replies() {
+        for kind in [ChannelKind::Webhook, ChannelKind::Dingtalk] {
+            for excess in [0, 1] {
+                let prefix = r#"{"errcode":0}"#;
+                let body = format!(
+                    "{prefix}{}",
+                    " ".repeat(MAX_RESPONSE_BYTES as usize + excess - prefix.len())
+                );
+                let (addr, server) = serve_response("200 OK", body).await;
+                let mut channel = channel(kind);
+                channel.url = format!("http://{addr}/hook");
+                let result = tokio::task::spawn_blocking(move || test_channel(&channel))
+                    .await
+                    .unwrap();
+                assert_eq!(result.ok, excess == 0);
+                assert_eq!(
+                    result.error.as_deref(),
+                    (excess == 1).then_some("notification response is too large")
+                );
+                server.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_reuses_one_connection_for_the_bounded_batch_and_closes_it() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            for ts in 0..MAX_EVENTS_PER_BATCH {
+                let request = read_request(&mut socket).await;
+                assert!(request.starts_with("POST /hook "));
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["ts"], ts);
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await
+                    .unwrap();
+            }
+            let mut buf = [0u8; 1];
+            assert_eq!(
+                socket.read(&mut buf).await.unwrap(),
+                0,
+                "batch connection should close"
+            );
+        });
+        let mut hook = channel(ChannelKind::Webhook);
+        hook.url = format!("http://{addr}/hook");
+        let mut disabled = channel(ChannelKind::Webhook);
+        disabled.enabled = false;
+        let events = (0..=MAX_EVENTS_PER_BATCH)
+            .map(|ts| AlertEvent {
+                kind: "cpu".into(),
+                event: "firing".into(),
+                value: 99.0,
+                threshold: 90.0,
+                ts: ts as i64,
+            })
+            .collect();
+        let config = NotifyConfig {
+            channels: vec![hook, disabled],
+            ..NotifyConfig::default()
+        };
+
+        timeout(Duration::from_secs(3), dispatch(db.clone(), config, events))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let events = db
+            .list_alert_events(MAX_EVENTS_PER_BATCH + 1)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), MAX_EVENTS_PER_BATCH);
+        for event in events {
+            assert_eq!((event.sent, event.failed), (1, 0));
+            assert_eq!(
+                serde_json::from_str::<Value>(&event.detail).unwrap()["errors"],
+                json!([])
+            );
+        }
     }
 }
