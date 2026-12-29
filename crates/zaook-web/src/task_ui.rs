@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use nsh_base::{button, theme};
@@ -281,8 +282,9 @@ fn urlencoding_path(s: &str) -> String {
 // 顶栏入口按钮与弹出面板组件
 // ---------------------------------------------------------------------------
 
-/// 后台任务中心入口及弹出面板
-pub fn task_center() -> impl IntoElement {
+/// 后台任务中心入口及弹出面板；`compact` 为真时只显示图标与计数徽标。
+pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
+    let compact: Rc<dyn Fn() -> bool> = Rc::new(compact);
     let state = TaskCenterState::new();
 
     // 挂载时初始抓取一次
@@ -307,6 +309,8 @@ pub fn task_center() -> impl IntoElement {
 
     let st_btn = state;
     let st_panel = state;
+    let compact_btn = compact.clone();
+    let compact_text = compact;
 
     view()
         .flex_row()
@@ -314,8 +318,8 @@ pub fn task_center() -> impl IntoElement {
         .child(
             // 入口按钮
             button()
-                .h(px(32.0))
-                .px(px(10.0))
+                .h(px(30.0))
+                .px(move || px(if compact_btn() { 7.0 } else { 10.0 }))
                 .flex_row()
                 .items_center()
                 .rounded(px(8.0))
@@ -323,6 +327,7 @@ pub fn task_center() -> impl IntoElement {
                 .border_color(move || theme().border)
                 .bg(move || theme().background)
                 .hover(move |s| s.bg(move || theme().accent))
+                .accessibility_label("后台任务")
                 .on_press(move || {
                     st_btn.open.set(true);
                     st_btn.fetch_tasks(false);
@@ -333,12 +338,15 @@ pub fn task_center() -> impl IntoElement {
                         .items_center()
                         .gap(px(6.0))
                         .child(icon(Icon::Refresh).text_color(move || theme().foreground))
-                        .child(
-                            text("后台任务")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().foreground),
-                        )
+                        .child(when(
+                            move || !compact_text(),
+                            move || {
+                                text("后台任务")
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground)
+                            },
+                        ))
                         .child(when(
                             move || st_btn.running_count.get() > 0,
                             move || {

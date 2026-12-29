@@ -1,4 +1,4 @@
-//! 经典面板的工作区标签栏、左右分屏与底部常驻终端（纯 Rust NSH）。
+//! 经典面板的工作区标签栏与左右分屏（纯 Rust NSH）。
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -10,14 +10,11 @@ use crate::{
     Page,
     desktop_ui::{load_flag, save_flag},
     icons::{Icon, icon},
-    ui::button_secondary_state,
 };
 
 const SPLIT_KEY: &str = "zaook.workspace.split";
 const RATIO_KEY: &str = "zaook.workspace.ratio";
 const SECONDARY_KEY: &str = "zaook.workspace.secondary";
-const BOTTOM_KEY: &str = "zaook.workspace.bottom";
-const BOTTOM_H_KEY: &str = "zaook.workspace.bottom_h";
 const MAX_TABS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,8 +26,24 @@ pub(super) struct Tab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DragKind {
     Split,
-    Bottom,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TabDrag {
+    id: u64,
+    start_x: f32,
+    moved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TabRect {
+    id: u64,
+    left: f32,
+    right: f32,
+}
+
+/// 指针移动超过该像素才视为标签排序拖动，避免普通点击误触发。
+const TAB_DRAG_THRESHOLD: f32 = 4.0;
 
 thread_local! {
     static NAV_STATE: Cell<Option<WorkspaceState>> = const { Cell::new(None) };
@@ -58,9 +71,10 @@ pub(super) struct WorkspaceState {
     split: Signal<bool>,
     secondary: Signal<Page>,
     ratio: Signal<f32>,
-    bottom: Signal<bool>,
-    bottom_h: Signal<f32>,
     drag: Signal<Option<DragKind>>,
+    tab_drag: Signal<Option<TabDrag>>,
+    tab_rects: Signal<Vec<TabRect>>,
+    tab_suppress_click: Signal<bool>,
     seq: Signal<u64>,
     bounds: Signal<(f32, f32, f32, f32)>,
 }
@@ -75,11 +89,6 @@ impl WorkspaceState {
             .and_then(|s| s.parse::<f32>().ok())
             .map(|v| v.clamp(0.25, 0.75))
             .unwrap_or(0.62);
-        let bottom = load_flag(BOTTOM_KEY).as_deref() == Some("1") && window().width.0 >= 900.0;
-        let bottom_h = load_flag(BOTTOM_H_KEY)
-            .and_then(|s| s.parse::<f32>().ok())
-            .map(|v| v.clamp(160.0, 520.0))
-            .unwrap_or(240.0);
         Self {
             tabs: signal(vec![Tab {
                 id: 1,
@@ -90,9 +99,10 @@ impl WorkspaceState {
             split: signal(split),
             secondary: signal(secondary),
             ratio: signal(ratio),
-            bottom: signal(bottom),
-            bottom_h: signal(bottom_h),
             drag: signal(None),
+            tab_drag: signal(None),
+            tab_rects: signal(Vec::new()),
+            tab_suppress_click: signal(false),
             seq: signal(1),
             bounds: signal((0.0, 0.0, 0.0, 0.0)),
         }
@@ -194,15 +204,105 @@ impl WorkspaceState {
         save_flag(SECONDARY_KEY, page.slug());
     }
 
-    fn toggle_bottom(self) {
-        let next = !self.bottom.get_untracked();
-        self.bottom.set(next);
-        save_flag(BOTTOM_KEY, if next { "1" } else { "0" });
+    fn begin_tab_drag(self, id: u64, start_x: f32) {
+        self.tab_suppress_click.set(false);
+        self.tab_drag.set(Some(TabDrag {
+            id,
+            start_x,
+            moved: false,
+        }));
     }
 
-    fn close_bottom(self) {
-        self.bottom.set(false);
-        save_flag(BOTTOM_KEY, "0");
+    fn end_tab_drag(self) {
+        if let Some(drag) = self.tab_drag.get_untracked() {
+            self.tab_drag.set(None);
+            if drag.moved {
+                self.tab_suppress_click.set(true);
+            } else {
+                self.tab_suppress_click.set(false);
+            }
+        }
+    }
+
+    fn take_tab_suppress(self) -> bool {
+        if self.tab_suppress_click.get_untracked() {
+            self.tab_suppress_click.set(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_tab_rect(self, id: u64, left: f32, right: f32) {
+        let changed =
+            self.tab_rects
+                .with_untracked(|list| match list.iter().find(|r| r.id == id) {
+                    Some(r) => (r.left - left).abs() > 0.5 || (r.right - right).abs() > 0.5,
+                    None => true,
+                });
+        if !changed {
+            return;
+        }
+        self.tab_rects.update(|list| {
+            if let Some(r) = list.iter_mut().find(|r| r.id == id) {
+                r.left = left;
+                r.right = right;
+            } else {
+                list.push(TabRect { id, left, right });
+            }
+        });
+    }
+
+    /// 拖动标签时按指针水平位置计算目标槽位并即时重排。
+    fn drag_tab_to(self, x: f32) {
+        let Some(mut drag) = self.tab_drag.get_untracked() else {
+            return;
+        };
+        if !drag.moved {
+            if (x - drag.start_x).abs() < TAB_DRAG_THRESHOLD {
+                return;
+            }
+            drag.moved = true;
+            self.tab_drag.set(Some(drag));
+        }
+        let rects = self.tab_rects.get_untracked();
+        let Some(from) = self
+            .tabs
+            .with_untracked(|list| list.iter().position(|t| t.id == drag.id))
+        else {
+            return;
+        };
+        let mut target = 0_usize;
+        let mut total = 0_usize;
+        self.tabs.with_untracked(|list| {
+            total = list.len();
+            for tab in list.iter() {
+                if tab.id == drag.id {
+                    continue;
+                }
+                if let Some(rect) = rects.iter().find(|r| r.id == tab.id)
+                    && (rect.left + rect.right) / 2.0 < x
+                {
+                    target += 1;
+                }
+            }
+        });
+        if total == 0 {
+            return;
+        }
+        if target >= total {
+            target = total - 1;
+        }
+        if target == from {
+            return;
+        }
+        self.tabs.update(|list| {
+            if let Some(pos) = list.iter().position(|t| t.id == drag.id) {
+                let tab = list.remove(pos);
+                let insert = target.min(list.len());
+                list.insert(insert, tab);
+            }
+        });
     }
 
     fn start_drag(self, kind: DragKind) {
@@ -219,10 +319,14 @@ impl WorkspaceState {
     }
 
     pub(super) fn on_mouse_move(self, event: &MouseEvent) {
+        if self.tab_drag.get_untracked().is_some() {
+            self.drag_tab_to(event.page_position.x.0);
+            return;
+        }
         let Some(kind) = self.drag.get_untracked() else {
             return;
         };
-        let (x, y, w, h) = self.bounds.get_untracked();
+        let (x, _y, w, _h) = self.bounds.get_untracked();
         match kind {
             DragKind::Split => {
                 if w > 100.0 {
@@ -231,24 +335,17 @@ impl WorkspaceState {
                     save_flag(RATIO_KEY, &ratio.to_string());
                 }
             }
-            DragKind::Bottom => {
-                if h > 100.0 {
-                    let height = (y + h - event.page_position.y.0).clamp(160.0, 520.0);
-                    self.bottom_h.set(height);
-                    save_flag(BOTTOM_H_KEY, &height.to_string());
-                }
-            }
         }
     }
 
     pub(super) fn on_mouse_up(self) {
+        if self.tab_drag.get_untracked().is_some() {
+            self.end_tab_drag();
+            return;
+        }
         if self.drag.get_untracked().is_some() {
             self.drag.set(None);
         }
-    }
-
-    pub(super) fn is_bottom_terminal(self) -> bool {
-        self.bottom.get()
     }
 
     pub(super) fn is_split_terminal(self) -> bool {
@@ -277,35 +374,33 @@ const SECONDARY_CHOICES: [Page; 6] = [
     Page::Network,
 ];
 
-/// 工作区顶部标签栏：标签切换、新建、分屏与底部终端开关。
+/// 工作区顶部标签栏：标签切换、拖动排序与新建标签（外框由合并顶栏提供）。
 pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 'static) -> View {
     let tabs = state.tabs.get();
     let active = state.active.get();
-    let mut row = view()
-        .h(px(36.0))
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .px(px(10.0))
-        .border_b_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().muted.opacity(0.35));
+    let dragging = state.tab_drag.get().map(|d| d.id);
+    let mut row = view().flex_none().flex_row().items_center().gap(px(4.0));
     for tab in tabs {
         let is_active = tab.id == active;
+        let is_dragging = dragging == Some(tab.id);
         let sel = state;
         let close = state;
         let open = on_select;
+        let layout_state = state;
+        let press_state = state;
         row = row.child(
             view()
                 .h(px(28.0))
+                .flex_none()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
                 .px(px(10.0))
                 .rounded(px(7.0))
                 .bg(move || {
-                    if is_active {
+                    if is_dragging {
+                        theme().primary.opacity(0.2)
+                    } else if is_active {
                         theme().card
                     } else {
                         theme().muted.opacity(0.0)
@@ -313,13 +408,25 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                 })
                 .border_1()
                 .border_color(move || {
-                    if is_active {
+                    if is_dragging {
+                        theme().primary.opacity(0.8)
+                    } else if is_active {
                         theme().primary.opacity(0.45)
                     } else {
                         theme().border.opacity(0.0)
                     }
                 })
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    let left = bounds.origin.x.0;
+                    layout_state.record_tab_rect(tab.id, left, left + bounds.size.width.0);
+                })
+                .on_press_down(move |event: &PressEvent| {
+                    press_state.begin_tab_drag(tab.id, event.page_position.x.0);
+                })
                 .on_press(move || {
+                    if sel.take_tab_suppress() {
+                        return;
+                    }
                     if let Some(page) = sel.select(tab.id) {
                         open(page);
                     }
@@ -378,12 +485,11 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
         );
     }
     let new_tab = state;
-    let split = state;
-    let terminal = state;
     row.child(
         button()
             .h(px(26.0))
-            .px(px(8.0))
+            .w(px(26.0))
+            .flex_none()
             .flex_row()
             .items_center()
             .justify_center()
@@ -400,33 +506,49 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                     .text_color(move || theme().foreground),
             ),
     )
-    .child(view().flex_1().min_w(px(0.0)))
-    .child(
-        button_secondary_state(
-            nsh_core::t!("workspace_ui.split"),
-            move || false,
-            move || split.toggle_split(),
-        )
-        .h(px(26.0))
-        .px(px(8.0))
+}
+
+/// 合并顶栏右侧的分屏开关（图标按钮，激活时高亮）。
+pub(super) fn split_toggle(state: WorkspaceState) -> impl IntoElement {
+    let split = computed(move || state.split.get());
+    button()
+        .h(px(30.0))
+        .w(px(30.0))
+        .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(5.0))
-        .child(icon(Icon::Columns).w(px(13.0)).h(px(13.0))),
-    )
-    .child(
-        button_secondary_state(
-            nsh_core::t!("workspace_ui.bottom_terminal"),
-            move || false,
-            move || terminal.toggle_bottom(),
+        .justify_center()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || {
+            if split.get() {
+                theme().primary.opacity(0.5)
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if split.get() {
+                theme().primary.opacity(0.14)
+            } else {
+                theme().background
+            }
+        })
+        .hover(move |s| s.bg(move || theme().accent))
+        .accessibility_label(nsh_core::t!("workspace_ui.split"))
+        .on_press(move || state.toggle_split())
+        .child(
+            icon(Icon::Columns)
+                .w(px(15.0))
+                .h(px(15.0))
+                .text_color(move || {
+                    if split.get() {
+                        theme().primary
+                    } else {
+                        theme().foreground
+                    }
+                }),
         )
-        .h(px(26.0))
-        .px(px(8.0))
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .child(icon(Icon::Terminal).w(px(13.0)).h(px(13.0))),
-    )
 }
 
 fn secondary_bar(state: WorkspaceState) -> View {
@@ -483,46 +605,7 @@ fn secondary_bar(state: WorkspaceState) -> View {
     )
 }
 
-fn bottom_bar(state: WorkspaceState) -> View {
-    view()
-        .h(px(28.0))
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .px(px(10.0))
-        .border_b_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().muted.opacity(0.25))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(icon(Icon::Terminal).w(px(13.0)).h(px(13.0)))
-                .child(
-                    text(nsh_core::t!("workspace_ui.bottom_terminal"))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground),
-                ),
-        )
-        .child(
-            button()
-                .h(px(20.0))
-                .px(px(8.0))
-                .rounded(px(5.0))
-                .accessibility_label(nsh_core::t!("workspace_ui.close_terminal"))
-                .on_press(move || state.close_bottom())
-                .child(
-                    text("×")
-                        .text_size(px(13.0))
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
-}
-
-/// 经典面板主内容区域：标签栏 + 可选左右分屏 + 可选底部终端。
+/// 经典面板主内容区域：合并顶栏下方的页面内容 + 可选左右分屏。
 pub(super) fn page_area(
     state: WorkspaceState,
     render: Rc<dyn Fn(Page) -> AnyElement>,
@@ -532,15 +615,11 @@ pub(super) fn page_area(
     let st_layout = state;
     let st_split = state;
     let st_second = state;
-    let st_bottom = state;
     let st_divider_split = state;
-    let st_divider_bottom = state;
     let render_split = render.clone();
     let terminal_split = terminal.clone();
     let open_files_split = open_files.clone();
     let render_else = render.clone();
-    let terminal_bottom = terminal.clone();
-    let open_files_bottom = open_files.clone();
     let st_side_render = state;
     view()
         .flex_1()
@@ -602,45 +681,11 @@ pub(super) fn page_area(
                             .min_w(px(0.0))
                             .min_h(px(0.0))
                             .overflow_hidden()
-                            .child(render_else(st_bottom.current_page()))
+                            .child(render_else(st_side_render.current_page()))
                             .into_element()
                     }
                 })),
         )
-        .child(when(
-            move || st_bottom.bottom.get(),
-            move || {
-                let open_files = open_files_bottom.clone();
-                view()
-                    .flex_none()
-                    .h(move || px(st_bottom.bottom_h.get()))
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(divider(st_divider_bottom, DragKind::Bottom))
-                    .child(bottom_bar(st_bottom))
-                    .child(crate::terminal_ui::terminal_page(
-                        terminal_bottom.clone(),
-                        move |path| {
-                            open_files(path);
-                        },
-                    ))
-            },
-        ))
-}
-
-/// 供 App 根注册的工作区快捷键：mod+j 切换底部终端。
-pub(super) fn bind_shortcut(state: WorkspaceState) {
-    effect(move || {
-        on_key_with(
-            "mod+j",
-            KeyOptions {
-                when: nsh_core::keymap::When::Always,
-                over_focused: nsh_core::keymap::OverFocused::Always,
-                ..Default::default()
-            },
-            move |_| state.toggle_bottom(),
-        );
-    });
 }
 
 #[cfg(test)]
@@ -714,6 +759,46 @@ mod tests {
                 st.tabs
                     .with_untracked(|l| l.iter().any(|t| t.page == Page::Database))
             );
+            set_nav_state(None);
+        });
+    }
+
+    #[test]
+    fn dragging_tab_reorders_neighbors() {
+        crate::with_page_owner(|| {
+            let st = WorkspaceState::new(Page::Overview);
+            set_nav_state(Some(st));
+            sync_page(Page::Monitor);
+            sync_page(Page::Processes);
+            st.record_tab_rect(1, 0.0, 60.0);
+            st.record_tab_rect(2, 64.0, 124.0);
+            st.record_tab_rect(3, 128.0, 200.0);
+            // 轻微移动不触发排序拖动。
+            st.begin_tab_drag(3, 140.0);
+            st.drag_tab_to(142.0);
+            assert!(!st.tab_drag.get_untracked().unwrap().moved);
+            st.on_mouse_up();
+            assert!(!st.take_tab_suppress());
+            // 向右拖过第二个标签中点：顺序不变。
+            st.begin_tab_drag(3, 140.0);
+            st.drag_tab_to(160.0);
+            assert_eq!(
+                st.tabs
+                    .with_untracked(|l| l.iter().map(|t| t.page).collect::<Vec<_>>()),
+                vec![Page::Overview, Page::Monitor, Page::Processes]
+            );
+            // 继续拖到第一个标签之前：第三个标签排到最前。
+            st.drag_tab_to(20.0);
+            assert_eq!(
+                st.tabs
+                    .with_untracked(|l| l.iter().map(|t| t.page).collect::<Vec<_>>()),
+                vec![Page::Processes, Page::Overview, Page::Monitor]
+            );
+            st.on_mouse_up();
+            assert!(st.tab_drag.get_untracked().is_none());
+            // 拖动结束后抑制一次点击选中，避免释放鼠标时误切回被拖标签。
+            assert!(st.take_tab_suppress());
+            assert!(!st.take_tab_suppress());
             set_nav_state(None);
         });
     }

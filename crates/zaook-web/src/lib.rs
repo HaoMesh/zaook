@@ -1191,7 +1191,6 @@ fn topbar(
     theme_mode: Signal<ThemeMode>,
     health: Signal<Option<HealthData>>,
     monitor: MonitorState,
-    mobile_open: Signal<bool>,
     auth_username: Signal<Option<SharedString>>,
     logout_busy: Signal<bool>,
     on_cycle_theme: impl Fn() + 'static,
@@ -1210,256 +1209,130 @@ fn topbar(
         } else {
             0.0
         };
-        window().width.0 - sidebar_w < 680.0
+        window().width.0 - sidebar_w < 900.0
     });
     view()
-        .h(px(56.0))
-        .px(move || px(if compact.get() { 14.0 } else { 24.0 }))
+        .flex_none()
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap(move || px(if compact.get() { 8.0 } else { 16.0 }))
-        .border_b_1()
+        .gap(px(6.0))
+        .child(when(
+            move || !compact.get(),
+            move || {
+                view()
+                    .flex_none()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(999.0))
+                    .bg(move || theme().muted.opacity(0.75))
+                    .child(
+                        text(move || {
+                            latest.with(|s| desktop_ui::topbar::metrics_label(s.as_ref(), true))
+                        })
+                        .text_size(px(11.0))
+                        .text_color(move || theme().foreground),
+                    )
+            },
+        ))
+        .child(when(
+            move || desktop.get() && !compact.get(),
+            move || {
+                status_badge(
+                    move || health_label(health.get().as_ref()),
+                    move || health_tone(health.get().as_ref()),
+                )
+            },
+        ))
+        .child(task_ui::task_center(move || compact.get()))
+        .child(topbar_action(
+            nsh_core::t!("command_palette.open"),
+            move || on_open_palette(),
+            icons::icon(icons::Icon::Search)
+                .w(px(15.0))
+                .h(px(15.0))
+                .text_color(move || theme().foreground)
+                .into_element(),
+        ))
+        .child(when(
+            move || desktop.get(),
+            move || {
+                topbar_action(
+                    nsh_core::t!("desktop_ui.mode_switch_desktop"),
+                    move || desk.switch_mode(true),
+                    icons::icon(icons::Icon::System)
+                        .w(px(15.0))
+                        .h(px(15.0))
+                        .text_color(move || theme().foreground)
+                        .into_element(),
+                )
+            },
+        ))
+        .child(topbar_action(
+            nsh_core::t!("common.toggle_theme"),
+            on_cycle_theme,
+            theme_icon(theme_mode),
+        ))
+        .child(when(
+            move || auth_username.get().is_some(),
+            move || {
+                text(move || {
+                    auth_username
+                        .get()
+                        .map(|name| name.to_string())
+                        .unwrap_or_default()
+                })
+                .max_w(px(110.0))
+                .truncate()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground)
+            },
+        ))
+        .child(topbar_action_with(
+            nsh_core::t!("auth.logout"),
+            on_logout,
+            icons::icon(icons::Icon::LogOut)
+                .w(px(15.0))
+                .h(px(15.0))
+                .text_color(move || theme().destructive)
+                .into_element(),
+            move || logout_busy.get(),
+        ))
+}
+
+/// 合并顶栏的图标按钮：只显示图标，文字通过无障碍标签提供。
+fn topbar_action(
+    label: String,
+    on_press: impl Fn() + 'static,
+    glyph: AnyElement,
+) -> impl IntoElement {
+    topbar_action_with(label, on_press, glyph, || false)
+}
+
+fn topbar_action_with(
+    label: String,
+    on_press: impl Fn() + 'static,
+    glyph: AnyElement,
+    disabled: impl Fn() -> bool + 'static,
+) -> impl IntoElement {
+    button()
+        .h(px(30.0))
+        .w(px(30.0))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.0))
+        .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().background)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(when(
-                    move || !desktop.get(),
-                    move || {
-                        button()
-                            .w(px(32.0))
-                            .h(px(32.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .on_press(move || mobile_open.set(true))
-                            .child(
-                                text("≡")
-                                    .text_size(px(16.0))
-                                    .text_color(move || theme().foreground),
-                            )
-                    },
-                ))
-                .child(when(
-                    move || !desktop.get(),
-                    move || {
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                text(nsh_core::t!("app.name"))
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_size(px(16.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(
-                                text(nsh_core::t!("app.subtitle"))
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                    },
-                )),
-        )
-        .child(
-            view()
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(when(
-                    move || !compact.get(),
-                    move || {
-                        view()
-                            .flex_none()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(999.0))
-                            .bg(move || theme().muted.opacity(0.75))
-                            .child(
-                                text(move || {
-                                    latest.with(|s| {
-                                        desktop_ui::topbar::metrics_label(s.as_ref(), true)
-                                    })
-                                })
-                                .text_size(px(11.0))
-                                .text_color(move || theme().foreground),
-                            )
-                    },
-                ))
-                .child(when(
-                    move || desktop.get() && !compact.get(),
-                    move || {
-                        status_badge(
-                            move || health_label(health.get().as_ref()),
-                            move || health_tone(health.get().as_ref()),
-                        )
-                    },
-                ))
-                .child(task_ui::task_center())
-                .child(
-                    button()
-                        .h(px(32.0))
-                        .px(move || px(if compact.get() { 8.0 } else { 10.0 }))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .bg(move || theme().background)
-                        .hover(move |s| s.bg(move || theme().accent))
-                        .accessibility_label(nsh_core::t!("command_palette.open"))
-                        .on_press(move || on_open_palette())
-                        .child(
-                            icons::icon(icons::Icon::Search).text_color(move || theme().foreground),
-                        )
-                        .child(when(
-                            move || !compact.get(),
-                            move || {
-                                text(nsh_core::t!("command_palette.topbar_label"))
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground)
-                            },
-                        ))
-                        .child(when(
-                            move || !compact.get(),
-                            move || {
-                                view()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(move || theme().muted.opacity(0.8))
-                                    .child(
-                                        text("Ctrl+K")
-                                            .text_size(px(10.0))
-                                            .text_color(move || theme().muted_foreground),
-                                    )
-                            },
-                        )),
-                )
-                .child(when(
-                    move || desktop.get(),
-                    move || {
-                        let label = nsh_core::t!("desktop_ui.mode_switch_desktop");
-                        button()
-                            .h(px(32.0))
-                            .px(px(8.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .hover(|s| s.bg(move || theme().accent))
-                            .accessibility_label(label.clone())
-                            .on_press(move || desk.switch_mode(true))
-                            .child(
-                                icons::icon(icons::Icon::System)
-                                    .text_color(move || theme().foreground),
-                            )
-                            .child(when(
-                                move || !compact.get(),
-                                move || {
-                                    text(label.clone())
-                                        .text_size(px(12.0))
-                                        .text_color(move || theme().foreground)
-                                },
-                            ))
-                            .child(
-                                text(nsh_core::t!("desktop_ui.experimental_badge"))
-                                    .text_size(px(10.0))
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                    },
-                ))
-                .child(
-                    button()
-                        .h(px(32.0))
-                        .px(move || px(if compact.get() { 8.0 } else { 12.0 }))
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .bg(move || theme().background)
-                        .hover(move |s| s.bg(move || theme().accent))
-                        .accessibility_label(nsh_core::t!("common.toggle_theme"))
-                        .on_press(on_cycle_theme)
-                        .child(theme_icon(theme_mode))
-                        .child(when(
-                            move || desktop.get() && !compact.get(),
-                            move || {
-                                text(move || theme_mode.get().label())
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || theme().foreground)
-                            },
-                        )),
-                )
-                .child(when(
-                    move || auth_username.get().is_some(),
-                    move || {
-                        text(move || {
-                            auth_username
-                                .get()
-                                .map(|name| name.to_string())
-                                .unwrap_or_default()
-                        })
-                        .max_w(px(110.0))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground)
-                    },
-                ))
-                .child(
-                    button()
-                        .h(px(32.0))
-                        .px(px(10.0))
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .bg(move || theme().background)
-                        .hover(move |s| s.bg(move || theme().accent))
-                        .active(|s| s.opacity(0.85))
-                        .disabled(move || logout_busy.get())
-                        .disabled_style(|s| s.opacity(0.6))
-                        .on_press(on_logout)
-                        .child(
-                            text(move || {
-                                if logout_busy.get() {
-                                    nsh_core::t!("auth.logout_busy")
-                                } else {
-                                    nsh_core::t!("auth.logout")
-                                }
-                            })
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || theme().destructive),
-                        ),
-                ),
-        )
+        .hover(move |s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.85))
+        .disabled(disabled)
+        .disabled_style(|s| s.opacity(0.6))
+        .accessibility_label(label)
+        .on_press(on_press)
+        .child(glyph)
 }
 
 // ---------------------------------------------------------------------------
@@ -1516,7 +1389,6 @@ fn authed_shell(
     let files_request = signal(0_u64);
     let workspace = workspace_ui::WorkspaceState::new(active.get_untracked());
     workspace_ui::set_nav_state(Some(workspace));
-    workspace_ui::bind_shortcut(workspace);
     let monitor_for_bar = monitor_state.clone();
     let monitor_for_overview = monitor_for_bar.clone();
     let monitor_enabled_for_overview = modules_state.clone();
@@ -1529,9 +1401,7 @@ fn authed_shell(
         if desk.enabled.get() {
             desk.active.get() == Some(AppId::Terminal)
         } else {
-            active.get() == Page::Terminal
-                || workspace.is_bottom_terminal()
-                || workspace.is_split_terminal()
+            active.get() == Page::Terminal || workspace.is_split_terminal()
         }
     });
     effect(move || keyboard.set_keyboard_enabled(terminal_active.get()));
@@ -1748,25 +1618,83 @@ fn authed_shell(
                             .min_w(px(0.0))
                             .overflow_hidden()
                             .flex_col()
-                            .child(dynamic(move || {
-                                workspace_ui::tabbar(workspace, move |target| {
-                                    navigate_to(target, active, mobile_open, current_url);
-                                })
-                            }))
-                            .child(topbar(
-                                desktop,
-                                desk,
-                                collapsed,
-                                theme_mode,
-                                health,
-                                monitor_for_bar.clone(),
-                                mobile_open,
-                                auth_username,
-                                logout_busy,
-                                on_cycle_theme,
-                                on_logout,
-                                topbar_palette,
-                            ))
+                            .child(
+                                view()
+                                    .h(px(44.0))
+                                    .flex_none()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .px(px(10.0))
+                                    .border_b_1()
+                                    .border_color(move || theme().border)
+                                    .bg(move || theme().background)
+                                    .child(when(
+                                        move || !desktop.get(),
+                                        move || {
+                                            button()
+                                                .w(px(30.0))
+                                                .h(px(30.0))
+                                                .flex_none()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(8.0))
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .accessibility_label(nsh_core::t!("nav.expand"))
+                                                .on_press(move || mobile_open.set(true))
+                                                .child(
+                                                    text("≡")
+                                                        .text_size(px(16.0))
+                                                        .text_color(move || theme().foreground),
+                                                )
+                                        },
+                                    ))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .overflow_hidden()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .child(dynamic(move || {
+                                                        workspace_ui::tabbar(
+                                                            workspace,
+                                                            move |target| {
+                                                                navigate_to(
+                                                                    target,
+                                                                    active,
+                                                                    mobile_open,
+                                                                    current_url,
+                                                                );
+                                                            },
+                                                        )
+                                                    })),
+                                            )
+                                            .child(workspace_ui::split_toggle(workspace)),
+                                    )
+                                    .child(topbar(
+                                        desktop,
+                                        desk,
+                                        collapsed,
+                                        theme_mode,
+                                        health,
+                                        monitor_for_bar.clone(),
+                                        auth_username,
+                                        logout_busy,
+                                        on_cycle_theme,
+                                        on_logout,
+                                        topbar_palette,
+                                    )),
+                            )
                             .child(workspace_ui::page_area(
                                 workspace,
                                 classic_pages,

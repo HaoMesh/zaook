@@ -78,6 +78,7 @@ pub enum Icon {
     PieChart,
     Copy,
     Images,
+    LogOut,
 }
 
 // Shield with flame
@@ -269,6 +270,9 @@ const COPY_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" hei
 // Lucide `images`
 const IMAGES_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 22H4a2 2 0 0 1-2-2V6"/><path d="m22 13-1.296-1.296a2.41 2.41 0 0 0-3.408 0L11 18"/><circle cx="12" cy="8" r="2"/><rect width="16" height="16" x="6" y="2" rx="2"/></svg>"#;
 
+// Lucide `log-out`
+const LOG_OUT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/></svg>"#;
+
 impl Icon {
     /// Returns the inline SVG markup for this icon.
     pub const fn markup(self) -> &'static str {
@@ -337,6 +341,7 @@ impl Icon {
             Icon::PieChart => PIE_CHART_SVG,
             Icon::Copy => COPY_SVG,
             Icon::Images => IMAGES_SVG,
+            Icon::LogOut => LOG_OUT_SVG,
         }
     }
 }
