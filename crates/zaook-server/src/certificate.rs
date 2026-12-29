@@ -763,6 +763,7 @@ pub fn start_scheduler(state: AppState) {
         let access = FileAccess {
             state,
             actor: "system".into(),
+            role: "admin".into(),
             ip: "".into(),
         };
         loop {

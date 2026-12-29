@@ -477,6 +477,55 @@ CREATE TABLE IF NOT EXISTS process_snapshots (
 CREATE INDEX IF NOT EXISTS idx_process_snapshots_ts ON process_snapshots(ts DESC);
 "#,
     ),
+    (
+        20,
+        r#"
+CREATE TABLE IF NOT EXISTS roles (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    name             TEXT NOT NULL UNIQUE,
+    description      TEXT NOT NULL DEFAULT '',
+    permissions_json TEXT NOT NULL DEFAULT '[]',
+    builtin          INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO roles (name, description, permissions_json, builtin, created_at, updated_at)
+VALUES
+('admin', '内置管理员角色，拥有全部权限', '["*"]', 1,
+ CAST(strftime('%s', 'now') AS INTEGER), CAST(strftime('%s', 'now') AS INTEGER)),
+('operator', '内置运维角色，可管理业务模块', '["system.read","audit.read","files.read","files.write","metrics.read","terminal.read","terminal.execute","recordings.manage","network.read","firewall.manage","docker.read","docker.manage","ops.read","processes.manage","ports.read","services.manage","cron.manage","cron.run","apps.read","apps.manage","websites.read","websites.manage","website.read","website.manage","certificates.read","certificates.manage","databases.read","databases.manage","firewalls.read","firewalls.manage","ssh.read","ssh.manage","syslog.read","syslog.manage","mail.read","mail.manage","ftp.read","ftp.manage","backups.read","backups.manage","tasks.manage","monitor.read","monitor.manage"]', 1,
+ CAST(strftime('%s', 'now') AS INTEGER), CAST(strftime('%s', 'now') AS INTEGER)),
+('viewer', '内置只读角色，仅可查看', '["system.read","files.read","metrics.read","terminal.read","network.read","docker.read","ops.read","ports.read","apps.read","websites.read","website.read","certificates.read","databases.read","firewalls.read","ssh.read","syslog.read","mail.read","ftp.read","backups.read","monitor.read"]', 1,
+ CAST(strftime('%s', 'now') AS INTEGER), CAST(strftime('%s', 'now') AS INTEGER));
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL,
+    key_prefix   TEXT NOT NULL,
+    key_hash     TEXT NOT NULL UNIQUE,
+    role         TEXT NOT NULL,
+    scopes_json  TEXT NOT NULL DEFAULT '[]',
+    expires_at   INTEGER,
+    last_used_at INTEGER,
+    created_at   INTEGER NOT NULL,
+    revoked_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
+
+CREATE TABLE IF NOT EXISTS login_logs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    username   TEXT NOT NULL,
+    ip         TEXT NOT NULL,
+    user_agent TEXT NOT NULL DEFAULT '',
+    result     TEXT NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_login_logs_created_at ON login_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_login_logs_result ON login_logs(result);
+CREATE INDEX IF NOT EXISTS idx_login_logs_ip ON login_logs(ip);
+"#,
+    ),
 ];
 
 fn now_unix() -> i64 {
@@ -484,6 +533,17 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[allow(dead_code)]
@@ -586,6 +646,43 @@ pub struct UserRow {
     pub totp_enabled: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoleRow {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub permissions_json: String,
+    pub builtin: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub user_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiKeyRow {
+    pub id: i64,
+    pub name: String,
+    pub key_prefix: String,
+    pub key_hash: String,
+    pub role: String,
+    pub scopes_json: String,
+    pub expires_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+    pub created_at: i64,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LoginLogRow {
+    pub id: i64,
+    pub username: String,
+    pub ip: String,
+    pub user_agent: String,
+    pub result: String,
+    pub reason: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -1903,6 +2000,367 @@ impl Db {
                 params![password_hash, now_unix(), user_id],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Roles
+    // -----------------------------------------------------------------------
+
+    fn map_role_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoleRow> {
+        Ok(RoleRow {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            description: row.get(2)?,
+            permissions_json: row.get(3)?,
+            builtin: row.get::<_, i64>(4)? != 0,
+            created_at: row.get(5)?,
+            updated_at: row.get(6)?,
+            user_count: row.get::<_, i64>(7)?.max(0) as u64,
+        })
+    }
+
+    const ROLE_COLUMNS: &'static str = "r.id, r.name, r.description, r.permissions_json, r.builtin, r.created_at, r.updated_at, (SELECT COUNT(*) FROM users u WHERE u.role = r.name)";
+
+    pub async fn list_roles(&self) -> Result<Vec<RoleRow>, AppError> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {} FROM roles r ORDER BY r.builtin DESC, r.id ASC",
+                Self::ROLE_COLUMNS
+            ))?;
+            let rows = stmt
+                .query_map([], Self::map_role_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn find_role_by_id(&self, id: i64) -> Result<Option<RoleRow>, AppError> {
+        self.with_conn(move |c| {
+            Ok(c.query_row(
+                &format!("SELECT {} FROM roles r WHERE r.id = ?1", Self::ROLE_COLUMNS),
+                params![id],
+                Self::map_role_row,
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    pub async fn find_role_by_name(&self, name: &str) -> Result<Option<RoleRow>, AppError> {
+        let name = name.to_string();
+        self.with_conn(move |c| {
+            Ok(c.query_row(
+                &format!(
+                    "SELECT {} FROM roles r WHERE r.name = ?1",
+                    Self::ROLE_COLUMNS
+                ),
+                params![name],
+                Self::map_role_row,
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    pub async fn create_role(
+        &self,
+        name: String,
+        description: String,
+        permissions_json: String,
+        now: i64,
+    ) -> Result<i64, AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO roles (name, description, permissions_json, builtin, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?4)",
+                params![name, description, permissions_json, now],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+    }
+
+    /// Updates a custom role and keeps user assignments in sync when renamed.
+    pub async fn update_role(
+        &self,
+        id: i64,
+        name: String,
+        description: String,
+        permissions_json: String,
+        now: i64,
+    ) -> Result<usize, AppError> {
+        self.with_conn(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let old_name: Option<String> = tx
+                .query_row(
+                    "SELECT name FROM roles WHERE id = ?1 AND builtin = 0",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(old_name) = old_name else {
+                return Ok(0);
+            };
+            let changed = tx.execute(
+                "UPDATE roles SET name = ?1, description = ?2, permissions_json = ?3, updated_at = ?4
+                 WHERE id = ?5 AND builtin = 0",
+                params![name, description, permissions_json, now, id],
+            )?;
+            if old_name != name {
+                tx.execute(
+                    "UPDATE users SET role = ?1, updated_at = ?2 WHERE role = ?3",
+                    params![name, now, old_name],
+                )?;
+                tx.execute(
+                    "UPDATE api_keys SET role = ?1 WHERE role = ?2",
+                    params![name, old_name],
+                )?;
+            }
+            tx.commit()?;
+            Ok(changed)
+        })
+        .await
+    }
+
+    pub async fn delete_role(&self, id: i64) -> Result<usize, AppError> {
+        self.with_conn(move |c| {
+            let n = c.execute(
+                "DELETE FROM roles WHERE id = ?1 AND builtin = 0",
+                params![id],
+            )?;
+            Ok(n)
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // API keys
+    // -----------------------------------------------------------------------
+
+    fn map_api_key_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKeyRow> {
+        Ok(ApiKeyRow {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            key_prefix: row.get(2)?,
+            key_hash: row.get(3)?,
+            role: row.get(4)?,
+            scopes_json: row.get(5)?,
+            expires_at: row.get(6)?,
+            last_used_at: row.get(7)?,
+            created_at: row.get(8)?,
+            revoked_at: row.get(9)?,
+        })
+    }
+
+    const API_KEY_COLUMNS: &'static str = "id, name, key_prefix, key_hash, role, scopes_json, expires_at, last_used_at, created_at, revoked_at";
+
+    pub async fn list_api_keys(&self) -> Result<Vec<ApiKeyRow>, AppError> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {} FROM api_keys ORDER BY id DESC",
+                Self::API_KEY_COLUMNS
+            ))?;
+            let rows = stmt
+                .query_map([], Self::map_api_key_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn find_api_key_by_id(&self, id: i64) -> Result<Option<ApiKeyRow>, AppError> {
+        self.with_conn(move |c| {
+            Ok(c.query_row(
+                &format!(
+                    "SELECT {} FROM api_keys WHERE id = ?1",
+                    Self::API_KEY_COLUMNS
+                ),
+                params![id],
+                Self::map_api_key_row,
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    pub async fn find_api_key_by_hash(
+        &self,
+        key_hash: String,
+    ) -> Result<Option<ApiKeyRow>, AppError> {
+        self.with_conn(move |c| {
+            Ok(c.query_row(
+                &format!(
+                    "SELECT {} FROM api_keys WHERE key_hash = ?1",
+                    Self::API_KEY_COLUMNS
+                ),
+                params![key_hash],
+                Self::map_api_key_row,
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_api_key(
+        &self,
+        name: String,
+        key_prefix: String,
+        key_hash: String,
+        role: String,
+        scopes_json: String,
+        expires_at: Option<i64>,
+        now: i64,
+    ) -> Result<i64, AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO api_keys (name, key_prefix, key_hash, role, scopes_json, expires_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![name, key_prefix, key_hash, role, scopes_json, expires_at, now],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+    }
+
+    pub async fn update_api_key(
+        &self,
+        id: i64,
+        name: String,
+        role: String,
+        scopes_json: String,
+        expires_at: Option<i64>,
+    ) -> Result<usize, AppError> {
+        self.with_conn(move |c| {
+            let n = c.execute(
+                "UPDATE api_keys SET name = ?1, role = ?2, scopes_json = ?3, expires_at = ?4
+                 WHERE id = ?5 AND revoked_at IS NULL",
+                params![name, role, scopes_json, expires_at, id],
+            )?;
+            Ok(n)
+        })
+        .await
+    }
+
+    pub async fn revoke_api_key(&self, id: i64, now: i64) -> Result<usize, AppError> {
+        self.with_conn(move |c| {
+            let n = c.execute(
+                "UPDATE api_keys SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+                params![now, id],
+            )?;
+            Ok(n)
+        })
+        .await
+    }
+
+    pub async fn delete_api_key(&self, id: i64) -> Result<usize, AppError> {
+        self.with_conn(move |c| {
+            let n = c.execute("DELETE FROM api_keys WHERE id = ?1", params![id])?;
+            Ok(n)
+        })
+        .await
+    }
+
+    pub async fn touch_api_key(&self, id: i64, now: i64) -> Result<(), AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "UPDATE api_keys SET last_used_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Login logs
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_login_log(
+        &self,
+        username: String,
+        ip: String,
+        user_agent: String,
+        result: String,
+        reason: String,
+        created_at: i64,
+    ) -> Result<i64, AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO login_logs (username, ip, user_agent, result, reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![username, ip, user_agent, result, reason, created_at],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_login_logs(
+        &self,
+        page: u64,
+        page_size: u64,
+        result: Option<String>,
+        ip: Option<String>,
+        username: Option<String>,
+        from: Option<i64>,
+        to: Option<i64>,
+    ) -> Result<(Vec<LoginLogRow>, u64), AppError> {
+        let result = result.unwrap_or_default();
+        let ip_pattern = ip
+            .map(|v| format!("%{}%", escape_like(&v)))
+            .unwrap_or_default();
+        let username_pattern = username
+            .map(|v| format!("%{}%", escape_like(&v)))
+            .unwrap_or_default();
+        let from = from.unwrap_or(0);
+        let to = to.unwrap_or(0);
+        self.with_conn(move |c| {
+            let where_sql = "WHERE (?1 = '' OR result = ?1)
+                AND (?2 = '' OR ip LIKE ?2 ESCAPE '\\')
+                AND (?3 = '' OR username LIKE ?3 ESCAPE '\\')
+                AND (?4 <= 0 OR created_at >= ?4)
+                AND (?5 <= 0 OR created_at <= ?5)";
+            let total: i64 = c.query_row(
+                &format!("SELECT COUNT(*) FROM login_logs {where_sql}"),
+                params![result, ip_pattern, username_pattern, from, to],
+                |row| row.get(0),
+            )?;
+            let mut stmt = c.prepare(&format!(
+                "SELECT id, username, ip, user_agent, result, reason, created_at
+                 FROM login_logs {where_sql}
+                 ORDER BY created_at DESC, id DESC LIMIT ?6 OFFSET ?7"
+            ))?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        result,
+                        ip_pattern,
+                        username_pattern,
+                        from,
+                        to,
+                        page_size as i64,
+                        ((page - 1) * page_size) as i64
+                    ],
+                    |row| {
+                        Ok(LoginLogRow {
+                            id: row.get(0)?,
+                            username: row.get(1)?,
+                            ip: row.get(2)?,
+                            user_agent: row.get(3)?,
+                            result: row.get(4)?,
+                            reason: row.get(5)?,
+                            created_at: row.get(6)?,
+                        })
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((rows, total.max(0) as u64))
         })
         .await
     }
