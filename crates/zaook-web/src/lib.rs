@@ -1606,6 +1606,13 @@ fn authed_shell(
                     .min_h(px(0.0))
                     .overflow_hidden()
                     .flex_row()
+                    .cursor(move || {
+                        if workspace.is_tab_dragging() {
+                            Cursor::Grabbing
+                        } else {
+                            Cursor::Auto
+                        }
+                    })
                     .on_mouse_move(move |e: &MouseEvent| workspace.on_mouse_move(e))
                     .on_mouse_up(move |_: &MouseEvent| workspace.on_mouse_up())
                     .child(when(

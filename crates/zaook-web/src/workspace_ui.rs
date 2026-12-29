@@ -21,7 +21,15 @@ fn tab_reorder_animation() -> LayoutAnimation {
     }
 }
 
-fn tab_reorder_target(tabs: &[Tab], rects: &[TabRect], drag_id: u64, x: f32) -> Option<usize> {
+fn tab_reorder_target(
+    tabs: &[Tab],
+    rects: &[TabRect],
+    drag_id: u64,
+    local_x: f32,
+) -> Option<usize> {
+    if tabs.len() <= 1 {
+        return None;
+    }
     let from = tabs.iter().position(|tab| tab.id == drag_id)?;
     let total = tabs.len();
     let mut target = 0_usize;
@@ -30,7 +38,7 @@ fn tab_reorder_target(tabs: &[Tab], rects: &[TabRect], drag_id: u64, x: f32) -> 
             continue;
         }
         if let Some(rect) = rects.iter().find(|rect| rect.id == tab.id)
-            && (rect.left + rect.right) / 2.0 < x
+            && (rect.left + rect.right) / 2.0 < local_x
         {
             target += 1;
         }
@@ -39,16 +47,39 @@ fn tab_reorder_target(tabs: &[Tab], rects: &[TabRect], drag_id: u64, x: f32) -> 
     (target != from).then_some(target)
 }
 
+fn project_tab_rects(tabs: &[Tab], rects: &mut Vec<TabRect>) {
+    let base_x = tabs
+        .iter()
+        .filter_map(|tab| rects.iter().find(|r| r.id == tab.id).map(|r| r.left))
+        .reduce(f32::min)
+        .unwrap_or(0.0);
+    let mut cursor = base_x;
+    let mut next = Vec::with_capacity(tabs.len());
+    for tab in tabs {
+        if let Some(existing) = rects.iter().find(|r| r.id == tab.id) {
+            let width = (existing.right - existing.left).max(0.0);
+            next.push(TabRect {
+                id: tab.id,
+                left: cursor,
+                right: cursor + width,
+            });
+            cursor += width + TAB_GAP;
+        }
+    }
+    *rects = next;
+}
+
 use crate::{
     Page,
     desktop_ui::{load_flag, save_flag},
-    icons::{Icon, icon},
+    icons::{Icon, icon, icon_sized},
 };
 
 const SPLIT_KEY: &str = "zaook.workspace.split";
 const RATIO_KEY: &str = "zaook.workspace.ratio";
 const SECONDARY_KEY: &str = "zaook.workspace.secondary";
 const MAX_TABS: usize = 8;
+const TAB_GAP: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tab {
@@ -65,6 +96,7 @@ pub(super) enum DragKind {
 struct TabDrag {
     id: u64,
     start_x: f32,
+    row_origin_x: f32,
     moved: bool,
 }
 
@@ -107,6 +139,7 @@ pub(super) struct WorkspaceState {
     drag: Signal<Option<DragKind>>,
     tab_drag: Signal<Option<TabDrag>>,
     tab_rects: Signal<Vec<TabRect>>,
+    hovered_tab: Signal<Option<u64>>,
     tab_suppress_click: Signal<bool>,
     seq: Signal<u64>,
     bounds: Signal<(f32, f32, f32, f32)>,
@@ -135,6 +168,7 @@ impl WorkspaceState {
             drag: signal(None),
             tab_drag: signal(None),
             tab_rects: signal(Vec::new()),
+            hovered_tab: signal(None),
             tab_suppress_click: signal(false),
             seq: signal(1),
             bounds: signal((0.0, 0.0, 0.0, 0.0)),
@@ -191,12 +225,14 @@ impl WorkspaceState {
 
     fn close(self, id: u64) -> Option<Page> {
         let mut target = None;
+        let mut removed = false;
         self.tabs.update(|list| {
             if list.len() <= 1 {
                 return;
             }
             if let Some(pos) = list.iter().position(|t| t.id == id) {
                 list.remove(pos);
+                removed = true;
                 if self.active.get_untracked() == id
                     && let Some(next) = list.get(pos.min(list.len() - 1)).copied()
                 {
@@ -206,6 +242,17 @@ impl WorkspaceState {
                 }
             }
         });
+        if removed {
+            self.prune_tab_rects();
+            if self.tab_drag.get_untracked().is_some_and(|d| d.id == id)
+                || self.tabs.with_untracked(|list| list.len() <= 1)
+            {
+                self.tab_drag.set(None);
+            }
+            if self.hovered_tab.get_untracked() == Some(id) {
+                self.hovered_tab.set(None);
+            }
+        }
         target
     }
 
@@ -221,6 +268,7 @@ impl WorkspaceState {
                 page: Page::Overview,
             });
         });
+        self.prune_tab_rects();
         self.active.set(next);
         self.current.set(Page::Overview);
         next
@@ -237,11 +285,48 @@ impl WorkspaceState {
         save_flag(SECONDARY_KEY, page.slug());
     }
 
-    fn begin_tab_drag(self, id: u64, start_x: f32) {
+    fn prune_tab_rects(self) {
+        self.tabs.with_untracked(|tabs| {
+            self.tab_rects.update(|rects| {
+                rects.retain(|r| tabs.iter().any(|t| t.id == r.id));
+            });
+        });
+    }
+
+    fn hover_tab(self, id: u64) {
+        self.hovered_tab.set(Some(id));
+    }
+
+    fn unhover_tab(self, id: u64) {
+        if self.hovered_tab.get_untracked() == Some(id) {
+            self.hovered_tab.set(None);
+        }
+    }
+
+    pub(super) fn is_tab_dragging(self) -> bool {
+        self.tab_drag
+            .with(|drag| drag.as_ref().is_some_and(|d| d.moved))
+    }
+
+    fn begin_tab_drag(self, id: u64, page_x: f32, local_x: f32) {
+        if self.tabs.with_untracked(|list| list.len() <= 1) {
+            self.tab_drag.set(None);
+            self.tab_suppress_click.set(false);
+            return;
+        }
+        let row_origin_x = self
+            .tab_rects
+            .with_untracked(|list| {
+                list.iter()
+                    .find(|r| r.id == id)
+                    .map(|r| (page_x - local_x) - r.left)
+            })
+            .unwrap_or(0.0);
         self.tab_suppress_click.set(false);
         self.tab_drag.set(Some(TabDrag {
             id,
-            start_x,
+            start_x: page_x,
+            row_origin_x,
             moved: false,
         }));
     }
@@ -287,21 +372,29 @@ impl WorkspaceState {
     }
 
     /// 拖动标签时按指针水平位置计算目标槽位并即时重排。
-    fn drag_tab_to(self, x: f32) -> bool {
+    fn drag_tab_to(self, page_x: f32) -> bool {
         let Some(mut drag) = self.tab_drag.get_untracked() else {
             return false;
         };
+        if self
+            .tabs
+            .with_untracked(|list| list.len() <= 1 || !list.iter().any(|t| t.id == drag.id))
+        {
+            self.tab_drag.set(None);
+            return false;
+        }
         if !drag.moved {
-            if (x - drag.start_x).abs() < TAB_DRAG_THRESHOLD {
+            if (page_x - drag.start_x).abs() < TAB_DRAG_THRESHOLD {
                 return false;
             }
             drag.moved = true;
             self.tab_drag.set(Some(drag));
         }
+        let local_x = page_x - drag.row_origin_x;
         let rects = self.tab_rects.get_untracked();
         let target = self
             .tabs
-            .with_untracked(|list| tab_reorder_target(list, &rects, drag.id, x));
+            .with_untracked(|list| tab_reorder_target(list, &rects, drag.id, local_x));
         let Some(target) = target else {
             return false;
         };
@@ -312,6 +405,10 @@ impl WorkspaceState {
                 let insert = target.min(list.len());
                 list.insert(insert, tab);
             }
+        });
+        self.tab_rects.update(|rects| {
+            self.tabs
+                .with_untracked(|tabs| project_tab_rects(tabs, rects))
         });
         true
     }
@@ -391,7 +488,7 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(TAB_GAP))
         .child(each(
             move || state.tabs.get(),
             |tab| tab.id,
@@ -402,14 +499,26 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                 let open = on_select;
                 let layout_state = state;
                 let press_state = state;
+                let up_state = state;
+                let hover_state = state;
+                let unhover_state = state;
                 view()
                     .h(px(28.0))
                     .flex_none()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
-                    .px(px(10.0))
+                    .gap(px(5.0))
+                    .px(px(8.0))
                     .rounded(px(7.0))
+                    .cursor(move || {
+                        if state.tab_drag.with(Option::is_some) {
+                            Cursor::Grabbing
+                        } else if state.tabs.with(|list| list.len() > 1) {
+                            Cursor::Grab
+                        } else {
+                            Cursor::Pointer
+                        }
+                    })
                     .z_index(move || {
                         if state
                             .tab_drag
@@ -423,12 +532,15 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                     .bg(move || {
                         let is_dragging = state
                             .tab_drag
-                            .with(|drag| drag.as_ref().is_some_and(|d| d.id == tab_id));
+                            .with(|drag| drag.as_ref().is_some_and(|d| d.id == tab_id && d.moved));
                         let is_active = state.active.get() == tab_id;
+                        let is_hovered = state.hovered_tab.get() == Some(tab_id);
                         if is_dragging {
-                            theme().primary.opacity(0.2)
+                            theme().primary.opacity(0.20)
                         } else if is_active {
                             theme().card
+                        } else if is_hovered {
+                            theme().accent.opacity(0.65)
                         } else {
                             theme().muted.opacity(0.0)
                         }
@@ -437,22 +549,34 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                     .border_color(move || {
                         let is_dragging = state
                             .tab_drag
-                            .with(|drag| drag.as_ref().is_some_and(|d| d.id == tab_id));
+                            .with(|drag| drag.as_ref().is_some_and(|d| d.id == tab_id && d.moved));
                         let is_active = state.active.get() == tab_id;
+                        let is_hovered = state.hovered_tab.get() == Some(tab_id);
                         if is_dragging {
-                            theme().primary.opacity(0.8)
+                            theme().primary.opacity(0.85)
                         } else if is_active {
                             theme().primary.opacity(0.45)
+                        } else if is_hovered {
+                            theme().border.opacity(0.6)
                         } else {
                             theme().border.opacity(0.0)
                         }
                     })
+                    .on_mouse_enter(move |_: &MouseEvent| hover_state.hover_tab(tab_id))
+                    .on_mouse_leave(move |_: &MouseEvent| unhover_state.unhover_tab(tab_id))
                     .on_layout(move |bounds: &Bounds<Points>| {
                         let left = bounds.origin.x.0;
                         layout_state.record_tab_rect(tab_id, left, left + bounds.size.width.0);
                     })
                     .on_press_down(move |event: &PressEvent| {
-                        press_state.begin_tab_drag(tab_id, event.page_position.x.0);
+                        press_state.begin_tab_drag(
+                            tab_id,
+                            event.page_position.x.0,
+                            event.position.x.0,
+                        );
+                    })
+                    .on_press_up(move |_: &PressEvent| {
+                        up_state.end_tab_drag();
                     })
                     .on_press(move || {
                         if sel.take_tab_suppress() {
@@ -462,6 +586,41 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                             open(page);
                         }
                     })
+                    .child(when(
+                        move || state.tabs.with(|list| list.len()) > 1,
+                        move || {
+                            view()
+                                .w(px(12.0))
+                                .h(px(16.0))
+                                .flex_none()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .transition_opacity()
+                                .opacity(move || {
+                                    let is_dragging = state
+                                        .tab_drag
+                                        .with(|drag| drag.as_ref().is_some_and(|d| d.id == tab_id));
+                                    if is_dragging {
+                                        1.0_f32
+                                    } else if state.hovered_tab.get() == Some(tab_id) {
+                                        0.85_f32
+                                    } else {
+                                        0.0_f32
+                                    }
+                                })
+                                .child(icon_sized(Icon::GripVertical, 12.0).text_color(move || {
+                                    let dragging_self = state
+                                        .tab_drag
+                                        .with(|drag| drag.as_ref().is_some_and(|d| d.id == tab_id));
+                                    if dragging_self {
+                                        theme().primary
+                                    } else {
+                                        theme().muted_foreground
+                                    }
+                                }))
+                        },
+                    ))
                     .child(
                         svg(move || ImageSrc::svg_markup(tab_sig.get().page.icon().markup()))
                             .w(px(13.0))
@@ -502,6 +661,9 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(move || theme().accent))
+                                .accessibility_label(nsh_core::t!("workspace_ui.close_tab"))
                                 .on_press(move || {
                                     if let Some(page) = close.close(close_id) {
                                         open(page);
@@ -806,13 +968,13 @@ mod tests {
             st.record_tab_rect(2, 64.0, 124.0);
             st.record_tab_rect(3, 128.0, 200.0);
             // 轻微移动不触发排序拖动。
-            st.begin_tab_drag(3, 140.0);
+            st.begin_tab_drag(3, 140.0, 12.0);
             assert!(!st.drag_tab_to(142.0));
             assert!(!st.tab_drag.get_untracked().unwrap().moved);
             st.on_mouse_up();
             assert!(!st.take_tab_suppress());
-            // 向右拖过第二个标签中点：顺序不变。
-            st.begin_tab_drag(3, 140.0);
+            // 拖动距离达标但未跨过第二个标签中点：顺序不变。
+            st.begin_tab_drag(3, 140.0, 12.0);
             assert!(!st.drag_tab_to(160.0));
             assert!(st.tab_drag.get_untracked().unwrap().moved);
             assert_eq!(
@@ -820,18 +982,134 @@ mod tests {
                     .with_untracked(|l| l.iter().map(|t| t.page).collect::<Vec<_>>()),
                 vec![Page::Overview, Page::Monitor, Page::Processes]
             );
-            // 继续拖到第一个标签之前：第三个标签排到最前。
+            // 继续向左拖到第一个标签之前：第三个标签排到最前。
             assert!(st.drag_tab_to(20.0));
             assert_eq!(
                 st.tabs
                     .with_untracked(|l| l.iter().map(|t| t.page).collect::<Vec<_>>()),
                 vec![Page::Processes, Page::Overview, Page::Monitor]
             );
+            // 再向右拖回末尾槽位：双向重排生效。
+            assert!(st.drag_tab_to(190.0));
+            assert_eq!(
+                st.tabs
+                    .with_untracked(|l| l.iter().map(|t| t.page).collect::<Vec<_>>()),
+                vec![Page::Overview, Page::Monitor, Page::Processes]
+            );
             st.on_mouse_up();
             assert!(st.tab_drag.get_untracked().is_none());
             // 拖动结束后抑制一次点击选中，避免释放鼠标时误切回被拖标签。
             assert!(st.take_tab_suppress());
             assert!(!st.take_tab_suppress());
+            set_nav_state(None);
+        });
+    }
+
+    #[test]
+    fn dragging_tab_with_sidebar_offset_reorders_bidirectionally() {
+        crate::with_page_owner(|| {
+            let offset = 230.0_f32;
+            let st = WorkspaceState::new(Page::Overview);
+            set_nav_state(Some(st));
+            sync_page(Page::Monitor);
+            sync_page(Page::Processes);
+            // 模拟父容器相对坐标（从 0 起算），指针坐标带 230px 侧栏+顶栏偏移。
+            st.record_tab_rect(1, 0.0, 60.0);
+            st.record_tab_rect(2, 64.0, 124.0);
+            st.record_tab_rect(3, 128.0, 200.0);
+
+            // 从最右侧标签开始向左拖到槽位 1，再到槽位 0，再拖回侧栏左侧仍保持在最前。
+            st.begin_tab_drag(3, offset + 140.0, 12.0);
+            assert!(st.drag_tab_to(offset + 70.0));
+            assert_eq!(
+                st.tabs
+                    .with_untracked(|l| l.iter().map(|t| t.page).collect::<Vec<_>>()),
+                vec![Page::Overview, Page::Processes, Page::Monitor]
+            );
+            assert!(st.drag_tab_to(offset + 10.0));
+            assert_eq!(
+                st.tabs
+                    .with_untracked(|l| l.iter().map(|t| t.page).collect::<Vec<_>>()),
+                vec![Page::Processes, Page::Overview, Page::Monitor]
+            );
+            assert!(!st.drag_tab_to(40.0));
+            assert_eq!(
+                st.tabs
+                    .with_untracked(|l| l.iter().map(|t| t.page).collect::<Vec<_>>()),
+                vec![Page::Processes, Page::Overview, Page::Monitor]
+            );
+
+            // 继续向右拖过槽位 1，再拖回槽位 2。
+            assert!(st.drag_tab_to(offset + 120.0));
+            assert_eq!(
+                st.tabs
+                    .with_untracked(|l| l.iter().map(|t| t.page).collect::<Vec<_>>()),
+                vec![Page::Overview, Page::Processes, Page::Monitor]
+            );
+            assert!(st.drag_tab_to(offset + 190.0));
+            assert_eq!(
+                st.tabs
+                    .with_untracked(|l| l.iter().map(|t| t.page).collect::<Vec<_>>()),
+                vec![Page::Overview, Page::Monitor, Page::Processes]
+            );
+            st.on_mouse_up();
+            assert!(st.tab_drag.get_untracked().is_none());
+            assert!(st.take_tab_suppress());
+            set_nav_state(None);
+        });
+    }
+
+    #[test]
+    fn single_tab_does_not_start_drag_or_reorder() {
+        crate::with_page_owner(|| {
+            let st = WorkspaceState::new(Page::Overview);
+            set_nav_state(Some(st));
+            st.record_tab_rect(1, 0.0, 80.0);
+            st.begin_tab_drag(1, 260.0, 30.0);
+            assert!(st.tab_drag.get_untracked().is_none());
+            assert!(!st.drag_tab_to(10.0));
+            assert!(!st.is_tab_dragging());
+            let rects = st.tab_rects.get_untracked();
+            let target = st
+                .tabs
+                .with_untracked(|tabs| tab_reorder_target(tabs, &rects, 1, 10.0));
+            assert_eq!(target, None);
+            set_nav_state(None);
+        });
+    }
+
+    #[test]
+    fn closing_tab_prunes_stale_rect_and_clears_drag_and_hover() {
+        crate::with_page_owner(|| {
+            let st = WorkspaceState::new(Page::Overview);
+            set_nav_state(Some(st));
+            sync_page(Page::Monitor);
+            sync_page(Page::Processes);
+            st.record_tab_rect(1, 0.0, 60.0);
+            st.record_tab_rect(2, 64.0, 124.0);
+            st.record_tab_rect(3, 128.0, 200.0);
+
+            st.hover_tab(2);
+            st.begin_tab_drag(2, 300.0, 10.0);
+            st.close(2);
+
+            assert!(
+                st.tab_rects
+                    .with_untracked(|rects| !rects.iter().any(|r| r.id == 2))
+            );
+            assert!(st.tab_drag.get_untracked().is_none());
+            assert_eq!(st.hovered_tab.get_untracked(), None);
+
+            // 打开超过 MAX_TABS 个标签后，最旧被淘汰标签的 rect 也会被清理。
+            let oldest_id = st.tabs.with_untracked(|list| list[0].id);
+            st.record_tab_rect(oldest_id, 0.0, 60.0);
+            for _ in 0..MAX_TABS {
+                st.new_tab();
+            }
+            assert!(
+                st.tab_rects
+                    .with_untracked(|rects| !rects.iter().any(|r| r.id == oldest_id))
+            );
             set_nav_state(None);
         });
     }
@@ -967,6 +1245,7 @@ mod tests {
 
         // 按下第 3 个标签并拖到第 1 个标签左侧，触发跨槽位重排与布局动画。
         let mut press = PressEvent::default();
+        press.position = point(px(10.0), px(10.0));
         press.page_position = point(px(initial_x[2] + 10.0), px(10.0));
         core.component_event(
             tab_nodes[2],
@@ -1069,6 +1348,185 @@ mod tests {
         core.component_event(close_btn, EventKind::Press, &EventPayload::None);
         assert_no_layout_animation(&commit_items(&mut core));
 
+        set_nav_state(None);
+    }
+
+    #[component]
+    fn SidebarTabbarSurface() -> impl IntoElement {
+        let st = WorkspaceState::new(Page::Overview);
+        set_nav_state(Some(st));
+        sync_page(Page::Monitor);
+        sync_page(Page::Processes);
+        view()
+            .flex_row()
+            .w(px(1280.0))
+            .h(px(80.0))
+            .on_mouse_move(move |e: &MouseEvent| st.on_mouse_move(e))
+            .on_mouse_up(move |_: &MouseEvent| st.on_mouse_up())
+            .child(view().w(px(220.0)).h(px(80.0)).flex_none())
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .px(px(10.0))
+                    .child(tabbar(st, |_| {})),
+            )
+    }
+
+    #[test]
+    fn tab_reorder_commit_with_sidebar_offset_reorders_bidirectionally() {
+        use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root};
+
+        fn commit_items(core: &mut Core<ApproxTextEngine>) -> Vec<MountItem> {
+            core.commit().map(|batch| batch.items).unwrap_or_default()
+        }
+
+        let offset = 230.0_f32;
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(1280.0), Points(80.0)));
+        core.mount_root(&Root::new::<SidebarTabbarSurface>(|| ()));
+
+        let initial = commit_items(&mut core);
+        let surface = initial
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Create { id, .. } if core.listens(*id, EventKind::MouseMove) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("surface should listen to mouse move");
+
+        let tab_nodes: Vec<_> = initial
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Create { id, .. }
+                    if core.listens(*id, EventKind::PressDown)
+                        && core.listens(*id, EventKind::Layout) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tab_nodes.len(), 3);
+
+        let mut initial_x = Vec::new();
+        for &node in &tab_nodes {
+            let frame = initial
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Frame { id, frame } if *id == node => Some(*frame),
+                    _ => None,
+                })
+                .expect("tab node should have initial frame");
+            initial_x.push(frame.origin.x.0);
+            core.component_event(node, EventKind::Layout, &EventPayload::Layout(frame));
+        }
+        let _ = commit_items(&mut core);
+
+        // 右→左：从最右侧标签按住（携带侧栏+padding 偏移）拖到最左侧槽位。
+        let mut press = PressEvent::default();
+        press.position = point(px(12.0), px(10.0));
+        press.page_position = point(px(offset + initial_x[2] + 12.0), px(10.0));
+        core.component_event(
+            tab_nodes[2],
+            EventKind::PressDown,
+            &EventPayload::Press(press),
+        );
+        let _ = commit_items(&mut core);
+
+        let mut move_left = MouseEvent::default();
+        move_left.page_position = point(px(offset), px(10.0));
+        core.component_event(
+            surface,
+            EventKind::MouseMove,
+            &EventPayload::Mouse(move_left),
+        );
+        let left_items = commit_items(&mut core);
+        let left_anim = left_items
+            .iter()
+            .position(|item| matches!(item, MountItem::LayoutAnimation(_)))
+            .expect("right-to-left drag should emit layout animation");
+        assert!(
+            !left_items
+                .iter()
+                .any(|item| matches!(item, MountItem::Create { .. })),
+            "reordering right-to-left must reuse existing tab nodes"
+        );
+        let left_frames: Vec<_> = left_items[left_anim + 1..]
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Frame { id, frame } => Some((*id, frame.origin.x.0, frame.size.width.0)),
+                _ => None,
+            })
+            .collect();
+        for &node in &tab_nodes {
+            assert!(
+                left_items[left_anim + 1..]
+                    .iter()
+                    .any(|item| matches!(item, MountItem::Frame { id, .. } if *id == node)),
+                "every reordered tab node should receive a frame update when dragging left: node={node:?}, tab_nodes={tab_nodes:?}, left_frames={left_frames:?}"
+            );
+        }
+
+        // 左→右：同一拖拽手势越过所有标签中点（含 ApproxTextEngine 宽标签），拖回最右侧槽位。
+        let mut move_right = MouseEvent::default();
+        move_right.page_position = point(px(offset + 800.0), px(10.0));
+        core.component_event(
+            surface,
+            EventKind::MouseMove,
+            &EventPayload::Mouse(move_right),
+        );
+        let right_items = commit_items(&mut core);
+        let right_anim = right_items
+            .iter()
+            .position(|item| matches!(item, MountItem::LayoutAnimation(_)))
+            .expect("left-to-right drag should emit layout animation");
+        assert!(
+            !right_items
+                .iter()
+                .any(|item| matches!(item, MountItem::Create { .. })),
+            "reordering left-to-right must reuse existing tab nodes"
+        );
+        let right_frames: Vec<_> = right_items[right_anim + 1..]
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Frame { id, frame } => Some((*id, frame.origin.x.0, frame.size.width.0)),
+                _ => None,
+            })
+            .collect();
+        for &node in &tab_nodes {
+            assert!(
+                right_items[right_anim + 1..]
+                    .iter()
+                    .any(|item| matches!(item, MountItem::Frame { id, .. } if *id == node)),
+                "every reordered tab node should receive a frame update when dragging right: node={node:?}, tab_nodes={tab_nodes:?}, left_frames={left_frames:?}, right_frames={right_frames:?}, initial_x={initial_x:?}"
+            );
+        }
+
+        // 模拟指针在窗口外释放：仅收到 PressUp 也能正常结束拖拽，后续 MouseMove 不再重排。
+        core.component_event(
+            tab_nodes[2],
+            EventKind::PressUp,
+            &EventPayload::Press(PressEvent::default()),
+        );
+        let _ = commit_items(&mut core);
+        let mut move_after_up = MouseEvent::default();
+        move_after_up.page_position = point(px(offset), px(10.0));
+        core.component_event(
+            surface,
+            EventKind::MouseMove,
+            &EventPayload::Mouse(move_after_up),
+        );
+        assert!(
+            !commit_items(&mut core)
+                .iter()
+                .any(|item| matches!(item, MountItem::LayoutAnimation(_))),
+            "mouse move after PressUp must not reorder tabs"
+        );
         set_nav_state(None);
     }
 }
