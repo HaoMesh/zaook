@@ -6,6 +6,9 @@ use axum::{
     routing::{delete, get, post},
 };
 
+pub mod agents;
+#[path = "api/agents.rs"]
+pub mod agents_api;
 pub mod alert;
 pub mod api;
 pub mod apps;
@@ -201,6 +204,7 @@ pub fn api_router(state: api::AppState) -> Router {
         )
         .route("/modules/{id}/check", post(api::check_module))
         .merge(apps::api::routes())
+        .merge(agents::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::rbac_guard,
