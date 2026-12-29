@@ -477,6 +477,23 @@ CREATE TABLE IF NOT EXISTS process_snapshots (
 CREATE INDEX IF NOT EXISTS idx_process_snapshots_ts ON process_snapshots(ts DESC);
 "#,
     ),
+    (
+        20,
+        r#"
+CREATE TABLE IF NOT EXISTS toolbox_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    target      TEXT NOT NULL DEFAULT '',
+    result      TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    actor       TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_toolbox_runs_created_at ON toolbox_runs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_toolbox_runs_kind ON toolbox_runs(kind);
+"#,
+    ),
 ];
 
 fn now_unix() -> i64 {
@@ -611,6 +628,18 @@ pub struct SessionInfo {
     pub created_at: i64,
     pub last_active_at: i64,
     pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolboxRunRow {
+    pub id: i64,
+    pub kind: String,
+    pub action: String,
+    pub target: String,
+    pub result: String,
+    pub detail_json: String,
+    pub actor: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2079,6 +2108,56 @@ impl Db {
     // -----------------------------------------------------------------------
     // Audit logs
     // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_toolbox_run(
+        &self,
+        kind: String,
+        action: String,
+        target: String,
+        result: String,
+        detail_json: String,
+        actor: String,
+    ) -> Result<i64, AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO toolbox_runs
+                 (kind, action, target, result, detail_json, actor, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![kind, action, target, result, detail_json, actor, now_unix()],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+    }
+
+    pub async fn list_toolbox_runs(&self, limit: u32) -> Result<Vec<ToolboxRunRow>, AppError> {
+        let limit = i64::from(limit.clamp(1, 500));
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT id, kind, action, target, result, detail_json, actor, created_at
+                 FROM toolbox_runs ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], |row| {
+                Ok(ToolboxRunRow {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    action: row.get(2)?,
+                    target: row.get(3)?,
+                    result: row.get(4)?,
+                    detail_json: row.get(5)?,
+                    actor: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_audit(

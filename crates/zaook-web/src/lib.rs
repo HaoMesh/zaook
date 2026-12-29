@@ -27,6 +27,7 @@ mod ssh_ui;
 mod syslog_ui;
 mod task_ui;
 mod terminal_ui;
+mod toolbox_ui;
 mod ui;
 mod ui_layout;
 mod website_ui;
@@ -321,7 +322,7 @@ pub struct AuditLogsData {
 pub const AUDIT_PAGE_SIZE: u64 = 20;
 
 /// Audit action filter categories: query value (prefix) + locale key.
-pub const AUDIT_ACTIONS: [(&str, &str); 13] = [
+pub const AUDIT_ACTIONS: [(&str, &str); 14] = [
     ("", "audit.filter_all"),
     ("auth.login", "audit.filter_login"),
     ("auth.logout", "audit.filter_logout"),
@@ -335,6 +336,7 @@ pub const AUDIT_ACTIONS: [(&str, &str); 13] = [
     ("module.", "audit.filter_module"),
     ("docker.", "audit.filter_docker"),
     ("network.", "audit.filter_network"),
+    ("toolbox.", "audit.filter_toolbox"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -688,6 +690,7 @@ pub enum Page {
     Mail,
     Ftp,
     Backups,
+    Toolbox,
     Apps,
     Settings,
 }
@@ -714,6 +717,7 @@ impl Page {
             Self::Mail => "mail",
             Self::Ftp => "ftp",
             Self::Backups => "backups",
+            Self::Toolbox => "toolbox",
             Self::Apps => "apps",
             Self::Settings => "settings",
         }
@@ -747,6 +751,7 @@ impl Page {
             "mail" => Self::Mail,
             "ftp" => Self::Ftp,
             "backups" => Self::Backups,
+            "toolbox" => Self::Toolbox,
             "apps" | "modules" => Self::Apps,
             "settings" => Self::Settings,
             _ => Self::Overview,
@@ -782,6 +787,7 @@ impl Page {
             Self::Mail => "pages.mail.title",
             Self::Ftp => "pages.ftp.title",
             Self::Backups => "pages.backups.title",
+            Self::Toolbox => "pages.toolbox.title",
             Self::Apps => "pages.apps.title",
             Self::Settings => "pages.settings.title",
         }
@@ -808,6 +814,7 @@ impl Page {
             Self::Mail => "pages.mail.subtitle",
             Self::Ftp => "pages.ftp.subtitle",
             Self::Backups => "pages.backups.subtitle",
+            Self::Toolbox => "pages.toolbox.subtitle",
             Self::Apps => "pages.apps.subtitle",
             Self::Settings => "pages.settings.subtitle",
         }
@@ -834,6 +841,7 @@ impl Page {
             Self::Mail => "nav.mail",
             Self::Ftp => "nav.ftp",
             Self::Backups => "nav.backups",
+            Self::Toolbox => "nav.toolbox",
             Self::Apps => "nav.apps",
             Self::Settings => "nav.settings",
         }
@@ -861,6 +869,7 @@ impl Page {
             Self::Mail => Icon::Mail,
             Self::Ftp => Icon::Folder,
             Self::Backups => Icon::FileArchive,
+            Self::Toolbox => Icon::PackageOpen,
             Self::Apps => Icon::Modules,
             Self::Settings => Icon::Settings,
         }
@@ -931,6 +940,7 @@ pub(crate) const NAV_GROUPS: [(&str, &[Page]); 6] = [
             Page::Firewall,
             Page::Ssh,
             Page::Syslog,
+            Page::Toolbox,
         ],
     ),
     ("nav.section_container", &[Page::Docker]),
@@ -1638,6 +1648,7 @@ fn authed_shell(
             Page::Mail => mail_ui::mail_page().into_element(),
             Page::Ftp => ftp_ui::ftp_page().into_element(),
             Page::Backups => backup_ui::backup_page().into_element(),
+            Page::Toolbox => toolbox_ui::toolbox_page().into_element(),
         }
     });
     let render_page: RenderPage = Rc::new(move |page| {

@@ -192,6 +192,8 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "tasks.manage",
             "monitor.read",
             "monitor.manage",
+            "toolbox.read",
+            "toolbox.manage",
         ],
         ROLE_VIEWER => &[
             "system.read",
@@ -214,6 +216,7 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "ftp.read",
             "backups.read",
             "monitor.read",
+            "toolbox.read",
         ],
         _ => &[],
     }
@@ -343,6 +346,13 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
             Permission("network.read")
         } else {
             Permission("firewall.manage")
+        };
+    }
+    if path.starts_with("/toolbox") {
+        return if read {
+            Permission("toolbox.read")
+        } else {
+            Permission("toolbox.manage")
         };
     }
     if path.starts_with("/docker") {
@@ -1002,6 +1012,10 @@ mod tests {
         assert!(has_permission("operator", "monitor.manage"));
         assert!(has_permission("viewer", "monitor.read"));
         assert!(!has_permission("viewer", "monitor.manage"));
+        assert!(has_permission("operator", "toolbox.read"));
+        assert!(has_permission("operator", "toolbox.manage"));
+        assert!(has_permission("viewer", "toolbox.read"));
+        assert!(!has_permission("viewer", "toolbox.manage"));
         assert!(!has_permission("unknown", "system.read"));
     }
 
@@ -1063,6 +1077,29 @@ mod tests {
         assert!(!has_permission("viewer", "certificates.manage"));
         assert!(has_permission("operator", "certificates.manage"));
         assert_eq!(route_access("/backups", &get), Permission("backups.read"));
+        assert_eq!(
+            route_access("/toolbox/cleanup/preview", &get),
+            Permission("toolbox.read")
+        );
+        assert_eq!(
+            route_access("/toolbox/supervisor/status", &get),
+            Permission("toolbox.read")
+        );
+        assert_eq!(
+            route_access("/toolbox/supervisor/programs", &get),
+            Permission("toolbox.read")
+        );
+        for (path, method) in [
+            ("/toolbox/network/port", &post),
+            ("/toolbox/network/dns", &post),
+            ("/toolbox/network/trace", &post),
+            ("/toolbox/cleanup", &post),
+            ("/toolbox/supervisor/programs/web/start", &post),
+            ("/toolbox/supervisor/programs/web/stop", &post),
+            ("/toolbox/supervisor/programs/web/restart", &post),
+        ] {
+            assert_eq!(route_access(path, method), Permission("toolbox.manage"));
+        }
         assert_eq!(
             route_access("/backups/1/restore", &post),
             Permission("backups.manage")
