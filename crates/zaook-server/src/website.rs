@@ -28,6 +28,9 @@ use crate::{
     error::AppError,
 };
 
+// 串行化配置写入和 nginx -t / reload，证书绑定与换证也走同一把锁。
+pub(crate) static SITE_CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/websites", get(list).post(create))
@@ -395,6 +398,11 @@ fn nginx_reload(paths: &WebsitePaths) -> Result<(), AppError> {
     }
 }
 
+pub(crate) fn test_and_reload(paths: &WebsitePaths) -> Result<(), AppError> {
+    nginx_test(paths)?;
+    nginx_reload(paths)
+}
+
 fn parse_version(text: &str) -> String {
     text.split_whitespace()
         .find(|part| part.starts_with("nginx/"))
@@ -455,7 +463,11 @@ pub fn apply_site(paths: &WebsitePaths, site: &Website) -> Result<(), AppError> 
         ))
     })?;
     let path = paths.conf_dir.join(config_file_name(&site.name));
-    let prev = fs::read(&path).ok();
+    let prev = match fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
     let rendered = render_config(site);
     write_file(&path, rendered.as_bytes())?;
     if let Err(err) = nginx_test(paths) {
@@ -499,7 +511,7 @@ fn config_exists(paths: &WebsitePaths, name: &str) -> bool {
 // 数据库
 // ---------------------------------------------------------------------------
 
-fn row_to_site(row: &rusqlite::Row<'_>) -> rusqlite::Result<Website> {
+pub(crate) fn row_to_site(row: &rusqlite::Row<'_>) -> rusqlite::Result<Website> {
     let domains_raw: String = row.get("domains")?;
     let domains: Vec<String> = serde_json::from_str(&domains_raw).unwrap_or_default();
     Ok(Website {
@@ -709,6 +721,7 @@ async fn create(
         "listen_port": site.listen_port,
         "enabled": site.enabled,
     });
+    let _guard = SITE_CHANGES.lock().await;
     let result = create_site(&db, &paths, &site).await;
     let data = access
         .audited("website.create", &name, detail, started, result)

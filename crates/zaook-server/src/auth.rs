@@ -982,6 +982,26 @@ mod tests {
             route_access("/system/backups", &get),
             Permission("settings.manage")
         );
+        assert_eq!(
+            route_access("/certificates", &get),
+            Permission("certificates.read")
+        );
+        for (path, method) in [
+            ("/certificates/upload", &post),
+            ("/certificates/self-signed", &post),
+            ("/certificates/1/renew", &post),
+            ("/certificates/1/auto-renew", &put),
+            ("/certificates/1/bind", &post),
+            ("/certificates/1", &Method::DELETE),
+        ] {
+            assert_eq!(
+                route_access(path, method),
+                Permission("certificates.manage")
+            );
+        }
+        assert!(has_permission("viewer", "certificates.read"));
+        assert!(!has_permission("viewer", "certificates.manage"));
+        assert!(has_permission("operator", "certificates.manage"));
         assert_eq!(route_access("/backups", &get), Permission("backups.read"));
         assert_eq!(
             route_access("/backups/1/restore", &post),

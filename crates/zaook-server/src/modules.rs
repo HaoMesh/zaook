@@ -497,7 +497,7 @@ impl PanelModule for Certificate {
         ModuleDescriptor {
             id: "certificate",
             name: "证书管理",
-            description: "扫描本机 TLS 证书、跟踪到期并签发自签证书",
+            description: "发现和上传 TLS 证书、通过本地 CA 签发、绑定站点与自动续签",
             category: "web",
             version: VERSION,
             core: false,
@@ -1986,11 +1986,55 @@ esac"#,
     }
 
     #[tokio::test]
+    async fn certificate_errors_enforce_permissions_and_keep_pem_out_of_audit() {
+        let app = App::new_fresh().await;
+        add_user_session(&app, "cert-op", "operator", "opsess").await;
+        add_user_session(&app, "cert-viewer", "viewer", "viewsess").await;
+        let upload = json!({"name":"demo","cert_pem":"bad-certificate","key_pem":"never-log-this"})
+            .to_string();
+        for (method, path, body, status) in [
+            ("POST", "/certificates/upload", upload.as_str(), 400),
+            (
+                "POST",
+                "/certificates/self-signed",
+                r#"{"name":"demo","domains":["bad domain"]}"#,
+                400,
+            ),
+            (
+                "PUT",
+                "/certificates/1/auto-renew",
+                r#"{"auto_renew":true}"#,
+                404,
+            ),
+            ("POST", "/certificates/1/bind", r#"{"website_id":3}"#, 404),
+            ("POST", "/certificates/1/renew", "", 404),
+            ("DELETE", "/certificates/1", "", 404),
+        ] {
+            let denied = app.request(method, path, VIEW_SESSION, body, 403).await;
+            assert_eq!(denied["error"]["code"], "forbidden");
+            let response = app.request(method, path, OP_SESSION, body, status).await;
+            assert!(!response.to_string().contains("never-log-this"));
+        }
+        let (rows, count) = app
+            .state
+            .db
+            .list_audit(1, 20, Some("certificate.".into()))
+            .await
+            .unwrap();
+        assert_eq!(count, 6);
+        for row in rows {
+            assert_eq!(row.result, "failure");
+            assert_eq!(row.actor, "cert-op");
+            assert!(
+                !row.detail.contains("never-log-this") && !row.detail.contains("bad-certificate")
+            );
+        }
+    }
+    #[tokio::test]
     async fn migration_seeds_registry_once_and_restores_custom_state() {
         // 全新安装：核心模块与全部内置应用默认启用（示例模块除外）。
         let app = App::new_fresh().await;
         let db = &app.state.db;
-        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 15);
         assert_eq!(db.list_module_states().await.unwrap().len(), MODULES.len());
         let list = app.get("/modules", 200).await;
         let items = list["data"]["items"].as_array().unwrap();

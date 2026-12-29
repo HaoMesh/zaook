@@ -1,36 +1,46 @@
-//! 证书管理模块：扫描本机 TLS 证书、跟踪到期状态、签发与删除面板自签证书。
-//!
-//! 证书解析统一调用 `openssl x509`，签发调用 `openssl req -x509`；
-//! 可执行文件、扫描目录与自签目录均可通过环境变量覆盖（测试与定制部署）。
-
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    process::Command,
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+//! 证书库存、站点部署和续签。扫描不授予签发所有权，私钥不进入 SQLite 或响应。
+mod material;
+mod store;
+#[cfg(test)]
+mod tests;
 
 use axum::{
     Json, Router,
     extract::{Path as AxumPath, rejection::JsonRejection},
     http::StatusCode,
-    routing::{get, post},
+    routing::{get, post, put},
 };
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Mutex;
 
 use crate::{
     api::{ApiResponse, AppState, FileAccess},
     audit::sanitize_text,
+    db::Db,
     error::AppError,
+    website::{self, Website, WebsitePaths},
 };
+pub(crate) use material::PRIVATE_DIR;
+pub use material::openssl_status;
+use material::{Material, Prepared, Stage};
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/certificates", get(list))
-        .route("/certificates/self-signed", post(issue_self_signed_handler))
-        .route("/certificates/{name}", axum::routing::delete(remove))
+        .route("/certificates/upload", post(upload))
+        .route("/certificates/self-signed", post(issue))
+        .route("/certificates/{id}/renew", post(renew))
+        .route("/certificates/{id}/auto-renew", put(auto_renew))
+        .route("/certificates/{id}/bind", post(bind))
+        .route("/certificates/{id}", axum::routing::delete(remove))
 }
 
 type Reply<T = Value> = Result<Json<ApiResponse<T>>, AppError>;
@@ -89,22 +99,99 @@ impl CertPaths {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 数据模型
-// ---------------------------------------------------------------------------
+const DAY: i64 = 86400;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+fn validity(end: i64, now: i64) -> (i64, String) {
+    let left = end - now;
+    let status = if left <= 0 {
+        "expired"
+    } else if left <= 30 * DAY {
+        "expiring"
+    } else {
+        "ok"
+    };
+    (left.div_euclid(DAY), status.into())
+}
+
+#[derive(Clone, Default, Debug, Serialize)]
 pub struct CertInfo {
+    pub id: i64,
     pub name: String,
     pub path: String,
     pub subject: String,
     pub issuer: String,
-    pub domains: Vec<String>,
-    pub not_before: i64,
-    pub not_after: i64,
+    pub primary_domain: String,
+    pub san_domains: Vec<String>,
+    pub key_type: String,
+    pub valid_from: i64,
+    pub valid_to: i64,
     pub days_left: i64,
     pub status: String,
+    pub source: String,
+    pub auto_renew: bool,
+    pub website_ids: Vec<i64>,
     pub managed: bool,
+    pub discovered: bool,
+    pub has_key: bool,
+    pub created_at: i64,
+    #[serde(skip)]
+    key_path: String,
+}
+
+impl CertInfo {
+    fn domains(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.primary_domain.as_str())
+            .chain(self.san_domains.iter().map(String::as_str))
+    }
+    fn require_renewable(&self) -> Result<(), AppError> {
+        if self.managed || self.source == "acme" {
+            Ok(())
+        } else {
+            Err(invalid(
+                "certificate_not_renewable",
+                "外部证书请在原签发方续签，再更新文件或同名上传",
+            ))
+        }
+    }
+    fn due(&self, now: i64) -> bool {
+        // 对短期证书仅在剩余三分之一有效期时续签，避免每次巡检都重签。
+        self.auto_renew
+            && self.valid_to - now <= (30 * DAY).min((self.valid_to - self.valid_from) / 3)
+    }
+    fn validate_site(&self, site: &Website) -> Result<(), AppError> {
+        if !(self.valid_from..self.valid_to).contains(&now_unix()) {
+            return Err(invalid("certificate_not_valid", "证书尚未生效或已经过期"));
+        }
+        if site.domains.is_empty()
+            || !site.domains.iter().all(|domain| {
+                self.domains().any(|pattern| {
+                    domain.eq_ignore_ascii_case(pattern)
+                        || pattern.strip_prefix("*.").is_some_and(|suffix| {
+                            domain
+                                .split_once('.')
+                                .is_some_and(|(_, rest)| rest.eq_ignore_ascii_case(suffix))
+                        })
+                })
+            })
+        {
+            return Err(invalid(
+                "certificate_domain_mismatch",
+                "证书须覆盖站点的所有域名",
+            ));
+        }
+        if [&self.path, &self.key_path].iter().any(|p| {
+            !p.starts_with('/')
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        }) {
+            return Err(invalid(
+                "certificate_invalid_path",
+                "证书或私钥路径不适用于 Nginx",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -120,18 +207,37 @@ pub struct CertList {
     pub items: Vec<CertInfo>,
 }
 
-#[derive(Deserialize)]
-pub struct IssueInput {
-    pub name: String,
+#[derive(Deserialize, Default)]
+struct IssueInput {
+    name: String,
     #[serde(default)]
-    pub domains: Vec<String>,
+    domains: Vec<String>,
     #[serde(default)]
-    pub days: u32,
+    primary_domain: String,
+    #[serde(default)]
+    san_domains: Vec<String>,
+    #[serde(default)]
+    days: u32,
+    #[serde(default, alias = "algorithm")]
+    key_type: String,
 }
 
-// ---------------------------------------------------------------------------
-// 校验与时间解析
-// ---------------------------------------------------------------------------
+#[derive(Deserialize)]
+struct UploadInput {
+    name: String,
+    cert_pem: String,
+    key_pem: String,
+}
+
+#[derive(Deserialize)]
+struct BindInput {
+    website_id: i64,
+}
+#[derive(Deserialize)]
+struct AutoInput {
+    #[serde(alias = "enabled")]
+    auto_renew: bool,
+}
 
 fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -148,6 +254,9 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn valid_domain(domain: &str) -> bool {
+    if domain.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
     if domain.is_empty() || domain.len() > 253 {
         return false;
     }
@@ -166,275 +275,6 @@ fn valid_domain(domain: &str) -> bool {
     })
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-/// 解析 `openssl x509 -dates` 的时间格式，如 `Apr  1 00:00:00 2026 GMT`。
-pub fn parse_openssl_time(raw: &str) -> Option<i64> {
-    let text = raw.trim();
-    let text = text
-        .strip_prefix("notAfter=")
-        .or_else(|| text.strip_prefix("notBefore="))
-        .unwrap_or(text)
-        .trim()
-        .trim_end_matches(" GMT");
-    let parts: Vec<&str> = text.split_whitespace().collect();
-    if parts.len() != 4 {
-        return None;
-    }
-    let month = match parts[0].to_ascii_lowercase().as_str() {
-        "jan" => 1,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
-        "may" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" => 10,
-        "nov" => 11,
-        "dec" => 12,
-        _ => return None,
-    };
-    let day: i64 = parts[1].parse().ok()?;
-    let time: Vec<&str> = parts[2].split(':').collect();
-    if time.len() != 3 {
-        return None;
-    }
-    let (h, mi, s): (i64, i64, i64) = (
-        time[0].parse().ok()?,
-        time[1].parse().ok()?,
-        time[2].parse().ok()?,
-    );
-    let year: i64 = parts[3].parse().ok()?;
-    Some(days_from_civil(year, month, day) * 86400 + h * 3600 + mi * 60 + s)
-}
-
-fn field_value(line: &str, key: &str) -> String {
-    let rest = line.trim();
-    let rest = rest
-        .strip_prefix(&format!("{key}="))
-        .or_else(|| rest.strip_prefix(&format!("{key} = ")))
-        .unwrap_or(rest);
-    rest.split(',')
-        .find_map(|part| {
-            let part = part.trim();
-            let (k, v) = part.split_once('=')?;
-            (k.trim() == "CN").then(|| v.trim().to_string())
-        })
-        .unwrap_or_else(|| rest.trim().to_string())
-}
-
-/// 解析 `openssl x509 -noout -subject -issuer -dates -ext subjectAltName` 的输出。
-pub fn parse_cert_text(
-    name: &str,
-    path: &str,
-    text: &str,
-    now: i64,
-    managed: bool,
-) -> Option<CertInfo> {
-    let mut subject = String::new();
-    let mut issuer = String::new();
-    let mut not_before = None;
-    let mut not_after = None;
-    let mut domains: Vec<String> = Vec::new();
-    let mut in_san = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("subject=") {
-            subject = field_value(trimmed, "subject");
-            in_san = false;
-        } else if trimmed.starts_with("issuer=") {
-            issuer = field_value(trimmed, "issuer");
-            in_san = false;
-        } else if trimmed.starts_with("notBefore=") {
-            not_before = parse_openssl_time(trimmed);
-            in_san = false;
-        } else if trimmed.starts_with("notAfter=") {
-            not_after = parse_openssl_time(trimmed);
-            in_san = false;
-        } else if trimmed.starts_with("X509v3 Subject Alternative Name") {
-            in_san = true;
-        } else if in_san {
-            if trimmed.is_empty() {
-                in_san = false;
-                continue;
-            }
-            for part in trimmed.split(',') {
-                if let Some(domain) = part.trim().strip_prefix("DNS:") {
-                    let domain = domain.trim().to_ascii_lowercase();
-                    if !domain.is_empty() && !domains.contains(&domain) {
-                        domains.push(domain);
-                    }
-                }
-            }
-            in_san = false;
-        }
-    }
-    let not_before = not_before?;
-    let not_after = not_after?;
-    if domains.is_empty() && !subject.is_empty() {
-        domains.push(subject.to_ascii_lowercase());
-    }
-    let days_left = (not_after - now).div_euclid(86400);
-    let status = if days_left < 0 {
-        "expired"
-    } else if days_left <= 30 {
-        "expiring"
-    } else {
-        "ok"
-    };
-    Some(CertInfo {
-        name: name.to_string(),
-        path: path.to_string(),
-        subject,
-        issuer,
-        domains,
-        not_before,
-        not_after,
-        days_left,
-        status: status.to_string(),
-        managed,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// openssl 执行层
-// ---------------------------------------------------------------------------
-
-fn run_openssl(paths: &CertPaths, args: &[&str]) -> Result<(i32, String, String), AppError> {
-    let mut attempt = 0;
-    let output = loop {
-        match Command::new(&paths.openssl_bin).args(args).output() {
-            Ok(output) => break output,
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 10 => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(15));
-            }
-            Err(e) => {
-                return Err(AppError::api(
-                    StatusCode::BAD_REQUEST,
-                    "openssl_unavailable",
-                    format!("无法执行 OpenSSL（{}）：{e}", paths.openssl_bin.display()),
-                ));
-            }
-        }
-    };
-    Ok((
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).to_string(),
-        String::from_utf8_lossy(&output.stderr).to_string(),
-    ))
-}
-
-fn parse_cert_file(
-    paths: &CertPaths,
-    path: &Path,
-    name: &str,
-    now: i64,
-    managed: bool,
-) -> Option<CertInfo> {
-    let path_str = path.to_string_lossy().to_string();
-    let args = [
-        "x509",
-        "-in",
-        &path_str,
-        "-noout",
-        "-subject",
-        "-issuer",
-        "-dates",
-        "-ext",
-        "subjectAltName",
-    ];
-    let (code, stdout, _stderr) = run_openssl(paths, &args).ok()?;
-    if code != 0 {
-        return None;
-    }
-    parse_cert_text(name, &path_str, &stdout, now, managed)
-}
-
-fn cert_extension(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("pem" | "crt" | "cer")
-    )
-}
-
-/// 扫描全部配置目录下的证书文件。
-pub fn scan_certs(paths: &CertPaths, now: i64) -> Vec<CertInfo> {
-    let mut out: Vec<CertInfo> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    let issue_dir = fs::canonicalize(&paths.issue_dir).ok();
-    let mut dirs: Vec<PathBuf> = paths.dirs.clone();
-    if !dirs.contains(&paths.issue_dir) {
-        dirs.push(paths.issue_dir.clone());
-    }
-    for dir in &dirs {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() || !cert_extension(&path) {
-                continue;
-            }
-            if fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
-                continue;
-            }
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("cert")
-                .to_string();
-            let managed = issue_dir.as_ref().is_some_and(|d| {
-                path.parent()
-                    .and_then(|p| fs::canonicalize(p).ok())
-                    .as_ref()
-                    == Some(d)
-            }) || path.parent() == Some(paths.issue_dir.as_path());
-            let key = path.to_string_lossy().to_string();
-            if seen.contains(&key) {
-                continue;
-            }
-            if let Some(info) = parse_cert_file(paths, &path, &name, now, managed) {
-                seen.push(key);
-                out.push(info);
-            }
-        }
-    }
-    out.sort_by_key(|c| c.not_after);
-    out
-}
-
-/// 探测 OpenSSL 是否可用与版本号。
-pub fn openssl_status(paths: &CertPaths) -> OpenSslStatus {
-    match run_openssl(paths, &["version"]) {
-        Ok((0, stdout, _)) => OpenSslStatus {
-            available: true,
-            version: stdout.trim().to_string(),
-        },
-        Ok((_, stdout, stderr)) => OpenSslStatus {
-            available: false,
-            version: sanitize_text(if stdout.trim().is_empty() {
-                &stderr
-            } else {
-                &stdout
-            }),
-        },
-        Err(err) => OpenSslStatus {
-            available: false,
-            version: err.public_message(),
-        },
-    }
-}
-
 fn validate_issue(input: &IssueInput) -> Result<(String, Vec<String>, u32), AppError> {
     let name = input.name.trim().to_ascii_lowercase();
     if !valid_name(&name) {
@@ -444,7 +284,10 @@ fn validate_issue(input: &IssueInput) -> Result<(String, Vec<String>, u32), AppE
         ));
     }
     let mut domains: Vec<String> = Vec::new();
-    for raw in &input.domains {
+    for raw in std::iter::once(&input.primary_domain)
+        .chain(&input.domains)
+        .chain(&input.san_domains)
+    {
         let domain = raw.trim().to_ascii_lowercase();
         if domain.is_empty() {
             continue;
@@ -475,65 +318,197 @@ fn validate_issue(input: &IssueInput) -> Result<(String, Vec<String>, u32), AppE
     Ok((name, domains, days))
 }
 
-/// 签发自签证书到 issue_dir，返回证书信息。
-pub fn issue_self_signed(
-    paths: &CertPaths,
-    name: &str,
-    domains: &[String],
-    days: u32,
-) -> Result<CertInfo, AppError> {
-    fs::create_dir_all(&paths.issue_dir).map_err(|e| {
-        AppError::Internal(format!(
-            "创建证书目录失败（{}）：{e}",
-            paths.issue_dir.display()
-        ))
-    })?;
-    let cert_path = paths.issue_dir.join(format!("{name}.crt"));
-    let key_path = paths.issue_dir.join(format!("{name}.key"));
-    let san = domains
-        .iter()
-        .map(|d| format!("DNS:{d}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let subject = format!("/CN={}", domains[0]);
-    let key_str = key_path.to_string_lossy().to_string();
-    let cert_str = cert_path.to_string_lossy().to_string();
-    let days_str = days.to_string();
-    let args = [
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-sha256",
-        "-nodes",
-        "-days",
-        &days_str,
-        "-keyout",
-        &key_str,
-        "-out",
-        &cert_str,
-        "-subj",
-        &subject,
-        "-addext",
-        &format!("subjectAltName={san}"),
-    ];
-    let (code, _stdout, stderr) = run_openssl(paths, &args)?;
-    if code != 0 {
-        let _ = fs::remove_file(&cert_path);
-        let _ = fs::remove_file(&key_path);
-        return Err(invalid(
-            "openssl_issue_failed",
-            format!("证书签发失败：{}", sanitize_text(&stderr)),
-        ));
-    }
-    let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-    parse_cert_file(paths, &cert_path, name, now_unix(), true).ok_or_else(|| {
-        AppError::api(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "certificate_parse_failed",
-            "证书已生成但解析失败，请检查 OpenSSL 输出",
-        )
+async fn blocking<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|e| AppError::Internal(format!("certificate: {e}")))?
+}
+
+async fn discover(db: &Db, paths: CertPaths) -> Result<CertList, AppError> {
+    let issue_dir = paths.issue_dir.to_string_lossy().into_owned();
+    let (openssl, found) = blocking(move || {
+        let status = openssl_status(&paths);
+        let found = if status.available {
+            material::scan(&paths)
+        } else {
+            Vec::new()
+        };
+        Ok((status, found))
     })
+    .await?;
+    store::sync(db, found).await?;
+    Ok(CertList {
+        openssl,
+        issue_dir,
+        items: store::list(db).await?,
+    })
+}
+
+// 站点修改与证书替换共用锁，避免 nginx -t 看到另一操作尚未提交的配置。
+// 慢速的密钥生成和 ACME 请求在获取站点锁及 SQLite 连接之前完成。
+async fn install(
+    db: &Db,
+    nginx: WebsitePaths,
+    prepared: Prepared,
+    renewal: Option<i64>,
+) -> Result<CertInfo, AppError> {
+    let _guard = website::SITE_CHANGES.lock().await;
+    db.with_conn(move |conn| {
+        let Prepared {
+            stage,
+            material,
+            dest,
+        } = prepared;
+        let c = &material.info;
+        let tx = conn.unchecked_transaction()?;
+        let existing = tx
+            .query_row(
+                "SELECT id,source FROM ssl_certificates WHERE cert_path=?1 AND discovered=0",
+                [&c.path],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let replace = match (existing, renewal) {
+            (None, None) => false,
+            (Some((id, source)), Some(expected)) if id == expected && source == "selfsigned" => {
+                true
+            }
+            (Some((_, source)), None) if source == "upload" && c.source == "upload" => true,
+            _ => {
+                return Err(invalid(
+                    "certificate_name_conflict",
+                    "证书名称冲突或原证书已变化，请刷新后重试",
+                ));
+            }
+        };
+        let reload = validate_bindings(&tx, c)?;
+        let id = store::save(&tx, &material)?;
+        let saved = store::get(&tx, id)?;
+        stage.swap(&dest, replace)?;
+        let apply = (|| {
+            if reload {
+                website::test_and_reload(&nginx)?;
+            }
+            tx.commit()?;
+            Ok::<_, AppError>(())
+        })();
+        if let Err(err) = apply {
+            if replace {
+                stage.swap(&dest, true)?;
+            } else {
+                fs::rename(&dest, &stage.0)?;
+            }
+            if reload && matches!(err, AppError::Db(_)) {
+                website::test_and_reload(&nginx)?;
+            }
+            return Err(err);
+        }
+        Ok(saved)
+    })
+    .await
+}
+
+fn validate_bindings(conn: &Connection, c: &CertInfo) -> Result<bool, AppError> {
+    let mut stmt = conn.prepare("SELECT * FROM websites WHERE ssl_cert=?1")?;
+    let mut reload = false;
+    for site in stmt.query_map([&c.path], website::row_to_site)? {
+        let site = site?;
+        c.validate_site(&site)?;
+        reload |= site.enabled;
+    }
+    Ok(reload)
+}
+
+async fn bind_site(
+    db: &Db,
+    paths: CertPaths,
+    nginx: WebsitePaths,
+    id: i64,
+    site_id: i64,
+) -> Result<CertInfo, AppError> {
+    let _guard = website::SITE_CHANGES.lock().await;
+    let c = store::load(db, id).await?;
+    let checked = blocking(move || material::recheck(&paths, &c)).await?;
+    db.with_conn(move|conn|{
+        let tx=conn.unchecked_transaction()?;
+        let old=tx.query_row("SELECT * FROM websites WHERE id=?1",[site_id],website::row_to_site)
+            .optional()?.ok_or_else(||AppError::api(StatusCode::NOT_FOUND,"website_not_found","站点不存在"))?;
+        if !old.enabled {return Err(invalid("website_disabled","请先启用站点再绑定证书"));}
+        let c=&checked.info;
+        c.validate_site(&old)?;
+        store::save(&tx,&checked)?;
+        let mut site=old.clone();
+        site.ssl_cert=c.path.clone();
+        site.ssl_key=c.key_path.clone();
+        if site.listen_port==80 {site.listen_port=443;}
+        tx.execute("UPDATE websites SET ssl_cert=?1, ssl_key=?2, listen_port=?3, updated_at=?4 WHERE id=?5",
+            params![site.ssl_cert,site.ssl_key,site.listen_port,now_unix(),site_id])?;
+        let saved=store::get(&tx,id)?;
+        website::apply_site(&nginx,&site)?;
+        if let Err(e)=tx.commit() {
+            website::apply_site(&nginx,&old)?;
+            return Err(e.into());
+        }
+        Ok(saved)
+    }).await
+}
+
+async fn delete_managed(db: &Db, paths: CertPaths, id: i64) -> Result<(), AppError> {
+    let _guard = website::SITE_CHANGES.lock().await;
+    db.with_conn(move |conn| {
+        let tx = conn.unchecked_transaction()?;
+        let c = store::get(&tx, id)?;
+        let dest = material::destination(&paths, &c.name);
+        if !c.managed
+            || !valid_name(&c.name)
+            || Path::new(&c.path) != dest.join("cert.pem")
+            || Path::new(&c.key_path) != dest.join("key.pem")
+        {
+            return Err(AppError::forbidden(
+                "certificate_not_managed",
+                "仅允许删除面板签发的自签证书".into(),
+            ));
+        }
+        let bound: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM websites WHERE ssl_cert=?1 OR ssl_key=?2)",
+            params![c.path, c.key_path],
+            |r| r.get(0),
+        )?;
+        if bound {
+            return Err(AppError::api(
+                StatusCode::CONFLICT,
+                "certificate_in_use",
+                "请先在网站管理中解除绑定或更换证书",
+            ));
+        }
+        tx.execute("DELETE FROM ssl_certificates WHERE id=?1", [id])?;
+        let stage = Stage::new(&paths)?;
+        fs::rename(&dest, &stage.0)?;
+        if let Err(e) = tx.commit() {
+            fs::rename(&stage.0, &dest)?;
+            return Err(e.into());
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn set_auto(db: &Db, id: i64, enabled: bool) -> Result<CertInfo, AppError> {
+    db.with_conn(move |conn| {
+        let mut c = store::get(conn, id)?;
+        if enabled {
+            c.require_renewable()?;
+        }
+        conn.execute(
+            "UPDATE ssl_certificates SET auto_renew=?1 WHERE id=?2",
+            params![enabled, id],
+        )?;
+        c.auto_renew = enabled;
+        Ok(c)
+    })
+    .await
 }
 
 /// 单次 SSL 续签的结果，供计划任务记录 stdout/stderr/退出码。
@@ -617,12 +592,11 @@ async fn run_renew_tool(program: &str, args: &[&str], timeout_secs: u64) -> Rene
         }
     }
 }
-
-/// 续签 SSL 证书：优先面板自签证书重新签发，其次 certbot / acme.sh；
 /// 没有可用客户端时返回 `ssl_renew_unavailable` 与明确原因。
-pub async fn renew_certificate(paths: &CertPaths, target: &str) -> Result<RenewOutput, AppError> {
+async fn external_renew(target: &str, force: bool) -> Result<RenewOutput, AppError> {
     let target = target.trim();
-    if target.len() > 253
+    if target.starts_with('-')
+        || target.len() > 253
         || !target
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '*'))
@@ -633,43 +607,10 @@ pub async fn renew_certificate(paths: &CertPaths, target: &str) -> Result<RenewO
             "续签目标仅支持字母、数字、点、连字符或通配符",
         ));
     }
-    if !target.is_empty() && valid_name(target) {
-        let managed = scan_certs(paths, now_unix())
-            .into_iter()
-            .find(|info| info.managed && info.name == target);
-        if let Some(info) = managed {
-            let p = paths.clone();
-            let name = info.name.clone();
-            let domains = info.domains.clone();
-            let issued =
-                tokio::task::spawn_blocking(move || issue_self_signed(&p, &name, &domains, 365))
-                    .await
-                    .map_err(|e| AppError::Internal(format!("certificate renew: {e}")))?;
-            return match issued {
-                Ok(issued) => Ok(RenewOutput {
-                    ok: true,
-                    exit_code: 0,
-                    stdout: format!(
-                        "已重新签发面板自签证书 {}（域名：{}，到期 Unix 时间：{}）",
-                        issued.name,
-                        issued.domains.join(", "),
-                        issued.not_after
-                    ),
-                    stderr: String::new(),
-                }),
-                Err(e) => Ok(RenewOutput {
-                    ok: false,
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: e.public_message(),
-                }),
-            };
-        }
-    }
     if tool_available("certbot") {
         let mut args: Vec<&str> = vec!["renew", "--non-interactive"];
         if !target.is_empty() {
-            if !valid_name(target) {
+            if target.contains('*') {
                 return Err(invalid(
                     "certificate_invalid_target",
                     "certbot 仅支持按证书名称续签，请填写证书名称或留空续签全部",
@@ -677,6 +618,9 @@ pub async fn renew_certificate(paths: &CertPaths, target: &str) -> Result<RenewO
             }
             args.push("--cert-name");
             args.push(target);
+            if force {
+                args.push("--force-renewal");
+            }
         }
         return Ok(run_renew_tool("certbot", &args, 180).await);
     }
@@ -688,7 +632,11 @@ pub async fn renew_certificate(paths: &CertPaths, target: &str) -> Result<RenewO
         let args: Vec<&str> = if target.is_empty() {
             vec!["--renew-all"]
         } else if valid_domain(target) {
-            vec!["--renew", "-d", target]
+            if force {
+                vec!["--renew", "-d", target, "--force"]
+            } else {
+                vec!["--renew", "-d", target]
+            }
         } else {
             return Err(invalid(
                 "certificate_invalid_target",
@@ -704,248 +652,318 @@ pub async fn renew_certificate(paths: &CertPaths, target: &str) -> Result<RenewO
     ))
 }
 
-/// 删除面板签发的证书（仅限 issue_dir 内）。
-pub fn delete_managed(paths: &CertPaths, name: &str) -> Result<bool, AppError> {
-    if !valid_name(name) {
-        return Err(invalid("certificate_invalid_name", "证书名称不合法"));
+// 只允许一个签发流程创建根 CA，避免并发首次签发使用不同信任根。
+static ISSUANCE: Mutex<()> = Mutex::const_new(());
+static RENEWALS: Mutex<()> = Mutex::const_new(());
+
+async fn sign(
+    db: &Db,
+    paths: CertPaths,
+    nginx: WebsitePaths,
+    input: IssueInput,
+    renewal: Option<i64>,
+) -> Result<CertInfo, AppError> {
+    let (name, domains, days) = validate_issue(&input)?;
+    let _guard = ISSUANCE.lock().await;
+    let prepared = blocking(move || {
+        let key_type = if input.key_type.is_empty() {
+            "RSA2048"
+        } else {
+            &input.key_type
+        };
+        material::issue(&paths, &name, &domains, days, key_type)
+    })
+    .await?;
+    install(db, nginx, prepared, renewal).await
+}
+
+async fn renew_one(
+    db: &Db,
+    paths: CertPaths,
+    nginx: WebsitePaths,
+    id: i64,
+    automatic: bool,
+) -> Result<CertInfo, AppError> {
+    let _guard = RENEWALS.lock().await;
+    let c = store::load(db, id).await?;
+    if automatic && !c.due(now_unix()) {
+        return Ok(c);
     }
-    let cert_path = paths.issue_dir.join(format!("{name}.crt"));
-    let key_path = paths.issue_dir.join(format!("{name}.key"));
-    let mut removed = false;
-    for path in [&cert_path, &key_path] {
-        if path.exists() {
-            fs::remove_file(path).map_err(|e| {
-                AppError::Internal(format!("删除证书文件失败（{}）：{e}", path.display()))
-            })?;
-            removed = true;
-        }
+    c.require_renewable()?;
+    if c.managed {
+        let input = IssueInput {
+            days: ((c.valid_to - c.valid_from) / DAY) as u32,
+            name: c.name,
+            primary_domain: c.primary_domain,
+            san_domains: c.san_domains,
+            key_type: c.key_type,
+            ..IssueInput::default()
+        };
+        return sign(db, paths, nginx, input, Some(id)).await;
     }
-    if !removed {
-        return Err(AppError::api(
-            StatusCode::NOT_FOUND,
-            "certificate_not_found",
-            "证书不存在",
+    let output = external_renew(&c.name, !automatic).await?;
+    if !output.ok {
+        return Err(invalid(
+            "certificate_acme_failed",
+            "ACME 续签失败，请检查客户端配置和验证记录",
         ));
     }
-    Ok(true)
-}
-
-// ---------------------------------------------------------------------------
-// 处理器
-// ---------------------------------------------------------------------------
-
-async fn list(_access: FileAccess) -> Reply<CertList> {
-    let paths = CertPaths::from_env();
-    let issue_dir = paths.issue_dir.to_string_lossy().to_string();
-    let data = tokio::task::spawn_blocking(move || {
-        let openssl = openssl_status(&paths);
-        let items = if openssl.available {
-            scan_certs(&paths, now_unix())
-        } else {
-            Vec::new()
-        };
-        CertList {
-            openssl,
-            issue_dir,
-            items,
+    let _guard = website::SITE_CHANGES.lock().await;
+    let fresh = blocking(move || material::recheck(&paths, &c)).await?;
+    db.with_conn(move |conn| {
+        let old = store::get(conn, id)?;
+        if fresh.info.valid_to <= old.valid_to {
+            return Err(invalid(
+                "certificate_not_renewed",
+                "ACME 客户端未延长有效期，请检查续签条件",
+            ));
         }
+        if validate_bindings(conn, &fresh.info)? {
+            website::test_and_reload(&nginx)?;
+        }
+        store::save(conn, &fresh)?;
+        store::get(conn, id)
     })
     .await
-    .map_err(|e| AppError::Internal(format!("certificates.scan: {e}")))?;
-    Ok(Json(ApiResponse { data }))
 }
 
-async fn issue_self_signed_handler(
-    access: FileAccess,
-    payload: Result<Json<IssueInput>, JsonRejection>,
-) -> Reply<CertInfo> {
+/// 计划任务按名称复用同一续签路径；未入库的目标和空目标依旧交给原 ACME 客户端。
+pub async fn renew_certificate(
+    db: &Db,
+    paths: &CertPaths,
+    target: &str,
+) -> Result<RenewOutput, AppError> {
+    let target = target.trim();
+    if !target.is_empty() {
+        let name = target.to_owned();
+        let id = db
+            .with_conn(move |conn| {
+                Ok(conn.query_row(
+            "SELECT id FROM ssl_certificates WHERE name=?1 AND source IN ('selfsigned','acme')
+             ORDER BY discovered LIMIT 1",[name],|row|row.get::<_,i64>(0)).optional()?)
+            })
+            .await?;
+        if let Some(id) = id {
+            let c = renew_one(db, paths.clone(), WebsitePaths::from_env(), id, false).await?;
+            return Ok(RenewOutput {
+                ok: true,
+                exit_code: 0,
+                stdout: format!("已续签 {}，到期 Unix 时间：{}", c.name, c.valid_to),
+                stderr: String::new(),
+            });
+        }
+    }
+    external_renew(target, false).await
+}
+
+pub fn start_scheduler(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(6 * 3600));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let access = FileAccess {
+            state,
+            actor: "system".into(),
+            ip: "".into(),
+        };
+        loop {
+            ticker.tick().await;
+            if !access.state.modules.is_enabled("certificate") {
+                continue;
+            }
+            let started = Instant::now();
+            let paths = CertPaths::from_env();
+            let db = &access.state.db;
+            let result = discover(db, paths.clone()).await;
+            let Ok(list) = access
+                .audited("certificate.scan", "scheduler", json!({}), started, result)
+                .await
+            else {
+                continue;
+            };
+            let now = now_unix();
+            for c in list.items.into_iter().filter(|c| c.due(now)) {
+                let started = Instant::now();
+                let result =
+                    renew_one(db, paths.clone(), WebsitePaths::from_env(), c.id, true).await;
+                if let Err(err) = access
+                    .audited(
+                        "certificate.renew",
+                        &c.id.to_string(),
+                        json!({"automatic":true}),
+                        started,
+                        result,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        id = c.id,
+                        code = err.code(),
+                        "certificate auto-renew failed"
+                    );
+                }
+            }
+        }
+    });
+}
+
+type Payload<T> = Result<Json<T>, JsonRejection>;
+fn body<T>(payload: Payload<T>) -> Result<T, AppError> {
+    payload
+        .map(|Json(v)| v)
+        .map_err(|_| invalid("bad_request", "请求内容格式错误"))
+}
+
+async fn list(access: FileAccess) -> Reply<CertList> {
     let started = Instant::now();
-    let Json(input) = payload.map_err(|_| invalid("bad_request", "请求内容格式错误"))?;
-    let (name, domains, days) = validate_issue(&input)?;
-    let paths = CertPaths::from_env();
-    let target = name.clone();
-    let detail = json!({ "name": name, "domains": domains, "days": days });
-    let result =
-        tokio::task::spawn_blocking(move || issue_self_signed(&paths, &name, &domains, days))
-            .await
-            .map_err(|e| AppError::Internal(format!("certificates.issue: {e}")))?;
+    let result = discover(&access.state.db, CertPaths::from_env()).await;
     let data = access
-        .audited("certificate.issue", &target, detail, started, result)
+        .audited(
+            "certificate.list",
+            "certificates",
+            json!({}),
+            started,
+            result,
+        )
         .await?;
     Ok(Json(ApiResponse { data }))
 }
 
-async fn remove(access: FileAccess, AxumPath(name): AxumPath<String>) -> Reply<Value> {
+async fn upload(access: FileAccess, payload: Payload<UploadInput>) -> Reply<CertInfo> {
     let started = Instant::now();
-    let paths = CertPaths::from_env();
-    let target = name.clone();
-    let result = tokio::task::spawn_blocking(move || delete_managed(&paths, &name))
+    let result = async {
+        let mut input = body(payload)?;
+        input.name = input.name.trim().to_ascii_lowercase();
+        if !valid_name(&input.name) {
+            return Err(invalid(
+                "certificate_invalid_name",
+                "证书名称需为 2-32 位小写字母、数字或连字符",
+            ));
+        }
+        let prepared = blocking(move || material::upload(&CertPaths::from_env(), input)).await?;
+        install(&access.state.db, WebsitePaths::from_env(), prepared, None).await
+    }
+    .await;
+    created(&access, "certificate.upload", started, result).await
+}
+
+async fn issue(access: FileAccess, payload: Payload<IssueInput>) -> Reply<CertInfo> {
+    let started = Instant::now();
+    let result = async {
+        sign(
+            &access.state.db,
+            CertPaths::from_env(),
+            WebsitePaths::from_env(),
+            body(payload)?,
+            None,
+        )
         .await
-        .map_err(|e| AppError::Internal(format!("certificates.delete: {e}")))?;
+    }
+    .await;
+    created(&access, "certificate.issue", started, result).await
+}
+
+async fn created(
+    access: &FileAccess,
+    action: &str,
+    started: Instant,
+    result: Result<CertInfo, AppError>,
+) -> Reply<CertInfo> {
+    let target = result.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+    let data = access
+        .audited(action, &target, json!({}), started, result)
+        .await?;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn renew(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<CertInfo> {
+    let started = Instant::now();
+    let result = renew_one(
+        &access.state.db,
+        CertPaths::from_env(),
+        WebsitePaths::from_env(),
+        id,
+        false,
+    )
+    .await;
     let data = access
         .audited(
+            "certificate.renew",
+            &id.to_string(),
+            json!({"automatic":false}),
+            started,
+            result,
+        )
+        .await?;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn auto_renew(
+    access: FileAccess,
+    AxumPath(id): AxumPath<i64>,
+    payload: Payload<AutoInput>,
+) -> Reply<CertInfo> {
+    let started = Instant::now();
+    let mut detail = json!({});
+    let result = async {
+        let input = body(payload)?;
+        detail["auto_renew"] = json!(input.auto_renew);
+        set_auto(&access.state.db, id, input.auto_renew).await
+    }
+    .await;
+    let data = access
+        .audited(
+            "certificate.auto_renew",
+            &id.to_string(),
+            detail,
+            started,
+            result,
+        )
+        .await?;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn bind(
+    access: FileAccess,
+    AxumPath(id): AxumPath<i64>,
+    payload: Payload<BindInput>,
+) -> Reply<CertInfo> {
+    let started = Instant::now();
+    let mut detail = json!({});
+    let result = async {
+        let input = body(payload)?;
+        detail["website_id"] = json!(input.website_id);
+        if !access.state.modules.is_enabled("website") {
+            return Err(invalid("website_disabled", "请先启用网站管理模块"));
+        }
+        bind_site(
+            &access.state.db,
+            CertPaths::from_env(),
+            WebsitePaths::from_env(),
+            id,
+            input.website_id,
+        )
+        .await
+    }
+    .await;
+    let data = access
+        .audited("certificate.bind", &id.to_string(), detail, started, result)
+        .await?;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn remove(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply {
+    let started = Instant::now();
+    let result = delete_managed(&access.state.db, CertPaths::from_env(), id).await;
+    access
+        .audited(
             "certificate.delete",
-            &target,
-            json!({ "name": target }),
+            &id.to_string(),
+            json!({}),
             started,
             result,
         )
         .await?;
     Ok(Json(ApiResponse {
-        data: json!({ "deleted": data }),
+        data: json!({"deleted":true}),
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let n = SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir =
-            std::env::temp_dir().join(format!("zaook-cert-{label}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn fake_openssl(dir: &Path) -> PathBuf {
-        let script = dir.join("openssl");
-        let body = "#!/bin/sh\n\
-            if [ \"$1\" = \"version\" ]; then echo 'OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13)'; exit 0; fi\n\
-            if [ \"$1\" = \"req\" ]; then\n\
-              out=\"\"; keyout=\"\"; while [ $# -gt 0 ]; do case \"$1\" in -out) shift; out=\"$1\";; -keyout) shift; keyout=\"$1\";; esac; shift; done\n\
-              echo CERT > \"$out\"; echo KEY > \"$keyout\"; exit 0; fi\n\
-            if [ \"$1\" = \"x509\" ]; then\n\
-              echo 'subject=CN = demo.example.com'\n\
-              echo 'issuer=CN = demo.example.com'\n\
-              echo 'notBefore=Jan  1 00:00:00 2026 GMT'\n\
-              echo 'notAfter=Apr  1 00:00:00 2026 GMT'\n\
-              echo 'X509v3 Subject Alternative Name:'\n\
-              echo '    DNS:demo.example.com, DNS:www.demo.example.com'\n\
-              exit 0; fi\n\
-            exit 1\n";
-        fs::write(&script, body).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        script
-    }
-
-    fn paths(dir: &Path) -> CertPaths {
-        CertPaths {
-            dirs: vec![dir.join("scan"), dir.join("issued")],
-            issue_dir: dir.join("issued"),
-            openssl_bin: fake_openssl(dir),
-        }
-    }
-
-    #[test]
-    fn parses_openssl_time_and_cert_text() {
-        let ts = parse_openssl_time("notAfter=Apr  1 00:00:00 2026 GMT").unwrap();
-        // 2026-04-01 00:00:00 UTC
-        assert_eq!(ts, 1775001600);
-        assert!(parse_openssl_time("garbage").is_none());
-
-        let text = "subject=CN = demo.example.com, O = Demo\nissuer=CN = R3\nnotBefore=Jan  1 00:00:00 2026 GMT\nnotAfter=Apr  1 00:00:00 2026 GMT\nX509v3 Subject Alternative Name:\n    DNS:demo.example.com, DNS:www.demo.example.com\n";
-        let now = ts - 10 * 86400;
-        let info = parse_cert_text("demo", "/etc/ssl/demo.crt", text, now, false).unwrap();
-        assert_eq!(info.subject, "demo.example.com");
-        assert_eq!(info.issuer, "R3");
-        assert_eq!(
-            info.domains,
-            vec!["demo.example.com", "www.demo.example.com"]
-        );
-        assert_eq!(info.days_left, 10);
-        assert_eq!(info.status, "expiring");
-
-        let expired = parse_cert_text("demo", "/x", text, ts + 86400, false).unwrap();
-        assert_eq!(expired.status, "expired");
-    }
-
-    #[test]
-    fn validates_issue_input() {
-        let ok = IssueInput {
-            name: "Demo-Site".into(),
-            domains: vec!["demo.example.com".into(), "www.demo.example.com".into()],
-            days: 0,
-        };
-        assert_eq!(
-            validate_issue(&ok).unwrap(),
-            (
-                "demo-site".to_string(),
-                vec![
-                    "demo.example.com".to_string(),
-                    "www.demo.example.com".to_string()
-                ],
-                365
-            )
-        );
-        let bad_name = IssueInput {
-            name: "x".into(),
-            domains: vec!["a.example.com".into()],
-            days: 30,
-        };
-        assert!(validate_issue(&bad_name).is_err());
-        let bad_domain = IssueInput {
-            name: "demo".into(),
-            domains: vec!["bad domain".into()],
-            days: 30,
-        };
-        assert!(validate_issue(&bad_domain).is_err());
-        let bad_days = IssueInput {
-            name: "demo".into(),
-            domains: vec!["a.example.com".into()],
-            days: 5000,
-        };
-        assert!(validate_issue(&bad_days).is_err());
-    }
-
-    #[test]
-    fn scan_issue_and_delete_managed_certificates() {
-        let dir = temp_dir("scan");
-        let p = paths(&dir);
-        fs::create_dir_all(&p.issue_dir).unwrap();
-        fs::create_dir_all(&p.dirs[0]).unwrap();
-        fs::write(p.dirs[0].join("system.pem"), "CERT").unwrap();
-        fs::write(p.dirs[0].join("readme.txt"), "ignored").unwrap();
-
-        let items = scan_certs(&p, 1775001600 - 40 * 86400);
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].name, "system");
-        assert!(!items[0].managed);
-
-        let status = openssl_status(&p);
-        assert!(status.available);
-        assert!(status.version.starts_with("OpenSSL 3"));
-
-        let issued = issue_self_signed(
-            &p,
-            "demo",
-            &[
-                "demo.example.com".to_string(),
-                "www.demo.example.com".to_string(),
-            ],
-            365,
-        )
-        .unwrap();
-        assert!(issued.managed);
-        assert!(p.issue_dir.join("demo.crt").exists());
-        let mode = fs::metadata(p.issue_dir.join("demo.key"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-
-        let items = scan_certs(&p, 1775001600 - 10 * 86400);
-        assert_eq!(items.len(), 2);
-        assert!(items.iter().any(|c| c.name == "demo" && c.managed));
-
-        assert!(delete_managed(&p, "demo").unwrap());
-        assert!(!p.issue_dir.join("demo.crt").exists());
-        assert!(delete_managed(&p, "demo").is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
 }

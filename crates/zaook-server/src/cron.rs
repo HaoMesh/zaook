@@ -883,11 +883,11 @@ async fn execute_backup(state: &AppState, job: &ManagedJob) -> RunOutcome {
     }
 }
 
-async fn execute_ssl_renew(job: &ManagedJob) -> RunOutcome {
+async fn execute_ssl_renew(state: &AppState, job: &ManagedJob) -> RunOutcome {
     let started = Instant::now();
     let paths = certificate::CertPaths::from_env();
     let target = job.params.cert_name.clone();
-    match certificate::renew_certificate(&paths, &target).await {
+    match certificate::renew_certificate(&state.db, &paths, &target).await {
         Ok(out) => RunOutcome {
             status: if out.ok { "success" } else { "failed" },
             exit_code: Some(out.exit_code),
@@ -929,7 +929,7 @@ pub async fn run_job(
     let outcome = match job.kind.as_str() {
         "shell" => execute_shell(state, &job).await,
         "backup" => execute_backup(state, &job).await,
-        "ssl_renew" => execute_ssl_renew(&job).await,
+        "ssl_renew" => execute_ssl_renew(state, &job).await,
         _ => RunOutcome::failed("不支持的任务类型", started),
     };
 
