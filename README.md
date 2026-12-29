@@ -4,7 +4,7 @@
 
 ## 项目状态
 
-当前版本 **`0.1.0`**（见 `Cargo.toml`）。支持 Debian 12/13 与 Ubuntu 24.04，目标环境为 1C1G 低配 VPS；后端 Rust（tokio + axum + rusqlite），前端 NSH 0.11.1 纯 Rust WASM，前端资源经 `rust-embed` 内嵌为单二进制交付。常驻内存基线见 [性能与稳定性基线](docs/performance.md)。
+当前版本 **`0.1.1`**（见 `Cargo.toml`）。支持 Debian 12/13 与 Ubuntu 24.04，目标环境为 1C1G 低配 VPS；后端 Rust（tokio + axum + rusqlite），前端 NSH 0.11.1 纯 Rust WASM，前端资源经 `rust-embed` 内嵌为单二进制交付。常驻内存基线见 [性能与稳定性基线](docs/performance.md)。
 
 ## 功能一览
 
@@ -12,7 +12,7 @@
 
 - **三类应用 + 插件**：内置面板应用（`panel.*`）、系统软件（`sys.*`，受控 APT 配方 + systemd）、Docker 应用（`docker.*`，含与系统配方共存的双模应用）与第三方插件（`plugin.*`）统一在同一目录，支持搜索、分类与部署方式筛选。
 - **Plan → Apply**：所有启停、安装、部署、卸载均先生成带摘要与有效期的执行计划，确认后提交后台任务并持久化步骤与审计记录；支持幂等键与外部软件只读保护。
-- **内置应用按需启用**：新装默认仅启用核心（概览、认证、审计、设置），`monitor` / `ops` / `files` / `terminal` / `network` / `docker` 按需开启；停用会真实停止后台采集与连接。提供极简、基础运维、网站服务器、容器主机等场景预设。
+- **内置应用默认启用**：新装默认启用核心与全部内置应用（示例模块 `sample` 除外）；可按需停用，停用会真实停止后台采集与连接。提供极简、基础运维、网站服务器、容器主机等场景预设。
 - **系统软件配方**：Nginx、Caddy、Redis、MariaDB、PostgreSQL、Fail2ban、Docker Engine；`apt-get install --no-install-recommends` + `systemctl enable --now`，卸载保留配置与数据。
 - **Docker 应用模板**：Uptime Kuma、ntfy、Gitea、FreshRSS、MySQL 及双模的 Nginx / Caddy / Redis / MariaDB / PostgreSQL；固定镜像 tag、默认仅绑定 `127.0.0.1`、实例目录持久化、内存上限与 `io.zaook.*` 归属标签。
 - **第三方插件运行时**：`manifest.toml` + 独立子进程 + stdin/stdout JSON-RPC（`health` / `ui` / `action`），能力白名单默认拒绝；插件 UI 由宿主按声明式 Schema 渲染，不注入插件前端代码。参见 [插件规范](docs/plugin-spec.md)。

@@ -1,6 +1,6 @@
 # zaook 部署与运维指南
 
-适用版本：`0.1.0`（`0.1.x` 开发阶段）
+适用版本：`0.1.1`（`0.1.x` 开发阶段）
 仓库地址：<https://github.com/HaoMesh/zaook>
 
 > 重要前置说明：**`zaook` 当前处于 `0.1.x` 开发阶段，暂不发布正式 Release**。因此当前通过 `install.sh --version vX.Y.Z` 从 GitHub Releases 在线安装的方式尚不可用（Releases 下没有对应产物）；正式版发布后，该方式即可直接使用。当前阶段请使用 `--package` 安装本地构建包或自建包，详见[第 3 章](#3-安装)。

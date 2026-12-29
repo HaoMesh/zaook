@@ -379,7 +379,7 @@ impl PanelModule for Ssh {
             category: "network",
             version: VERSION,
             core: false,
-            default_enabled: false,
+            default_enabled: true,
             dependencies: &["auth", "audit"],
             supported_os: SUPPORTED_OS,
             permissions: &["ssh.read", "ssh.manage"],
@@ -465,7 +465,7 @@ impl PanelModule for Website {
             category: "web",
             version: VERSION,
             core: false,
-            default_enabled: false,
+            default_enabled: true,
             dependencies: &["auth", "audit"],
             supported_os: SUPPORTED_OS,
             permissions: &["websites.read", "websites.manage"],
@@ -498,7 +498,7 @@ impl PanelModule for Certificate {
             category: "web",
             version: VERSION,
             core: false,
-            default_enabled: false,
+            default_enabled: true,
             dependencies: &["auth", "audit"],
             supported_os: SUPPORTED_OS,
             permissions: &["certificates.read", "certificates.manage"],
@@ -531,7 +531,7 @@ impl PanelModule for Firewall {
             category: "network",
             version: VERSION,
             core: false,
-            default_enabled: false,
+            default_enabled: true,
             dependencies: &["auth", "audit"],
             supported_os: SUPPORTED_OS,
             permissions: &["firewalls.read", "firewalls.manage"],
@@ -559,7 +559,7 @@ impl PanelModule for Syslog {
             category: "ops",
             version: VERSION,
             core: false,
-            default_enabled: false,
+            default_enabled: true,
             dependencies: &["auth", "audit"],
             supported_os: SUPPORTED_OS,
             permissions: &["syslog.read", "syslog.manage"],
@@ -585,7 +585,7 @@ impl PanelModule for Database {
             category: "data",
             version: VERSION,
             core: false,
-            default_enabled: false,
+            default_enabled: true,
             dependencies: &["auth", "audit"],
             supported_os: SUPPORTED_OS,
             permissions: &["databases.read", "databases.manage"],
@@ -645,7 +645,7 @@ impl PanelModule for Mail {
             category: "mail",
             version: VERSION,
             core: false,
-            default_enabled: false,
+            default_enabled: true,
             dependencies: &["auth", "audit"],
             supported_os: SUPPORTED_OS,
             permissions: &["mail.read", "mail.manage"],
@@ -718,7 +718,7 @@ pub struct ModuleRegistry {
 impl ModuleRegistry {
     pub async fn new(db: &Db) -> Result<Self, AppError> {
         let mut rows = db.list_module_states().await?;
-        // 全新安装：最小化安装，仅核心模块默认启用；已有安装：完整保留原有行状态。
+        // 全新安装：默认启用核心模块与全部内置应用（示例模块除外）；已有安装：完整保留原有行状态。
         let fresh_install = rows.is_empty();
         let mut entries = Vec::with_capacity(MODULES.len());
         let mut states = HashMap::with_capacity(MODULES.len());
@@ -729,7 +729,7 @@ impl ModuleRegistry {
                 Some(i) => rows.swap_remove(i),
                 None => {
                     let default_enabled = if fresh_install {
-                        descriptor.core
+                        descriptor.core || descriptor.default_enabled
                     } else {
                         descriptor.default_enabled
                     };
@@ -1160,7 +1160,8 @@ esac"#,
         let dir = Path::new(&dir);
         let app = App::new_fresh().await;
         let d = app.state.modules.entry("firewall").unwrap().descriptor;
-        assert!(!d.core && !d.default_enabled && !app.state.modules.is_enabled(d.id));
+        assert!(!d.core && d.default_enabled && app.state.modules.is_enabled(d.id));
+        app.post("/modules/firewall/disable", 200).await;
         assert_eq!(d.dependencies, ["auth", "audit"]);
         assert_eq!(d.permissions, ["firewalls.read", "firewalls.manage"]);
         assert_eq!(d.route_prefixes, ["/firewalls"]);
@@ -1338,7 +1339,8 @@ esac"#,
 
         let app = App::new_fresh().await;
         let d = app.state.modules.entry("ssh").unwrap().descriptor;
-        assert!(!d.core && !d.default_enabled && !app.state.modules.is_enabled(d.id));
+        assert!(!d.core && d.default_enabled && app.state.modules.is_enabled(d.id));
+        app.post("/modules/ssh/disable", 200).await;
         assert_eq!(d.dependencies, ["auth", "audit"]);
         assert_eq!(d.permissions, ["ssh.read", "ssh.manage"]);
         assert_eq!(d.route_prefixes, ["/ssh"]);
@@ -1434,7 +1436,8 @@ esac"#,
         let app = App::new_fresh().await;
         let registry = &app.state.modules;
         let d = registry.entry("syslog").unwrap().descriptor;
-        assert!(!d.core && !d.default_enabled && !registry.is_enabled(d.id));
+        assert!(!d.core && d.default_enabled && registry.is_enabled(d.id));
+        app.post("/modules/syslog/disable", 200).await;
         assert_eq!(d.dependencies, ["auth", "audit"]);
         assert_eq!(d.permissions, ["syslog.read", "syslog.manage"]);
         assert_eq!(d.route_prefixes, ["/syslogs"]);
@@ -1476,7 +1479,8 @@ esac"#,
 
         let app = App::new_fresh().await;
         let d = app.state.modules.entry("mail").unwrap().descriptor;
-        assert!(!d.core && !d.default_enabled && !app.state.modules.is_enabled(d.id));
+        assert!(!d.core && d.default_enabled && app.state.modules.is_enabled(d.id));
+        app.post("/modules/mail/disable", 200).await;
         assert_eq!(d.dependencies, ["auth", "audit"]);
         assert_eq!(d.permissions, ["mail.read", "mail.manage"]);
         assert_eq!(d.route_prefixes, ["/mail"]);
@@ -1627,7 +1631,8 @@ esac"#,
         let app = App::new_fresh().await;
         let registry = &app.state.modules;
         let d = registry.entry("database").unwrap().descriptor;
-        assert!(!d.core && !d.default_enabled && !registry.is_enabled(d.id));
+        assert!(!d.core && d.default_enabled && registry.is_enabled(d.id));
+        app.post("/modules/database/disable", 200).await;
         assert_eq!(d.dependencies, ["auth", "audit"]);
         assert_eq!(d.permissions, ["databases.read", "databases.manage"]);
         assert_eq!(d.route_prefixes, ["/databases"]);
@@ -1703,7 +1708,7 @@ esac"#,
 
     #[tokio::test]
     async fn migration_seeds_registry_once_and_restores_custom_state() {
-        // 全新安装：仅核心模块启用，全部可选内置应用默认停用。
+        // 全新安装：核心模块与全部内置应用默认启用（示例模块除外）。
         let app = App::new_fresh().await;
         let db = &app.state.db;
         assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 12);
@@ -1713,14 +1718,15 @@ esac"#,
         assert_eq!(items.len(), MODULES.len());
         for item in items {
             let id = item["id"].as_str().unwrap();
-            let core = matches!(id, "overview" | "auth" | "audit" | "settings");
-            assert_eq!(item["enabled"], core, "fresh module {id}");
+            let default_on = id != "sample";
+            assert_eq!(item["enabled"], default_on, "fresh module {id}");
             assert_eq!(item["version"], VERSION);
             assert!(item["config"].is_object());
             assert!(item["health"]["checked_at"].as_i64().unwrap() > 0);
             assert!(item.get("default_enabled").is_none());
         }
         // 可选内置应用停用后路由立即拦截，启用后恢复。
+        app.post("/modules/monitor/disable", 200).await;
         assert_eq!(
             app.get("/system/metrics", 403).await["error"]["code"],
             "module_disabled"
@@ -2444,6 +2450,9 @@ esac"#,
     #[tokio::test]
     async fn apps_catalog_lists_builtin_apps_and_plans_enable_disable() {
         let app = App::new_fresh().await;
+        for id in ["monitor", "ssh", "database", "syslog", "docker"] {
+            app.post(&format!("/modules/{id}/disable"), 200).await;
+        }
         let list = app.get("/apps?include_core=true", 200).await;
         let items = list["data"]["items"].as_array().unwrap();
         assert!(items.iter().any(|a| a["id"] == "panel.monitor"));
@@ -2622,6 +2631,16 @@ esac"#,
         assert_eq!(items[0]["id"], "minimal");
 
         // 应用网站服务器预设
+        let reset_minimal = app
+            .request(
+                "POST",
+                "/apps/profiles/apply",
+                SESSION,
+                &json!({"profile_id": "minimal"}).to_string(),
+                200,
+            )
+            .await;
+        assert_eq!(reset_minimal["data"]["profile_id"], "minimal");
         let applied = app
             .request(
                 "POST",
