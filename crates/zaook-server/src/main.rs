@@ -334,6 +334,7 @@ async fn run(cli: Cli) -> Result<(), AppError> {
         state.db.clone(),
     );
     zaook_server::cron::start_scheduler(state.clone());
+    zaook_server::certificate::start_scheduler(state.clone());
     let app = api_router(state)
         .fallback(static_handler)
         .layer(CompressionLayer::new())

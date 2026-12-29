@@ -290,6 +290,18 @@ fn open_file(path: &Path) -> Result<(File, Metadata), AppError> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(io_error)?;
+    // 文件预览、下载及归档均在打开后按实际路径拒绝读取面板 TLS 私钥，
+    // 包括经上层软链接访问的文件；根 CA 的公开证书仍可下载。
+    let actual = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(io_error)?;
+    if actual
+        .components()
+        .any(|part| part.as_os_str() == crate::certificate::PRIVATE_DIR)
+        && actual
+            .file_name()
+            .is_some_and(|n| n == "key.pem" || n == "ca.key")
+    {
+        return Err(error(StatusCode::FORBIDDEN, "permission_denied"));
+    }
     let meta = file.metadata().map_err(io_error)?;
     regular(&meta)?;
     Ok((file, meta))

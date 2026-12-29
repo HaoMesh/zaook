@@ -339,6 +339,52 @@ CREATE TABLE IF NOT EXISTS cron_run_logs (
 CREATE INDEX IF NOT EXISTS idx_cron_run_logs_job_id ON cron_run_logs(job_id, id DESC);
 "#,
     ),
+    (
+        16,
+        r#"
+CREATE TABLE ssl_certificates (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    name           TEXT NOT NULL,
+    primary_domain TEXT NOT NULL,
+    san_domains    TEXT NOT NULL,
+    subject        TEXT NOT NULL,
+    issuer         TEXT NOT NULL,
+    key_type       TEXT NOT NULL,
+    cert_pem       TEXT NOT NULL,
+    cert_path      TEXT NOT NULL UNIQUE,
+    key_path       TEXT NOT NULL DEFAULT '',
+    valid_from     INTEGER NOT NULL,
+    valid_to       INTEGER NOT NULL,
+    source         TEXT NOT NULL CHECK(source IN ('upload','selfsigned','acme')),
+    discovered     INTEGER NOT NULL DEFAULT 0,
+    auto_renew     INTEGER NOT NULL DEFAULT 0,
+    website_ids    TEXT NOT NULL DEFAULT '[]',
+    created_at     INTEGER NOT NULL
+);
+CREATE INDEX idx_ssl_expiry ON ssl_certificates(valid_to);
+CREATE INDEX idx_websites_ssl_cert ON websites(ssl_cert);
+
+-- 站点编辑、换绑和删除均以 websites.ssl_cert 为准，在同一事务维护反向关联。
+CREATE TRIGGER ssl_site_insert AFTER INSERT ON websites WHEN NEW.ssl_cert <> ''
+BEGIN
+    UPDATE ssl_certificates SET website_ids = json_insert(website_ids, '$[#]', NEW.id)
+    WHERE cert_path = NEW.ssl_cert;
+END;
+CREATE TRIGGER ssl_site_change AFTER UPDATE OF ssl_cert ON websites
+WHEN OLD.ssl_cert <> NEW.ssl_cert
+BEGIN
+    UPDATE ssl_certificates SET website_ids = (
+        SELECT json_group_array(id) FROM websites WHERE ssl_cert = cert_path
+    ) WHERE cert_path IN (OLD.ssl_cert, NEW.ssl_cert);
+END;
+CREATE TRIGGER ssl_site_delete AFTER DELETE ON websites WHEN OLD.ssl_cert <> ''
+BEGIN
+    UPDATE ssl_certificates SET website_ids = (
+        SELECT json_group_array(id) FROM websites WHERE ssl_cert = OLD.ssl_cert
+    ) WHERE cert_path = OLD.ssl_cert;
+END;
+"#,
+    ),
 ];
 
 fn now_unix() -> i64 {
