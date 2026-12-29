@@ -47,6 +47,9 @@ use crate::{
 pub const THEME_KEY: &str = "ui.theme";
 pub const THEMES: [&str; 3] = ["system", "light", "dark"];
 
+/// Effective panel listening port, used by firewall anti-lockout guards.
+pub static PANEL_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(8080);
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
@@ -690,6 +693,8 @@ pub async fn login(
         )
         .await;
         if let Some(_secs) = lock {
+            let failures = state.login_limiter.failures(&limiter_key, now);
+            crate::security::auto_ban_login_failure(&state, &ip, failures).await;
             return Err(AppError::api(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
@@ -746,6 +751,8 @@ pub async fn login(
             )
             .await;
             if let Some(_secs) = lock {
+                let failures = state.login_limiter.failures(&limiter_key, now);
+                crate::security::auto_ban_login_failure(&state, &ip, failures).await;
                 return Err(AppError::api(
                     StatusCode::TOO_MANY_REQUESTS,
                     "rate_limited",

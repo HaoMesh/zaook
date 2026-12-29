@@ -40,32 +40,46 @@ pub(crate) fn routes() -> Router<AppState> {
 type Reply = Result<Json<ApiResponse<Status>>, AppError>;
 
 #[derive(Debug, Serialize)]
-struct Rule {
-    id: String,
-    action: String,
-    protocol: String,
-    port: String,
-    source: String,
-    comment: String,
+pub(crate) struct Rule {
+    pub(crate) id: String,
+    pub(crate) action: String,
+    pub(crate) protocol: String,
+    pub(crate) port: String,
+    pub(crate) source: String,
+    pub(crate) comment: String,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Backend {
+pub(crate) enum Backend {
     Ufw,
     Firewalld,
     #[default]
     None,
 }
 
+impl Backend {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Backend::Ufw => "ufw",
+            Backend::Firewalld => "firewalld",
+            Backend::None => "none",
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize)]
-struct Status {
-    backend: Backend,
-    available: bool,
-    active: bool,
+pub(crate) struct Status {
+    pub(crate) backend: Backend,
+    pub(crate) available: bool,
+    pub(crate) active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    default_incoming: Option<String>,
-    rules: Vec<Rule>,
+    pub(crate) default_incoming: Option<String>,
+    pub(crate) rules: Vec<Rule>,
+}
+
+pub(crate) async fn status_snapshot() -> Status {
+    Bins::from_env().status().await
 }
 
 fn ufw_status(output: &str) -> Option<Status> {
@@ -146,12 +160,12 @@ fn firewalld_status(output: &str) -> Option<Status> {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RuleInput {
-    action: String,
+pub(crate) struct RuleInput {
+    pub(crate) action: String,
     protocol: String,
-    port: String,
+    pub(crate) port: String,
     #[serde(default)]
-    source: String,
+    pub(crate) source: String,
     #[serde(default)]
     comment: String,
 }
@@ -334,6 +348,9 @@ impl Bins {
                     "防火墙规则不存在，请刷新",
                 ));
             }
+        }
+        if let Change::Add(input) = change {
+            crate::security::guard_deny_rule(input)?;
         }
         match (current.backend, change) {
             (Backend::None, _) => {

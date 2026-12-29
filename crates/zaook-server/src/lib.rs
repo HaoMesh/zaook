@@ -29,6 +29,7 @@ pub mod modules;
 pub mod network;
 pub mod notify;
 pub mod ops;
+pub mod security;
 pub mod ssh;
 pub mod syslog;
 pub mod tasks;
@@ -171,6 +172,7 @@ pub fn api_router(state: api::AppState) -> Router {
         .merge(certificate::routes())
         .merge(database::routes())
         .merge(firewall::routes())
+        .merge(security::routes())
         .merge(ssh::routes())
         .merge(syslog::routes())
         .merge(mail::routes())

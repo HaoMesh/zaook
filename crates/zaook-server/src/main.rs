@@ -233,6 +233,7 @@ async fn run(cli: Cli) -> Result<(), AppError> {
         cfg.server.port = port;
     }
     cfg.validate()?;
+    api::PANEL_PORT.store(cfg.server.port, std::sync::atomic::Ordering::Relaxed);
 
     match cli.command {
         Some(Commands::Backup { output }) => {
