@@ -1,0 +1,364 @@
+use std::{collections::HashSet, fmt::Write};
+
+use super::{AppError, Website, invalid, valid_domain, valid_upstream};
+use serde::{Deserialize, Serialize};
+
+pub(super) const TEMPLATES: [(&str, &str); 5] = [
+    ("WordPress", "try_files $uri $uri/ /index.php?$args;"),
+    (
+        "Halo",
+        r"rewrite ^/archives/([^/]+)\.html$ /archives/$1 permanent;
+rewrite ^/categories/([^/]+)\.html$ /categories/$1 permanent;",
+    ),
+    (
+        "Typecho",
+        "try_files $uri $uri/ /index.php$uri$is_args$args;",
+    ),
+    ("ThinkPHP", "try_files $uri $uri/ /index.php?s=$uri&$args;"),
+    ("Laravel", "try_files $uri $uri/ /index.php?$query_string;"),
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Proxy {
+    pub path: String,
+    pub target: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub websocket: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Redirect {
+    pub path: String,
+    pub target: String,
+    pub code: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Hotlink {
+    pub enabled: bool,
+    pub suffixes: Vec<String>,
+    pub referers: Vec<String>,
+    pub allow_empty: bool,
+    pub code: u16,
+}
+
+impl Default for Hotlink {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            suffixes: ["jpg", "jpeg", "png", "gif", "webp"]
+                .map(String::from)
+                .into(),
+            referers: Vec::new(),
+            allow_empty: true,
+            code: 403,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Settings {
+    pub template: String,
+    pub rewrite: String,
+    pub php_fpm: String,
+    pub proxies: Vec<Proxy>,
+    pub redirects: Vec<Redirect>,
+    pub hotlink: Hotlink,
+    pub access_log: bool,
+    pub error_log: bool,
+    pub extra: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            template: String::new(),
+            rewrite: String::new(),
+            php_fpm: String::new(),
+            proxies: Vec::new(),
+            redirects: Vec::new(),
+            hotlink: Hotlink::default(),
+            access_log: true,
+            error_log: true,
+            extra: String::new(),
+        }
+    }
+}
+
+fn safe_path(s: &str) -> bool {
+    s.starts_with('/')
+        && s.len() <= 1024
+        && !s.contains("//")
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-~".contains(&b))
+}
+
+fn authority(s: &str) -> bool {
+    !s.contains('*')
+        && (valid_domain(s)
+            || valid_upstream(s)
+            || s.strip_prefix('[')
+                .and_then(|v| v.strip_suffix(']'))
+                .is_some_and(|v| v.parse::<std::net::Ipv6Addr>().is_ok()))
+}
+
+fn valid_url(url: &str, redirect: bool) -> bool {
+    let path = if let Some(tail) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    {
+        let end = tail.find(['/', '?', '$']).unwrap_or(tail.len());
+        if !authority(&tail[..end]) {
+            return false;
+        }
+        &tail[end..]
+    } else if redirect && url.starts_with('/') {
+        url
+    } else {
+        return false;
+    };
+    if !redirect {
+        return path.is_empty() || safe_path(path);
+    }
+    let path = path
+        .strip_suffix("$request_uri")
+        .or_else(|| path.strip_suffix("$is_args$args"))
+        .unwrap_or(path);
+    let (base, query) = path.split_once('?').unwrap_or((path, ""));
+    (base.is_empty() || safe_path(base))
+        && query.len() <= 1024
+        && query
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-~=&+".contains(&b))
+}
+
+// Only one complete directive per line. In particular, never allow include, log
+// paths, a nested context, or an escaped delimiter to escape this site's block.
+fn directives(raw: &str, rewrite: bool) -> Result<(), AppError> {
+    if raw.len() > 16 * 1024 {
+        return Err(invalid("website_directive_size", "配置片段最多 16 KiB"));
+    }
+    for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(body) = line.strip_suffix(';') else {
+            return Err(invalid("website_directive", "每行一条指令，末尾需加分号"));
+        };
+        let name = body.split_ascii_whitespace().next().unwrap_or("");
+        let allowed = if rewrite {
+            matches!(name, "try_files" | "rewrite" | "return")
+        } else {
+            matches!(
+                name,
+                "add_header"
+                    | "client_max_body_size"
+                    | "index"
+                    | "charset"
+                    | "expires"
+                    | "limit_rate"
+                    | "limit_rate_after"
+                    | "server_tokens"
+                    | "gzip"
+                    | "keepalive_timeout"
+                    | "proxy_read_timeout"
+                    | "proxy_connect_timeout"
+            )
+        };
+        if !allowed
+            || body.contains([';', '{', '}', '#'])
+            || body.contains("..")
+            || body.to_ascii_lowercase().contains("%2e")
+            || body.replace(r"\.", "").contains('\\')
+            || body.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "website_directive",
+                "配置包含不支持的指令、路径或分隔符",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Settings {
+    pub(super) fn validate(&mut self) -> Result<(), AppError> {
+        match self.template.as_str() {
+            "" if self.rewrite.trim().is_empty() => self.rewrite.clear(),
+            "" | "custom" => {
+                self.template = "custom".into();
+                directives(&self.rewrite, true)?;
+            }
+            template => {
+                let (_, code) = TEMPLATES
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(template))
+                    .ok_or_else(|| invalid("website_template", "未知伪静态模板"))?;
+                self.rewrite = (*code).into();
+            }
+        }
+        directives(&self.extra, false)?;
+        if !self.php_fpm.is_empty() && !valid_upstream(&self.php_fpm) {
+            return Err(invalid("website_fpm", "PHP-FPM 地址需为 host:port"));
+        }
+        if self.proxies.len() > 64 || self.redirects.len() > 64 {
+            return Err(invalid("website_rule_count", "代理、重定向各最多 64 条"));
+        }
+        let mut paths = HashSet::new();
+        for p in &self.proxies {
+            if !safe_path(&p.path)
+                || !paths.insert(&p.path)
+                || !valid_url(&p.target, false)
+                || !(matches!(p.host.as_str(), "" | "$host" | "$proxy_host" | "$http_host")
+                    || authority(&p.host))
+            {
+                return Err(invalid(
+                    "website_proxy",
+                    "代理路径须唯一且以 / 开头，目标须为 HTTP(S) 地址，Host 须为有效主机名",
+                ));
+            }
+        }
+        paths.clear();
+        for r in &self.redirects {
+            if !safe_path(&r.path)
+                || !paths.insert(&r.path)
+                || !valid_url(&r.target, true)
+                || !matches!(r.code, 301 | 302)
+            {
+                return Err(invalid(
+                    "website_redirect",
+                    "重定向路径须唯一，目标须为站内路径或 HTTP(S) 地址，状态码限 301/302",
+                ));
+            }
+        }
+        let h = &self.hotlink;
+        if !matches!(h.code, 403 | 404)
+            || (h.enabled && h.suffixes.is_empty())
+            || h.suffixes.len() > 64
+            || h.referers.len() > 64
+            || h.suffixes.iter().any(|s| {
+                s.is_empty() || s.len() > 16 || !s.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            || h.referers.iter().any(|s| {
+                !valid_domain(s) || matches!(s.as_str(), "none" | "blocked" | "server_names")
+            })
+        {
+            return Err(invalid(
+                "website_hotlink",
+                "请检查资源后缀、Referer 域名和拦截码（403/404）",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn proxy(out: &mut String, target: &str, host: &str, websocket: bool) {
+    let host = if host.is_empty() { "$host" } else { host };
+    writeln!(out, "        proxy_pass {target};\n        proxy_http_version 1.1;\n        proxy_set_header Host {host};").unwrap();
+    out.push_str("        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n");
+    if target.starts_with("https://") {
+        out.push_str("        proxy_ssl_server_name on;\n");
+    }
+    if websocket {
+        out.push_str("        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n");
+    }
+    out.push_str("        proxy_read_timeout 60s;\n");
+}
+
+fn snippet(out: &mut String, code: &str, indent: &str) {
+    for line in code.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        writeln!(out, "{indent}{line}").unwrap();
+    }
+}
+
+pub(super) fn render(out: &mut String, site: &Website) {
+    let s = &site.settings;
+    if s.access_log {
+        writeln!(
+            out,
+            "    access_log /var/log/nginx/zaook-{}-access.log combined;",
+            site.id
+        )
+        .unwrap();
+    } else {
+        out.push_str("    access_log off;\n");
+    }
+    if s.error_log {
+        writeln!(
+            out,
+            "    error_log /var/log/nginx/zaook-{}-error.log warn;",
+            site.id
+        )
+        .unwrap();
+    } else {
+        out.push_str("    error_log /dev/null emerg;\n");
+    }
+    let has = |name| {
+        s.extra
+            .lines()
+            .any(|l| l.split_ascii_whitespace().next() == Some(name))
+    };
+    if !has("client_max_body_size") {
+        out.push_str("    client_max_body_size 64m;\n");
+    }
+    snippet(out, &s.extra, "    ");
+
+    let h = &s.hotlink;
+    if h.enabled {
+        out.push_str("    valid_referers server_names");
+        if h.allow_empty {
+            out.push_str(" none");
+        }
+        for host in &h.referers {
+            write!(out, " {host}").unwrap();
+        }
+        // Server-level guard also runs for proxy locations; a regex location
+        // would steal requests from the normal content handler.
+        out.push_str(";\n    set $zaook_block $invalid_referer;\n");
+        writeln!(out,"    if ($uri !~* \\.({})$) {{ set $zaook_block 0; }}\n    if ($zaook_block) {{ return {}; }}", h.suffixes.join("|"),h.code).unwrap();
+    }
+    for r in &s.redirects {
+        writeln!(
+            out,
+            "    location = {} {{ return {} {}; }}",
+            r.path, r.code, r.target
+        )
+        .unwrap();
+    }
+    for p in &s.proxies {
+        if p.path != "/" {
+            writeln!(out, "    location ^~ {} {{", p.path).unwrap();
+            proxy(out, &p.target, &p.host, p.websocket);
+            out.push_str("    }\n");
+        }
+    }
+    let root_proxy = s.proxies.iter().find(|p| p.path == "/");
+    let local = site.kind == "static" && root_proxy.is_none();
+    if local {
+        writeln!(out, "    root {};", site.root_dir).unwrap();
+        if !has("index") {
+            out.push_str(if s.php_fpm.is_empty() {
+                "    index index.html index.htm;\n"
+            } else {
+                "    index index.php index.html index.htm;\n"
+            });
+        }
+        if !s.php_fpm.is_empty() {
+            writeln!(out,"    location ~ \\.php(/|$) {{\n        fastcgi_split_path_info ^(.+?\\.php)(/.*)$;\n        set $zaook_info $fastcgi_path_info;\n        try_files $fastcgi_script_name =404;\n        include fastcgi_params;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_param PATH_INFO $zaook_info;\n        fastcgi_pass {};\n    }}",s.php_fpm).unwrap();
+        } else if !s.rewrite.is_empty() {
+            out.push_str("    location ~* \\.php(/|$) { return 404; }\n");
+        }
+    }
+    out.push_str("    location / {\n");
+    snippet(out, &s.rewrite, "        ");
+    if let Some(p) = root_proxy {
+        proxy(out, &p.target, &p.host, p.websocket);
+    } else if !local {
+        proxy(out, &format!("http://{}", site.upstream), "", false);
+    } else if s.rewrite.is_empty() {
+        out.push_str("        try_files $uri $uri/ =404;\n");
+    }
+    out.push_str("    }\n");
+}

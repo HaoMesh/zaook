@@ -2,12 +2,13 @@
 
 use std::rc::Rc;
 
-use nsh_base::{SelectItem, select, theme};
+use nsh_base::{SelectItem, theme};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::icons::{Icon, ui_icon};
+use crate::icons::Icon;
+use crate::ui::choice_field;
 use crate::ui::{
     ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state,
     button_secondary_state, card, field_group, filter_chip, icon_button, icon_button_danger,
@@ -618,58 +619,6 @@ fn close_handler(state: BackupState) -> Rc<dyn Fn()> {
             state.dialog.set(None);
         }
     })
-}
-
-fn choice_field(
-    label: String,
-    value: Signal<String>,
-    items: Vec<SelectItem>,
-    disabled: impl Fn() -> bool + Copy + 'static,
-    on_select: impl Fn(String) + Copy + 'static,
-) -> View {
-    let titles = items.clone();
-    let trigger = view()
-        .w_full()
-        .h(px(32.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || theme().input)
-        .bg(move || theme().background)
-        .child(td(move || {
-            value.with(|v| {
-                titles
-                    .iter()
-                    .find(|item| item.value.as_ref() == v.as_str())
-                    .map(|item| item.title.clone())
-                    .unwrap_or_else(|| v.clone().into())
-            })
-        }))
-        .child(ui_icon(Icon::ChevronDown, 15.0).text_color(move || theme().muted_foreground));
-    field_group(
-        label.clone(),
-        select()
-            .w_full()
-            .accessibility_label(label)
-            .items(items)
-            .trigger(trigger)
-            .app_class("disabled:opacity-50")
-            .popup_class("rounded-md border border-border bg-card p-1")
-            .item_class("rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent selected:bg-muted")
-            .disabled(disabled)
-            .value(move || value.get())
-            .on_change(move |selected: &Option<SharedString>| {
-                if let Some(selected) = selected {
-                    let next = selected.to_string();
-                    value.set(next.clone());
-                    on_select(next);
-                }
-            }),
-        None,
-    )
 }
 
 fn create_modal(state: BackupState, form: CreateForm) -> impl IntoElement {

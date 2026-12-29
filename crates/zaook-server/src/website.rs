@@ -17,7 +17,7 @@ use axum::{
     http::StatusCode,
     routing::{get, post, put},
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -31,12 +31,20 @@ use crate::{
 // 串行化配置写入和 nginx -t / reload，证书绑定与换证也走同一把锁。
 pub(crate) static SITE_CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+mod logs;
+mod rules;
+pub use rules::{Hotlink, Proxy, Redirect, Settings};
+
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/websites", get(list).post(create))
         .route("/websites/{id}", put(update).delete(remove))
         .route("/websites/{id}/enable", post(enable))
         .route("/websites/{id}/disable", post(disable))
+        .route("/website/templates", get(templates))
+        .route("/website/preview", post(preview))
+        .route("/website/{id}/config", get(config).put(update))
+        .route("/website/{id}/logs", get(site_logs))
 }
 
 type Reply<T = Value> = Result<Json<ApiResponse<T>>, AppError>;
@@ -106,6 +114,8 @@ pub struct Website {
     pub ssl_cert: String,
     pub ssl_key: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub settings: Settings,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -125,6 +135,10 @@ pub struct WebsiteList {
 
 #[derive(Deserialize)]
 pub struct WebsiteInput {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub settings: Option<Settings>,
     pub name: String,
     #[serde(default)]
     pub domains: Vec<String>,
@@ -187,7 +201,7 @@ fn valid_abs_path(path: &str) -> bool {
         && !path.contains("..")
         && !path
             .chars()
-            .any(|c| c.is_control() || c == ';' || c == '{' || c == '}')
+            .any(|c| c.is_control() || c.is_whitespace() || ";{}#$'\"\\".contains(c))
 }
 
 fn valid_upstream(upstream: &str) -> bool {
@@ -198,14 +212,10 @@ fn valid_upstream(upstream: &str) -> bool {
     if !port_ok {
         return false;
     }
-    let host = host.trim_matches(|c| c == '[' || c == ']');
-    if host.is_empty() || host.len() > 253 {
-        return false;
+    if let Some(ip) = host.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>().is_ok();
     }
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return true;
-    }
-    valid_domain(host)
+    !host.contains('*') && valid_domain(host)
 }
 
 /// 校验输入并归一化（去空白、默认端口 80、去重域名）。
@@ -282,7 +292,10 @@ pub fn validate_input(input: &WebsiteInput) -> Result<Website, AppError> {
     }
     let now = now_unix();
     let is_static = kind == "static";
+    let mut settings = input.settings.clone().unwrap_or_default();
+    settings.validate()?;
     Ok(Website {
+        settings,
         id: 0,
         name,
         domains,
@@ -321,24 +334,7 @@ pub fn render_config(site: &Website) -> String {
         out.push_str(&format!("    ssl_certificate_key {};\n", site.ssl_key));
         out.push_str("    ssl_protocols TLSv1.2 TLSv1.3;\n");
     }
-    out.push_str("    client_max_body_size 64m;\n");
-    if site.kind == "static" {
-        out.push_str(&format!("    root {};\n", site.root_dir));
-        out.push_str("    index index.html index.htm;\n");
-        out.push_str("    location / {\n");
-        out.push_str("        try_files $uri $uri/ =404;\n");
-        out.push_str("    }\n");
-    } else {
-        out.push_str("    location / {\n");
-        out.push_str(&format!("        proxy_pass http://{};\n", site.upstream));
-        out.push_str("        proxy_http_version 1.1;\n");
-        out.push_str("        proxy_set_header Host $host;\n");
-        out.push_str("        proxy_set_header X-Real-IP $remote_addr;\n");
-        out.push_str("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n");
-        out.push_str("        proxy_set_header X-Forwarded-Proto $scheme;\n");
-        out.push_str("        proxy_read_timeout 60s;\n");
-        out.push_str("    }\n");
-    }
+    rules::render(&mut out, site);
     out.push_str("}\n");
     out
 }
@@ -380,7 +376,7 @@ fn nginx_test(paths: &WebsitePaths) -> Result<(), AppError> {
     } else {
         Err(invalid(
             "nginx_config_invalid",
-            format!("Nginx 配置校验失败：{}", sanitize_text(&text)),
+            format!("nginx -t 校验失败：{}", sanitize_text(&text)),
         ))
     }
 }
@@ -432,75 +428,125 @@ pub fn nginx_status(paths: &WebsitePaths) -> NginxStatus {
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    use std::io::Write;
     let tmp = path.with_extension("conf.tmp");
-    fs::write(&tmp, bytes).map_err(|e| {
-        AppError::Internal(format!("写入 Nginx 配置失败（{}）：{e}", tmp.display()))
-    })?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        AppError::Internal(format!("替换 Nginx 配置失败（{}）：{e}", path.display()))
-    })?;
+    let mut file = fs::File::create_new(&tmp)?;
+    if let Err(err) = file.write_all(bytes).and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
-fn restore_file(path: &Path, prev: Option<&[u8]>) {
-    match prev {
-        Some(bytes) => {
-            let _ = fs::write(path, bytes);
+fn unlink(path: &Path) -> Result<(), AppError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+struct Snapshot {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+impl Snapshot {
+    fn capture(paths: &WebsitePaths, name: &str) -> Result<Self, AppError> {
+        if !valid_name(name) {
+            return Err(invalid("website_invalid_name", "非法站点名称"));
         }
-        None => {
-            let _ = fs::remove_file(path);
+        let path = paths.conf_dir.join(config_file_name(name));
+        let bytes = match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => Some(fs::read(&path)?),
+            Ok(_) => return Err(invalid("website_config_path", "站点配置不是普通文件")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { path, bytes })
+    }
+
+    fn restore(&self) -> Result<(), AppError> {
+        match &self.bytes {
+            Some(bytes) => write_file(&self.path, bytes),
+            None => unlink(&self.path),
         }
     }
 }
 
-/// 写入站点配置并校验 / 重载；失败时恢复原配置。
+// The caller holds the SQLite write transaction until after reload. Stage both
+// names together, so a failed rename never removes the live site's config.
+fn publish(
+    paths: &WebsitePaths,
+    name: &str,
+    candidate: Option<&Website>,
+    commit: impl FnOnce() -> Result<(), AppError>,
+) -> Result<bool, AppError> {
+    if candidate.is_some() {
+        fs::create_dir_all(&paths.conf_dir)?;
+    }
+    let old = Snapshot::capture(paths, name)?;
+    let renamed = candidate
+        .filter(|s| s.name != name)
+        .map(|s| Snapshot::capture(paths, &s.name))
+        .transpose()?;
+    let target = renamed.as_ref().unwrap_or(&old);
+    let had_config = old.bytes.is_some();
+    let mut reloaded = false;
+    let change = (|| {
+        if had_config && (renamed.is_some() || candidate.is_none()) {
+            unlink(&old.path)?;
+        }
+        if let Some(site) = candidate {
+            write_file(&target.path, render_config(site).as_bytes())?;
+            nginx_test(paths)?;
+            if !site.enabled {
+                // A disabled draft must also pass -t but must never be loaded.
+                if renamed.is_some() {
+                    target.restore()?;
+                } else {
+                    unlink(&old.path)?;
+                }
+            }
+        }
+        let active = candidate.is_some_and(|s| s.enabled);
+        if active || had_config {
+            if !active {
+                nginx_test(paths)?;
+            }
+            nginx_reload(paths)?;
+            reloaded = true;
+        }
+        commit()
+    })();
+    if let Err(err) = change {
+        let restored = renamed
+            .as_ref()
+            .map_or(Ok(()), Snapshot::restore)
+            .and(old.restore());
+        let rollback = restored.and_then(|_| {
+            if reloaded {
+                nginx_test(paths)?;
+                nginx_reload(paths)?;
+            }
+            Ok(())
+        });
+        if let Err(failure) = rollback {
+            return Err(AppError::Internal(format!(
+                "配置应用失败：{err}；回滚失败：{failure}"
+            )));
+        }
+        return Err(err);
+    }
+    Ok(had_config)
+}
+
 pub fn apply_site(paths: &WebsitePaths, site: &Website) -> Result<(), AppError> {
-    fs::create_dir_all(&paths.conf_dir).map_err(|e| {
-        AppError::Internal(format!(
-            "创建 Nginx 配置目录失败（{}）：{e}",
-            paths.conf_dir.display()
-        ))
-    })?;
-    let path = paths.conf_dir.join(config_file_name(&site.name));
-    let prev = match fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    let rendered = render_config(site);
-    write_file(&path, rendered.as_bytes())?;
-    if let Err(err) = nginx_test(paths) {
-        restore_file(&path, prev.as_deref());
-        return Err(err);
-    }
-    if let Err(err) = nginx_reload(paths) {
-        restore_file(&path, prev.as_deref());
-        let _ = nginx_test(paths);
-        return Err(err);
-    }
-    Ok(())
+    publish(paths, &site.name, Some(site), || Ok(())).map(|_| ())
 }
 
-/// 移除站点配置并校验 / 重载；失败时恢复原配置。
 pub fn remove_site(paths: &WebsitePaths, name: &str) -> Result<(), AppError> {
-    let path = paths.conf_dir.join(config_file_name(name));
-    let Ok(prev) = fs::read(&path) else {
-        return Ok(());
-    };
-    fs::remove_file(&path).map_err(|e| {
-        AppError::Internal(format!("删除 Nginx 配置失败（{}）：{e}", path.display()))
-    })?;
-    if let Err(err) = nginx_test(paths) {
-        restore_file(&path, Some(&prev));
-        return Err(err);
-    }
-    if let Err(err) = nginx_reload(paths) {
-        restore_file(&path, Some(&prev));
-        let _ = nginx_test(paths);
-        return Err(err);
-    }
-    Ok(())
+    publish(paths, name, None, || Ok(())).map(|_| ())
 }
 
 fn config_exists(paths: &WebsitePaths, name: &str) -> bool {
@@ -512,19 +558,22 @@ fn config_exists(paths: &WebsitePaths, name: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn row_to_site(row: &rusqlite::Row<'_>) -> rusqlite::Result<Website> {
-    let domains_raw: String = row.get("domains")?;
-    let domains: Vec<String> = serde_json::from_str(&domains_raw).unwrap_or_default();
+    let index = row.as_ref().column_index("settings")?;
+    let settings = serde_json::from_str(&row.get::<_, String>(index)?).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     Ok(Website {
         id: row.get("id")?,
         name: row.get("name")?,
-        domains,
+        domains: serde_json::from_str(&row.get::<_, String>("domains")?).unwrap_or_default(),
         kind: row.get("kind")?,
         root_dir: row.get("root_dir")?,
         upstream: row.get("upstream")?,
-        listen_port: row.get::<_, i64>("listen_port")?.clamp(0, u16::MAX as i64) as u16,
+        listen_port: row.get("listen_port")?,
         ssl_cert: row.get("ssl_cert")?,
         ssl_key: row.get("ssl_key")?,
-        enabled: row.get::<_, i64>("enabled")? != 0,
+        enabled: row.get("enabled")?,
+        settings,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -532,173 +581,115 @@ pub(crate) fn row_to_site(row: &rusqlite::Row<'_>) -> rusqlite::Result<Website> 
 
 pub async fn list_sites(db: &Db) -> Result<Vec<Website>, AppError> {
     db.with_conn(|conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, name, domains, kind, root_dir, upstream, listen_port, ssl_cert, ssl_key,
-                    enabled, created_at, updated_at
-             FROM websites ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map([], row_to_site)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        let mut stmt = conn.prepare("SELECT * FROM websites ORDER BY id ASC")?;
+        Ok(stmt
+            .query_map([], row_to_site)?
+            .collect::<rusqlite::Result<_>>()?)
     })
     .await
+}
+
+pub(crate) fn load_website(conn: &Connection, id: i64) -> Result<Option<Website>, AppError> {
+    Ok(conn
+        .query_row("SELECT * FROM websites WHERE id = ?1", [id], row_to_site)
+        .optional()?)
 }
 
 pub async fn get_site(db: &Db, id: i64) -> Result<Option<Website>, AppError> {
-    db.with_conn(move |conn| {
-        Ok(conn
-            .query_row(
-                "SELECT id, name, domains, kind, root_dir, upstream, listen_port, ssl_cert,
-                        ssl_key, enabled, created_at, updated_at
-                 FROM websites WHERE id = ?1",
-                params![id],
-                row_to_site,
-            )
-            .optional()?)
-    })
-    .await
+    db.with_conn(move |conn| load_website(conn, id)).await
 }
 
-fn is_unique_violation(err: &AppError) -> bool {
-    matches!(err, AppError::Db(e) if e.to_string().contains("UNIQUE"))
+fn not_found() -> AppError {
+    AppError::api(StatusCode::NOT_FOUND, "website_not_found", "站点不存在")
 }
 
-async fn insert_site(db: &Db, site: &Website) -> Result<Website, AppError> {
-    let domains = serde_json::to_string(&site.domains).unwrap_or_else(|_| "[]".into());
-    let name = site.name.clone();
-    let kind = site.kind.clone();
-    let root_dir = site.root_dir.clone();
-    let upstream = site.upstream.clone();
-    let listen_port = site.listen_port as i64;
-    let ssl_cert = site.ssl_cert.clone();
-    let ssl_key = site.ssl_key.clone();
-    let enabled = if site.enabled { 1i64 } else { 0i64 };
-    let created_at = site.created_at;
-    let updated_at = site.updated_at;
-    let id = db
-        .with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO websites
-                 (name, domains, kind, root_dir, upstream, listen_port, ssl_cert, ssl_key,
-                  enabled, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    name,
-                    domains,
-                    kind,
-                    root_dir,
-                    upstream,
-                    listen_port,
-                    ssl_cert,
-                    ssl_key,
-                    enabled,
-                    created_at,
-                    updated_at,
-                ],
-            )?;
-            Ok(conn.last_insert_rowid())
-        })
-        .await
-        .map_err(|e| {
-            if is_unique_violation(&e) {
-                invalid("website_duplicate_name", "站点名称已存在")
-            } else {
-                e
-            }
-        })?;
-    let mut saved = site.clone();
-    saved.id = id;
-    Ok(saved)
-}
-
-async fn update_site_row(db: &Db, site: &Website) -> Result<(), AppError> {
-    let site = site.clone();
-    let domains = serde_json::to_string(&site.domains).unwrap_or_else(|_| "[]".into());
-    db.with_conn(move |conn| {
-        conn.execute(
-            "UPDATE websites SET
-                name = ?2, domains = ?3, kind = ?4, root_dir = ?5, upstream = ?6,
-                listen_port = ?7, ssl_cert = ?8, ssl_key = ?9, enabled = ?10, updated_at = ?11
-             WHERE id = ?1",
-            params![
-                site.id,
-                site.name,
-                domains,
-                site.kind,
-                site.root_dir,
-                site.upstream,
-                site.listen_port as i64,
-                site.ssl_cert,
-                site.ssl_key,
-                if site.enabled { 1i64 } else { 0i64 },
-                site.updated_at,
-            ],
-        )?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| {
-        if is_unique_violation(&e) {
+pub(crate) fn upsert_website(conn: &Connection, site: &Website) -> Result<i64, AppError> {
+    let settings =
+        serde_json::to_string(&site.settings).map_err(|e| AppError::Internal(e.to_string()))?;
+    conn.query_row(
+        "INSERT INTO websites (id,name,domains,kind,root_dir,upstream,listen_port,
+                               ssl_cert,ssl_key,enabled,created_at,updated_at,settings)
+         VALUES (NULLIF(?1,0), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+             name = excluded.name, domains = excluded.domains, kind = excluded.kind,
+             root_dir = excluded.root_dir, upstream = excluded.upstream,
+             listen_port = excluded.listen_port, ssl_cert = excluded.ssl_cert,
+             ssl_key = excluded.ssl_key, enabled = excluded.enabled,
+             created_at = excluded.created_at, updated_at = excluded.updated_at,
+             settings = excluded.settings RETURNING id",
+        params![
+            site.id,
+            site.name,
+            json!(site.domains).to_string(),
+            site.kind,
+            site.root_dir,
+            site.upstream,
+            site.listen_port,
+            site.ssl_cert,
+            site.ssl_key,
+            site.enabled,
+            site.created_at,
+            site.updated_at,
+            settings
+        ],
+        |row| row.get(0),
+    )
+    .map_err(|err| {
+        if err.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
             invalid("website_duplicate_name", "站点名称已存在")
         } else {
-            e
+            err.into()
         }
     })
 }
 
-async fn delete_site_row(db: &Db, id: i64) -> Result<bool, AppError> {
-    db.with_conn(move |conn| {
-        let changed = conn.execute("DELETE FROM websites WHERE id = ?1", params![id])?;
-        Ok(changed > 0)
-    })
-    .await
+pub(crate) fn save_site(
+    conn: &Connection,
+    paths: &WebsitePaths,
+    id: i64,
+    build: impl FnOnce(Option<&Website>) -> Result<Website, AppError>,
+) -> Result<Website, AppError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let old = if id == 0 {
+        None
+    } else {
+        load_website(&tx, id)?
+    };
+    let mut site = build(old.as_ref())?;
+    site.id = id;
+    site.id = upsert_website(&tx, &site)?;
+    let name = old.as_ref().map_or(&site.name, |s| &s.name);
+    publish(paths, name, Some(&site), || Ok(tx.commit()?))?;
+    Ok(site)
 }
 
-// ---------------------------------------------------------------------------
-// 处理器
-// ---------------------------------------------------------------------------
-
-/// 新建站点：写入数据库；若立即启用则应用 Nginx 配置，应用失败时删除记录。
 pub async fn create_site(
     db: &Db,
     paths: &WebsitePaths,
     site: &Website,
 ) -> Result<Website, AppError> {
-    let saved = insert_site(db, site).await?;
-    if saved.enabled {
-        let p = paths.clone();
-        let s = saved.clone();
-        let applied = tokio::task::spawn_blocking(move || apply_site(&p, &s))
-            .await
-            .map_err(|e| AppError::Internal(format!("website.apply: {e}")));
-        let err = match applied {
-            Ok(Ok(())) => None,
-            Ok(Err(err)) => Some(err),
-            Err(err) => Some(err),
-        };
-        if let Some(err) = err {
-            // 首次应用失败时不保留数据库记录，避免出现“已启用但无配置”的站点。
-            let _ = delete_site_row(db, saved.id).await;
-            return Err(err);
-        }
+    let paths = paths.clone();
+    let site = site.clone();
+    db.with_conn(move |conn| save_site(conn, &paths, 0, |_| Ok(site)))
+        .await
+}
+
+fn edited(input: &WebsiteInput, old: &Website) -> Result<Website, AppError> {
+    let mut site = validate_input(input)?;
+    if input.settings.is_none() {
+        site.settings.clone_from(&old.settings);
     }
-    Ok(saved)
+    site.id = old.id;
+    site.created_at = old.created_at;
+    Ok(site)
 }
 
 async fn list(access: FileAccess) -> Reply<WebsiteList> {
-    let db = access.state.db.clone();
-    let items = list_sites(&db).await?;
+    let items = list_sites(&access.state.db).await?;
     let paths = WebsitePaths::from_env();
     let nginx = tokio::task::spawn_blocking(move || nginx_status(&paths))
         .await
-        .unwrap_or(NginxStatus {
-            available: false,
-            version: "nginx 状态探测失败".into(),
-            running: false,
-        });
+        .map_err(|e| AppError::Internal(e.to_string()))?;
     Ok(Json(ApiResponse {
         data: WebsiteList { nginx, items },
     }))
@@ -710,21 +701,23 @@ async fn create(
 ) -> Reply<Website> {
     let started = Instant::now();
     let Json(input) = payload.map_err(|_| bad_request())?;
-    let site = validate_input(&input)?;
-    let db = access.state.db.clone();
-    let paths = WebsitePaths::from_env();
-    let name = site.name.clone();
-    let detail = json!({
-        "name": site.name,
-        "domains": site.domains,
-        "kind": site.kind,
-        "listen_port": site.listen_port,
-        "enabled": site.enabled,
-    });
-    let _guard = SITE_CHANGES.lock().await;
-    let result = create_site(&db, &paths, &site).await;
+    let detail = json!({"domains":input.domains,"kind":input.kind,"listen_port":input.listen_port,"enabled":input.enabled});
+    let result = async {
+        let site = validate_input(&input)?;
+        let db = access.state.db.clone();
+        let paths = WebsitePaths::from_env();
+        let _guard = SITE_CHANGES.lock().await;
+        create_site(&db, &paths, &site).await
+    }
+    .await;
     let data = access
-        .audited("website.create", &name, detail, started, result)
+        .audited(
+            "website.create",
+            &sanitize_text(&input.name),
+            detail,
+            started,
+            result,
+        )
         .await?;
     Ok(Json(ApiResponse { data }))
 }
@@ -736,96 +729,45 @@ async fn update(
 ) -> Reply<Website> {
     let started = Instant::now();
     let Json(input) = payload.map_err(|_| bad_request())?;
-    let db = access.state.db.clone();
-    let paths = WebsitePaths::from_env();
-    let existing = get_site(&db, id).await?;
-    let mut site = validate_input(&input)?;
-    let target = existing
-        .as_ref()
-        .map(|e| e.name.clone())
-        .unwrap_or_else(|| format!("website#{id}"));
-    let result = async {
-        let Some(existing) = existing else {
-            return Err(AppError::api(
-                StatusCode::NOT_FOUND,
-                "website_not_found",
-                "站点不存在",
-            ));
-        };
-        site.id = id;
-        site.created_at = existing.created_at;
-        site.updated_at = now_unix();
-        let renamed = existing.name != site.name;
-        update_site_row(&db, &site).await?;
-        let paths_for_apply = paths.clone();
-        let site_for_apply = site.clone();
-        let old_name = existing.name.clone();
-        let old_existed = existing.enabled;
-        let applied = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            if renamed && old_existed {
-                remove_site(&paths_for_apply, &old_name)?;
-            }
-            if site_for_apply.enabled {
-                apply_site(&paths_for_apply, &site_for_apply)?;
-            } else if !renamed && old_existed {
-                remove_site(&paths_for_apply, &site_for_apply.name)?;
-            }
-            Ok(())
+    let name = sanitize_text(&input.name);
+    let result = access
+        .state
+        .db
+        .with_conn(move |conn| {
+            save_site(conn, &WebsitePaths::from_env(), id, |old| {
+                edited(&input, old.ok_or_else(not_found)?)
+            })
         })
-        .await
-        .map_err(|e| AppError::Internal(format!("website.apply: {e}")))?;
-        if let Err(err) = applied {
-            // 配置应用失败时恢复数据库记录，保持数据库与磁盘一致。
-            let _ = update_site_row(&db, &existing).await;
-            return Err(err);
-        }
-        Ok(site)
-    }
-    .await;
-    let detail = json!({ "id": id, "name": input.name.trim().to_ascii_lowercase() });
+        .await;
     let data = access
-        .audited("website.update", &target, detail, started, result)
+        .audited("website.update", &name, json!({"id":id}), started, result)
         .await?;
     Ok(Json(ApiResponse { data }))
 }
 
-async fn remove(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<Value> {
+async fn remove(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply {
     let started = Instant::now();
-    let db = access.state.db.clone();
-    let paths = WebsitePaths::from_env();
-    let existing = get_site(&db, id).await?;
-    let target = existing
-        .as_ref()
-        .map(|e| e.name.clone())
-        .unwrap_or_else(|| format!("website#{id}"));
-    let result = async {
-        let Some(existing) = existing else {
-            return Err(AppError::api(
-                StatusCode::NOT_FOUND,
-                "website_not_found",
-                "站点不存在",
-            ));
-        };
-        let paths_for_remove = paths.clone();
-        let name_for_remove = existing.name.clone();
-        let had_config = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
-            let had = config_exists(&paths_for_remove, &name_for_remove);
-            if had {
-                remove_site(&paths_for_remove, &name_for_remove)?;
-            }
-            Ok(had)
+    let result = access
+        .state
+        .db
+        .with_conn(move |conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let site = load_website(&tx, id)?.ok_or_else(not_found)?;
+            tx.execute("DELETE FROM websites WHERE id = ?1", [id])?;
+            let removed = publish(&WebsitePaths::from_env(), &site.name, None, || {
+                Ok(tx.commit()?)
+            })?;
+            Ok(json!({"deleted":true,"config_removed":removed}))
         })
-        .await
-        .map_err(|e| AppError::Internal(format!("website.remove: {e}")))??;
-        delete_site_row(&db, id).await?;
-        Ok(json!({ "deleted": true, "config_removed": had_config }))
-    }
-    .await;
+        .await;
     let data = access
         .audited(
             "website.delete",
-            &target,
-            json!({ "id": id }),
+            &format!("website#{id}"),
+            json!({"id":id}),
             started,
             result,
         )
@@ -835,61 +777,78 @@ async fn remove(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<Value>
 
 async fn set_enabled(access: FileAccess, id: i64, enable: bool) -> Reply<Website> {
     let started = Instant::now();
-    let db = access.state.db.clone();
-    let paths = WebsitePaths::from_env();
-    let existing = get_site(&db, id).await?;
-    let target = existing
-        .as_ref()
-        .map(|e| e.name.clone())
-        .unwrap_or_else(|| format!("website#{id}"));
-    let result = async {
-        let Some(mut site) = existing else {
-            return Err(AppError::api(
-                StatusCode::NOT_FOUND,
-                "website_not_found",
-                "站点不存在",
-            ));
-        };
-        if site.enabled == enable && (enable || !config_exists(&paths, &site.name)) {
-            if !enable && config_exists(&paths, &site.name) {
-                let p = paths.clone();
-                let n = site.name.clone();
-                tokio::task::spawn_blocking(move || remove_site(&p, &n))
-                    .await
-                    .map_err(|e| AppError::Internal(format!("website.apply: {e}")))??;
-            }
-            return Ok(site);
-        }
-        let previous = site.clone();
-        site.enabled = enable;
-        site.updated_at = now_unix();
-        let p = paths.clone();
-        let s = site.clone();
-        let applied = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            if enable {
-                apply_site(&p, &s)
-            } else {
-                remove_site(&p, &s.name)
-            }
+    let result = access
+        .state
+        .db
+        .with_conn(move |conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let mut site = load_website(&tx, id)?.ok_or_else(not_found)?;
+            site.enabled = enable;
+            site.updated_at = now_unix();
+            upsert_website(&tx, &site)?;
+            publish(
+                &WebsitePaths::from_env(),
+                &site.name,
+                enable.then_some(&site),
+                || Ok(tx.commit()?),
+            )?;
+            Ok(site)
         })
-        .await
-        .map_err(|e| AppError::Internal(format!("website.apply: {e}")))?;
-        if let Err(err) = applied {
-            let _ = update_site_row(&db, &previous).await;
-            return Err(err);
-        }
-        update_site_row(&db, &site).await?;
-        Ok(site)
-    }
-    .await;
+        .await;
     let action = if enable {
         "website.enable"
     } else {
         "website.disable"
     };
     let data = access
-        .audited(action, &target, json!({ "id": id }), started, result)
+        .audited(
+            action,
+            &format!("website#{id}"),
+            json!({"id":id}),
+            started,
+            result,
+        )
         .await?;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn templates(_access: FileAccess) -> Reply {
+    Ok(Json(ApiResponse {
+        data: json!(rules::TEMPLATES),
+    }))
+}
+
+async fn config(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply {
+    let site = get_site(&access.state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    Ok(Json(ApiResponse {
+        data: json!({"site":site,"config":render_config(&site)}),
+    }))
+}
+
+async fn preview(
+    _access: FileAccess,
+    payload: Result<Json<WebsiteInput>, JsonRejection>,
+) -> Reply<String> {
+    let Json(input) = payload.map_err(|_| bad_request())?;
+    let mut site = validate_input(&input)?;
+    site.id = input.id;
+    Ok(Json(ApiResponse {
+        data: render_config(&site),
+    }))
+}
+
+async fn site_logs(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<logs::Logs> {
+    get_site(&access.state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    let data = tokio::task::spawn_blocking(move || logs::read(Path::new("/var/log/nginx"), id))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
     Ok(Json(ApiResponse { data }))
 }
 
@@ -909,7 +868,7 @@ mod tests {
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_dir(label: &str) -> PathBuf {
+    pub(super) fn temp_dir(label: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
         let dir =
             std::env::temp_dir().join(format!("zaook-website-{label}-{}-{n}", std::process::id()));
@@ -942,6 +901,8 @@ mod tests {
 
     fn sample_input() -> WebsiteInput {
         WebsiteInput {
+            id: 0,
+            settings: None,
             name: "blog".into(),
             domains: vec!["Example.com".into(), "www.example.com".into()],
             kind: "static".into(),
@@ -1019,6 +980,129 @@ mod tests {
         assert!(cfg.contains("listen 80 ssl;"));
         assert!(cfg.contains("ssl_certificate /etc/ssl/fullchain.pem;"));
         assert!(cfg.contains("ssl_certificate_key /etc/ssl/privkey.pem;"));
+    }
+
+    #[test]
+    fn templates_custom_rules_and_routing_render_together() {
+        let mut input = sample_input();
+        for (template, expected) in [
+            ("WordPress", "/index.php?$args"),
+            ("Halo", "/archives/$1 permanent"),
+            ("Typecho", "/index.php$uri$is_args$args"),
+            ("ThinkPHP", "/index.php?s=$uri&$args"),
+            ("Laravel", "/index.php?$query_string"),
+        ] {
+            input.settings = Some(Settings {
+                template: template.into(),
+                ..Default::default()
+            });
+            assert!(
+                render_config(&validate_input(&input).unwrap()).contains(expected),
+                "{template}"
+            );
+        }
+        input.settings = Some(serde_json::from_value(json!({
+            "template":"custom","rewrite":"try_files $uri /app.html;",
+            "proxies":[{"path":"/api/","target":"https://app.example/","host":"app.example"},
+                       {"path":"/ws","target":"http://127.0.0.1:8001","websocket":true}],
+            "redirects":[{"path":"/old","target":"/new","code":301},
+                         {"path":"/temp","target":"https://example.com$request_uri","code":302}],
+            "hotlink":{"enabled":true,"suffixes":["png","mp4"],"referers":["*.cdn.test"],"code":404},
+            "extra":"client_max_body_size 2m;","access_log":false,"error_log":false
+        })).unwrap());
+        let cfg = render_config(&validate_input(&input).unwrap());
+        for fragment in [
+            "try_files $uri /app.html;",
+            "location ^~ /api/",
+            "proxy_pass https://app.example/;",
+            "proxy_set_header Host app.example;",
+            "location ^~ /ws",
+            "proxy_set_header Upgrade $http_upgrade;",
+            "location = /old { return 301 /new; }",
+            "return 302 https://example.com$request_uri;",
+            "valid_referers server_names none *.cdn.test;",
+            "\\.(png|mp4)$",
+            "if ($zaook_block) { return 404; }",
+            "client_max_body_size 2m;",
+            "access_log off;",
+            "error_log /dev/null emerg;",
+        ] {
+            assert!(cfg.contains(fragment), "{fragment}");
+        }
+        assert!(!cfg.contains("64m"));
+        assert_eq!(cfg.matches("Upgrade $http_upgrade").count(), 1);
+    }
+
+    #[test]
+    fn rules_reject_traversal_injection_and_unsupported_codes() {
+        for value in [
+            json!({"proxies":[{"path":"/../etc","target":"http://localhost"}]}),
+            json!({"proxies":[{"path":"/a","target":"http://a/%2e%2e/x"}]}),
+            json!({"proxies":[{"path":"/a","target":"https://a","host":"host; root /etc"}]}),
+            json!({"redirects":[{"path":"/a/../b","target":"https://a","code":302}]}),
+            json!({"redirects":[{"path":"/a","target":"//evil","code":301}]}),
+            json!({"redirects":[{"path":"/a","target":"/b","code":307}]}),
+            json!({"hotlink":{"enabled":true,"suffixes":["jpg|.*"]}}),
+            json!({"hotlink":{"enabled":true,"referers":["*.bad;"]}}),
+            json!({"hotlink":{"code":200}}),
+            json!({"rewrite":"try_files $uri /../../secret;"}),
+            json!({"rewrite":"return 200; } server { listen 443;"}),
+            json!({"extra":"include /etc/nginx/*.conf;"}),
+        ] {
+            let mut input = sample_input();
+            input.settings = Some(serde_json::from_value(value.clone()).unwrap());
+            assert!(validate_input(&input).is_err(), "{value}");
+        }
+        assert!(!valid_abs_path("/tmp/a\nroot /etc"));
+        assert!(!valid_abs_path("/tmp/a #"));
+    }
+
+    #[tokio::test]
+    async fn failed_update_restores_both_names_settings_and_disabled_drafts() {
+        let dir = temp_dir("update");
+        let db = Db::open_async(dir.join("test.db")).await.unwrap();
+        let mut input = sample_input();
+        input.settings = Some(Settings {
+            template: "WordPress".into(),
+            ..Default::default()
+        });
+        let p = paths(&dir, 0, 0);
+        let saved = create_site(&db, &p, &validate_input(&input).unwrap())
+            .await
+            .unwrap();
+        let original_path = p.conf_dir.join("zaook-blog.conf");
+        let original = fs::read(&original_path).unwrap();
+        input.settings = None;
+        assert_eq!(edited(&input, &saved).unwrap().settings, saved.settings);
+        for (test, reload, enabled) in [(1, 0, true), (1, 0, false), (0, 1, true)] {
+            let bad = paths(&dir, test, reload);
+            let mut change = sample_input();
+            change.name = "renamed".into();
+            change.enabled = enabled;
+            change.settings = Some(Settings {
+                template: "Laravel".into(),
+                ..Default::default()
+            });
+            let id = saved.id;
+            let error = db
+                .with_conn(move |conn| {
+                    save_site(conn, &bad, id, |old| edited(&change, old.unwrap()))
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.code(),
+                if test != 0 {
+                    "nginx_config_invalid"
+                } else {
+                    "nginx_reload_failed"
+                }
+            );
+            assert_eq!(get_site(&db, id).await.unwrap().unwrap(), saved);
+            assert_eq!(fs::read(&original_path).unwrap(), original);
+            assert!(!p.conf_dir.join("zaook-renamed.conf").exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1107,23 +1191,30 @@ mod tests {
         let dir = temp_dir("db");
         let db = Db::open_async(dir.join("test.db")).await.unwrap();
         let site = validate_input(&sample_input()).unwrap();
-        let saved = insert_site(&db, &site).await.unwrap();
+        let p = paths(&dir, 0, 0);
+        let saved = create_site(&db, &p, &site).await.unwrap();
         assert!(saved.id > 0);
         assert_eq!(list_sites(&db).await.unwrap().len(), 1);
         assert_eq!(get_site(&db, saved.id).await.unwrap().unwrap().name, "blog");
 
-        let dup = insert_site(&db, &site).await.unwrap_err();
+        let dup = create_site(&db, &p, &site).await.unwrap_err();
         assert_eq!(dup.code(), "website_duplicate_name");
 
         let mut updated = saved.clone();
         updated.domains = vec!["blog.example.com".into()];
         updated.enabled = false;
-        update_site_row(&db, &updated).await.unwrap();
+        db.with_conn(move |c| save_site(c, &p, updated.id, |_| Ok(updated)))
+            .await
+            .unwrap();
         let loaded = get_site(&db, saved.id).await.unwrap().unwrap();
         assert_eq!(loaded.domains, vec!["blog.example.com"]);
         assert!(!loaded.enabled);
 
-        assert!(delete_site_row(&db, saved.id).await.unwrap());
+        assert!(!dir.join("conf.d/zaook-blog.conf").exists());
+        let id = saved.id;
+        db.with_conn(move |c| Ok(c.execute("DELETE FROM websites WHERE id=?1", [id])?))
+            .await
+            .unwrap();
         assert!(get_site(&db, saved.id).await.unwrap().is_none());
         let _ = fs::remove_dir_all(&dir);
     }

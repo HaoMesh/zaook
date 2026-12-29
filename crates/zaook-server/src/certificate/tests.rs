@@ -235,6 +235,8 @@ async fn bind_rebind_and_renew_roll_back_files_and_rows() {
     let p = paths(&dir);
     let web = nginx(&dir, "");
     let site = website::validate_input(&website::WebsiteInput {
+        id: 0,
+        settings: None,
         name: "example".into(),
         domains: vec!["demo.example.com".into(), "a.other.test".into()],
         kind: "static".into(),

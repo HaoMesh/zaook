@@ -385,6 +385,10 @@ BEGIN
 END;
 "#,
     ),
+    (
+        17,
+        "ALTER TABLE websites ADD COLUMN settings TEXT NOT NULL DEFAULT '{}';",
+    ),
 ];
 
 fn now_unix() -> i64 {

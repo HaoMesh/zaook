@@ -471,8 +471,13 @@ impl PanelModule for Website {
             default_enabled: true,
             dependencies: &["auth", "audit"],
             supported_os: SUPPORTED_OS,
-            permissions: &["websites.read", "websites.manage"],
-            route_prefixes: &["/websites"],
+            permissions: &[
+                "websites.read",
+                "websites.manage",
+                "website.read",
+                "website.manage",
+            ],
+            route_prefixes: &["/websites", "/website"],
             page_slugs: &["website"],
         }
     }
@@ -1906,6 +1911,36 @@ esac"#,
     }
 
     #[tokio::test]
+    async fn website_detail_routes_enforce_roles_and_module_state() {
+        let app = App::new_fresh().await;
+        add_user_session(&app, "site_viewer", "viewer", "viewsess").await;
+        let templates = app
+            .request("GET", "/website/templates", VIEW_SESSION, "", 200)
+            .await;
+        assert_eq!(templates["data"][0][0], "WordPress");
+        app.request("PUT", "/website/1/config", VIEW_SESSION, "{}", 403)
+            .await;
+        app.request("GET", "/website/1/logs", VIEW_SESSION, "", 404)
+            .await;
+        let preview = app.request("POST","/website/preview",SESSION,
+            &json!({"name":"demo","domains":["demo.test"],"kind":"static","root_dir":"/srv/demo","settings":{"template":"Laravel"}}).to_string(),200).await;
+        assert!(
+            preview["data"]
+                .as_str()
+                .unwrap()
+                .contains("index.php?$query_string")
+        );
+        app.post("/modules/website/disable", 200).await;
+        for path in [
+            "/website/templates",
+            "/website/1/config",
+            "/website/1/logs",
+            "/websites",
+        ] {
+            assert_eq!(app.get(path, 403).await["error"]["code"], "module_disabled");
+        }
+    }
+    #[tokio::test]
     async fn database_is_optional_and_gates_nested_routes() {
         let app = App::new_fresh().await;
         let registry = &app.state.modules;
@@ -2035,6 +2070,7 @@ esac"#,
         // 全新安装：核心模块与全部内置应用默认启用（示例模块除外）。
         let app = App::new_fresh().await;
         let db = &app.state.db;
+        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 17);
         assert_eq!(db.list_module_states().await.unwrap().len(), MODULES.len());
         let list = app.get("/modules", 200).await;
         let items = list["data"]["items"].as_array().unwrap();

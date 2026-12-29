@@ -171,6 +171,8 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "apps.manage",
             "websites.read",
             "websites.manage",
+            "website.read",
+            "website.manage",
             "certificates.read",
             "certificates.manage",
             "databases.read",
@@ -200,6 +202,7 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "ports.read",
             "apps.read",
             "websites.read",
+            "website.read",
             "certificates.read",
             "databases.read",
             "firewalls.read",
@@ -393,6 +396,13 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
             Permission("backups.read")
         } else {
             Permission("backups.manage")
+        };
+    }
+    if path == "/website" || path.starts_with("/website/") {
+        return if read {
+            Permission("website.read")
+        } else {
+            Permission("website.manage")
         };
     }
     if path.starts_with("/websites") {
@@ -958,6 +968,17 @@ mod tests {
 
     #[test]
     fn route_access_covers_key_endpoints() {
+        assert_eq!(
+            route_access("/website/1/logs", &Method::GET),
+            RouteAccess::Permission("website.read")
+        );
+        assert_eq!(
+            route_access("/website/1/config", &Method::PUT),
+            RouteAccess::Permission("website.manage")
+        );
+        assert!(has_permission(ROLE_VIEWER, "website.read"));
+        assert!(!has_permission(ROLE_VIEWER, "website.manage"));
+        assert!(has_permission(ROLE_OPERATOR, "website.manage"));
         use RouteAccess::*;
         let get = Method::GET;
         let post = Method::POST;
