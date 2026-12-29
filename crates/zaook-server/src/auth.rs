@@ -224,6 +224,211 @@ pub fn has_permission(role: &str, permission: &str) -> bool {
     perms.contains(&"*") || perms.contains(&permission)
 }
 
+/// Canonical permission points available to custom roles, grouped for the UI.
+pub const PERMISSION_CATALOG: &[(&str, &str)] = &[
+    ("system.read", "system"),
+    ("audit.read", "audit"),
+    ("users.manage", "auth"),
+    ("sessions.manage", "auth"),
+    ("settings.manage", "settings"),
+    ("modules.manage", "settings"),
+    ("files.read", "files"),
+    ("files.write", "files"),
+    ("metrics.read", "monitor"),
+    ("monitor.read", "monitor"),
+    ("monitor.manage", "monitor"),
+    ("terminal.read", "terminal"),
+    ("terminal.execute", "terminal"),
+    ("recordings.manage", "terminal"),
+    ("network.read", "network"),
+    ("firewall.manage", "network"),
+    ("firewalls.read", "firewall"),
+    ("firewalls.manage", "firewall"),
+    ("docker.read", "docker"),
+    ("docker.manage", "docker"),
+    ("ops.read", "ops"),
+    ("processes.manage", "ops"),
+    ("ports.read", "ops"),
+    ("services.manage", "ops"),
+    ("cron.manage", "cron"),
+    ("cron.run", "cron"),
+    ("apps.read", "apps"),
+    ("apps.manage", "apps"),
+    ("apps.plugin.manage", "apps"),
+    ("websites.read", "website"),
+    ("websites.manage", "website"),
+    ("website.read", "website"),
+    ("website.manage", "website"),
+    ("certificates.read", "certificate"),
+    ("certificates.manage", "certificate"),
+    ("databases.read", "database"),
+    ("databases.manage", "database"),
+    ("ssh.read", "ssh"),
+    ("ssh.manage", "ssh"),
+    ("syslog.read", "syslog"),
+    ("syslog.manage", "syslog"),
+    ("mail.read", "mail"),
+    ("mail.manage", "mail"),
+    ("ftp.read", "ftp"),
+    ("ftp.manage", "ftp"),
+    ("backups.read", "backup"),
+    ("backups.manage", "backup"),
+    ("tasks.manage", "tasks"),
+];
+
+pub fn is_known_permission(code: &str) -> bool {
+    PERMISSION_CATALOG.iter().any(|(p, _)| *p == code)
+}
+
+/// Validates and de-duplicates a permission list for a custom role or API key scope.
+pub fn normalize_permissions(input: &[String]) -> Result<Vec<String>, AppError> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in input {
+        let code = raw.trim();
+        if code.is_empty() {
+            continue;
+        }
+        if !is_known_permission(code) {
+            return Err(AppError::api(
+                StatusCode::BAD_REQUEST,
+                "invalid_permission",
+                rust_i18n::t!("errors.invalid_permission", permission = code).to_string(),
+            ));
+        }
+        if !out.iter().any(|p| p == code) {
+            out.push(code.to_string());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Expands `"*"` to the full catalog; custom roles never store `"*"`.
+pub fn expand_permissions(perms: &[String]) -> Vec<String> {
+    if perms.iter().any(|p| p == "*") {
+        PERMISSION_CATALOG
+            .iter()
+            .map(|(code, _)| (*code).to_string())
+            .collect()
+    } else {
+        perms.to_vec()
+    }
+}
+
+pub fn permissions_subset_of(perms: &[String], grantor: &[String]) -> bool {
+    if grantor.iter().any(|p| p == "*") {
+        return true;
+    }
+    perms.iter().all(|p| grantor.iter().any(|g| g == p))
+}
+
+pub fn parse_permissions_json(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+/// Built-in role permissions as an owned list (`None` for unknown roles).
+pub fn builtin_role_permissions(role: &str) -> Option<Vec<String>> {
+    match role {
+        ROLE_ADMIN | ROLE_OPERATOR | ROLE_VIEWER => Some(
+            role_permissions(role)
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// Resolves permissions for any role, falling back to custom roles in SQLite.
+pub async fn resolve_role_permissions(
+    db: &crate::db::Db,
+    role: &str,
+) -> Result<Option<Vec<String>>, AppError> {
+    if let Some(perms) = builtin_role_permissions(role) {
+        return Ok(Some(perms));
+    }
+    let role = role.trim();
+    if role.is_empty() {
+        return Ok(None);
+    }
+    Ok(db
+        .find_role_by_name(role)
+        .await?
+        .map(|row| parse_permissions_json(&row.permissions_json)))
+}
+
+pub async fn has_role_permission(
+    db: &crate::db::Db,
+    role: &str,
+    permission: &str,
+) -> Result<bool, AppError> {
+    Ok(resolve_role_permissions(db, role)
+        .await?
+        .is_some_and(|perms| perms.iter().any(|p| p == "*" || p == permission)))
+}
+
+pub fn scoped_permission(role_perms: &[String], scopes: &[String], permission: &str) -> bool {
+    let role_ok = role_perms.iter().any(|p| p == "*" || p == permission);
+    if !role_ok {
+        return false;
+    }
+    scopes.is_empty() || scopes.iter().any(|p| p == permission || p == "*")
+}
+
+pub fn validate_role_name(name: &str) -> Result<(), AppError> {
+    let bytes = name.as_bytes();
+    let valid_len = (2..=32).contains(&name.len());
+    let starts_alpha = bytes.first().is_some_and(|b| b.is_ascii_lowercase());
+    let valid_chars = bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    if valid_len && starts_alpha && valid_chars {
+        Ok(())
+    } else {
+        Err(AppError::api(
+            StatusCode::BAD_REQUEST,
+            "invalid_role_name",
+            rust_i18n::t!("errors.invalid_role_name").to_string(),
+        ))
+    }
+}
+
+/// Validates that `grantor_role` may assign `requested` to a user or API key:
+/// the role must exist and its permissions must not exceed the grantor's.
+pub async fn validate_assignable_role(
+    db: &crate::db::Db,
+    requested: &str,
+    grantor_role: &str,
+) -> Result<String, AppError> {
+    let requested = requested.trim();
+    let Some(target_perms) = resolve_role_permissions(db, requested).await? else {
+        return Err(AppError::api(
+            StatusCode::BAD_REQUEST,
+            "invalid_role",
+            rust_i18n::t!("errors.invalid_role").to_string(),
+        ));
+    };
+    let grantor_perms = resolve_role_permissions(db, grantor_role)
+        .await?
+        .unwrap_or_default();
+    let grantor_is_admin = grantor_perms.iter().any(|p| p == "*");
+    if target_perms.iter().any(|p| p == "*") && !grantor_is_admin {
+        return Err(AppError::api(
+            StatusCode::FORBIDDEN,
+            "permission_escalation",
+            rust_i18n::t!("errors.permission_escalation").to_string(),
+        ));
+    }
+    if !permissions_subset_of(&expand_permissions(&target_perms), &grantor_perms) {
+        return Err(AppError::api(
+            StatusCode::FORBIDDEN,
+            "permission_escalation",
+            rust_i18n::t!("errors.permission_escalation").to_string(),
+        ));
+    }
+    Ok(requested.to_string())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteAccess {
     Public,
@@ -252,6 +457,15 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
     }
     if path == "/users" || path.starts_with("/users/") {
         return Permission("users.manage");
+    }
+    if path == "/roles" || path.starts_with("/roles/") {
+        return Permission("users.manage");
+    }
+    if path == "/api-keys" || path.starts_with("/api-keys/") {
+        return Permission("users.manage");
+    }
+    if path == "/auth/login-logs" {
+        return Permission("sessions.manage");
     }
     if path == "/settings" {
         // 仅保存界面主题，任意已登录角色都可调整。
@@ -466,21 +680,72 @@ pub async fn rbac_guard(
     match route_access(&path, &method) {
         RouteAccess::Public => Ok(next.run(request).await),
         RouteAccess::Authenticated => {
-            authenticate(&state, request.headers(), &method).await?;
-            Ok(next.run(request).await)
+            let auth = authenticate(&state, request.headers(), &method).await?;
+            let ip = client_ip(request.headers());
+            let started = std::time::Instant::now();
+            let response = next.run(request).await;
+            Ok(audit_api_key_use(&state, &auth, &ip, &path, &method, started, response).await)
         }
         RouteAccess::Permission(permission) => {
             let auth = authenticate(&state, request.headers(), &method).await?;
-            if !has_permission(&auth.role, permission) {
+            let allowed = if auth.api_key_id.is_some() {
+                let role_perms = resolve_role_permissions(&state.db, &auth.role)
+                    .await?
+                    .unwrap_or_default();
+                scoped_permission(&role_perms, &auth.scopes, permission)
+            } else {
+                has_role_permission(&state.db, &auth.role, permission).await?
+            };
+            if !allowed {
                 return Err(AppError::api(
                     StatusCode::FORBIDDEN,
                     "forbidden",
                     rust_i18n::t!("errors.forbidden").to_string(),
                 ));
             }
-            Ok(next.run(request).await)
+            let ip = client_ip(request.headers());
+            let started = std::time::Instant::now();
+            let response = next.run(request).await;
+            Ok(audit_api_key_use(&state, &auth, &ip, &path, &method, started, response).await)
         }
     }
+}
+
+/// Writes one audit row per successful API-key authenticated request.
+async fn audit_api_key_use(
+    state: &AppState,
+    auth: &SessionAuth,
+    ip: &str,
+    path: &str,
+    method: &Method,
+    started: std::time::Instant,
+    response: Response,
+) -> Response {
+    if auth.api_key_id.is_none() {
+        return response;
+    }
+    let result = if response.status().is_success() {
+        "success"
+    } else {
+        "failure"
+    };
+    let _ = crate::audit::write_audit(
+        &state.db,
+        &auth.username,
+        ip,
+        "api_key.use",
+        &auth.session_id,
+        result,
+        &serde_json::json!({
+            "method": method.as_str(),
+            "path": path,
+            "key_prefix": auth.api_key_prefix,
+            "status": response.status().as_u16(),
+        }),
+        started.elapsed().as_millis() as i64,
+    )
+    .await;
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -805,7 +1070,7 @@ pub fn clear_session_cookie(secure: bool) -> String {
     cookie
 }
 
-/// A validated session plus the active username and role.
+/// A validated session (or API key) plus the active username and role.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct SessionAuth {
@@ -816,6 +1081,12 @@ pub struct SessionAuth {
     pub csrf_token: String,
     pub via_cookie: bool,
     pub expires_at: i64,
+    /// `"session"` for cookie/Bearer sessions, `"api_key"` for API keys.
+    pub auth_method: &'static str,
+    pub api_key_id: Option<i64>,
+    pub api_key_prefix: Option<String>,
+    /// Permission scopes bound to an API key; empty means inherit the role.
+    pub scopes: Vec<String>,
 }
 
 fn extract_token(headers: &HeaderMap) -> Option<(String, bool)> {
@@ -849,44 +1120,79 @@ pub async fn authenticate(
 ) -> Result<SessionAuth, AppError> {
     let (token, via_cookie) = extract_token(headers).ok_or_else(AppError::unauthorized)?;
     let token_hash = sha256_hex(&token);
-    let session = state
+    if let Some(session) = state
         .db
         .find_session_by_token_hash(token_hash.clone())
         .await?
-        .ok_or_else(AppError::unauthorized)?;
-    let now = now_unix();
-    let idle_secs = (state.config.security.session_idle_minutes * 60) as i64;
-    if session.expires_at <= now || session.last_active_at + idle_secs <= now {
-        let _ = state.db.delete_session_by_token_hash(token_hash).await;
-        return Err(AppError::unauthorized());
-    }
-
-    let unsafe_method = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
-    if via_cookie && unsafe_method {
-        let provided = headers
-            .get("x-csrf-token")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !constant_time_eq(provided, &session.csrf_token) {
-            return Err(AppError::api(
-                StatusCode::FORBIDDEN,
-                "csrf_failed",
-                rust_i18n::t!("errors.csrf_failed").to_string(),
-            ));
+    {
+        let now = now_unix();
+        let idle_secs = (state.config.security.session_idle_minutes * 60) as i64;
+        if session.expires_at <= now || session.last_active_at + idle_secs <= now {
+            let _ = state.db.delete_session_by_token_hash(token_hash).await;
+            return Err(AppError::unauthorized());
         }
+
+        let unsafe_method = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+        if via_cookie && unsafe_method {
+            let provided = headers
+                .get("x-csrf-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !constant_time_eq(provided, &session.csrf_token) {
+                return Err(AppError::api(
+                    StatusCode::FORBIDDEN,
+                    "csrf_failed",
+                    rust_i18n::t!("errors.csrf_failed").to_string(),
+                ));
+            }
+        }
+
+        state.db.touch_session(session.id.clone(), now).await?;
+
+        return Ok(SessionAuth {
+            user_id: session.user_id,
+            username: session.username,
+            role: session.role,
+            session_id: session.id,
+            csrf_token: session.csrf_token,
+            via_cookie,
+            expires_at: session.expires_at,
+            auth_method: "session",
+            api_key_id: None,
+            api_key_prefix: None,
+            scopes: Vec::new(),
+        });
     }
 
-    state.db.touch_session(session.id.clone(), now).await?;
+    // Bearer tokens may also be API keys; cookies only ever carry sessions.
+    if !via_cookie && let Some(key) = state.db.find_api_key_by_hash(token_hash).await? {
+        let now = now_unix();
+        if key.revoked_at.is_some() || key.expires_at.is_some_and(|exp| exp <= now) {
+            return Err(AppError::unauthorized());
+        }
+        if resolve_role_permissions(&state.db, &key.role)
+            .await?
+            .is_none()
+        {
+            return Err(AppError::unauthorized());
+        }
+        state.db.touch_api_key(key.id, now).await?;
+        return Ok(SessionAuth {
+            user_id: 0,
+            username: format!("api-key:{}", key.name),
+            role: key.role,
+            session_id: format!("api-key-{}", key.id),
+            csrf_token: String::new(),
+            via_cookie: false,
+            expires_at: key.expires_at.unwrap_or(i64::MAX),
+            auth_method: "api_key",
+            api_key_id: Some(key.id),
+            api_key_prefix: Some(key.key_prefix),
+            scopes: parse_permissions_json(&key.scopes_json),
+        });
+    }
 
-    Ok(SessionAuth {
-        user_id: session.user_id,
-        username: session.username,
-        role: session.role,
-        session_id: session.id,
-        csrf_token: session.csrf_token,
-        via_cookie,
-        expires_at: session.expires_at,
-    })
+    Err(AppError::unauthorized())
 }
 
 /// Optional authentication helper (used by `/auth/status`).
@@ -910,6 +1216,10 @@ pub async fn peek_session(state: &AppState, headers: &HeaderMap) -> Option<Sessi
         csrf_token: session.csrf_token,
         via_cookie,
         expires_at: session.expires_at,
+        auth_method: "session",
+        api_key_id: None,
+        api_key_prefix: None,
+        scopes: Vec::new(),
     })
 }
 
@@ -1221,6 +1531,89 @@ mod tests {
             route_access("/unknown/path", &get),
             Permission("settings.manage")
         );
+    }
+
+    #[test]
+    fn permission_catalog_covers_builtin_roles_and_custom_helpers() {
+        for role in [ROLE_OPERATOR, ROLE_VIEWER] {
+            for perm in role_permissions(role) {
+                assert!(is_known_permission(perm), "{perm} missing from catalog");
+            }
+        }
+        assert_eq!(
+            normalize_permissions(&[
+                "files.read".into(),
+                "files.read".into(),
+                " ".into(),
+                "ops.read".into(),
+            ])
+            .unwrap(),
+            vec!["files.read".to_string(), "ops.read".to_string()]
+        );
+        assert!(normalize_permissions(&["*".into()]).is_err());
+        assert!(normalize_permissions(&["bogus".into()]).is_err());
+        assert!(validate_role_name("ops-team").is_ok());
+        assert!(validate_role_name("admin").is_ok());
+        assert!(validate_role_name("Ops").is_err());
+        assert!(validate_role_name("1ops").is_err());
+        assert!(validate_role_name("a").is_err());
+        assert!(permissions_subset_of(&["files.read".into()], &["*".into()]));
+        assert!(!permissions_subset_of(
+            &["files.write".into()],
+            &["files.read".into()]
+        ));
+        assert!(scoped_permission(
+            &["*".into()],
+            &["files.read".into()],
+            "files.read"
+        ));
+        assert!(!scoped_permission(
+            &["*".into()],
+            &["files.read".into()],
+            "files.write"
+        ));
+        assert!(scoped_permission(&["*".into()], &[], "users.manage"));
+        assert_eq!(
+            expand_permissions(&["*".into()]).len(),
+            PERMISSION_CATALOG.len()
+        );
+    }
+
+    #[test]
+    fn route_access_covers_rbac_and_api_key_endpoints() {
+        use RouteAccess::*;
+        let get = Method::GET;
+        let post = Method::POST;
+        let put = Method::PUT;
+        let del = Method::DELETE;
+        assert_eq!(route_access("/roles", &get), Permission("users.manage"));
+        assert_eq!(route_access("/roles", &post), Permission("users.manage"));
+        assert_eq!(
+            route_access("/roles/permissions", &get),
+            Permission("users.manage")
+        );
+        assert_eq!(route_access("/roles/3", &put), Permission("users.manage"));
+        assert_eq!(route_access("/roles/3", &del), Permission("users.manage"));
+        assert_eq!(route_access("/api-keys", &get), Permission("users.manage"));
+        assert_eq!(route_access("/api-keys", &post), Permission("users.manage"));
+        assert_eq!(
+            route_access("/api-keys/2", &put),
+            Permission("users.manage")
+        );
+        assert_eq!(
+            route_access("/api-keys/2", &del),
+            Permission("users.manage")
+        );
+        assert_eq!(
+            route_access("/api-keys/2/revoke", &post),
+            Permission("users.manage")
+        );
+        assert_eq!(
+            route_access("/auth/login-logs", &get),
+            Permission("sessions.manage")
+        );
+        assert!(has_permission("admin", "sessions.manage"));
+        assert!(!has_permission("operator", "sessions.manage"));
     }
 
     #[test]

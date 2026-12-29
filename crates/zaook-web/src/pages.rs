@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use nsh_base::theme;
+use nsh_base::{button, theme};
 use nsh_core::SvgPaint;
 use nsh_core::prelude::*;
 use serde::Deserialize;
@@ -11,6 +11,7 @@ use serde_json::json;
 use crate::{
     AUDIT_ACTIONS, AuditLogItem, HealthData, SessionItem, SystemInfoData, ThemeMode,
     monitor::MonitorState,
+    rbac_ui::{RoleItem, SettingsRbacState, api_keys_card, can, login_logs_card, roles_card},
     ui::{
         self, Tone, button_danger, button_danger_outline, button_primary_state, button_secondary,
         button_secondary_state, card, field_group, filter_chip, inline_alert, kv_row,
@@ -650,7 +651,7 @@ pub struct AccountCardState {
 
 #[derive(Clone)]
 pub struct UsersCardState {
-    pub is_admin: Signal<bool>,
+    pub roles: Signal<Vec<RoleItem>>,
     pub items: Signal<Vec<UserItem>>,
     pub loading: Signal<bool>,
     pub error: Signal<Option<SharedString>>,
@@ -1058,15 +1059,52 @@ fn maintenance_card(state: &MaintState) -> View {
         .child(check_rows)
 }
 
-#[allow(clippy::too_many_arguments)]
-const SETTINGS_TAB_KEYS: [&str; 7] = [
-    "settings.appearance_title",
-    "settings.runtime_title",
-    "settings.password_title",
-    "settings.account_title",
-    "settings.users_title",
-    "settings.sessions_title",
-    "settings.maint_title",
+struct SettingsTab {
+    key: &'static str,
+    permission: Option<&'static str>,
+}
+
+static SETTINGS_TABS: [SettingsTab; 10] = [
+    SettingsTab {
+        key: "settings.appearance_title",
+        permission: None,
+    },
+    SettingsTab {
+        key: "settings.runtime_title",
+        permission: None,
+    },
+    SettingsTab {
+        key: "settings.password_title",
+        permission: None,
+    },
+    SettingsTab {
+        key: "settings.account_title",
+        permission: None,
+    },
+    SettingsTab {
+        key: "settings.users_title",
+        permission: Some("users.manage"),
+    },
+    SettingsTab {
+        key: "rbac.roles_title",
+        permission: Some("users.manage"),
+    },
+    SettingsTab {
+        key: "rbac.api_keys_title",
+        permission: Some("users.manage"),
+    },
+    SettingsTab {
+        key: "settings.sessions_title",
+        permission: None,
+    },
+    SettingsTab {
+        key: "rbac.login_logs_title",
+        permission: Some("sessions.manage"),
+    },
+    SettingsTab {
+        key: "settings.maint_title",
+        permission: None,
+    },
 ];
 
 /// 设置页：左侧分区导航 + 右侧内容区，右侧内容填满剩余宽度。
@@ -1084,51 +1122,113 @@ pub fn settings_page(
     sessions: SessionsCardState,
     account: AccountCardState,
     users: UsersCardState,
+    rbac: SettingsRbacState,
 ) -> impl IntoElement {
-    let _ = wide;
     let maint = MaintState::new();
     load_backups(maint.clone());
     let section = signal(0_usize);
-    let admin = users.is_admin;
+    let permissions = rbac.permissions;
+    let roles_state = rbac.roles.clone();
+    let api_keys_state = rbac.api_keys.clone();
+    let login_logs_state = rbac.login_logs.clone();
     let body_users = users.clone();
     let body_password = password.clone();
     let body_account = account.clone();
     let body_sessions = sessions.clone();
 
-    let mut nav = view().w_full().min_w(px(0.0)).flex_col().gap(px(2.0));
-    for (idx, key) in SETTINGS_TAB_KEYS.iter().enumerate() {
-        if idx == 4 {
-            nav = nav.child(when(
-                move || admin.get(),
-                move || {
-                    side_nav_item(
-                        SharedString::from(nsh_core::t!(*key)),
+    let build_nav = move |horizontal: bool| -> View {
+        let mut nav = if horizontal {
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+        } else {
+            view().w_full().min_w(px(0.0)).flex_col().gap(px(2.0))
+        };
+        for (idx, tab) in SETTINGS_TABS.iter().enumerate() {
+            let key = tab.key;
+            let allowed = tab
+                .permission
+                .map(|permission| can(permissions, permission));
+            if horizontal {
+                let chip = move || {
+                    filter_chip(
+                        nsh_core::t!(key).to_string(),
                         move || section.get() == idx,
                         move || section.set(idx),
                     )
-                },
-            ));
-        } else {
-            nav = nav.child(side_nav_item(
-                SharedString::from(nsh_core::t!(*key)),
-                move || section.get() == idx,
-                move || section.set(idx),
-            ));
+                };
+                nav = match allowed {
+                    Some(allowed) => nav.child(when(allowed, chip)),
+                    None => nav.child(chip()),
+                };
+            } else {
+                let item = move || {
+                    side_nav_item(
+                        SharedString::from(nsh_core::t!(key)),
+                        move || section.get() == idx,
+                        move || section.set(idx),
+                    )
+                };
+                nav = match allowed {
+                    Some(allowed) => nav.child(when(allowed, item)),
+                    None => nav.child(item()),
+                };
+            }
         }
-    }
+        nav
+    };
 
-    let content = dynamic(move || match section.get() {
-        1 => runtime_card(sysinfo, on_refresh_info).into_element(),
-        2 => password_card(&body_password).into_element(),
-        3 => account_card(&body_account).into_element(),
-        4 => users_card(&body_users).into_element(),
-        5 => sessions_card(&body_sessions).into_element(),
-        6 => maintenance_card(&maint).into_element(),
-        _ => appearance_card(theme_mode, saving, save_msg, save_is_error, on_save_theme)
-            .into_element(),
-    });
+    let render_content = move || -> AnyElement {
+        match section.get() {
+            1 => runtime_card(sysinfo, on_refresh_info).into_element(),
+            2 => password_card(&body_password).into_element(),
+            3 => account_card(&body_account).into_element(),
+            4 => users_card(&body_users).into_element(),
+            5 => roles_card(&roles_state).into_element(),
+            6 => api_keys_card(&api_keys_state).into_element(),
+            7 => sessions_card(&body_sessions).into_element(),
+            8 => login_logs_card(&login_logs_state).into_element(),
+            9 => maintenance_card(&maint).into_element(),
+            _ => appearance_card(theme_mode, saving, save_msg, save_is_error, on_save_theme)
+                .into_element(),
+        }
+    };
 
-    split_layout(SIDE_NAV_W, nav, split_content(content))
+    dynamic(move || {
+        if wide.get() {
+            split_layout(
+                SIDE_NAV_W,
+                build_nav(false),
+                split_content(render_content()),
+            )
+            .into_element()
+        } else {
+            view()
+                .flex_1()
+                .w_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .flex_col()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .w_full()
+                        .flex_none()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .bg(move || theme().card)
+                        .border_b_1()
+                        .border_color(move || theme().border)
+                        .child(build_nav(true)),
+                )
+                .child(split_content(render_content()))
+                .into_element()
+        }
+    })
 }
 
 fn appearance_card(
@@ -1338,7 +1438,7 @@ fn password_card(state: &PasswordCardState) -> View {
         )))
 }
 
-fn role_label(role: &str) -> String {
+pub(crate) fn role_label(role: &str) -> String {
     match role {
         "admin" => nsh_core::t!("settings.role_admin").to_string(),
         "operator" => nsh_core::t!("settings.role_operator").to_string(),
@@ -1545,6 +1645,55 @@ fn account_card(state: &AccountCardState) -> View {
         )
 }
 
+fn role_chip(
+    label: String,
+    value: String,
+    selected: Signal<String>,
+    on_select: impl Fn(String) + 'static,
+) -> impl IntoElement {
+    let active_value = value.clone();
+    let active = Rc::new(move || selected.get() == active_value);
+    let a1 = active.clone();
+    let a2 = active.clone();
+    let a3 = active;
+    button()
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .bg(move || {
+            if a1() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .border_1()
+        .border_color(move || {
+            if a2() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .on_press(move || on_select(value.clone()))
+        .child(
+            text(SharedString::from(label))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if a3() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
 fn user_row(state: &UsersCardState, user: UserItem) -> View {
     let id = user.id;
     let is_current = user.current;
@@ -1584,29 +1733,36 @@ fn user_row(state: &UsersCardState, user: UserItem) -> View {
             move || status_badge(nsh_core::t!("settings.users_totp_on"), || Tone::Muted),
         ));
 
-    let mut actions = view().flex_row().items_center().gap(px(6.0)).flex_wrap();
-    if !is_current {
-        for (role_value, label) in [
-            (
-                "admin",
-                SharedString::from(nsh_core::t!("settings.users_role_set_admin")),
-            ),
-            (
-                "operator",
-                SharedString::from(nsh_core::t!("settings.users_role_set_operator")),
-            ),
-            (
-                "viewer",
-                SharedString::from(nsh_core::t!("settings.users_role_set_viewer")),
-            ),
-        ] {
-            let setter = on_set_role.clone();
-            let value = role_value.to_string();
-            if role == role_value {
+    let roles_signal = state.roles;
+    let role_for_actions = role.clone();
+    let actions = dynamic(move || {
+        let mut row = view().flex_row().items_center().gap(px(6.0)).flex_wrap();
+        if is_current {
+            return row;
+        }
+        let mut list: Vec<String> = roles_signal
+            .get()
+            .into_iter()
+            .map(|role| role.name)
+            .collect();
+        if list.is_empty() {
+            list = vec![
+                "admin".to_string(),
+                "operator".to_string(),
+                "viewer".to_string(),
+            ];
+        }
+        for name in list {
+            if name == role_for_actions {
                 continue;
             }
-            actions = actions.child(button_secondary_state(
-                label,
+            let setter = on_set_role.clone();
+            let value = name.clone();
+            row = row.child(button_secondary_state(
+                SharedString::from(nsh_core::t!(
+                    "settings.users_role_set",
+                    role = role_label(&name)
+                )),
                 move || busy.get(),
                 move || {
                     let f = setter.clone();
@@ -1615,7 +1771,7 @@ fn user_row(state: &UsersCardState, user: UserItem) -> View {
             ));
         }
         let begin = on_begin_reset.clone();
-        actions = actions.child(button_secondary_state(
+        row = row.child(button_secondary_state(
             nsh_core::t!("settings.users_reset"),
             move || busy.get(),
             move || {
@@ -1624,7 +1780,7 @@ fn user_row(state: &UsersCardState, user: UserItem) -> View {
             },
         ));
         let del = on_delete.clone();
-        actions = actions.child(button_secondary_state(
+        row = row.child(button_secondary_state(
             nsh_core::t!("settings.users_delete"),
             move || busy.get(),
             move || {
@@ -1632,7 +1788,8 @@ fn user_row(state: &UsersCardState, user: UserItem) -> View {
                 d(id);
             },
         ));
-    }
+        row
+    });
 
     let head = view()
         .w_full()
@@ -1707,25 +1864,27 @@ fn users_card(state: &UsersCardState) -> View {
     let on_create = state.on_create.clone();
     let rows_state = state.clone();
 
-    let mut role_chips = view().flex_row().items_center().gap(px(6.0));
-    for (value, label) in [
-        ("admin", nsh_core::t!("settings.role_admin")),
-        ("operator", nsh_core::t!("settings.role_operator")),
-        ("viewer", nsh_core::t!("settings.role_viewer")),
-    ] {
-        let label_str = label.to_string();
-        let value_owned = value.to_string();
-        let value_key: &'static str = match value {
-            "admin" => "admin",
-            "operator" => "operator",
-            _ => "viewer",
-        };
-        role_chips = role_chips.child(filter_chip(
-            label_str,
-            move || new_role.get() == value_key,
-            move || new_role.set(value_owned.clone()),
-        ));
-    }
+    let roles_signal = state.roles;
+    let role_chips = dynamic(move || {
+        let mut chips = view().flex_row().items_center().gap(px(6.0)).flex_wrap();
+        let mut list: Vec<(String, String)> = roles_signal
+            .get()
+            .into_iter()
+            .map(|role| (role.name.clone(), role_label(&role.name)))
+            .collect();
+        if list.is_empty() {
+            list = ["admin", "operator", "viewer"]
+                .into_iter()
+                .map(|name| (name.to_string(), role_label(name)))
+                .collect();
+        }
+        for (value, label) in list {
+            chips = chips.child(role_chip(label, value, new_role, move |picked| {
+                new_role.set(picked);
+            }));
+        }
+        chips
+    });
 
     card()
         .child(
@@ -2143,6 +2302,9 @@ fn audit_action_label(action: &str) -> String {
         }
         _ if lower.contains("password") => nsh_core::t!("audit.action_password"),
         _ if lower.contains("session") => nsh_core::t!("audit.action_session"),
+        _ if lower.starts_with("users.") => nsh_core::t!("audit.action_users"),
+        _ if lower.starts_with("roles.") => nsh_core::t!("audit.action_roles"),
+        _ if lower.starts_with("api_key.") => nsh_core::t!("audit.action_api_key"),
         _ if lower.contains("setting") || lower.contains("theme") => {
             nsh_core::t!("audit.action_settings")
         }

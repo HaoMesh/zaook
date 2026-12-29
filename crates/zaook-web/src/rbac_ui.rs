@@ -1,0 +1,1500 @@
+//! 设置页「角色管理」「API 密钥」「登录日志」子区。
+
+use std::rc::Rc;
+
+use nsh_base::{SelectItem, button, theme};
+use nsh_core::prelude::*;
+use serde::Deserialize;
+
+use crate::{
+    ApiTime,
+    pages::role_label,
+    ui::{
+        ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
+        card, choice_field, field_group, filter_chip, inline_alert, kv_row, modal_frame,
+        status_badge, text_field,
+    },
+    ui_layout::{
+        action_group, chip_group, empty_state, error_state, form_cell, form_grid, loading_state,
+        pagination_bar, table_head, table_panel, table_row, td, td_muted, th, toolbar,
+    },
+};
+
+// ---------------------------------------------------------------------------
+// Data types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct RoleItem {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub user_count: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RoleListData {
+    #[serde(default)]
+    pub items: Vec<RoleItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct PermissionPoint {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub group: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PermissionListData {
+    #[serde(default)]
+    pub items: Vec<PermissionPoint>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ApiKeyItem {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub key_prefix: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub expires_at: Option<ApiTime>,
+    #[serde(default)]
+    pub last_used_at: Option<ApiTime>,
+    #[serde(default)]
+    pub created_at: ApiTime,
+    #[serde(default)]
+    pub revoked_at: Option<ApiTime>,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ApiKeyListData {
+    #[serde(default)]
+    pub items: Vec<ApiKeyItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ApiKeyCreated {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub key_prefix: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub expires_at: Option<ApiTime>,
+    #[serde(default)]
+    pub created_at: ApiTime,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct LoginLogItem {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub user_agent: String,
+    #[serde(default)]
+    pub result: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub created_at: ApiTime,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct LoginLogListData {
+    #[serde(default)]
+    pub items: Vec<LoginLogItem>,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub page: u64,
+    #[serde(default)]
+    pub page_size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ApiKeyConfirm {
+    Revoke(ApiKeyItem),
+    Delete(ApiKeyItem),
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct RolesCardState {
+    pub items: Signal<Vec<RoleItem>>,
+    pub catalog: Signal<Vec<PermissionPoint>>,
+    pub loading: Signal<bool>,
+    pub error: Signal<Option<SharedString>>,
+    pub message: Signal<SharedString>,
+    pub is_error: Signal<bool>,
+    pub busy: Signal<bool>,
+    pub modal_open: Signal<bool>,
+    pub editing_id: Signal<Option<i64>>,
+    pub form_name: Signal<String>,
+    pub form_desc: Signal<String>,
+    pub form_perms: Signal<Vec<String>>,
+    pub on_load: Rc<dyn Fn()>,
+    pub on_open_create: Rc<dyn Fn()>,
+    pub on_open_edit: Rc<dyn Fn(RoleItem)>,
+    pub on_open_copy: Rc<dyn Fn(RoleItem)>,
+    pub on_close_modal: Rc<dyn Fn()>,
+    pub on_save: Rc<dyn Fn()>,
+    pub on_delete: Rc<dyn Fn(i64)>,
+}
+
+#[derive(Clone)]
+pub struct ApiKeysCardState {
+    pub items: Signal<Vec<ApiKeyItem>>,
+    pub roles: Signal<Vec<RoleItem>>,
+    pub catalog: Signal<Vec<PermissionPoint>>,
+    pub loading: Signal<bool>,
+    pub error: Signal<Option<SharedString>>,
+    pub message: Signal<SharedString>,
+    pub is_error: Signal<bool>,
+    pub busy: Signal<bool>,
+    pub create_open: Signal<bool>,
+    pub form_name: Signal<String>,
+    pub form_role: Signal<String>,
+    pub form_scopes: Signal<Vec<String>>,
+    pub form_expiry_days: Signal<String>,
+    pub created: Signal<Option<ApiKeyCreated>>,
+    pub confirm: Signal<Option<ApiKeyConfirm>>,
+    pub on_load: Rc<dyn Fn()>,
+    pub on_open_create: Rc<dyn Fn()>,
+    pub on_close_create: Rc<dyn Fn()>,
+    pub on_create: Rc<dyn Fn()>,
+    pub on_dismiss_created: Rc<dyn Fn()>,
+    pub on_request_confirm: Rc<dyn Fn(ApiKeyConfirm)>,
+    pub on_cancel_confirm: Rc<dyn Fn()>,
+    pub on_confirm_action: Rc<dyn Fn()>,
+}
+
+#[derive(Clone)]
+pub struct LoginLogsCardState {
+    pub items: Signal<Vec<LoginLogItem>>,
+    pub total: Signal<u64>,
+    pub page: Signal<u64>,
+    pub page_size: Signal<u64>,
+    pub loading: Signal<bool>,
+    pub error: Signal<Option<SharedString>>,
+    pub filter_result: Signal<String>,
+    pub filter_ip: Signal<String>,
+    pub filter_range: Signal<String>,
+    pub on_load: Rc<dyn Fn()>,
+    pub on_page: Rc<dyn Fn(u64)>,
+}
+
+#[derive(Clone)]
+pub struct SettingsRbacState {
+    pub permissions: Signal<Vec<String>>,
+    pub roles: RolesCardState,
+    pub api_keys: ApiKeysCardState,
+    pub login_logs: LoginLogsCardState,
+}
+
+// ---------------------------------------------------------------------------
+// Labels
+// ---------------------------------------------------------------------------
+
+pub(crate) fn can(
+    permissions: Signal<Vec<String>>,
+    code: &'static str,
+) -> impl Fn() -> bool + Copy {
+    move || permissions.get().iter().any(|p| p == "*" || p == code)
+}
+
+fn perm_group_label(group: &str) -> String {
+    let key = match group {
+        "system" => "rbac.group_system",
+        "audit" => "rbac.group_audit",
+        "auth" => "rbac.group_auth",
+        "settings" => "rbac.group_settings",
+        "files" => "rbac.group_files",
+        "monitor" => "rbac.group_monitor",
+        "terminal" => "rbac.group_terminal",
+        "network" => "rbac.group_network",
+        "firewall" => "rbac.group_firewall",
+        "docker" => "rbac.group_docker",
+        "ops" => "rbac.group_ops",
+        "cron" => "rbac.group_cron",
+        "apps" => "rbac.group_apps",
+        "website" => "rbac.group_website",
+        "certificate" => "rbac.group_certificate",
+        "database" => "rbac.group_database",
+        "ssh" => "rbac.group_ssh",
+        "syslog" => "rbac.group_syslog",
+        "mail" => "rbac.group_mail",
+        "ftp" => "rbac.group_ftp",
+        "backup" => "rbac.group_backup",
+        "tasks" => "rbac.group_tasks",
+        _ => return group.to_string(),
+    };
+    nsh_core::t!(key).to_string()
+}
+
+fn perm_label(code: &str) -> String {
+    let key = match code {
+        "system.read" => "rbac.perm_system_read",
+        "audit.read" => "rbac.perm_audit_read",
+        "users.manage" => "rbac.perm_users_manage",
+        "sessions.manage" => "rbac.perm_sessions_manage",
+        "settings.manage" => "rbac.perm_settings_manage",
+        "modules.manage" => "rbac.perm_modules_manage",
+        "files.read" => "rbac.perm_files_read",
+        "files.write" => "rbac.perm_files_write",
+        "metrics.read" => "rbac.perm_metrics_read",
+        "monitor.read" => "rbac.perm_monitor_read",
+        "monitor.manage" => "rbac.perm_monitor_manage",
+        "terminal.read" => "rbac.perm_terminal_read",
+        "terminal.execute" => "rbac.perm_terminal_execute",
+        "recordings.manage" => "rbac.perm_recordings_manage",
+        "network.read" => "rbac.perm_network_read",
+        "firewall.manage" => "rbac.perm_firewall_manage",
+        "firewalls.read" => "rbac.perm_firewalls_read",
+        "firewalls.manage" => "rbac.perm_firewalls_manage",
+        "docker.read" => "rbac.perm_docker_read",
+        "docker.manage" => "rbac.perm_docker_manage",
+        "ops.read" => "rbac.perm_ops_read",
+        "processes.manage" => "rbac.perm_processes_manage",
+        "ports.read" => "rbac.perm_ports_read",
+        "services.manage" => "rbac.perm_services_manage",
+        "cron.manage" => "rbac.perm_cron_manage",
+        "cron.run" => "rbac.perm_cron_run",
+        "apps.read" => "rbac.perm_apps_read",
+        "apps.manage" => "rbac.perm_apps_manage",
+        "apps.plugin.manage" => "rbac.perm_apps_plugin_manage",
+        "websites.read" => "rbac.perm_websites_read",
+        "websites.manage" => "rbac.perm_websites_manage",
+        "website.read" => "rbac.perm_website_read",
+        "website.manage" => "rbac.perm_website_manage",
+        "certificates.read" => "rbac.perm_certificates_read",
+        "certificates.manage" => "rbac.perm_certificates_manage",
+        "databases.read" => "rbac.perm_databases_read",
+        "databases.manage" => "rbac.perm_databases_manage",
+        "ssh.read" => "rbac.perm_ssh_read",
+        "ssh.manage" => "rbac.perm_ssh_manage",
+        "syslog.read" => "rbac.perm_syslog_read",
+        "syslog.manage" => "rbac.perm_syslog_manage",
+        "mail.read" => "rbac.perm_mail_read",
+        "mail.manage" => "rbac.perm_mail_manage",
+        "ftp.read" => "rbac.perm_ftp_read",
+        "ftp.manage" => "rbac.perm_ftp_manage",
+        "backups.read" => "rbac.perm_backups_read",
+        "backups.manage" => "rbac.perm_backups_manage",
+        "tasks.manage" => "rbac.perm_tasks_manage",
+        other => return other.to_string(),
+    };
+    nsh_core::t!(key).to_string()
+}
+
+fn login_result_label(result: &str) -> String {
+    match result {
+        "success" => nsh_core::t!("rbac.login_result_success").to_string(),
+        "failed" => nsh_core::t!("rbac.login_result_failed").to_string(),
+        "locked" => nsh_core::t!("rbac.login_result_locked").to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn login_result_tone(result: &str) -> Tone {
+    match result {
+        "success" => Tone::Success,
+        "failed" => Tone::Danger,
+        "locked" => Tone::Warning,
+        _ => Tone::Muted,
+    }
+}
+
+fn login_reason_label(reason: &str) -> String {
+    match reason {
+        "invalid_credentials" => nsh_core::t!("rbac.reason_invalid_credentials").to_string(),
+        "too_many_attempts" => nsh_core::t!("rbac.reason_too_many_attempts").to_string(),
+        "rate_limited" => nsh_core::t!("rbac.reason_rate_limited").to_string(),
+        "totp_required" => nsh_core::t!("rbac.reason_totp_required").to_string(),
+        "invalid_totp" => nsh_core::t!("rbac.reason_invalid_totp").to_string(),
+        "" => "-".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn api_key_status_label(status: &str) -> String {
+    match status {
+        "active" => nsh_core::t!("rbac.api_key_status_active").to_string(),
+        "expired" => nsh_core::t!("rbac.api_key_status_expired").to_string(),
+        "revoked" => nsh_core::t!("rbac.api_key_status_revoked").to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn api_key_status_tone(status: &str) -> Tone {
+    match status {
+        "active" => Tone::Success,
+        "expired" => Tone::Warning,
+        "revoked" => Tone::Danger,
+        _ => Tone::Muted,
+    }
+}
+
+fn scopes_summary(scopes: &[String]) -> String {
+    if scopes.is_empty() {
+        nsh_core::t!("rbac.api_key_scopes_inherit").to_string()
+    } else {
+        nsh_core::t!("rbac.api_key_scopes_count", count = scopes.len() as u64).to_string()
+    }
+}
+
+fn role_select_items(roles: Signal<Vec<RoleItem>>) -> Vec<SelectItem> {
+    let list = roles.get();
+    if list.is_empty() {
+        return ["admin", "operator", "viewer"]
+            .into_iter()
+            .map(|name| SelectItem::new(name, role_label(name)))
+            .collect();
+    }
+    list.into_iter()
+        .map(|role| {
+            let label = role_label(&role.name);
+            SelectItem::new(role.name, label)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Shared pieces
+// ---------------------------------------------------------------------------
+
+fn card_head(title: String, desc: String, actions: View) -> View {
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    text(SharedString::from(title))
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(actions),
+        )
+        .child(
+            text(SharedString::from(desc))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+fn alert_view(
+    message: Signal<SharedString>,
+    is_error: Signal<bool>,
+    error: Signal<Option<SharedString>>,
+) -> impl IntoElement {
+    dynamic(move || {
+        if let Some(err) = error.get() {
+            return error_state(err);
+        }
+        let msg = message.get();
+        if msg.is_empty() {
+            return view();
+        }
+        inline_alert(msg, move || {
+            if is_error.get() {
+                Tone::Danger
+            } else {
+                Tone::Success
+            }
+        })
+    })
+}
+
+fn permission_editor(
+    catalog: Signal<Vec<PermissionPoint>>,
+    selected: Signal<Vec<String>>,
+    disabled: bool,
+) -> impl IntoElement {
+    dynamic(move || {
+        let items = catalog.get();
+        let chosen = selected.get();
+        if items.is_empty() {
+            return loading_state(nsh_core::t!("rbac.loading"));
+        }
+        let mut groups: Vec<(String, Vec<PermissionPoint>)> = Vec::new();
+        for item in items {
+            if let Some((_, list)) = groups.iter_mut().find(|(group, _)| *group == item.group) {
+                list.push(item);
+            } else {
+                groups.push((item.group.clone(), vec![item]));
+            }
+        }
+        let mut col = view().w_full().min_w(px(0.0)).flex_col().gap(px(10.0));
+        for (group, points) in groups {
+            let mut grid = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.0));
+            for point in points {
+                let code = point.code.clone();
+                let is_checked = chosen.iter().any(|p| p == &code);
+                let code_for_press = code.clone();
+                grid = grid.child(
+                    button()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .rounded(px(6.0))
+                        .opacity(if disabled { 0.6 } else { 1.0 })
+                        .bg(move || {
+                            if is_checked {
+                                theme().primary.opacity(0.14)
+                            } else {
+                                theme().background
+                            }
+                        })
+                        .border_1()
+                        .border_color(move || {
+                            if is_checked {
+                                theme().primary
+                            } else {
+                                theme().border
+                            }
+                        })
+                        .hover(move |s| s.bg(move || theme().accent))
+                        .on_press(move || {
+                            if disabled {
+                                return;
+                            }
+                            let code = code_for_press.clone();
+                            selected.update(|list| {
+                                if let Some(pos) = list.iter().position(|p| p == &code) {
+                                    list.remove(pos);
+                                } else {
+                                    list.push(code.clone());
+                                    list.sort();
+                                }
+                            });
+                        })
+                        .child(
+                            view()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(move || {
+                                    if is_checked {
+                                        theme().primary
+                                    } else {
+                                        theme().border
+                                    }
+                                })
+                                .bg(move || {
+                                    if is_checked {
+                                        theme().primary
+                                    } else {
+                                        theme().background
+                                    }
+                                })
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .when(is_checked, |v| {
+                                    v.child(
+                                        text("✓")
+                                            .text_size(px(10.0))
+                                            .text_color(move || theme().primary_foreground),
+                                    )
+                                }),
+                        )
+                        .child(
+                            text(SharedString::from(perm_label(&code)))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                        ),
+                );
+            }
+            col = col.child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        text(SharedString::from(perm_group_label(&group)))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(grid),
+            );
+        }
+        col
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Roles
+// ---------------------------------------------------------------------------
+
+fn role_row(state: &RolesCardState, role: RoleItem) -> View {
+    let id = role.id;
+    let name = role.name.clone();
+    let description = if role.description.trim().is_empty() {
+        nsh_core::t!("rbac.roles_no_desc").to_string()
+    } else {
+        role.description.clone()
+    };
+    let builtin = role.builtin;
+    let perm_count = role.permissions.len() as u64;
+    let all_perms = role.permissions.iter().any(|p| p == "*");
+    let user_count = role.user_count;
+    let busy = state.busy;
+    let on_edit = state.on_open_edit.clone();
+    let on_copy = state.on_open_copy.clone();
+    let on_delete = state.on_delete.clone();
+    let role_for_edit = role.clone();
+    let role_for_copy = role;
+
+    let perm_badge = if all_perms {
+        nsh_core::t!("rbac.roles_all_perms").to_string()
+    } else {
+        nsh_core::t!("rbac.roles_perm_count", count = perm_count).to_string()
+    };
+
+    let mut actions = action_group();
+    if !builtin {
+        actions = actions.child(button_secondary_state(
+            nsh_core::t!("rbac.roles_edit"),
+            move || busy.get(),
+            move || {
+                let f = on_edit.clone();
+                f(role_for_edit.clone());
+            },
+        ));
+    }
+    actions = actions.child(button_secondary_state(
+        nsh_core::t!("rbac.roles_copy"),
+        move || busy.get(),
+        move || {
+            let f = on_copy.clone();
+            f(role_for_copy.clone());
+        },
+    ));
+    if !builtin {
+        actions = actions.child(button_danger_outline(
+            nsh_core::t!("rbac.roles_delete"),
+            move || busy.get(),
+            move || {
+                let f = on_delete.clone();
+                f(id);
+            },
+        ));
+    }
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(6.0))
+        .py(px(10.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            text(SharedString::from(name))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(when(
+                            move || builtin,
+                            move || status_badge(nsh_core::t!("rbac.roles_builtin"), || Tone::Info),
+                        ))
+                        .child(status_badge(SharedString::from(perm_badge), || Tone::Muted))
+                        .child(status_badge(
+                            SharedString::from(
+                                nsh_core::t!("rbac.roles_user_count", count = user_count)
+                                    .to_string(),
+                            ),
+                            || Tone::Muted,
+                        )),
+                )
+                .child(actions),
+        )
+        .child(
+            text(SharedString::from(description))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+fn role_modal(state: RolesCardState) -> impl IntoElement {
+    let editing_id = state.editing_id;
+    let title = if editing_id.get().is_some() {
+        nsh_core::t!("rbac.roles_edit_title")
+    } else {
+        nsh_core::t!("rbac.roles_new_title")
+    };
+    let on_close = state.on_close_modal.clone();
+    let cancel = on_close.clone();
+    let busy = state.busy;
+    let name = state.form_name;
+    let desc = state.form_desc;
+    let perms = state.form_perms;
+    let catalog = state.catalog;
+    let save = state.on_save.clone();
+    let message = state.message;
+    let is_error = state.is_error;
+    let error = state.error;
+
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(alert_view(message, is_error, error))
+        .child(dynamic(move || {
+            editing_id
+                .get()
+                .map(|_| inline_alert(nsh_core::t!("rbac.roles_edit_hint"), || Tone::Info))
+        }))
+        .child(
+            form_grid()
+                .child(form_cell(field_group(
+                    nsh_core::t!("rbac.roles_field_name"),
+                    text_field(
+                        nsh_core::t!("rbac.roles_name_placeholder"),
+                        name,
+                        move |value| name.set(value),
+                    ),
+                    Some(nsh_core::t!("rbac.roles_name_hint").to_string()),
+                )))
+                .child(form_cell(field_group(
+                    nsh_core::t!("rbac.roles_field_desc"),
+                    text_field(
+                        nsh_core::t!("rbac.roles_desc_placeholder"),
+                        desc,
+                        move |value| desc.set(value),
+                    ),
+                    None,
+                ))),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    text(nsh_core::t!("rbac.roles_field_perms"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(nsh_core::t!("rbac.roles_perms_hint"))
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(permission_editor(catalog, perms, false)),
+        );
+
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            move || busy.get(),
+            move || cancel(),
+        ))
+        .child(button_primary_state(
+            move || {
+                if busy.get() {
+                    nsh_core::t!("rbac.saving")
+                } else {
+                    nsh_core::t!("rbac.save")
+                }
+            },
+            move || busy.get(),
+            move || {
+                let f = save.clone();
+                f();
+            },
+        ));
+    modal_frame(ModalFrame::new(title, 680.0, on_close, body).footer(footer))
+}
+
+pub fn roles_card(state: &RolesCardState) -> View {
+    let items = state.items;
+    let loading = state.loading;
+    let error = state.error;
+    let message = state.message;
+    let is_error = state.is_error;
+    let busy = state.busy;
+    let on_load = state.on_load.clone();
+    let on_open_create = state.on_open_create.clone();
+    let rows_state = state.clone();
+    let modal_state = state.clone();
+
+    let card_view = card()
+        .child(card_head(
+            nsh_core::t!("rbac.roles_title").to_string(),
+            nsh_core::t!("rbac.roles_desc").to_string(),
+            action_group()
+                .child(button_secondary_state(
+                    nsh_core::t!("rbac.refresh"),
+                    move || loading.get(),
+                    move || on_load(),
+                ))
+                .child(button_primary_state(
+                    nsh_core::t!("rbac.roles_new"),
+                    move || busy.get(),
+                    move || on_open_create(),
+                )),
+        ))
+        .child(alert_view(message, is_error, error))
+        .child(dynamic(move || {
+            if loading.get() && items.get().is_empty() {
+                return loading_state(nsh_core::t!("rbac.loading"));
+            }
+            let list = items.get();
+            if list.is_empty() {
+                return empty_state(
+                    nsh_core::t!("rbac.roles_empty"),
+                    Some(nsh_core::t!("rbac.roles_empty_desc").to_string()),
+                    None,
+                );
+            }
+            let mut col = view().w_full().min_w(px(0.0)).flex_col();
+            for role in list {
+                col = col.child(role_row(&rows_state, role));
+            }
+            col
+        }));
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(card_view)
+        .child(dynamic(move || {
+            if modal_state.modal_open.get() {
+                Some(role_modal(modal_state.clone()).into_element())
+            } else {
+                None
+            }
+        }))
+}
+
+// ---------------------------------------------------------------------------
+// API keys
+// ---------------------------------------------------------------------------
+
+fn api_key_row(state: &ApiKeysCardState, item: ApiKeyItem) -> View {
+    let name = item.name.clone();
+    let prefix = item.key_prefix.clone();
+    let role = role_label(&item.role);
+    let scopes = scopes_summary(&item.scopes);
+    let status = item.status.clone();
+    let status_label = api_key_status_label(&status);
+    let status_tone = api_key_status_tone(&status);
+    let created = item.created_at.format();
+    let expires = match &item.expires_at {
+        Some(time) => time.format(),
+        None => nsh_core::t!("rbac.api_key_never_expires").to_string(),
+    };
+    let last_used = match &item.last_used_at {
+        Some(time) => time.format(),
+        None => nsh_core::t!("rbac.api_key_never_used").to_string(),
+    };
+    let busy = state.busy;
+    let on_confirm = state.on_request_confirm.clone();
+    let item_for_action = item;
+
+    let mut actions = action_group();
+    if status == "revoked" {
+        actions = actions.child(button_danger_outline(
+            nsh_core::t!("rbac.api_key_delete"),
+            move || busy.get(),
+            move || {
+                let f = on_confirm.clone();
+                f(ApiKeyConfirm::Delete(item_for_action.clone()));
+            },
+        ));
+    } else {
+        actions = actions.child(button_danger_outline(
+            nsh_core::t!("rbac.api_key_revoke"),
+            move || busy.get(),
+            move || {
+                let f = on_confirm.clone();
+                f(ApiKeyConfirm::Revoke(item_for_action.clone()));
+            },
+        ));
+    }
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(6.0))
+        .py(px(10.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(
+                            text(SharedString::from(name))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            text(SharedString::from(prefix))
+                                .font_family(crate::ui::mono_font)
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(status_badge(SharedString::from(status_label), move || {
+                            status_tone
+                        }))
+                        .child(status_badge(SharedString::from(role), || Tone::Info))
+                        .child(status_badge(SharedString::from(scopes), || Tone::Muted)),
+                )
+                .child(actions),
+        )
+        .child(
+            text(SharedString::from(nsh_core::t!(
+                "rbac.api_key_meta",
+                created = created,
+                expires = expires,
+                last_used = last_used
+            )))
+            .text_size(px(12.0))
+            .text_color(move || theme().muted_foreground),
+        )
+}
+
+fn api_key_create_modal(state: ApiKeysCardState) -> impl IntoElement {
+    let on_close = state.on_close_create.clone();
+    let cancel = on_close.clone();
+    let busy = state.busy;
+    let name = state.form_name;
+    let role = state.form_role;
+    let scopes = state.form_scopes;
+    let expiry_days = state.form_expiry_days;
+    let catalog = state.catalog;
+    let submit = state.on_create.clone();
+    let role_items = role_select_items(state.roles);
+    let message = state.message;
+    let is_error = state.is_error;
+    let error = state.error;
+
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(alert_view(message, is_error, error))
+        .child(inline_alert(
+            nsh_core::t!("rbac.api_key_create_warning"),
+            || Tone::Warning,
+        ))
+        .child(
+            form_grid()
+                .child(form_cell(field_group(
+                    nsh_core::t!("rbac.api_key_field_name"),
+                    text_field(
+                        nsh_core::t!("rbac.api_key_name_placeholder"),
+                        name,
+                        move |value| name.set(value),
+                    ),
+                    None,
+                )))
+                .child(form_cell(field_group(
+                    nsh_core::t!("rbac.api_key_field_expiry"),
+                    text_field(
+                        nsh_core::t!("rbac.api_key_expiry_placeholder"),
+                        expiry_days,
+                        move |value| expiry_days.set(value),
+                    ),
+                    Some(nsh_core::t!("rbac.api_key_expiry_hint").to_string()),
+                ))),
+        )
+        .child(form_grid().child(form_cell(choice_field(
+            nsh_core::t!("rbac.api_key_field_role"),
+            role,
+            role_items,
+            move || busy.get(),
+            |_| {},
+        ))))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    text(nsh_core::t!("rbac.api_key_field_scopes"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(nsh_core::t!("rbac.api_key_scopes_hint"))
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(permission_editor(catalog, scopes, false)),
+        );
+
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            move || busy.get(),
+            move || cancel(),
+        ))
+        .child(button_primary_state(
+            move || {
+                if busy.get() {
+                    nsh_core::t!("rbac.saving")
+                } else {
+                    nsh_core::t!("rbac.api_key_create")
+                }
+            },
+            move || busy.get(),
+            move || {
+                let f = submit.clone();
+                f();
+            },
+        ));
+    modal_frame(
+        ModalFrame::new(
+            nsh_core::t!("rbac.api_key_create_title"),
+            680.0,
+            on_close,
+            body,
+        )
+        .footer(footer),
+    )
+}
+
+fn api_key_created_modal(state: ApiKeysCardState) -> impl IntoElement {
+    let on_close = state.on_dismiss_created.clone();
+    let close = on_close.clone();
+    let created = state.created;
+    let body = view().w_full().min_w(px(0.0)).child(dynamic(move || {
+        let Some(item) = created.get() else {
+            return view();
+        };
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(10.0))
+            .child(inline_alert(
+                nsh_core::t!("rbac.api_key_once_warning"),
+                || Tone::Warning,
+            ))
+            .child(field_group(
+                nsh_core::t!("rbac.api_key_plaintext"),
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().muted)
+                    .child(
+                        text(SharedString::from(item.key.clone()))
+                            .font_family(crate::ui::mono_font)
+                            .text_size(px(13.0))
+                            .text_color(move || theme().foreground),
+                    ),
+                Some(nsh_core::t!("rbac.api_key_plaintext_hint").to_string()),
+            ))
+            .child(kv_row(
+                nsh_core::t!("rbac.api_key_prefix"),
+                SharedString::from(item.key_prefix.clone()),
+            ))
+            .child(kv_row(
+                nsh_core::t!("rbac.api_key_field_role"),
+                SharedString::from(role_label(&item.role)),
+            ))
+    }));
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_primary_state(
+            nsh_core::t!("rbac.api_key_saved_close"),
+            || false,
+            move || close(),
+        ));
+    modal_frame(
+        ModalFrame::new(
+            nsh_core::t!("rbac.api_key_created_title"),
+            560.0,
+            on_close,
+            body,
+        )
+        .footer(footer),
+    )
+}
+
+fn api_key_confirm_modal(state: ApiKeysCardState, action: ApiKeyConfirm) -> impl IntoElement {
+    let (title, desc, danger_label) = match &action {
+        ApiKeyConfirm::Revoke(item) => (
+            nsh_core::t!("rbac.api_key_revoke_title"),
+            nsh_core::t!("rbac.api_key_revoke_desc", name = item.name.clone()),
+            nsh_core::t!("rbac.api_key_revoke_confirm"),
+        ),
+        ApiKeyConfirm::Delete(item) => (
+            nsh_core::t!("rbac.api_key_delete_title"),
+            nsh_core::t!("rbac.api_key_delete_desc", name = item.name.clone()),
+            nsh_core::t!("rbac.api_key_delete_confirm"),
+        ),
+    };
+    let on_close = state.on_cancel_confirm.clone();
+    let cancel = on_close.clone();
+    let busy = state.busy;
+    let confirm = state.on_confirm_action.clone();
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(inline_alert(SharedString::from(desc), || Tone::Danger));
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            move || busy.get(),
+            move || cancel(),
+        ))
+        .child(button_primary_state(
+            SharedString::from(danger_label),
+            move || busy.get(),
+            move || {
+                let f = confirm.clone();
+                f();
+            },
+        ));
+    modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
+}
+
+pub fn api_keys_card(state: &ApiKeysCardState) -> View {
+    let items = state.items;
+    let loading = state.loading;
+    let error = state.error;
+    let message = state.message;
+    let is_error = state.is_error;
+    let busy = state.busy;
+    let on_load = state.on_load.clone();
+    let on_open_create = state.on_open_create.clone();
+    let rows_state = state.clone();
+    let modal_state = state.clone();
+
+    let card_view = card()
+        .child(card_head(
+            nsh_core::t!("rbac.api_keys_title").to_string(),
+            nsh_core::t!("rbac.api_keys_desc").to_string(),
+            action_group()
+                .child(button_secondary_state(
+                    nsh_core::t!("rbac.refresh"),
+                    move || loading.get(),
+                    move || on_load(),
+                ))
+                .child(button_primary_state(
+                    nsh_core::t!("rbac.api_keys_new"),
+                    move || busy.get(),
+                    move || on_open_create(),
+                )),
+        ))
+        .child(alert_view(message, is_error, error))
+        .child(dynamic(move || {
+            if loading.get() && items.get().is_empty() {
+                return loading_state(nsh_core::t!("rbac.loading"));
+            }
+            let list = items.get();
+            if list.is_empty() {
+                return empty_state(
+                    nsh_core::t!("rbac.api_keys_empty"),
+                    Some(nsh_core::t!("rbac.api_keys_empty_desc").to_string()),
+                    None,
+                );
+            }
+            let mut col = view().w_full().min_w(px(0.0)).flex_col();
+            for item in list {
+                col = col.child(api_key_row(&rows_state, item));
+            }
+            col
+        }));
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(card_view)
+        .child(dynamic(move || {
+            if modal_state.create_open.get() {
+                Some(api_key_create_modal(modal_state.clone()).into_element())
+            } else if modal_state.created.get().is_some() {
+                Some(api_key_created_modal(modal_state.clone()).into_element())
+            } else {
+                modal_state
+                    .confirm
+                    .get()
+                    .map(|action| api_key_confirm_modal(modal_state.clone(), action).into_element())
+            }
+        }))
+}
+
+// ---------------------------------------------------------------------------
+// Login logs
+// ---------------------------------------------------------------------------
+
+fn login_log_row(item: LoginLogItem) -> View {
+    let created = item.created_at.format();
+    let result_label = login_result_label(&item.result);
+    let result_tone = login_result_tone(&item.result);
+    let username = if item.username.is_empty() {
+        "-".to_string()
+    } else {
+        item.username
+    };
+    let reason = login_reason_label(&item.reason);
+    let agent = if item.user_agent.trim().is_empty() {
+        "-".to_string()
+    } else {
+        item.user_agent
+    };
+    table_row()
+        .child(
+            view()
+                .w(px(150.0))
+                .flex_none()
+                .child(td(SharedString::from(created))),
+        )
+        .child(
+            view()
+                .w(px(100.0))
+                .flex_none()
+                .child(td(SharedString::from(username))),
+        )
+        .child(
+            view()
+                .w(px(120.0))
+                .flex_none()
+                .child(td_muted(SharedString::from(item.ip))),
+        )
+        .child(
+            view()
+                .w(px(80.0))
+                .flex_none()
+                .child(status_badge(SharedString::from(result_label), move || {
+                    result_tone
+                })),
+        )
+        .child(
+            view()
+                .w(px(140.0))
+                .flex_none()
+                .child(td_muted(SharedString::from(reason))),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(160.0))
+                .child(td_muted(SharedString::from(agent))),
+        )
+}
+
+pub fn login_logs_card(state: &LoginLogsCardState) -> View {
+    let items = state.items;
+    let total = state.total;
+    let page = state.page;
+    let page_size = state.page_size;
+    let loading = state.loading;
+    let error = state.error;
+    let result = state.filter_result;
+    let ip = state.filter_ip;
+    let range = state.filter_range;
+    let on_load = state.on_load.clone();
+    let on_page = state.on_page.clone();
+
+    let result_loader = on_load.clone();
+    let range_loader = on_load.clone();
+    let search_loader = on_load.clone();
+    let refresh_loader = on_load.clone();
+    let prev_loader = on_page.clone();
+    let next_loader = on_page.clone();
+
+    let total_pages = move || {
+        let size = page_size.get().max(1);
+        total.get().div_ceil(size).max(1)
+    };
+
+    let result_chips = chip_group().children(
+        [
+            ("", "rbac.login_result_all"),
+            ("success", "rbac.login_result_success"),
+            ("failed", "rbac.login_result_failed"),
+            ("locked", "rbac.login_result_locked"),
+        ]
+        .into_iter()
+        .map(|(value, key)| {
+            let loader = result_loader.clone();
+            filter_chip(
+                nsh_core::t!(key).to_string(),
+                move || result.get() == value,
+                move || {
+                    result.set(value.to_string());
+                    loader();
+                },
+            )
+        }),
+    );
+
+    let range_chips = chip_group().children(
+        [
+            ("", "rbac.login_range_all"),
+            ("1h", "rbac.login_range_1h"),
+            ("24h", "rbac.login_range_24h"),
+            ("7d", "rbac.login_range_7d"),
+            ("30d", "rbac.login_range_30d"),
+        ]
+        .into_iter()
+        .map(|(value, key)| {
+            let loader = range_loader.clone();
+            filter_chip(
+                nsh_core::t!(key).to_string(),
+                move || range.get() == value,
+                move || {
+                    range.set(value.to_string());
+                    loader();
+                },
+            )
+        }),
+    );
+
+    let header = table_head()
+        .child(
+            view()
+                .w(px(150.0))
+                .flex_none()
+                .child(th(nsh_core::t!("rbac.col_time"))),
+        )
+        .child(
+            view()
+                .w(px(100.0))
+                .flex_none()
+                .child(th(nsh_core::t!("rbac.col_username"))),
+        )
+        .child(
+            view()
+                .w(px(120.0))
+                .flex_none()
+                .child(th(nsh_core::t!("rbac.col_ip"))),
+        )
+        .child(
+            view()
+                .w(px(80.0))
+                .flex_none()
+                .child(th(nsh_core::t!("rbac.col_result"))),
+        )
+        .child(
+            view()
+                .w(px(140.0))
+                .flex_none()
+                .child(th(nsh_core::t!("rbac.col_reason"))),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(160.0))
+                .child(th(nsh_core::t!("rbac.col_user_agent"))),
+        );
+
+    let table_panel_view = table_panel()
+        .child(header)
+        .child(when(
+            move || loading.get() && items.get().is_empty(),
+            move || loading_state(nsh_core::t!("rbac.loading")),
+        ))
+        .child(when(
+            move || !loading.get() && items.get().is_empty() && error.get().is_none(),
+            move || {
+                empty_state(
+                    nsh_core::t!("rbac.login_logs_empty"),
+                    Some(nsh_core::t!("rbac.login_logs_empty_desc").to_string()),
+                    None,
+                )
+            },
+        ))
+        .child(dynamic(move || {
+            let list = items.get();
+            let mut col = view().w_full().min_w(px(0.0)).flex_col();
+            for item in list {
+                col = col.child(login_log_row(item));
+            }
+            col
+        }));
+    let table = scroll()
+        .horizontal()
+        .w_full()
+        .min_w(px(0.0))
+        .child(view().w_full().min_w(px(720.0)).child(table_panel_view));
+
+    card()
+        .w_full()
+        .child(card_head(
+            nsh_core::t!("rbac.login_logs_title").to_string(),
+            nsh_core::t!("rbac.login_logs_desc").to_string(),
+            action_group().child(button_secondary_state(
+                nsh_core::t!("common.refresh"),
+                move || loading.get(),
+                move || refresh_loader(),
+            )),
+        ))
+        .child(toolbar(
+            view()
+                .flex_col()
+                .gap(px(8.0))
+                .child(result_chips)
+                .child(range_chips)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(view().w(px(180.0)).min_w(px(140.0)).child(text_field(
+                            nsh_core::t!("rbac.login_ip_placeholder"),
+                            ip,
+                            move |value| ip.set(value),
+                        )))
+                        .child(button_secondary_state(
+                            nsh_core::t!("rbac.login_search"),
+                            move || loading.get(),
+                            move || search_loader(),
+                        )),
+                ),
+            view(),
+        ))
+        .child(when(
+            move || error.get().is_some(),
+            move || error_state(move || error.get().map(|s| s.to_string()).unwrap_or_default()),
+        ))
+        .child(table)
+        .child(pagination_bar(
+            move || nsh_core::t!("rbac.login_logs_total", total = total.get()),
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child({
+                    let loader = prev_loader.clone();
+                    button_secondary_state(
+                        nsh_core::t!("audit.prev"),
+                        move || page.get() <= 1 || loading.get(),
+                        move || {
+                            let current = page.get_untracked();
+                            if current > 1 {
+                                loader(current - 1);
+                            }
+                        },
+                    )
+                })
+                .child(
+                    text(move || {
+                        nsh_core::t!("audit.page_info", page = page.get(), pages = total_pages())
+                    })
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child({
+                    let loader = next_loader.clone();
+                    button_secondary_state(
+                        nsh_core::t!("audit.next"),
+                        move || loading.get() || page.get() >= total_pages(),
+                        move || {
+                            let current = page.get_untracked();
+                            if current < total_pages() {
+                                loader(current + 1);
+                            }
+                        },
+                    )
+                }),
+        ))
+}

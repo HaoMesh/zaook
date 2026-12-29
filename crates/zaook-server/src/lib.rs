@@ -30,6 +30,7 @@ pub mod modules;
 pub mod network;
 pub mod notify;
 pub mod ops;
+pub mod rbac;
 pub mod security;
 pub mod ssh;
 pub mod syslog;
@@ -180,6 +181,7 @@ pub fn api_router(state: api::AppState) -> Router {
         .merge(ftp::routes())
         .merge(backup_center::routes())
         .merge(alert::routes())
+        .merge(rbac::routes())
         .fallback(api::api_not_found)
         .layer(middleware::from_fn_with_state(
             state.modules.clone(),

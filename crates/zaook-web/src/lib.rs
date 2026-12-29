@@ -23,6 +23,7 @@ mod network_ui;
 mod ops_ui;
 mod pages;
 mod process_ui;
+mod rbac_ui;
 mod ssh_ui;
 mod syslog_ui;
 mod task_ui;
@@ -56,6 +57,11 @@ use crate::ops_ui::{OpsState, ops_overlays, services_page};
 use crate::pages::{
     AccountCardState, AuditPageState, PasswordCardState, SessionsCardState, TotpSetupData,
     UserListData, UsersCardState, audit_logs_page, overview_page, placeholder_page, settings_page,
+};
+use crate::rbac_ui::{
+    ApiKeyConfirm, ApiKeyCreated, ApiKeyItem, ApiKeyListData, ApiKeysCardState, LoginLogItem,
+    LoginLogListData, LoginLogsCardState, PermissionListData, PermissionPoint, RoleItem,
+    RoleListData, RolesCardState, SettingsRbacState,
 };
 use crate::ui::{
     SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, Tone, nav_item, section_label, status_badge,
@@ -149,6 +155,8 @@ pub struct AuthStatusData {
     pub totp_enabled: bool,
     pub csrf_token: Option<String>,
     #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
     pub dev: bool,
 }
 
@@ -161,6 +169,8 @@ pub struct AuthSessionData {
     pub totp_enabled: bool,
     pub token: String,
     pub csrf_token: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
 }
 
 /// Timestamps that may arrive as epoch milliseconds / seconds or as text.
@@ -319,15 +329,19 @@ pub struct AuditLogsData {
 }
 
 pub const AUDIT_PAGE_SIZE: u64 = 20;
+pub const LOGIN_LOG_PAGE_SIZE: u64 = 20;
 
 /// Audit action filter categories: query value (prefix) + locale key.
-pub const AUDIT_ACTIONS: [(&str, &str); 13] = [
+pub const AUDIT_ACTIONS: [(&str, &str); 16] = [
     ("", "audit.filter_all"),
     ("auth.login", "audit.filter_login"),
     ("auth.logout", "audit.filter_logout"),
     ("onboarding.", "audit.filter_onboarding"),
     ("password.", "audit.filter_password"),
     ("session.", "audit.filter_session"),
+    ("users.", "audit.filter_users"),
+    ("roles.", "audit.filter_roles"),
+    ("api_key.", "audit.filter_api_key"),
     ("settings.", "audit.filter_settings"),
     ("process.", "audit.filter_process"),
     ("service.", "audit.filter_service"),
@@ -374,6 +388,7 @@ struct AuthSignals {
     totp_enabled: Signal<bool>,
     token: Signal<Option<SharedString>>,
     csrf: Signal<Option<SharedString>>,
+    permissions: Signal<Vec<String>>,
 }
 
 thread_local! {
@@ -411,6 +426,7 @@ fn handle_unauthorized() {
     auth.username.set(None);
     auth.role.set(None);
     auth.totp_enabled.set(false);
+    auth.permissions.set(Vec::new());
     if !already_signed_out {
         auth.state.set(AuthState::Unauthenticated);
         let _ = set_app_url_with("#/login", HistoryBehavior::Replace);
@@ -560,6 +576,7 @@ fn apply_session(auth: AuthSignals, data: AuthSessionData) {
     auth.totp_enabled.set(data.totp_enabled);
     auth.token.set(Some(SharedString::from(data.token)));
     auth.csrf.set(Some(SharedString::from(data.csrf_token)));
+    auth.permissions.set(data.permissions);
     auth.state.set(AuthState::Authenticated);
 }
 
@@ -1459,6 +1476,7 @@ fn authed_shell(
     sessions_card: SessionsCardState,
     account_card: AccountCardState,
     users_card: UsersCardState,
+    rbac_state: SettingsRbacState,
     audit_state: AuditPageState,
     monitor_state: MonitorState,
     terminal: Rc<terminal_ui::TerminalState>,
@@ -1514,6 +1532,7 @@ fn authed_shell(
     let terminal_for_shell = terminal.clone();
     let files_for_otherwise = files.clone();
     let terminal_for_otherwise = terminal.clone();
+    let rbac_for_pages = rbac_state.clone();
     let content: RenderPage = Rc::new(move |page| {
         let overview_monitor = monitor_enabled_for_overview.clone();
         let wide = if desk.enabled.get_untracked()
@@ -1547,14 +1566,19 @@ fn authed_shell(
             .into_element(),
             Page::Apps => apps_page(apps_state.clone()).into_element(),
             Page::Settings => {
+                let rbac = rbac_for_pages.clone();
+                let rbac_for_load = rbac.clone();
                 untracked(|| {
                     (sessions_card.on_refresh)();
-                    if account_card
-                        .role
-                        .get_untracked()
-                        .is_some_and(|r| r == "admin")
-                    {
+                    let permissions = rbac_for_load.permissions.get_untracked();
+                    let allowed = |perm: &str| permissions.iter().any(|p| p == "*" || p == perm);
+                    if allowed("users.manage") {
                         (users_card.on_load)();
+                        (rbac_for_load.roles.on_load)();
+                        (rbac_for_load.api_keys.on_load)();
+                    }
+                    if allowed("sessions.manage") {
+                        (rbac_for_load.login_logs.on_load)();
                     }
                 });
                 settings_page(
@@ -1570,6 +1594,7 @@ fn authed_shell(
                     sessions_card.clone(),
                     account_card.clone(),
                     users_card.clone(),
+                    rbac,
                 )
                 .into_element()
             }
@@ -1815,6 +1840,7 @@ pub fn App() -> impl IntoElement {
     let csrf_token: Signal<Option<SharedString>> = signal(None);
     let auth_role: Signal<Option<SharedString>> = signal(None);
     let auth_totp_enabled = signal(false);
+    let auth_permissions: Signal<Vec<String>> = signal(Vec::new());
     let auth = AuthSignals {
         state: auth_state,
         username: auth_username,
@@ -1822,6 +1848,7 @@ pub fn App() -> impl IntoElement {
         totp_enabled: auth_totp_enabled,
         token: auth_token,
         csrf: csrf_token,
+        permissions: auth_permissions,
     };
     set_auth_signals(auth);
 
@@ -1875,7 +1902,6 @@ pub fn App() -> impl IntoElement {
     let revoking_others = signal(false);
 
     // ---- Settings: account role, TOTP and user management ----
-    let acct_is_admin = signal(false);
     let acct_setup: Signal<Option<TotpSetupData>> = signal(None);
     let acct_code: Signal<String> = signal(String::new());
     let acct_disable_pw: Signal<String> = signal(String::new());
@@ -1903,6 +1929,45 @@ pub fn App() -> impl IntoElement {
     let audit_loading = signal(false);
     let audit_error: Signal<Option<SharedString>> = signal(None);
     let audit_seq: Signal<u64> = signal(0);
+
+    // ---- Settings: RBAC roles, API keys and login logs ----
+    let roles_items: Signal<Vec<RoleItem>> = signal(Vec::new());
+    let roles_catalog: Signal<Vec<PermissionPoint>> = signal(Vec::new());
+    let roles_loading = signal(false);
+    let roles_error: Signal<Option<SharedString>> = signal(None);
+    let roles_msg = signal(SharedString::from(""));
+    let roles_is_error = signal(false);
+    let roles_busy = signal(false);
+    let roles_modal_open = signal(false);
+    let roles_editing_id: Signal<Option<i64>> = signal(None);
+    let roles_form_name = signal(String::new());
+    let roles_form_desc = signal(String::new());
+    let roles_form_perms: Signal<Vec<String>> = signal(Vec::new());
+
+    let api_keys_items: Signal<Vec<ApiKeyItem>> = signal(Vec::new());
+    let api_keys_loading = signal(false);
+    let api_keys_error: Signal<Option<SharedString>> = signal(None);
+    let api_keys_msg = signal(SharedString::from(""));
+    let api_keys_is_error = signal(false);
+    let api_keys_busy = signal(false);
+    let api_keys_create_open = signal(false);
+    let api_keys_form_name = signal(String::new());
+    let api_keys_form_role = signal("viewer".to_string());
+    let api_keys_form_scopes: Signal<Vec<String>> = signal(Vec::new());
+    let api_keys_form_expiry = signal(String::new());
+    let api_keys_created: Signal<Option<ApiKeyCreated>> = signal(None);
+    let api_keys_confirm: Signal<Option<ApiKeyConfirm>> = signal(None);
+
+    let login_logs_items: Signal<Vec<LoginLogItem>> = signal(Vec::new());
+    let login_logs_total = signal(0_u64);
+    let login_logs_page = signal(1_u64);
+    let login_logs_page_size = signal(LOGIN_LOG_PAGE_SIZE);
+    let login_logs_loading = signal(false);
+    let login_logs_error: Signal<Option<SharedString>> = signal(None);
+    let login_logs_filter_result = signal(String::new());
+    let login_logs_filter_ip = signal(String::new());
+    let login_logs_filter_range = signal(String::new());
+    let login_logs_seq = signal(0_u64);
 
     let palette = command_ui::PaletteState::new();
     let toasts = command_ui::ToastState::new();
@@ -2497,6 +2562,375 @@ pub fn App() -> impl IntoElement {
         });
     };
 
+    // ---- RBAC: roles ----
+    let load_roles = move || {
+        if roles_loading.get_untracked() {
+            return;
+        }
+        roles_loading.set(true);
+        roles_error.set(None);
+        spawn_root(app_owner, async move {
+            match api_get_authed::<RoleListData>("/api/v1/roles").await {
+                Ok(data) => {
+                    roles_items.set(data.items);
+                    roles_error.set(None);
+                }
+                Err(err) => roles_error.set(Some(SharedString::from(err))),
+            }
+            if roles_catalog.get_untracked().is_empty()
+                && let Ok(data) =
+                    api_get_authed::<PermissionListData>("/api/v1/roles/permissions").await
+            {
+                roles_catalog.set(data.items);
+            }
+            roles_loading.set(false);
+        });
+    };
+
+    let open_role_create = move || {
+        roles_editing_id.set(None);
+        roles_form_name.set(String::new());
+        roles_form_desc.set(String::new());
+        roles_form_perms.set(Vec::new());
+        roles_msg.set(SharedString::from(""));
+        roles_is_error.set(false);
+        roles_modal_open.set(true);
+    };
+
+    let open_role_edit = move |role: RoleItem| {
+        roles_editing_id.set(Some(role.id));
+        roles_form_name.set(role.name.clone());
+        roles_form_desc.set(role.description.clone());
+        let perms = if role.permissions.iter().any(|p| p == "*") {
+            roles_catalog
+                .get_untracked()
+                .into_iter()
+                .map(|p| p.code)
+                .collect()
+        } else {
+            role.permissions.clone()
+        };
+        roles_form_perms.set(perms);
+        roles_msg.set(SharedString::from(""));
+        roles_is_error.set(false);
+        roles_modal_open.set(true);
+    };
+
+    let open_role_copy = move |role: RoleItem| {
+        roles_editing_id.set(None);
+        roles_form_name.set(format!("{}-copy", role.name));
+        roles_form_desc.set(role.description.clone());
+        let perms = if role.permissions.iter().any(|p| p == "*") {
+            roles_catalog
+                .get_untracked()
+                .into_iter()
+                .map(|p| p.code)
+                .collect()
+        } else {
+            role.permissions.clone()
+        };
+        roles_form_perms.set(perms);
+        roles_msg.set(SharedString::from(""));
+        roles_is_error.set(false);
+        roles_modal_open.set(true);
+    };
+
+    let close_role_modal = move || {
+        roles_modal_open.set(false);
+    };
+
+    let save_role = move || {
+        if roles_busy.get_untracked() {
+            return;
+        }
+        let name = roles_form_name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            roles_is_error.set(true);
+            roles_msg.set(SharedString::from(nsh_core::t!("rbac.roles_error_name")));
+            return;
+        }
+        let description = roles_form_desc.get_untracked().trim().to_string();
+        let permissions = roles_form_perms.get_untracked();
+        let editing = roles_editing_id.get_untracked();
+        roles_busy.set(true);
+        roles_msg.set(SharedString::from(""));
+        roles_is_error.set(false);
+        spawn_root(app_owner, async move {
+            let body = json!({
+                "name": name,
+                "description": description,
+                "permissions": permissions,
+            });
+            let result = match editing {
+                Some(id) => {
+                    let path = format!("/api/v1/roles/{id}");
+                    api_put_authed::<serde_json::Value>(&path, &body).await
+                }
+                None => api_post_authed::<serde_json::Value>("/api/v1/roles", &body).await,
+            };
+            match result {
+                Ok(_) => {
+                    roles_modal_open.set(false);
+                    roles_is_error.set(false);
+                    roles_msg.set(SharedString::from(nsh_core::t!("rbac.roles_saved")));
+                    if let Ok(data) = api_get_authed::<RoleListData>("/api/v1/roles").await {
+                        roles_items.set(data.items);
+                    }
+                }
+                Err(err) => {
+                    roles_is_error.set(true);
+                    roles_msg.set(SharedString::from(err));
+                }
+            }
+            roles_busy.set(false);
+        });
+    };
+
+    let delete_role = move |id: i64| {
+        if roles_busy.get_untracked() {
+            return;
+        }
+        roles_busy.set(true);
+        roles_msg.set(SharedString::from(""));
+        roles_is_error.set(false);
+        spawn_root(app_owner, async move {
+            let path = format!("/api/v1/roles/{id}");
+            match api_delete_ok_authed(&path).await {
+                Ok(()) => {
+                    roles_is_error.set(false);
+                    roles_msg.set(SharedString::from(nsh_core::t!("rbac.roles_deleted")));
+                    if let Ok(data) = api_get_authed::<RoleListData>("/api/v1/roles").await {
+                        roles_items.set(data.items);
+                    }
+                }
+                Err(err) => {
+                    roles_is_error.set(true);
+                    roles_msg.set(SharedString::from(err));
+                }
+            }
+            roles_busy.set(false);
+        });
+    };
+
+    // ---- RBAC: API keys ----
+    let load_api_keys = move || {
+        if api_keys_loading.get_untracked() {
+            return;
+        }
+        api_keys_loading.set(true);
+        api_keys_error.set(None);
+        spawn_root(app_owner, async move {
+            match api_get_authed::<ApiKeyListData>("/api/v1/api-keys").await {
+                Ok(data) => {
+                    api_keys_items.set(data.items);
+                    api_keys_error.set(None);
+                }
+                Err(err) => api_keys_error.set(Some(SharedString::from(err))),
+            }
+            api_keys_loading.set(false);
+        });
+    };
+
+    let open_api_key_create = move || {
+        let default_role = roles_items
+            .get_untracked()
+            .into_iter()
+            .find(|role| role.name == "viewer")
+            .map(|role| role.name)
+            .unwrap_or_else(|| "viewer".to_string());
+        api_keys_form_name.set(String::new());
+        api_keys_form_role.set(default_role);
+        api_keys_form_scopes.set(Vec::new());
+        api_keys_form_expiry.set(String::new());
+        api_keys_msg.set(SharedString::from(""));
+        api_keys_is_error.set(false);
+        api_keys_create_open.set(true);
+    };
+
+    let close_api_key_create = move || {
+        api_keys_create_open.set(false);
+    };
+
+    let create_api_key = move || {
+        if api_keys_busy.get_untracked() {
+            return;
+        }
+        let name = api_keys_form_name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            api_keys_is_error.set(true);
+            api_keys_msg.set(SharedString::from(nsh_core::t!("rbac.api_key_error_name")));
+            return;
+        }
+        let expiry_raw = api_keys_form_expiry.get_untracked().trim().to_string();
+        let days: i64 = if expiry_raw.is_empty() {
+            0
+        } else {
+            match expiry_raw.parse::<i64>() {
+                Ok(value) if value >= 0 => value,
+                _ => {
+                    api_keys_is_error.set(true);
+                    api_keys_msg.set(SharedString::from(nsh_core::t!(
+                        "rbac.api_key_error_expiry"
+                    )));
+                    return;
+                }
+            }
+        };
+        let expires_at = if days > 0 {
+            Some((now_ms() / 1000) as i64 + days * 86_400)
+        } else {
+            None
+        };
+        let role = api_keys_form_role.get_untracked();
+        let scopes = api_keys_form_scopes.get_untracked();
+        api_keys_busy.set(true);
+        api_keys_msg.set(SharedString::from(""));
+        api_keys_is_error.set(false);
+        spawn_root(app_owner, async move {
+            let body = json!({
+                "name": name,
+                "role": role,
+                "scopes": scopes,
+                "expires_at": expires_at,
+            });
+            match api_post_authed::<ApiKeyCreated>("/api/v1/api-keys", &body).await {
+                Ok(created) => {
+                    api_keys_create_open.set(false);
+                    api_keys_created.set(Some(created));
+                    api_keys_is_error.set(false);
+                    api_keys_msg.set(SharedString::from(""));
+                    if let Ok(data) = api_get_authed::<ApiKeyListData>("/api/v1/api-keys").await {
+                        api_keys_items.set(data.items);
+                    }
+                }
+                Err(err) => {
+                    api_keys_is_error.set(true);
+                    api_keys_msg.set(SharedString::from(err));
+                }
+            }
+            api_keys_busy.set(false);
+        });
+    };
+
+    let dismiss_api_key_created = move || {
+        api_keys_created.set(None);
+        api_keys_msg.set(SharedString::from(nsh_core::t!("rbac.api_key_created")));
+        api_keys_is_error.set(false);
+    };
+
+    let request_api_key_confirm = move |action: ApiKeyConfirm| {
+        api_keys_confirm.set(Some(action));
+        api_keys_msg.set(SharedString::from(""));
+        api_keys_is_error.set(false);
+    };
+
+    let cancel_api_key_confirm = move || {
+        api_keys_confirm.set(None);
+    };
+
+    let confirm_api_key_action = move || {
+        if api_keys_busy.get_untracked() {
+            return;
+        }
+        let Some(action) = api_keys_confirm.get_untracked() else {
+            return;
+        };
+        api_keys_busy.set(true);
+        api_keys_msg.set(SharedString::from(""));
+        api_keys_is_error.set(false);
+        spawn_root(app_owner, async move {
+            let result = match &action {
+                ApiKeyConfirm::Revoke(item) => {
+                    let path = format!("/api/v1/api-keys/{}/revoke", item.id);
+                    api_post_ok_authed(&path, &json!({})).await
+                }
+                ApiKeyConfirm::Delete(item) => {
+                    let path = format!("/api/v1/api-keys/{}", item.id);
+                    api_delete_ok_authed(&path).await
+                }
+            };
+            match result {
+                Ok(()) => {
+                    api_keys_confirm.set(None);
+                    api_keys_is_error.set(false);
+                    let key = match &action {
+                        ApiKeyConfirm::Revoke(_) => "rbac.api_key_revoked_ok",
+                        ApiKeyConfirm::Delete(_) => "rbac.api_key_deleted_ok",
+                    };
+                    api_keys_msg.set(SharedString::from(nsh_core::t!(key)));
+                    if let Ok(data) = api_get_authed::<ApiKeyListData>("/api/v1/api-keys").await {
+                        api_keys_items.set(data.items);
+                    }
+                }
+                Err(err) => {
+                    api_keys_confirm.set(None);
+                    api_keys_is_error.set(true);
+                    api_keys_msg.set(SharedString::from(err));
+                }
+            }
+            api_keys_busy.set(false);
+        });
+    };
+
+    // ---- RBAC: login logs ----
+    let load_login_logs = move |page: u64| {
+        let page = page.max(1);
+        let seq = login_logs_seq.get_untracked() + 1;
+        login_logs_seq.set(seq);
+        login_logs_loading.set(true);
+        login_logs_error.set(None);
+        spawn_root(app_owner, async move {
+            let result = login_logs_filter_result.get_untracked();
+            let ip = login_logs_filter_ip.get_untracked().trim().to_string();
+            let range = login_logs_filter_range.get_untracked();
+            let now = (now_ms() / 1000) as i64;
+            let from = match range.as_str() {
+                "1h" => Some(now - 3600),
+                "24h" => Some(now - 86_400),
+                "7d" => Some(now - 7 * 86_400),
+                "30d" => Some(now - 30 * 86_400),
+                _ => None,
+            };
+            let mut path =
+                format!("/api/v1/auth/login-logs?page={page}&page_size={LOGIN_LOG_PAGE_SIZE}");
+            if !result.is_empty() {
+                path.push_str("&result=");
+                path.push_str(&result);
+            }
+            if !ip.is_empty() {
+                path.push_str("&ip=");
+                path.push_str(&encode_segment(&ip));
+            }
+            if let Some(from) = from {
+                path.push_str(&format!("&from={from}"));
+            }
+            match api_get_authed::<LoginLogListData>(&path).await {
+                Ok(data) => {
+                    if login_logs_seq.get_untracked() != seq {
+                        return;
+                    }
+                    let size = if data.page_size > 0 {
+                        data.page_size
+                    } else {
+                        LOGIN_LOG_PAGE_SIZE
+                    };
+                    login_logs_items.set(data.items);
+                    login_logs_total.set(data.total);
+                    login_logs_page.set(if data.page > 0 { data.page } else { page });
+                    login_logs_page_size.set(size);
+                    login_logs_loading.set(false);
+                }
+                Err(err) => {
+                    if login_logs_seq.get_untracked() != seq {
+                        return;
+                    }
+                    login_logs_error.set(Some(SharedString::from(err)));
+                    login_logs_loading.set(false);
+                }
+            }
+        });
+    };
+
     // GET /api/v1/auth/sessions
     let load_sessions = move || {
         if sessions_loading.get_untracked() {
@@ -2672,7 +3106,41 @@ pub fn App() -> impl IntoElement {
             acct_msg.set(SharedString::from(""));
             acct_is_error.set(false);
             acct_busy.set(false);
-            acct_is_admin.set(false);
+            auth.permissions.set(Vec::new());
+            roles_items.set(Vec::new());
+            roles_catalog.set(Vec::new());
+            roles_loading.set(false);
+            roles_error.set(None);
+            roles_msg.set(SharedString::from(""));
+            roles_is_error.set(false);
+            roles_busy.set(false);
+            roles_modal_open.set(false);
+            roles_editing_id.set(None);
+            roles_form_name.set(String::new());
+            roles_form_desc.set(String::new());
+            roles_form_perms.set(Vec::new());
+            api_keys_items.set(Vec::new());
+            api_keys_loading.set(false);
+            api_keys_error.set(None);
+            api_keys_msg.set(SharedString::from(""));
+            api_keys_is_error.set(false);
+            api_keys_busy.set(false);
+            api_keys_create_open.set(false);
+            api_keys_form_name.set(String::new());
+            api_keys_form_role.set("viewer".to_string());
+            api_keys_form_scopes.set(Vec::new());
+            api_keys_form_expiry.set(String::new());
+            api_keys_created.set(None);
+            api_keys_confirm.set(None);
+            login_logs_items.set(Vec::new());
+            login_logs_total.set(0);
+            login_logs_page.set(1);
+            login_logs_page_size.set(LOGIN_LOG_PAGE_SIZE);
+            login_logs_loading.set(false);
+            login_logs_error.set(None);
+            login_logs_filter_result.set(String::new());
+            login_logs_filter_ip.set(String::new());
+            login_logs_filter_range.set(String::new());
             users_items.set(Vec::new());
             users_loading.set(false);
             users_error.set(None);
@@ -2774,7 +3242,7 @@ pub fn App() -> impl IntoElement {
         on_disable: Rc::new(totp_disable),
     };
     let users_card = UsersCardState {
-        is_admin: acct_is_admin,
+        roles: roles_items,
         items: users_items,
         loading: users_loading,
         error: users_error,
@@ -2804,6 +3272,76 @@ pub fn App() -> impl IntoElement {
         error: audit_error,
         on_load: Rc::new(fetch_audit),
     };
+    let roles_card = RolesCardState {
+        items: roles_items,
+        catalog: roles_catalog,
+        loading: roles_loading,
+        error: roles_error,
+        message: roles_msg,
+        is_error: roles_is_error,
+        busy: roles_busy,
+        modal_open: roles_modal_open,
+        editing_id: roles_editing_id,
+        form_name: roles_form_name,
+        form_desc: roles_form_desc,
+        form_perms: roles_form_perms,
+        on_load: Rc::new(load_roles),
+        on_open_create: Rc::new(open_role_create),
+        on_open_edit: Rc::new(open_role_edit),
+        on_open_copy: Rc::new(open_role_copy),
+        on_close_modal: Rc::new(close_role_modal),
+        on_save: Rc::new(save_role),
+        on_delete: Rc::new(delete_role),
+    };
+    let api_keys_card = ApiKeysCardState {
+        items: api_keys_items,
+        roles: roles_items,
+        catalog: roles_catalog,
+        loading: api_keys_loading,
+        error: api_keys_error,
+        message: api_keys_msg,
+        is_error: api_keys_is_error,
+        busy: api_keys_busy,
+        create_open: api_keys_create_open,
+        form_name: api_keys_form_name,
+        form_role: api_keys_form_role,
+        form_scopes: api_keys_form_scopes,
+        form_expiry_days: api_keys_form_expiry,
+        created: api_keys_created,
+        confirm: api_keys_confirm,
+        on_load: Rc::new(load_api_keys),
+        on_open_create: Rc::new(open_api_key_create),
+        on_close_create: Rc::new(close_api_key_create),
+        on_create: Rc::new(create_api_key),
+        on_dismiss_created: Rc::new(dismiss_api_key_created),
+        on_request_confirm: Rc::new(request_api_key_confirm),
+        on_cancel_confirm: Rc::new(cancel_api_key_confirm),
+        on_confirm_action: Rc::new(confirm_api_key_action),
+    };
+    let login_logs_on_page: Rc<dyn Fn(u64)> = Rc::new(load_login_logs);
+    let login_logs_on_load: Rc<dyn Fn()> = {
+        let loader = login_logs_on_page.clone();
+        Rc::new(move || loader(1))
+    };
+    let login_logs_card = LoginLogsCardState {
+        items: login_logs_items,
+        total: login_logs_total,
+        page: login_logs_page,
+        page_size: login_logs_page_size,
+        loading: login_logs_loading,
+        error: login_logs_error,
+        filter_result: login_logs_filter_result,
+        filter_ip: login_logs_filter_ip,
+        filter_range: login_logs_filter_range,
+        on_load: login_logs_on_load,
+        on_page: login_logs_on_page,
+    };
+    let rbac_state = SettingsRbacState {
+        permissions: auth_permissions,
+        roles: roles_card,
+        api_keys: api_keys_card,
+        login_logs: login_logs_card,
+    };
 
     // Load settings/theme, health and system info whenever a session becomes
     // active (initial startup, login and onboarding all end here).
@@ -2831,7 +3369,7 @@ pub fn App() -> impl IntoElement {
                     auth.username.set(None);
                     auth.role.set(None);
                     auth.totp_enabled.set(false);
-                    acct_is_admin.set(false);
+                    auth.permissions.set(Vec::new());
                     auth.state.set(AuthState::NeedsOnboarding);
                     let _ = set_app_url_with("#/onboarding", HistoryBehavior::Replace);
                     check_ob_health();
@@ -2841,12 +3379,12 @@ pub fn App() -> impl IntoElement {
                     auth.username.set(None);
                     auth.role.set(None);
                     auth.totp_enabled.set(false);
-                    acct_is_admin.set(false);
+                    auth.permissions.set(Vec::new());
                     auth.state.set(AuthState::Unauthenticated);
                     let _ = set_app_url_with("#/login", HistoryBehavior::Replace);
                 } else {
                     auth.username.set(status.username.map(SharedString::from));
-                    acct_is_admin.set(status.role.as_deref().is_some_and(|r| r == "admin"));
+                    auth.permissions.set(status.permissions.clone());
                     auth.role.set(status.role.map(SharedString::from));
                     auth.totp_enabled.set(status.totp_enabled);
                     auth.csrf.set(status.csrf_token.map(SharedString::from));
@@ -2868,7 +3406,7 @@ pub fn App() -> impl IntoElement {
                 auth.username.set(None);
                 auth.role.set(None);
                 auth.totp_enabled.set(false);
-                acct_is_admin.set(false);
+                auth.permissions.set(Vec::new());
                 auth.state.set(AuthState::Unauthenticated);
                 login_error.set(SharedString::from(nsh_core::t!(
                     "auth.login.status_failed",
@@ -2985,6 +3523,7 @@ pub fn App() -> impl IntoElement {
         let shell_sessions = sessions_card.clone();
         let shell_account = account_card.clone();
         let shell_users = users_card.clone();
+        let shell_rbac = rbac_state.clone();
         let shell_audit = audit_state.clone();
         let shell_monitor = monitor_state.clone();
         let shell_terminal = terminal_state.clone();
@@ -3026,6 +3565,7 @@ pub fn App() -> impl IntoElement {
                     let sessions = shell_sessions.clone();
                     let account = shell_account.clone();
                     let users = shell_users.clone();
+                    let rbac = shell_rbac.clone();
                     let audit = shell_audit.clone();
                     let monitor = shell_monitor.clone();
                     let ops = shell_ops.clone();
@@ -3051,6 +3591,7 @@ pub fn App() -> impl IntoElement {
                         sessions,
                         account,
                         users,
+                        rbac,
                         audit,
                         monitor,
                         shell_terminal.clone(),

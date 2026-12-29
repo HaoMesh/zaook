@@ -26,9 +26,10 @@ use crate::{
     audit::write_audit,
     auth::{
         LoginLimiter, authenticate, clear_session_cookie, client_ip, generate_totp_secret,
-        has_permission, hash_password_async, normalize_role, now_unix, peek_session, random_hex,
-        session_cookie, sha256_hex, totp_uri, user_agent, validate_password, validate_username,
-        verify_password_async, verify_totp,
+        has_permission, hash_password_async, now_unix, peek_session, random_hex,
+        resolve_role_permissions, session_cookie, sha256_hex, totp_uri, user_agent,
+        validate_assignable_role, validate_password, validate_username, verify_password_async,
+        verify_totp,
     },
     backup,
     config::Config,
@@ -139,6 +140,8 @@ pub struct AuthStatusData {
     pub role: Option<String>,
     pub totp_enabled: bool,
     pub csrf_token: Option<String>,
+    /// Effective permission codes for the current role (`["*"]` for admin).
+    pub permissions: Vec<String>,
     /// True when the server is a debug build (development environment).
     pub dev: bool,
 }
@@ -151,6 +154,8 @@ pub struct AuthSuccessData {
     pub token: String,
     pub csrf_token: String,
     pub expires_at: i64,
+    /// Effective permission codes for the current role (`["*"]` for admin).
+    pub permissions: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -325,6 +330,9 @@ async fn issue_session(
         )
         .await?;
     let cookie = session_cookie(&token, ttl_secs, state.config.security.secure_cookie);
+    let permissions = resolve_role_permissions(&state.db, role)
+        .await?
+        .unwrap_or_default();
     Ok((
         AuthSuccessData {
             username: username.to_string(),
@@ -333,6 +341,7 @@ async fn issue_session(
             token,
             csrf_token,
             expires_at,
+            permissions,
         },
         cookie,
     ))
@@ -344,6 +353,29 @@ fn cookie_secure(state: &AppState) -> bool {
 
 fn error_seconds_to_minutes(secs: i64) -> i64 {
     ((secs.max(0) + 59) / 60).max(1)
+}
+
+/// Best-effort login audit row (success / failed / locked).
+async fn log_login(
+    state: &AppState,
+    username: &str,
+    ip: &str,
+    headers: &HeaderMap,
+    result: &str,
+    reason: &str,
+    now: i64,
+) {
+    let _ = state
+        .db
+        .insert_login_log(
+            username.chars().take(64).collect(),
+            ip.to_string(),
+            user_agent(headers),
+            result.to_string(),
+            reason.to_string(),
+            now,
+        )
+        .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -548,22 +580,26 @@ pub async fn auth_status(
 ) -> Result<Json<ApiResponse<AuthStatusData>>, AppError> {
     let initialized = state.db.count_users().await? > 0;
     let session = peek_session(&state, &headers).await;
-    let (authenticated, username, role, totp_enabled, csrf_token) = match session {
+    let (authenticated, username, role, totp_enabled, csrf_token, permissions) = match session {
         Some(s) => {
             let totp_enabled = state
                 .db
                 .find_user_by_id(s.user_id)
                 .await?
                 .is_some_and(|u| u.totp_enabled);
+            let permissions = resolve_role_permissions(&state.db, &s.role)
+                .await?
+                .unwrap_or_default();
             (
                 true,
                 Some(s.username),
                 Some(s.role),
                 totp_enabled,
                 Some(s.csrf_token),
+                permissions,
             )
         }
-        None => (false, None, None, false, None),
+        None => (false, None, None, false, None, Vec::new()),
     };
     Ok(Json(ApiResponse {
         data: AuthStatusData {
@@ -573,6 +609,7 @@ pub async fn auth_status(
             role,
             totp_enabled,
             csrf_token,
+            permissions,
             dev: cfg!(debug_assertions),
         },
     }))
@@ -651,6 +688,16 @@ pub async fn login(
     let now = now_unix();
     if let Some(secs) = state.login_limiter.locked_for(&limiter_key, now) {
         let minutes = error_seconds_to_minutes(secs);
+        log_login(
+            &state,
+            &username,
+            &ip,
+            &headers,
+            "locked",
+            "rate_limited",
+            now,
+        )
+        .await;
         let _ = write_audit(
             &state.db,
             &username,
@@ -681,6 +728,12 @@ pub async fn login(
             .login_limiter
             .record_failure(&limiter_key, now, max, lockout_secs);
         let result = if lock.is_some() { "locked" } else { "failed" };
+        let reason = if lock.is_some() {
+            "too_many_attempts"
+        } else {
+            "invalid_credentials"
+        };
+        log_login(&state, &username, &ip, &headers, result, reason, now).await;
         let _ = write_audit(
             &state.db,
             &username,
@@ -716,6 +769,16 @@ pub async fn login(
     if user.totp_enabled {
         let code = body.totp_code.trim();
         if code.is_empty() {
+            log_login(
+                &state,
+                &user.username,
+                &ip,
+                &headers,
+                "failed",
+                "totp_required",
+                now,
+            )
+            .await;
             let _ = write_audit(
                 &state.db,
                 &user.username,
@@ -739,6 +802,22 @@ pub async fn login(
             let lock = state
                 .login_limiter
                 .record_failure(&limiter_key, now, max, lockout_secs);
+            let log_result = if lock.is_some() { "locked" } else { "failed" };
+            let log_reason = if lock.is_some() {
+                "too_many_attempts"
+            } else {
+                "invalid_totp"
+            };
+            log_login(
+                &state,
+                &user.username,
+                &ip,
+                &headers,
+                log_result,
+                log_reason,
+                now,
+            )
+            .await;
             let _ = write_audit(
                 &state.db,
                 &user.username,
@@ -780,6 +859,7 @@ pub async fn login(
         &headers,
     )
     .await?;
+    log_login(&state, &user.username, &ip, &headers, "success", "", now).await;
     let _ = write_audit(
         &state.db,
         &user.username,
@@ -1195,7 +1275,7 @@ pub async fn create_user(
     let username = body.username.trim().to_string();
     validate_username(&username)?;
     validate_password(&body.password)?;
-    let role = normalize_role(&body.role).ok_or_else(invalid_role)?;
+    let role = validate_assignable_role(&state.db, &body.role, &auth.role).await?;
     if state.db.find_user_by_username(&username).await?.is_some() {
         return Err(AppError::api(
             StatusCode::CONFLICT,
@@ -1207,7 +1287,7 @@ pub async fn create_user(
     let now = now_unix();
     state
         .db
-        .create_user_with_role(username.clone(), hash, role, now)
+        .create_user_with_role(username.clone(), hash, &role, now)
         .await?;
     let _ = write_audit(
         &state.db,
@@ -1225,14 +1305,6 @@ pub async fn create_user(
     }))
 }
 
-fn invalid_role() -> AppError {
-    AppError::api(
-        StatusCode::BAD_REQUEST,
-        "invalid_role",
-        rust_i18n::t!("errors.invalid_role").to_string(),
-    )
-}
-
 pub async fn update_user(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1241,7 +1313,7 @@ pub async fn update_user(
 ) -> Result<Json<ApiResponse<OkData>>, AppError> {
     let auth = authenticate(&state, &headers, &Method::PUT).await?;
     let body = json_body(payload)?;
-    let role = normalize_role(&body.role).ok_or_else(invalid_role)?;
+    let role = validate_assignable_role(&state.db, &body.role, &auth.role).await?;
     let target = state
         .db
         .find_user_by_id(user_id)
@@ -1261,7 +1333,7 @@ pub async fn update_user(
             rust_i18n::t!("errors.last_admin").to_string(),
         ));
     }
-    state.db.update_user_role(user_id, role.to_string()).await?;
+    state.db.update_user_role(user_id, role.clone()).await?;
     let _ = write_audit(
         &state.db,
         &auth.username,
@@ -2177,6 +2249,7 @@ pub async fn toggle_cron(
 pub struct FileAccess {
     pub(crate) state: AppState,
     pub(crate) actor: String,
+    pub(crate) role: String,
     pub(crate) ip: String,
 }
 
@@ -2188,6 +2261,7 @@ impl FromRequestParts<AppState> for FileAccess {
         Ok(Self {
             state: state.clone(),
             actor: auth.username,
+            role: auth.role,
             ip: client_ip(&parts.headers),
         })
     }
