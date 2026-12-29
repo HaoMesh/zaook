@@ -224,3 +224,6 @@ tasks:
   failed: "任务失败"
   task_not_found: "任务不存在或已过期"
   task_not_cancellable: "该任务不可取消"
+backups:
+  kind_system: "面板系统"
+  restored: "恢复完成，已自动创建恢复前快照"

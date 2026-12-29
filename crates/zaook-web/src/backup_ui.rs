@@ -1,0 +1,1001 @@
+//! 备份与恢复中心：系统 / 网站 / 数据库备份的统一列表、创建、下载、删除与恢复确认。
+
+use std::rc::Rc;
+
+use nsh_base::{SelectItem, select, theme};
+use nsh_core::prelude::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::icons::{Icon, ui_icon};
+use crate::ui::{
+    ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state,
+    button_secondary_state, card, field_group, filter_chip, icon_button, icon_button_danger,
+    inline_alert, modal_frame, status_badge, text_field,
+};
+use crate::ui_layout::{
+    SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
+    page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
+};
+
+const API: &str = "/api/v1/backups";
+const KINDS: [&str; 3] = ["system", "website", "database"];
+
+type Message = Signal<Option<SharedString>>;
+
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct BackupJob {
+    id: i64,
+    kind: String,
+    target_id: String,
+    name: String,
+    filename: String,
+    size_bytes: u64,
+    status: String,
+    created_at: i64,
+    finished_at: Option<i64>,
+    note: String,
+    target_name: String,
+    download_url: String,
+}
+
+#[derive(Deserialize)]
+struct BackupList {
+    items: Vec<BackupJob>,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct BackupDetail {
+    sha256: String,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct TargetItem {
+    id: i64,
+    name: String,
+    #[serde(default)]
+    driver: String,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct Targets {
+    websites: Vec<TargetItem>,
+    databases: Vec<TargetItem>,
+}
+
+#[derive(Deserialize)]
+struct DatabaseTargetList {
+    #[serde(default)]
+    items: Vec<TargetItem>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct CreateForm {
+    kind: Signal<String>,
+    target_id: Signal<String>,
+    name: Signal<String>,
+    note: Signal<String>,
+    error: Message,
+}
+
+impl CreateForm {
+    fn new() -> Self {
+        Self {
+            kind: signal("system".into()),
+            target_id: signal(String::new()),
+            name: signal(String::new()),
+            note: signal(String::new()),
+            error: signal(None),
+        }
+    }
+
+    fn payload(&self, targets: &Targets) -> Result<Value, String> {
+        let kind = self.kind.get().trim().to_string();
+        if !KINDS.contains(&kind.as_str()) {
+            return Err(nsh_core::t!("backups.err_kind").to_string());
+        }
+        let target_id = self.target_id.get().trim().to_string();
+        if kind == "system" {
+            if !target_id.is_empty() {
+                return Err(nsh_core::t!("backups.err_system_target").to_string());
+            }
+        } else {
+            let id = target_id
+                .parse::<i64>()
+                .map_err(|_| nsh_core::t!("backups.err_target_required").to_string())?;
+            let exists = if kind == "website" {
+                targets.websites.iter().any(|item| item.id == id)
+            } else {
+                targets.databases.iter().any(|item| item.id == id)
+            };
+            if !exists {
+                return Err(nsh_core::t!("backups.err_target_required").to_string());
+            }
+        }
+        let name = self.name.get().trim().to_string();
+        if !name.is_empty() && !valid_name(&name) {
+            return Err(nsh_core::t!("backups.err_name").to_string());
+        }
+        let note: String = self.note.get().trim().chars().take(200).collect();
+        let mut body = json!({ "kind": kind, "note": note });
+        if !name.is_empty() {
+            body["name"] = json!(name);
+        }
+        if !target_id.is_empty() {
+            body["target_id"] = json!(target_id);
+        }
+        Ok(body)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum Dialog {
+    Create(CreateForm),
+    Delete(BackupJob),
+    Restore { job: BackupJob, ack: Signal<bool> },
+}
+
+#[derive(Clone, Copy)]
+struct BackupState {
+    items: Signal<Vec<BackupJob>>,
+    targets: Signal<Targets>,
+    filter: Signal<String>,
+    loading: Signal<bool>,
+    busy: Signal<bool>,
+    error: Message,
+    notice: Message,
+    dialog: Signal<Option<Dialog>>,
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn read_only() -> bool {
+    crate::auth_signals()
+        .is_some_and(|auth| auth.role.with(|role| role.as_deref() == Some("viewer")))
+}
+
+fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn format_time(secs: i64) -> String {
+    if secs <= 0 {
+        return nsh_core::t!("common.unknown").to_string();
+    }
+    crate::pages::format_datetime_utc8(secs as u64 * 1000)
+}
+
+fn kind_label(kind: &str) -> String {
+    match kind {
+        "system" => nsh_core::t!("backups.kind_system").to_string(),
+        "website" => nsh_core::t!("backups.kind_website").to_string(),
+        "database" => nsh_core::t!("backups.kind_database").to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn status_tone(status: &str) -> Tone {
+    match status {
+        "completed" => Tone::Success,
+        "running" => Tone::Info,
+        "failed" => Tone::Danger,
+        _ => Tone::Muted,
+    }
+}
+
+fn status_label(status: &str) -> String {
+    match status {
+        "completed" => nsh_core::t!("backups.status_completed").to_string(),
+        "running" => nsh_core::t!("backups.status_running").to_string(),
+        "failed" => nsh_core::t!("backups.status_failed").to_string(),
+        other => other.to_string(),
+    }
+}
+
+impl BackupState {
+    fn new() -> Self {
+        Self {
+            items: signal(Vec::new()),
+            targets: signal(Targets::default()),
+            filter: signal(String::new()),
+            loading: signal(false),
+            busy: signal(false),
+            error: signal(None),
+            notice: signal(None),
+            dialog: signal(None),
+        }
+    }
+
+    fn load(self) {
+        self.loading.set(true);
+        spawn(async move {
+            match crate::api_get_authed::<BackupList>(API).await {
+                Ok(data) => {
+                    self.items.set(data.items);
+                    self.error.set(None);
+                }
+                Err(e) => self.error.set(Some(e.into())),
+            }
+            self.loading.set(false);
+        });
+    }
+
+    fn load_targets(self) {
+        spawn(async move {
+            let websites =
+                crate::api_get_authed::<crate::website_ui::WebsiteListData>("/api/v1/websites")
+                    .await
+                    .ok()
+                    .map(|data| data.items)
+                    .unwrap_or_default();
+            let databases = crate::api_get_authed::<DatabaseTargetList>("/api/v1/databases")
+                .await
+                .ok()
+                .map(|data| data.items)
+                .unwrap_or_default();
+            self.targets.set(Targets {
+                websites: websites
+                    .into_iter()
+                    .map(|site| TargetItem {
+                        id: site.id,
+                        name: site.name,
+                        driver: String::new(),
+                    })
+                    .collect(),
+                databases: databases
+                    .into_iter()
+                    .map(|db| TargetItem {
+                        id: db.id,
+                        name: db.name,
+                        driver: db.driver,
+                    })
+                    .collect(),
+            });
+        });
+    }
+
+    fn create(self, form: CreateForm) {
+        let payload = match form.payload(&self.targets.get_untracked()) {
+            Ok(value) => value,
+            Err(e) => {
+                form.error.set(Some(e.into()));
+                return;
+            }
+        };
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        form.error.set(None);
+        spawn(async move {
+            match crate::api_post_authed::<BackupJob>(API, &payload).await {
+                Ok(job) => {
+                    self.dialog.set(None);
+                    self.notice.set(Some(SharedString::from(nsh_core::t!(
+                        "backups.created",
+                        name = job.name.clone()
+                    ))));
+                    self.load();
+                }
+                Err(e) => form.error.set(Some(e.into())),
+            }
+            self.busy.set(false);
+        });
+    }
+
+    fn remove(self, job: BackupJob) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        spawn(async move {
+            match crate::api_delete_ok_authed(&format!("{API}/{}", job.id)).await {
+                Ok(()) => {
+                    self.dialog.set(None);
+                    self.notice.set(Some(SharedString::from(nsh_core::t!(
+                        "backups.deleted",
+                        name = job.name.clone()
+                    ))));
+                    self.load();
+                }
+                Err(e) => self.error.set(Some(e.into())),
+            }
+            self.busy.set(false);
+        });
+    }
+
+    fn restore(self, job: BackupJob, ack: Signal<bool>) {
+        if !ack.get_untracked() {
+            return;
+        }
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        spawn(async move {
+            let result = async {
+                let detail =
+                    crate::api_get_authed::<BackupDetail>(&format!("{API}/{}", job.id)).await?;
+                let body = json!({ "confirm": true, "digest": detail.sha256 });
+                crate::api_post_ok_authed(&format!("{API}/{}/restore", job.id), &body).await
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    self.dialog.set(None);
+                    self.notice
+                        .set(Some(SharedString::from(nsh_core::t!("backups.restored"))));
+                    self.load();
+                }
+                Err(e) => self.error.set(Some(e.into())),
+            }
+            self.busy.set(false);
+        });
+    }
+}
+
+pub fn backup_page() -> impl IntoElement {
+    let state = BackupState::new();
+    state.load();
+    state.load_targets();
+    page_view(state)
+}
+
+fn page_view(state: BackupState) -> View {
+    view()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .flex_col()
+        .child(page_shell(body_view(state)))
+        .child(dynamic(move || {
+            state.dialog.get().map(|dialog| match dialog {
+                Dialog::Create(form) => create_modal(state, form).into_element(),
+                Dialog::Delete(job) => delete_modal(state, job).into_element(),
+                Dialog::Restore { job, ack } => restore_modal(state, job, ack).into_element(),
+            })
+        }))
+}
+
+fn alerts(error: Message, notice: Message) -> impl IntoElement {
+    dynamic(move || {
+        if let Some(e) = error.get() {
+            Some(error_state(e))
+        } else {
+            notice.get().map(|msg| inline_alert(msg, || Tone::Success))
+        }
+    })
+}
+
+fn col() -> View {
+    view().flex_1().min_w(px(0.0)).flex_col()
+}
+
+fn actions() -> View {
+    action_group().w(px(116.0)).flex_none().justify_end()
+}
+
+fn body_view(state: BackupState) -> View {
+    let disabled = move || state.loading.get() || state.busy.get() || read_only();
+    let chips: [(&'static str, &'static str); 4] = [
+        ("", "backups.filter_all"),
+        ("system", "backups.kind_system"),
+        ("website", "backups.kind_website"),
+        ("database", "backups.kind_database"),
+    ];
+    let filter_bar = chip_group().children(chips.into_iter().map(|(value, key)| {
+        let target = state;
+        let active_value = value;
+        filter_chip(
+            nsh_core::t!(key).to_string(),
+            move || target.filter.get().as_str() == active_value,
+            move || target.filter.set(active_value.into()),
+        )
+        .into_element()
+    }));
+
+    let table = table_panel()
+        .min_w(px(820.0))
+        .child(
+            table_head()
+                .child(col().child(th(nsh_core::t!("backups.th_name"))))
+                .child(
+                    view()
+                        .w(px(96.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("backups.th_kind"))),
+                )
+                .child(
+                    view()
+                        .w(px(150.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("backups.th_target"))),
+                )
+                .child(
+                    view()
+                        .w(px(88.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("backups.th_size"))),
+                )
+                .child(
+                    view()
+                        .w(px(148.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("backups.th_created"))),
+                )
+                .child(
+                    view()
+                        .w(px(76.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("backups.th_status"))),
+                )
+                .child(col().child(th(nsh_core::t!("backups.th_note"))))
+                .child(actions().child(th(nsh_core::t!("backups.th_actions")))),
+        )
+        .child(dynamic(move || {
+            let filter = state.filter.get();
+            let rows: Vec<BackupJob> = state
+                .items
+                .get()
+                .into_iter()
+                .filter(|job| filter.is_empty() || job.kind == filter.as_str())
+                .collect();
+            if rows.is_empty() {
+                return empty_state(
+                    nsh_core::t!("backups.empty"),
+                    Some(nsh_core::t!("backups.empty_desc")),
+                    None,
+                )
+                .into_element();
+            }
+            view()
+                .w_full()
+                .flex_col()
+                .children(rows.into_iter().map(|job| backup_row(state, job)))
+                .into_element()
+        }));
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toolbar(
+            filter_bar,
+            action_group()
+                .child(icon_button(
+                    Icon::Refresh,
+                    nsh_core::t!("common.refresh"),
+                    || false,
+                    disabled,
+                    move || state.load(),
+                ))
+                .child(button_primary_state(
+                    nsh_core::t!("backups.create"),
+                    disabled,
+                    move || state.dialog.set(Some(Dialog::Create(CreateForm::new()))),
+                )),
+        ))
+        .child(alerts(state.error, state.notice))
+        .child(
+            card()
+                .child(
+                    text(SharedString::from(nsh_core::t!(
+                        "backups.summary",
+                        total = state.items.with(|v| v.len().to_string())
+                    )))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(SharedString::from(nsh_core::t!("backups.note_hint")))
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(scroll().w_full().min_w(px(0.0)).child(table))
+}
+
+fn backup_row(state: BackupState, job: BackupJob) -> View {
+    let id = job.id;
+    let name = job.name.clone();
+    let filename = job.filename.clone();
+    let download_url = format!("{}/api/v1/backups/{id}", crate::api_base());
+    let kind = job.kind.clone();
+    let target = if job.target_name.is_empty() {
+        job.target_id.clone()
+    } else {
+        format!("{} (#{})", job.target_name, job.target_id)
+    };
+    let size = format_size(job.size_bytes);
+    let created = format_time(job.created_at);
+    let status = job.status.clone();
+    let tone = status_tone(&status);
+    let note = job.note.clone();
+    let delete_state = state;
+    let restore_state = state;
+    let restore_job = job.clone();
+    let delete_job = job.clone();
+
+    table_row()
+        .child(
+            col().child(
+                view()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(td(name.clone()))
+                    .child(td_muted(filename)),
+            ),
+        )
+        .child(
+            view()
+                .w(px(96.0))
+                .flex_none()
+                .child(status_badge(kind_label(&kind), || Tone::Info)),
+        )
+        .child(view().w(px(150.0)).flex_none().child(td_muted(target)))
+        .child(view().w(px(88.0)).flex_none().child(td(size)))
+        .child(view().w(px(148.0)).flex_none().child(td_muted(created)))
+        .child(
+            view()
+                .w(px(76.0))
+                .flex_none()
+                .child(status_badge(status_label(&status), move || tone)),
+        )
+        .child(col().child(td_muted(note)))
+        .child(
+            actions()
+                .child(icon_button(
+                    Icon::Download,
+                    nsh_core::t!("backups.download"),
+                    || false,
+                    move || state.busy.get() || read_only(),
+                    move || open_url(&download_url),
+                ))
+                .child(button_secondary_state(
+                    nsh_core::t!("backups.restore"),
+                    move || state.busy.get() || read_only(),
+                    move || {
+                        restore_state.dialog.set(Some(Dialog::Restore {
+                            job: restore_job.clone(),
+                            ack: signal(false),
+                        }));
+                    },
+                ))
+                .child(icon_button_danger(
+                    Icon::Trash2,
+                    nsh_core::t!("backups.delete"),
+                    move || state.busy.get() || read_only(),
+                    move || {
+                        delete_state
+                            .dialog
+                            .set(Some(Dialog::Delete(delete_job.clone())))
+                    },
+                )),
+        )
+}
+
+fn open_url(url: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(win) = web_sys::window() {
+            let _ = win.open_with_url_and_target(url, "_blank");
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = url;
+    }
+}
+
+fn close_handler(state: BackupState) -> Rc<dyn Fn()> {
+    Rc::new(move || {
+        if !state.busy.get_untracked() {
+            state.dialog.set(None);
+        }
+    })
+}
+
+fn choice_field(
+    label: String,
+    value: Signal<String>,
+    items: Vec<SelectItem>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_select: impl Fn(String) + Copy + 'static,
+) -> View {
+    let titles = items.clone();
+    let trigger = view()
+        .w_full()
+        .h(px(32.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || theme().input)
+        .bg(move || theme().background)
+        .child(td(move || {
+            value.with(|v| {
+                titles
+                    .iter()
+                    .find(|item| item.value.as_ref() == v.as_str())
+                    .map(|item| item.title.clone())
+                    .unwrap_or_else(|| v.clone().into())
+            })
+        }))
+        .child(ui_icon(Icon::ChevronDown, 15.0).text_color(move || theme().muted_foreground));
+    field_group(
+        label.clone(),
+        select()
+            .w_full()
+            .accessibility_label(label)
+            .items(items)
+            .trigger(trigger)
+            .app_class("disabled:opacity-50")
+            .popup_class("rounded-md border border-border bg-card p-1")
+            .item_class("rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent selected:bg-muted")
+            .disabled(disabled)
+            .value(move || value.get())
+            .on_change(move |selected: &Option<SharedString>| {
+                if let Some(selected) = selected {
+                    let next = selected.to_string();
+                    value.set(next.clone());
+                    on_select(next);
+                }
+            }),
+        None,
+    )
+}
+
+fn create_modal(state: BackupState, form: CreateForm) -> impl IntoElement {
+    let on_close = close_handler(state);
+    let cancel = on_close.clone();
+    let busy = move || state.busy.get();
+    let kind_items = vec![
+        SelectItem::new("system", nsh_core::t!("backups.kind_system")),
+        SelectItem::new("website", nsh_core::t!("backups.kind_website")),
+        SelectItem::new("database", nsh_core::t!("backups.kind_database")),
+    ];
+    let target_kind = form.kind;
+    let kind_for_hint = form.kind;
+    let target_state = state;
+    let reset_target = move |_| form.target_id.set(String::new());
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(dynamic(move || form.error.get().map(error_state)))
+        .child(form_grid().child(form_cell(choice_field(
+            nsh_core::t!("backups.field_kind"),
+            form.kind,
+            kind_items,
+            busy,
+            reset_target,
+        ))))
+        .child(dynamic(move || {
+            let kind = target_kind.get();
+            if kind == "system" {
+                return None;
+            }
+            let items: Vec<SelectItem> = target_state.targets.with(|targets| {
+                let source = if kind == "website" {
+                    &targets.websites
+                } else {
+                    &targets.databases
+                };
+                source
+                    .iter()
+                    .map(|item| {
+                        SelectItem::new(
+                            item.id.to_string(),
+                            if kind == "database" && !item.driver.is_empty() {
+                                format!("{} ({})", item.name, item.driver)
+                            } else {
+                                item.name.clone()
+                            },
+                        )
+                    })
+                    .collect()
+            });
+            Some(form_grid().child(form_cell(choice_field(
+                nsh_core::t!("backups.field_target"),
+                form.target_id,
+                items,
+                busy,
+                |_| {},
+            ))))
+        }))
+        .child(form_grid().child(form_cell(field_group(
+            nsh_core::t!("backups.field_name"),
+            text_field(
+                nsh_core::t!("backups.field_name_hint"),
+                form.name,
+                move |v| form.name.set(v),
+            ),
+            Some(nsh_core::t!("backups.field_name_help")),
+        ))))
+        .child(form_grid().child(form_cell(field_group(
+            nsh_core::t!("backups.field_note"),
+            text_field(
+                nsh_core::t!("backups.field_note_hint"),
+                form.note,
+                move |v| form.note.set(v),
+            ),
+            None,
+        ))))
+        .child(td_muted(move || {
+            nsh_core::t!(
+                "backups.create_hint",
+                kind = kind_label(kind_for_hint.get().as_str())
+            )
+        }));
+    let submit_state = state;
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            busy,
+            move || cancel(),
+        ))
+        .child(button_primary_state(
+            move || {
+                if state.busy.get() {
+                    nsh_core::t!("backups.creating")
+                } else {
+                    nsh_core::t!("backups.create")
+                }
+            },
+            move || state.busy.get() || read_only(),
+            move || submit_state.create(form),
+        ));
+    modal_frame(
+        ModalFrame::new(nsh_core::t!("backups.create_title"), 580.0, on_close, body).footer(footer),
+    )
+}
+
+fn delete_modal(state: BackupState, job: BackupJob) -> impl IntoElement {
+    let title = nsh_core::t!("backups.delete_title");
+    let desc = nsh_core::t!("backups.delete_desc", name = job.name.clone());
+    let on_close = close_handler(state);
+    let cancel = on_close.clone();
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(inline_alert(nsh_core::t!("backups.delete_warning"), || {
+            Tone::Warning
+        }))
+        .child(
+            text(SharedString::from(desc))
+                .text_size(px(13.0))
+                .text_color(move || theme().foreground),
+        );
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            move || state.busy.get(),
+            move || cancel(),
+        ))
+        .child(button_danger(title.clone(), move || {
+            state.remove(job.clone())
+        }));
+    modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
+}
+
+fn restore_modal(state: BackupState, job: BackupJob, ack: Signal<bool>) -> impl IntoElement {
+    let title = nsh_core::t!("backups.restore_title");
+    let desc = nsh_core::t!(
+        "backups.restore_desc",
+        name = job.name.clone(),
+        kind = kind_label(&job.kind),
+        target = job.target_name.clone()
+    );
+    let on_close = close_handler(state);
+    let cancel = on_close.clone();
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(inline_alert(
+            nsh_core::t!("backups.restore_warning"),
+            || Tone::Warning,
+        ))
+        .child(
+            text(SharedString::from(desc))
+                .text_size(px(13.0))
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            nsh_base::checkbox()
+                .checked(move || ack.get())
+                .on_change(move |checked: &bool| ack.set(*checked))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(nsh_core::t!("backups.restore_ack"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground),
+                ),
+        );
+    let submit_state = state;
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            move || state.busy.get(),
+            move || cancel(),
+        ))
+        .child(button_danger_outline(
+            move || {
+                if state.busy.get() {
+                    nsh_core::t!("backups.restoring")
+                } else {
+                    nsh_core::t!("backups.restore_confirm")
+                }
+            },
+            move || state.busy.get() || !ack.get(),
+            move || submit_state.restore(job.clone(), ack),
+        ));
+    modal_frame(ModalFrame::new(title, 520.0, on_close, body).footer(footer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+
+    #[test]
+    fn create_form_validates_kind_target_and_name() {
+        crate::with_page_owner(|| {
+            let targets = Targets {
+                websites: vec![TargetItem {
+                    id: 4,
+                    name: "demo".into(),
+                    driver: String::new(),
+                }],
+                databases: vec![TargetItem {
+                    id: 9,
+                    name: "local".into(),
+                    driver: "sqlite".into(),
+                }],
+            };
+            let form = CreateForm::new();
+            let body = form.payload(&targets).unwrap();
+            assert_eq!(body["kind"], "system");
+            assert!(body.get("target_id").is_none());
+
+            form.kind.set("website".into());
+            assert!(form.payload(&targets).is_err());
+            form.target_id.set("4".into());
+            assert_eq!(form.payload(&targets).unwrap()["target_id"], "4");
+
+            form.kind.set("database".into());
+            form.target_id.set("9".into());
+            form.name.set("nightly-01".into());
+            form.note.set("每日备份".into());
+            let body = form.payload(&targets).unwrap();
+            assert_eq!(body["name"], "nightly-01");
+            assert_eq!(body["note"], "每日备份");
+
+            for bad in ["../x", ".hidden", "a..b", "a/b", "a:b", "中文"] {
+                form.name.set(bad.into());
+                assert!(form.payload(&targets).is_err(), "name {bad}");
+            }
+            form.name.set(String::new());
+            form.target_id.set("999".into());
+            assert!(form.payload(&targets).is_err());
+        });
+    }
+
+    #[test]
+    fn helpers_format_labels_and_sizes() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        crate::with_page_owner(|| {
+            assert_eq!(
+                kind_label("system"),
+                nsh_core::t!("backups.kind_system").to_string()
+            );
+        });
+        assert!(matches!(status_tone("completed"), Tone::Success));
+        assert!(matches!(status_tone("failed"), Tone::Danger));
+    }
+
+    #[component]
+    fn BackupSurface() -> impl IntoElement {
+        let state = BackupState::new();
+        state.items.set(vec![BackupJob {
+            id: 1,
+            kind: "website".into(),
+            target_id: "4".into(),
+            name: "site-demo".into(),
+            filename: "website-123-abcd.tar.gz".into(),
+            size_bytes: 2048,
+            status: "completed".into(),
+            created_at: 1_700_000_000,
+            finished_at: Some(1_700_000_001),
+            note: "手动".into(),
+            target_name: "demo".into(),
+            download_url: String::new(),
+        }]);
+        page_view(state)
+    }
+
+    #[test]
+    fn rendered_page_shows_backup_list_and_create_dialog() {
+        let size = Size::new(Points(1280.0), Points(800.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<BackupSurface>(|| ()));
+        let mounted = core.commit().unwrap().items;
+        let has = |items: &[MountItem], key: &str| {
+            items
+                .iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. } if text.text.contains(key)))
+        };
+        assert!(has(&mounted, "backups.create"));
+        assert!(has(&mounted, "site-demo") && has(&mounted, "demo (#4)"));
+        assert!(has(&mounted, "2.0 KB"));
+        let mut node = mounted
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text.ends_with("backups.create") => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        while !core.listens(node, EventKind::Press) {
+            node = mounted
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                    _ => None,
+                })
+                .unwrap();
+        }
+        core.component_event(node, EventKind::Press, &EventPayload::None);
+        let changes = core.commit().unwrap().items;
+        assert!(has(&changes, "backups.create_title"));
+        assert!(has(&changes, "backups.field_kind"));
+    }
+}

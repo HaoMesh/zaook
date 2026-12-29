@@ -5,6 +5,7 @@
 
 mod apps_ui;
 mod auth_pages;
+mod backup_ui;
 mod certificate_ui;
 mod command_ui;
 mod database_ui;
@@ -684,6 +685,7 @@ pub enum Page {
     Ssh,
     Mail,
     Ftp,
+    Backups,
     Apps,
     Settings,
 }
@@ -709,6 +711,7 @@ impl Page {
             Self::Ssh => "ssh",
             Self::Mail => "mail",
             Self::Ftp => "ftp",
+            Self::Backups => "backups",
             Self::Apps => "apps",
             Self::Settings => "settings",
         }
@@ -741,6 +744,7 @@ impl Page {
             "ssh" => Self::Ssh,
             "mail" => Self::Mail,
             "ftp" => Self::Ftp,
+            "backups" => Self::Backups,
             "apps" | "modules" => Self::Apps,
             "settings" => Self::Settings,
             _ => Self::Overview,
@@ -775,6 +779,7 @@ impl Page {
             Self::Ssh => "pages.ssh.title",
             Self::Mail => "pages.mail.title",
             Self::Ftp => "pages.ftp.title",
+            Self::Backups => "pages.backups.title",
             Self::Apps => "pages.apps.title",
             Self::Settings => "pages.settings.title",
         }
@@ -800,6 +805,7 @@ impl Page {
             Self::Ssh => "pages.ssh.subtitle",
             Self::Mail => "pages.mail.subtitle",
             Self::Ftp => "pages.ftp.subtitle",
+            Self::Backups => "pages.backups.subtitle",
             Self::Apps => "pages.apps.subtitle",
             Self::Settings => "pages.settings.subtitle",
         }
@@ -825,6 +831,7 @@ impl Page {
             Self::Ssh => "nav.ssh",
             Self::Mail => "nav.mail",
             Self::Ftp => "nav.ftp",
+            Self::Backups => "nav.backups",
             Self::Apps => "nav.apps",
             Self::Settings => "nav.settings",
         }
@@ -851,6 +858,7 @@ impl Page {
             Self::Ssh => Icon::Ssh,
             Self::Mail => Icon::Mail,
             Self::Ftp => Icon::Folder,
+            Self::Backups => Icon::FileArchive,
             Self::Apps => Icon::Modules,
             Self::Settings => Icon::Settings,
         }
@@ -928,7 +936,7 @@ pub(crate) const NAV_GROUPS: [(&str, &[Page]); 6] = [
     ("nav.section_data", &[Page::Database, Page::Mail, Page::Ftp]),
     (
         "nav.section_system",
-        &[Page::Apps, Page::Logs, Page::Settings],
+        &[Page::Apps, Page::Logs, Page::Backups, Page::Settings],
     ),
 ];
 
@@ -1625,6 +1633,7 @@ fn authed_shell(
             Page::Ssh => ssh_ui::ssh_page().into_element(),
             Page::Mail => mail_ui::mail_page().into_element(),
             Page::Ftp => ftp_ui::ftp_page().into_element(),
+            Page::Backups => backup_ui::backup_page().into_element(),
         }
     });
     let render_page: RenderPage = Rc::new(move |page| {

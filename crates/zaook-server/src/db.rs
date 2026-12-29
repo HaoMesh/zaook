@@ -287,6 +287,25 @@ CREATE TABLE IF NOT EXISTS ftp_accounts (
 CREATE INDEX IF NOT EXISTS idx_ftp_accounts_username ON ftp_accounts(username);
 "#,
     ),
+    (
+        14,
+        r#"
+CREATE TABLE IF NOT EXISTS backup_jobs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,
+    target_id   TEXT NOT NULL DEFAULT '',
+    name        TEXT NOT NULL,
+    filename    TEXT NOT NULL UNIQUE,
+    size_bytes  INTEGER NOT NULL DEFAULT 0,
+    status      TEXT NOT NULL DEFAULT 'completed',
+    created_at  INTEGER NOT NULL,
+    finished_at INTEGER,
+    note        TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_backup_jobs_created_at ON backup_jobs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_backup_jobs_kind ON backup_jobs(kind);
+"#,
+    ),
 ];
 
 fn now_unix() -> i64 {

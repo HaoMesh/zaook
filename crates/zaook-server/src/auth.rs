@@ -184,6 +184,8 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "mail.manage",
             "ftp.read",
             "ftp.manage",
+            "backups.read",
+            "backups.manage",
             "tasks.manage",
         ],
         ROLE_VIEWER => &[
@@ -204,6 +206,7 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "syslog.read",
             "mail.read",
             "ftp.read",
+            "backups.read",
         ],
         _ => &[],
     }
@@ -379,6 +382,13 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
             Permission("ftp.read")
         } else {
             Permission("ftp.manage")
+        };
+    }
+    if path == "/backups" || path.starts_with("/backups/") {
+        return if read {
+            Permission("backups.read")
+        } else {
+            Permission("backups.manage")
         };
     }
     if path.starts_with("/websites") {
@@ -968,6 +978,14 @@ mod tests {
             route_access("/system/backups", &get),
             Permission("settings.manage")
         );
+        assert_eq!(route_access("/backups", &get), Permission("backups.read"));
+        assert_eq!(
+            route_access("/backups/1/restore", &post),
+            Permission("backups.manage")
+        );
+        assert!(has_permission("operator", "backups.manage"));
+        assert!(has_permission("viewer", "backups.read"));
+        assert!(!has_permission("viewer", "backups.manage"));
         assert_eq!(
             route_access("/system/metrics/alerts", &put),
             Permission("settings.manage")

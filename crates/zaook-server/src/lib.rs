@@ -11,6 +11,7 @@ pub mod apps;
 pub mod audit;
 pub mod auth;
 pub mod backup;
+pub mod backup_center;
 pub mod certificate;
 pub mod config;
 pub mod database;
@@ -172,6 +173,7 @@ pub fn api_router(state: api::AppState) -> Router {
         .merge(syslog::routes())
         .merge(mail::routes())
         .merge(ftp::routes())
+        .merge(backup_center::routes())
         .fallback(api::api_not_found)
         .layer(middleware::from_fn_with_state(
             state.modules.clone(),

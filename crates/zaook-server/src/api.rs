@@ -2187,7 +2187,7 @@ impl FromRequestParts<AppState> for FileAccess {
 }
 
 impl FileAccess {
-    async fn run<T: Send + 'static>(
+    pub(crate) async fn run<T: Send + 'static>(
         self,
         action: &'static str,
         target: String,
@@ -2589,7 +2589,7 @@ fn stream_body(reader: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> Bo
     ))
 }
 
-fn stream_download(file: fs::File, disposition: &str) -> Response {
+pub(crate) fn stream_download(file: fs::File, disposition: &str) -> Response {
     (
         [
             (header::CONTENT_TYPE, "application/octet-stream"),

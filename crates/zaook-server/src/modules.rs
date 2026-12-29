@@ -211,6 +211,7 @@ static MODULES: &[&dyn PanelModule] = &[
     &Database,
     &Mail,
     &Ftp,
+    &Backups,
     &Ssh,
     &Firewall,
     &Syslog,
@@ -716,6 +717,31 @@ impl PanelModule for Ftp {
                 "未检测到 vsftpd，可通过应用中心安装 vsftpd 系统软件后使用 FTP 服务",
             )
         }
+    }
+}
+
+struct Backups;
+
+impl PanelModule for Backups {
+    fn descriptor(&self) -> ModuleDescriptor {
+        ModuleDescriptor {
+            id: "backups",
+            name: "备份与恢复",
+            description: "创建、下载与恢复系统、网站及数据库备份",
+            category: "system",
+            version: VERSION,
+            core: false,
+            default_enabled: true,
+            dependencies: &["auth", "audit"],
+            supported_os: SUPPORTED_OS,
+            permissions: &["backups.read", "backups.manage"],
+            route_prefixes: &["/backups"],
+            page_slugs: &["backups"],
+        }
+    }
+
+    fn health_check(&self, _state: &AppState) -> ModuleHealth {
+        ModuleHealth::new("healthy", "备份与恢复中心已就绪")
     }
 }
 
@@ -1669,6 +1695,32 @@ esac"#,
     }
 
     #[tokio::test]
+    async fn backups_module_guards_its_routes_and_keeps_system_backups_compatible() {
+        let app = App::new_fresh().await;
+        let d = app.state.modules.entry("backups").unwrap().descriptor;
+        assert_eq!(d.id, "backups");
+        assert_eq!(d.category, "system");
+        assert!(!d.core);
+        assert_eq!(d.permissions, ["backups.read", "backups.manage"]);
+        assert_eq!(d.route_prefixes, ["/backups"]);
+        assert_eq!(d.page_slugs, ["backups"]);
+        assert_eq!(
+            app.get("/system/backups", 200).await["data"]["items"],
+            json!([])
+        );
+        app.post("/modules/backups/disable", 200).await;
+        assert_eq!(
+            app.get("/backups", 403).await["error"]["code"],
+            "module_disabled"
+        );
+        assert_eq!(
+            app.get("/system/backups", 200).await["data"]["items"],
+            json!([])
+        );
+        app.post("/modules/backups/enable", 200).await;
+    }
+
+    #[tokio::test]
     async fn ftp_is_optional_and_manages_accounts_status_and_audit() {
         let dir = env::temp_dir().join(format!("zaook-ftp-{}", crate::auth::random_hex(8)));
         let root = dir.join("root");
@@ -1937,7 +1989,7 @@ esac"#,
         // 全新安装：核心模块与全部内置应用默认启用（示例模块除外）。
         let app = App::new_fresh().await;
         let db = &app.state.db;
-        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 13);
+        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 14);
         assert_eq!(db.list_module_states().await.unwrap().len(), MODULES.len());
         let list = app.get("/modules", 200).await;
         let items = list["data"]["items"].as_array().unwrap();
