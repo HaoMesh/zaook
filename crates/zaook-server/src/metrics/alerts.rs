@@ -260,6 +260,10 @@ impl MetricsHub {
         let notify = NotifyConfig::load(db).await;
         self.apply_config(config);
         self.lock().alerts.set_notify(notify);
+        match db.list_alert_rules().await {
+            Ok(rules) => self.set_alert_rules(rules),
+            Err(error) => tracing::warn!(error = %error, "failed to load alert rules"),
+        }
     }
 
     pub fn save_notify(&self, db: &Db, config: NotifyConfig) -> Result<(), AppError> {

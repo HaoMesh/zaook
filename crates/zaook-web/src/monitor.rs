@@ -13,7 +13,7 @@ use serde::Deserialize;
 
 use crate::ui::{
     Tone, button_danger_outline, button_primary_state, button_secondary_state, card, field_group,
-    filter_chip, inline_alert, status_badge, text_field, tone_fg,
+    filter_chip, inline_alert, password_field, status_badge, text_field, tone_fg,
 };
 use serde_json::json;
 
@@ -288,6 +288,112 @@ pub struct NotifyTestResult {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AlertRuleItem {
+    pub id: i64,
+    pub name: String,
+    pub metric: String,
+    pub operator: String,
+    pub threshold: f64,
+    pub duration_sec: i64,
+    pub level: String,
+    pub enabled: bool,
+    pub channels: Vec<i64>,
+    pub last_triggered_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct AlertRuleList {
+    #[serde(default)]
+    pub items: Vec<AlertRuleItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AlertChannelConfig {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub from: String,
+    pub to: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AlertChannelItem {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub config: AlertChannelConfig,
+    pub has_password: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct AlertChannelList {
+    #[serde(default)]
+    pub items: Vec<AlertChannelItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AlertEventItem {
+    pub id: i64,
+    pub rule_id: Option<i64>,
+    pub rule_name: String,
+    pub ts: i64,
+    pub kind: String,
+    pub event: String,
+    pub metric: String,
+    pub value: f64,
+    pub threshold: f64,
+    pub level: String,
+    pub message: String,
+    pub status: String,
+    pub triggered_at: Option<i64>,
+    pub resolved_at: Option<i64>,
+    pub sent: i64,
+    pub failed: i64,
+    pub detail: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct AlertEventList {
+    #[serde(default)]
+    pub items: Vec<AlertEventItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ProcessSnapshotItem {
+    pub ts: i64,
+    pub pid: i64,
+    pub name: String,
+    pub cpu: f64,
+    pub mem: f64,
+    pub cmd: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SnapshotGroup {
+    pub ts: i64,
+    pub procs: Vec<ProcessSnapshotItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct SnapshotList {
+    #[serde(default)]
+    pub items: Vec<SnapshotGroup>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind")]
 enum WsInbound {
@@ -400,6 +506,55 @@ pub struct Inner {
     pub notify_form_url: Signal<String>,
     pub notify_form_token: Signal<String>,
     pub notify_form_target: Signal<String>,
+    pub tab: Signal<SharedString>,
+    pub rules: Signal<Vec<AlertRuleItem>>,
+    pub rules_loading: Signal<bool>,
+    pub rules_error: Signal<Option<SharedString>>,
+    pub rules_notice: Signal<Option<SharedString>>,
+    pub rule_open: Signal<bool>,
+    pub rule_saving: Signal<bool>,
+    pub rule_editing: Signal<i64>,
+    pub rule_form_name: Signal<String>,
+    pub rule_form_metric: Signal<String>,
+    pub rule_form_operator: Signal<String>,
+    pub rule_form_threshold: Signal<String>,
+    pub rule_form_duration: Signal<String>,
+    pub rule_form_level: Signal<String>,
+    pub rule_form_enabled: Signal<bool>,
+    pub rule_form_channels: Signal<Vec<i64>>,
+    pub rule_form_error: Signal<Option<SharedString>>,
+    pub channels: Signal<Vec<AlertChannelItem>>,
+    pub channels_loading: Signal<bool>,
+    pub channels_error: Signal<Option<SharedString>>,
+    pub channels_notice: Signal<Option<SharedString>>,
+    pub channel_open: Signal<bool>,
+    pub channel_saving: Signal<bool>,
+    pub channel_testing: Signal<i64>,
+    pub channel_editing: Signal<i64>,
+    pub channel_form_name: Signal<String>,
+    pub channel_form_kind: Signal<String>,
+    pub channel_form_enabled: Signal<bool>,
+    pub channel_form_has_password: Signal<bool>,
+    pub channel_form_host: Signal<String>,
+    pub channel_form_port: Signal<String>,
+    pub channel_form_user: Signal<String>,
+    pub channel_form_password: Signal<String>,
+    pub channel_form_from: Signal<String>,
+    pub channel_form_to: Signal<String>,
+    pub channel_form_url: Signal<String>,
+    pub channel_form_error: Signal<Option<SharedString>>,
+    pub channel_test_result: Signal<Option<SharedString>>,
+    pub channel_test_ok: Signal<bool>,
+    pub events: Signal<Vec<AlertEventItem>>,
+    pub events_loading: Signal<bool>,
+    pub events_error: Signal<Option<SharedString>>,
+    pub events_notice: Signal<Option<SharedString>>,
+    pub events_status: Signal<SharedString>,
+    pub events_level: Signal<SharedString>,
+    pub events_metric: Signal<SharedString>,
+    pub snapshots: Signal<Vec<SnapshotGroup>>,
+    pub snapshots_loading: Signal<bool>,
+    pub snapshots_error: Signal<Option<SharedString>>,
 }
 
 #[derive(Clone)]
@@ -459,6 +614,55 @@ impl MonitorState {
                 notify_form_url: signal::<String>(String::new()),
                 notify_form_token: signal::<String>(String::new()),
                 notify_form_target: signal::<String>(String::new()),
+                tab: signal::<SharedString>(SharedString::from("live")),
+                rules: signal::<Vec<AlertRuleItem>>(Vec::new()),
+                rules_loading: signal::<bool>(false),
+                rules_error: signal::<Option<SharedString>>(None),
+                rules_notice: signal::<Option<SharedString>>(None),
+                rule_open: signal::<bool>(false),
+                rule_saving: signal::<bool>(false),
+                rule_editing: signal::<i64>(0),
+                rule_form_name: signal::<String>(String::new()),
+                rule_form_metric: signal::<String>("cpu".to_string()),
+                rule_form_operator: signal::<String>("gt".to_string()),
+                rule_form_threshold: signal::<String>("90".to_string()),
+                rule_form_duration: signal::<String>("60".to_string()),
+                rule_form_level: signal::<String>("warning".to_string()),
+                rule_form_enabled: signal::<bool>(true),
+                rule_form_channels: signal::<Vec<i64>>(Vec::new()),
+                rule_form_error: signal::<Option<SharedString>>(None),
+                channels: signal::<Vec<AlertChannelItem>>(Vec::new()),
+                channels_loading: signal::<bool>(false),
+                channels_error: signal::<Option<SharedString>>(None),
+                channels_notice: signal::<Option<SharedString>>(None),
+                channel_open: signal::<bool>(false),
+                channel_saving: signal::<bool>(false),
+                channel_testing: signal::<i64>(0),
+                channel_editing: signal::<i64>(0),
+                channel_form_name: signal::<String>(String::new()),
+                channel_form_kind: signal::<String>("smtp".to_string()),
+                channel_form_enabled: signal::<bool>(true),
+                channel_form_has_password: signal::<bool>(false),
+                channel_form_host: signal::<String>(String::new()),
+                channel_form_port: signal::<String>("25".to_string()),
+                channel_form_user: signal::<String>(String::new()),
+                channel_form_password: signal::<String>(String::new()),
+                channel_form_from: signal::<String>(String::new()),
+                channel_form_to: signal::<String>(String::new()),
+                channel_form_url: signal::<String>(String::new()),
+                channel_form_error: signal::<Option<SharedString>>(None),
+                channel_test_result: signal::<Option<SharedString>>(None),
+                channel_test_ok: signal::<bool>(false),
+                events: signal::<Vec<AlertEventItem>>(Vec::new()),
+                events_loading: signal::<bool>(false),
+                events_error: signal::<Option<SharedString>>(None),
+                events_notice: signal::<Option<SharedString>>(None),
+                events_status: signal::<SharedString>(SharedString::from("all")),
+                events_level: signal::<SharedString>(SharedString::from("all")),
+                events_metric: signal::<SharedString>(SharedString::from("all")),
+                snapshots: signal::<Vec<SnapshotGroup>>(Vec::new()),
+                snapshots_loading: signal::<bool>(false),
+                snapshots_error: signal::<Option<SharedString>>(None),
             }),
         }
     }
@@ -731,6 +935,10 @@ impl MonitorState {
         }
         self.started.set(true);
         self.refresh_history_data();
+        self.refresh_rules();
+        self.refresh_channels();
+        self.refresh_events();
+        self.refresh_snapshots();
         #[cfg(target_arch = "wasm32")]
         self.schedule_history_poll();
     }
@@ -742,6 +950,8 @@ impl MonitorState {
         owner.run(move || {
             set_timeout(std::time::Duration::from_secs(15), move || {
                 st.refresh_history_data();
+                st.refresh_events();
+                st.refresh_snapshots();
                 st.schedule_history_poll();
             });
         });
@@ -1052,6 +1262,588 @@ impl MonitorState {
                 }
             }
             st.notify_testing.set(false);
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // 告警中心：规则 / 渠道 / 记录 / 进程快照
+    // -----------------------------------------------------------------------
+
+    pub fn set_tab(&self, tab: &'static str) {
+        if self.tab.get_untracked().as_ref() == tab {
+            return;
+        }
+        self.tab.set(SharedString::from(tab));
+        match tab {
+            "rules" => {
+                self.refresh_rules();
+                self.refresh_channels();
+            }
+            "channels" => {
+                self.refresh_channels();
+                self.refresh_rules();
+            }
+            "events" => self.refresh_events(),
+            _ => self.refresh_snapshots(),
+        }
+    }
+
+    fn refresh_rules(&self) {
+        let st = self.clone();
+        st.rules_loading.set(true);
+        crate::spawn_root(self.owner, async move {
+            match crate::api_get_authed::<AlertRuleList>("/api/v1/alerts/rules").await {
+                Ok(data) => {
+                    st.rules.set(data.items);
+                    st.rules_error.set(None);
+                }
+                Err(e) => st.rules_error.set(Some(SharedString::from(e))),
+            }
+            st.rules_loading.set(false);
+        });
+    }
+
+    fn refresh_channels(&self) {
+        let st = self.clone();
+        st.channels_loading.set(true);
+        crate::spawn_root(self.owner, async move {
+            match crate::api_get_authed::<AlertChannelList>("/api/v1/alerts/channels").await {
+                Ok(data) => {
+                    st.channels.set(data.items);
+                    st.channels_error.set(None);
+                }
+                Err(e) => st.channels_error.set(Some(SharedString::from(e))),
+            }
+            st.channels_loading.set(false);
+        });
+    }
+
+    pub fn refresh_events(&self) {
+        let st = self.clone();
+        st.events_loading.set(true);
+        let status = st.events_status.get_untracked().to_string();
+        let level = st.events_level.get_untracked().to_string();
+        let metric = st.events_metric.get_untracked().to_string();
+        crate::spawn_root(self.owner, async move {
+            let mut path = String::from("/api/v1/alerts/events?limit=200");
+            if status != "all" {
+                path.push_str("&status=");
+                path.push_str(&status);
+            }
+            if level != "all" {
+                path.push_str("&level=");
+                path.push_str(&level);
+            }
+            if metric != "all" {
+                path.push_str("&metric=");
+                path.push_str(&metric);
+            }
+            match crate::api_get_authed::<AlertEventList>(&path).await {
+                Ok(data) => {
+                    st.events.set(data.items);
+                    st.events_error.set(None);
+                }
+                Err(e) => st.events_error.set(Some(SharedString::from(e))),
+            }
+            st.events_loading.set(false);
+        });
+    }
+
+    pub fn refresh_snapshots(&self) {
+        let st = self.clone();
+        st.snapshots_loading.set(true);
+        crate::spawn_root(self.owner, async move {
+            match crate::api_get_authed::<SnapshotList>("/api/v1/alerts/snapshots?limit=12").await {
+                Ok(data) => {
+                    st.snapshots.set(data.items);
+                    st.snapshots_error.set(None);
+                }
+                Err(e) => st.snapshots_error.set(Some(SharedString::from(e))),
+            }
+            st.snapshots_loading.set(false);
+        });
+    }
+
+    pub fn open_rule_modal(&self, rule: Option<AlertRuleItem>) {
+        match rule {
+            Some(rule) => {
+                self.rule_editing.set(rule.id);
+                self.rule_form_name.set(rule.name);
+                self.rule_form_metric.set(rule.metric);
+                self.rule_form_operator.set(rule.operator);
+                self.rule_form_threshold.set(trim_number(rule.threshold));
+                self.rule_form_duration.set(rule.duration_sec.to_string());
+                self.rule_form_level.set(rule.level);
+                self.rule_form_enabled.set(rule.enabled);
+                self.rule_form_channels.set(rule.channels);
+            }
+            None => {
+                self.rule_editing.set(0);
+                self.rule_form_name.set(String::new());
+                self.rule_form_metric.set("cpu".to_string());
+                self.rule_form_operator.set("gt".to_string());
+                self.rule_form_threshold.set("90".to_string());
+                self.rule_form_duration.set("60".to_string());
+                self.rule_form_level.set("warning".to_string());
+                self.rule_form_enabled.set(true);
+                self.rule_form_channels.set(Vec::new());
+            }
+        }
+        self.rule_form_error.set(None);
+        self.rule_open.set(true);
+        self.refresh_channels();
+    }
+
+    pub fn close_rule_modal(&self) {
+        if self.rule_saving.get_untracked() {
+            return;
+        }
+        self.rule_open.set(false);
+    }
+
+    pub fn rule_toggle_channel(&self, id: i64) {
+        self.rule_form_channels.update(|list| {
+            if let Some(pos) = list.iter().position(|value| *value == id) {
+                list.remove(pos);
+            } else {
+                list.push(id);
+            }
+        });
+    }
+
+    pub fn save_rule(&self) {
+        if self.rule_saving.get_untracked() {
+            return;
+        }
+        let name = self.rule_form_name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            self.rule_form_error.set(Some(SharedString::from(
+                t!("monitor.rules_name_required").to_string(),
+            )));
+            return;
+        }
+        let metric = self.rule_form_metric.get_untracked();
+        let Ok(threshold) = self
+            .rule_form_threshold
+            .get_untracked()
+            .trim()
+            .parse::<f64>()
+        else {
+            self.rule_form_error.set(Some(SharedString::from(
+                t!("monitor.rules_invalid_threshold").to_string(),
+            )));
+            return;
+        };
+        let percent_metric = matches!(metric.as_str(), "cpu" | "mem" | "disk" | "process");
+        if !threshold.is_finite()
+            || (percent_metric && !(0.0..=100.0).contains(&threshold))
+            || (!percent_metric && threshold < 0.0)
+        {
+            self.rule_form_error.set(Some(SharedString::from(
+                t!("monitor.rules_invalid_threshold").to_string(),
+            )));
+            return;
+        }
+        let Ok(duration_sec) = self
+            .rule_form_duration
+            .get_untracked()
+            .trim()
+            .parse::<i64>()
+        else {
+            self.rule_form_error.set(Some(SharedString::from(
+                t!("monitor.rules_invalid_duration").to_string(),
+            )));
+            return;
+        };
+        if !(0..=86_400).contains(&duration_sec) {
+            self.rule_form_error.set(Some(SharedString::from(
+                t!("monitor.rules_invalid_duration").to_string(),
+            )));
+            return;
+        }
+        let editing = self.rule_editing.get_untracked();
+        let body = json!({
+            "name": name,
+            "metric": metric,
+            "operator": self.rule_form_operator.get_untracked(),
+            "threshold": threshold,
+            "duration_sec": duration_sec,
+            "level": self.rule_form_level.get_untracked(),
+            "enabled": self.rule_form_enabled.get_untracked(),
+            "channels": self.rule_form_channels.get_untracked(),
+        });
+        self.rule_saving.set(true);
+        self.rule_form_error.set(None);
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let result = if editing > 0 {
+                crate::api_put_authed::<AlertRuleItem>(
+                    &format!("/api/v1/alerts/rules/{editing}"),
+                    &body,
+                )
+                .await
+                .map(|_| ())
+            } else {
+                crate::api_post_authed::<AlertRuleItem>("/api/v1/alerts/rules", &body)
+                    .await
+                    .map(|_| ())
+            };
+            match result {
+                Ok(()) => {
+                    st.rule_open.set(false);
+                    st.rules_notice.set(Some(SharedString::from(
+                        t!("monitor.rules_saved").to_string(),
+                    )));
+                    st.refresh_rules();
+                }
+                Err(e) => st.rule_form_error.set(Some(SharedString::from(e))),
+            }
+            st.rule_saving.set(false);
+        });
+    }
+
+    pub fn toggle_rule(&self, id: i64) {
+        let Some(rule) = self
+            .rules
+            .get_untracked()
+            .iter()
+            .find(|rule| rule.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let body = json!({
+                "name": rule.name,
+                "metric": rule.metric,
+                "operator": rule.operator,
+                "threshold": rule.threshold,
+                "duration_sec": rule.duration_sec,
+                "level": rule.level,
+                "enabled": !rule.enabled,
+                "channels": rule.channels,
+            });
+            match crate::api_put_authed::<AlertRuleItem>(
+                &format!("/api/v1/alerts/rules/{id}"),
+                &body,
+            )
+            .await
+            {
+                Ok(_) => {
+                    st.rules_notice.set(Some(SharedString::from(
+                        t!("monitor.rules_saved").to_string(),
+                    )));
+                    st.refresh_rules();
+                }
+                Err(e) => st.rules_error.set(Some(SharedString::from(e))),
+            }
+        });
+    }
+
+    pub fn delete_rule(&self, id: i64) {
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            match crate::api_delete_ok_authed(&format!("/api/v1/alerts/rules/{id}")).await {
+                Ok(()) => {
+                    st.rules_notice.set(Some(SharedString::from(
+                        t!("monitor.rules_deleted").to_string(),
+                    )));
+                    st.refresh_rules();
+                }
+                Err(e) => st.rules_error.set(Some(SharedString::from(e))),
+            }
+        });
+    }
+
+    pub fn open_channel_modal(&self, channel: Option<AlertChannelItem>) {
+        match channel {
+            Some(channel) => {
+                self.channel_editing.set(channel.id);
+                self.channel_form_name.set(channel.name);
+                self.channel_form_kind.set(channel.kind);
+                self.channel_form_enabled.set(channel.enabled);
+                self.channel_form_has_password.set(channel.has_password);
+                self.channel_form_host.set(channel.config.host);
+                self.channel_form_port.set(if channel.config.port == 0 {
+                    "25".to_string()
+                } else {
+                    channel.config.port.to_string()
+                });
+                self.channel_form_user.set(channel.config.user);
+                self.channel_form_password.set(String::new());
+                self.channel_form_from.set(channel.config.from);
+                self.channel_form_to.set(channel.config.to);
+                self.channel_form_url.set(channel.config.url);
+            }
+            None => {
+                self.channel_editing.set(0);
+                self.channel_form_name.set(String::new());
+                self.channel_form_kind.set("smtp".to_string());
+                self.channel_form_enabled.set(true);
+                self.channel_form_has_password.set(false);
+                self.channel_form_host.set(String::new());
+                self.channel_form_port.set("25".to_string());
+                self.channel_form_user.set(String::new());
+                self.channel_form_password.set(String::new());
+                self.channel_form_from.set(String::new());
+                self.channel_form_to.set(String::new());
+                self.channel_form_url.set(String::new());
+            }
+        }
+        self.channel_form_error.set(None);
+        self.channel_test_result.set(None);
+        self.channel_open.set(true);
+    }
+
+    pub fn close_channel_modal(&self) {
+        if self.channel_saving.get_untracked() {
+            return;
+        }
+        self.channel_open.set(false);
+    }
+
+    pub fn save_channel(&self) {
+        if self.channel_saving.get_untracked() {
+            return;
+        }
+        let name = self.channel_form_name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            self.channel_form_error.set(Some(SharedString::from(
+                t!("monitor.channels_invalid_name").to_string(),
+            )));
+            return;
+        }
+        let kind = self.channel_form_kind.get_untracked();
+        let config = match kind.as_str() {
+            "smtp" => {
+                let host = self.channel_form_host.get_untracked().trim().to_string();
+                let port = self
+                    .channel_form_port
+                    .get_untracked()
+                    .trim()
+                    .parse::<u16>()
+                    .unwrap_or(0);
+                let from = self.channel_form_from.get_untracked().trim().to_string();
+                let to = self.channel_form_to.get_untracked().trim().to_string();
+                if host.is_empty() || port == 0 || !from.contains('@') || !to.contains('@') {
+                    self.channel_form_error.set(Some(SharedString::from(
+                        t!("monitor.channels_invalid_smtp").to_string(),
+                    )));
+                    return;
+                }
+                json!({
+                    "host": host,
+                    "port": port,
+                    "user": self.channel_form_user.get_untracked().trim(),
+                    "pass": self.channel_form_password.get_untracked().trim(),
+                    "from": from,
+                    "to": to,
+                })
+            }
+            "webhook" => {
+                let url = self.channel_form_url.get_untracked().trim().to_string();
+                if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() <= 8 {
+                    self.channel_form_error.set(Some(SharedString::from(
+                        t!("monitor.channels_invalid_webhook").to_string(),
+                    )));
+                    return;
+                }
+                json!({ "url": url })
+            }
+            _ => json!({}),
+        };
+        let editing = self.channel_editing.get_untracked();
+        let body = json!({
+            "name": name,
+            "kind": kind,
+            "enabled": self.channel_form_enabled.get_untracked(),
+            "config": config,
+        });
+        self.channel_saving.set(true);
+        self.channel_form_error.set(None);
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let result = if editing > 0 {
+                crate::api_put_authed::<AlertChannelItem>(
+                    &format!("/api/v1/alerts/channels/{editing}"),
+                    &body,
+                )
+                .await
+                .map(|_| ())
+            } else {
+                crate::api_post_authed::<AlertChannelItem>("/api/v1/alerts/channels", &body)
+                    .await
+                    .map(|_| ())
+            };
+            match result {
+                Ok(()) => {
+                    st.channel_open.set(false);
+                    st.channels_notice.set(Some(SharedString::from(
+                        t!("monitor.channels_saved").to_string(),
+                    )));
+                    st.refresh_channels();
+                    st.refresh_rules();
+                }
+                Err(e) => st.channel_form_error.set(Some(SharedString::from(e))),
+            }
+            st.channel_saving.set(false);
+        });
+    }
+
+    pub fn toggle_channel(&self, id: i64) {
+        let Some(channel) = self
+            .channels
+            .get_untracked()
+            .iter()
+            .find(|channel| channel.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let config = match channel.kind.as_str() {
+            "smtp" => json!({
+                "host": channel.config.host,
+                "port": channel.config.port,
+                "user": channel.config.user,
+                "pass": "",
+                "from": channel.config.from,
+                "to": channel.config.to,
+            }),
+            "webhook" => json!({ "url": channel.config.url }),
+            _ => json!({}),
+        };
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let body = json!({
+                "name": channel.name,
+                "kind": channel.kind,
+                "enabled": !channel.enabled,
+                "config": config,
+            });
+            match crate::api_put_authed::<AlertChannelItem>(
+                &format!("/api/v1/alerts/channels/{id}"),
+                &body,
+            )
+            .await
+            {
+                Ok(_) => {
+                    st.channels_notice.set(Some(SharedString::from(
+                        t!("monitor.channels_saved").to_string(),
+                    )));
+                    st.refresh_channels();
+                }
+                Err(e) => st.channels_error.set(Some(SharedString::from(e))),
+            }
+        });
+    }
+
+    pub fn delete_channel(&self, id: i64) {
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            match crate::api_delete_ok_authed(&format!("/api/v1/alerts/channels/{id}")).await {
+                Ok(()) => {
+                    st.channels_notice.set(Some(SharedString::from(
+                        t!("monitor.channels_deleted").to_string(),
+                    )));
+                    st.refresh_channels();
+                    st.refresh_rules();
+                }
+                Err(e) => st.channels_error.set(Some(SharedString::from(e))),
+            }
+        });
+    }
+
+    pub fn test_channel(&self, id: i64) {
+        if self.channel_testing.get_untracked() != 0 {
+            return;
+        }
+        self.channel_testing.set(id);
+        self.channel_test_result.set(None);
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            match crate::api_post_authed::<NotifyTestResult>(
+                &format!("/api/v1/alerts/channels/{id}/test"),
+                &json!({}),
+            )
+            .await
+            {
+                Ok(result) => {
+                    st.channel_test_ok.set(result.ok);
+                    if result.ok {
+                        st.channel_test_result.set(Some(SharedString::from(
+                            t!("monitor.channels_test_ok").to_string(),
+                        )));
+                    } else {
+                        let detail = result.error.unwrap_or_default();
+                        st.channel_test_result.set(Some(SharedString::from(format!(
+                            "{}: {detail}",
+                            t!("monitor.channels_test_failed")
+                        ))));
+                    }
+                }
+                Err(e) => {
+                    st.channel_test_ok.set(false);
+                    st.channel_test_result.set(Some(SharedString::from(e)));
+                }
+            }
+            st.channel_testing.set(0);
+        });
+    }
+
+    pub fn set_events_status(&self, value: &'static str) {
+        if self.events_status.get_untracked().as_ref() == value {
+            return;
+        }
+        self.events_status.set(SharedString::from(value));
+        self.refresh_events();
+    }
+
+    pub fn set_events_level(&self, value: &'static str) {
+        if self.events_level.get_untracked().as_ref() == value {
+            return;
+        }
+        self.events_level.set(SharedString::from(value));
+        self.refresh_events();
+    }
+
+    pub fn set_events_metric(&self, value: &'static str) {
+        if self.events_metric.get_untracked().as_ref() == value {
+            return;
+        }
+        self.events_metric.set(SharedString::from(value));
+        self.refresh_events();
+    }
+
+    pub fn ack_event(&self, id: i64) {
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            match crate::api_post_ok_authed(&format!("/api/v1/alerts/events/{id}/ack"), &json!({}))
+                .await
+            {
+                Ok(()) => {
+                    st.events_notice.set(Some(SharedString::from(
+                        t!("monitor.events_acked").to_string(),
+                    )));
+                    st.refresh_events();
+                }
+                Err(e) => st.events_error.set(Some(SharedString::from(e))),
+            }
+        });
+    }
+
+    pub fn delete_event(&self, id: i64) {
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            match crate::api_delete_ok_authed(&format!("/api/v1/alerts/events/{id}")).await {
+                Ok(()) => {
+                    st.events_notice.set(Some(SharedString::from(
+                        t!("monitor.events_deleted").to_string(),
+                    )));
+                    st.refresh_events();
+                }
+                Err(e) => st.events_error.set(Some(SharedString::from(e))),
+            }
         });
     }
 }
@@ -2725,6 +3517,1411 @@ fn event_row(event: NotifyEvent) -> impl IntoElement {
         .text_color(move || theme().muted_foreground)
 }
 
+const MONITOR_TABS: [(&str, &str); 4] = [
+    ("live", "monitor.tab_live"),
+    ("rules", "monitor.tab_rules"),
+    ("channels", "monitor.tab_channels"),
+    ("events", "monitor.tab_events"),
+];
+
+fn metric_label(metric: &str) -> String {
+    match metric {
+        "cpu" => t!("monitor.metric_cpu").to_string(),
+        "mem" => t!("monitor.metric_mem").to_string(),
+        "disk" => t!("monitor.metric_disk").to_string(),
+        "net" => t!("monitor.metric_net").to_string(),
+        "load" => t!("monitor.metric_load").to_string(),
+        "process" => t!("monitor.metric_process").to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn metric_unit(metric: &str) -> &'static str {
+    match metric {
+        "cpu" | "mem" | "disk" | "process" => "%",
+        "net" => " KB/s",
+        _ => "",
+    }
+}
+
+fn operator_label(operator: &str) -> String {
+    if operator == "lt" {
+        t!("monitor.operator_lt").to_string()
+    } else {
+        t!("monitor.operator_gt").to_string()
+    }
+}
+
+fn level_label(level: &str) -> String {
+    match level {
+        "info" => t!("monitor.level_info").to_string(),
+        "critical" => t!("monitor.level_critical").to_string(),
+        _ => t!("monitor.level_warning").to_string(),
+    }
+}
+
+fn level_tone(level: &str) -> Tone {
+    match level {
+        "info" => Tone::Info,
+        "critical" => Tone::Danger,
+        _ => Tone::Warning,
+    }
+}
+
+fn channel_kind_label(kind: &str) -> String {
+    match kind {
+        "smtp" => t!("monitor.channel_kind_smtp").to_string(),
+        "webhook" => t!("monitor.channel_kind_webhook").to_string(),
+        "dashboard" => t!("monitor.channel_kind_dashboard").to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn event_status_label(status: &str) -> String {
+    if status == "resolved" {
+        t!("monitor.events_status_resolved").to_string()
+    } else {
+        t!("monitor.events_status_open").to_string()
+    }
+}
+
+fn tab_bar(state: MonitorState) -> View {
+    let tab_signal = state.tab;
+    let mut row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+    for (key, label_key) in MONITOR_TABS {
+        let click_state = state.clone();
+        row = row.child(filter_chip(
+            t!(label_key).to_string(),
+            move || tab_signal.get().as_ref() == key,
+            move || click_state.set_tab(key),
+        ));
+    }
+    row
+}
+
+fn rule_row(state: MonitorState, rule: AlertRuleItem) -> View {
+    let id = rule.id;
+    let name = rule.name.clone();
+    let metric_text = metric_label(&rule.metric);
+    let condition = format!(
+        "{} {}{}",
+        operator_label(&rule.operator),
+        trim_number(rule.threshold),
+        metric_unit(&rule.metric)
+    );
+    let duration_text = t!("monitor.rules_duration_value", secs = rule.duration_sec).to_string();
+    let level_text = level_label(&rule.level);
+    let level_tone_value = level_tone(&rule.level);
+    let enabled = rule.enabled;
+    let enabled_text = if enabled {
+        t!("monitor.rules_enabled").to_string()
+    } else {
+        t!("monitor.rules_disabled").to_string()
+    };
+    let enabled_tone = if enabled { Tone::Success } else { Tone::Muted };
+    let channels = state.channels;
+    let channel_ids = rule.channels.clone();
+    let edit_rule = rule.clone();
+    let toggle_state = state.clone();
+    let edit_state = state.clone();
+    let delete_state = state.clone();
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(6.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(name)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(status_badge(
+                    move || level_text.clone(),
+                    move || level_tone_value,
+                ))
+                .child(status_badge(
+                    move || enabled_text.clone(),
+                    move || enabled_tone,
+                )),
+        )
+        .child(
+            text(format!("{metric_text} · {condition} · {duration_text}"))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(move || {
+                let list = channels.get();
+                if channel_ids.is_empty() {
+                    return t!("monitor.rules_no_channels").to_string();
+                }
+                channel_ids
+                    .iter()
+                    .map(|id| {
+                        list.iter()
+                            .find(|channel| channel.id == *id)
+                            .map(|channel| channel.name.clone())
+                            .unwrap_or_else(|| format!("#{id}"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            })
+            .text_size(px(11.0))
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(button_secondary_state(
+                    t!("monitor.rules_toggle").to_string(),
+                    || false,
+                    move || toggle_state.toggle_rule(id),
+                ))
+                .child(button_secondary_state(
+                    t!("monitor.rules_edit").to_string(),
+                    || false,
+                    move || edit_state.open_rule_modal(Some(edit_rule.clone())),
+                ))
+                .child(button_danger_outline(
+                    t!("monitor.rules_delete").to_string(),
+                    || false,
+                    move || delete_state.delete_rule(id),
+                )),
+        )
+}
+
+fn rules_tab(state: MonitorState, _wide: Memo<bool>) -> View {
+    let new_state = state.clone();
+    let list_state = state.clone();
+    let rules = state.rules;
+    let loading = state.rules_loading;
+    let error = state.rules_error;
+    let notice = state.rules_notice;
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(section_title("monitor.rules_title"))
+                .child(button_primary_state(
+                    t!("monitor.rules_new").to_string(),
+                    || false,
+                    move || new_state.open_rule_modal(None),
+                )),
+        )
+        .child(
+            text(t!("monitor.rules_hint"))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                inline_alert(
+                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Danger,
+                )
+            },
+        ))
+        .child(when(
+            move || notice.get().is_some(),
+            move || {
+                inline_alert(
+                    move || notice.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Success,
+                )
+            },
+        ))
+        .child(when(
+            move || loading.get() && rules.get().is_empty(),
+            move || {
+                text(t!("monitor.rules_loading"))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(when(
+            move || !loading.get() && rules.get().is_empty(),
+            move || {
+                card().child(
+                    text(t!("monitor.rules_empty"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+            },
+        ))
+        .child(dynamic(move || {
+            let list = rules.get();
+            let mut col = view().w_full().min_w(px(0.0)).flex_col().gap(px(8.0));
+            for rule in list {
+                col = col.child(rule_row(list_state.clone(), rule));
+            }
+            col
+        }))
+}
+
+fn channel_summary(channel: &AlertChannelItem) -> String {
+    match channel.kind.as_str() {
+        "smtp" => format!(
+            "{}:{} · {} → {}",
+            channel.config.host, channel.config.port, channel.config.user, channel.config.to
+        ),
+        "webhook" => channel.config.url.clone(),
+        _ => t!("monitor.channels_dashboard_hint").to_string(),
+    }
+}
+
+fn alert_channel_row(state: MonitorState, channel: AlertChannelItem) -> View {
+    let id = channel.id;
+    let name = channel.name.clone();
+    let kind_text = channel_kind_label(&channel.kind);
+    let summary = channel_summary(&channel);
+    let password_text = if channel.has_password {
+        t!("monitor.channels_password_set").to_string()
+    } else {
+        t!("monitor.channels_password_empty").to_string()
+    };
+    let enabled = channel.enabled;
+    let enabled_text = if enabled {
+        t!("monitor.rules_enabled").to_string()
+    } else {
+        t!("monitor.rules_disabled").to_string()
+    };
+    let enabled_tone = if enabled { Tone::Success } else { Tone::Muted };
+    let testing = state.channel_testing;
+    let toggle_state = state.clone();
+    let edit_state = state.clone();
+    let test_state = state.clone();
+    let delete_state = state.clone();
+    let edit_channel = channel.clone();
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(6.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(name)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(kind_text)
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(status_badge(
+                    move || enabled_text.clone(),
+                    move || enabled_tone,
+                )),
+        )
+        .child(
+            text(summary)
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(password_text)
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(button_secondary_state(
+                    t!("monitor.channels_toggle").to_string(),
+                    || false,
+                    move || toggle_state.toggle_channel(id),
+                ))
+                .child(button_secondary_state(
+                    t!("monitor.channels_edit").to_string(),
+                    || false,
+                    move || edit_state.open_channel_modal(Some(edit_channel.clone())),
+                ))
+                .child(button_secondary_state(
+                    t!("monitor.channels_test").to_string(),
+                    move || testing.get() == id,
+                    move || test_state.test_channel(id),
+                ))
+                .child(button_danger_outline(
+                    t!("monitor.channels_delete").to_string(),
+                    || false,
+                    move || delete_state.delete_channel(id),
+                )),
+        )
+}
+
+fn channels_tab(state: MonitorState, _wide: Memo<bool>) -> View {
+    let new_state = state.clone();
+    let list_state = state.clone();
+    let channels = state.channels;
+    let loading = state.channels_loading;
+    let error = state.channels_error;
+    let notice = state.channels_notice;
+    let result = state.channel_test_result;
+    let result_ok = state.channel_test_ok;
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(section_title("monitor.channels_title"))
+                .child(button_primary_state(
+                    t!("monitor.channels_new").to_string(),
+                    || false,
+                    move || new_state.open_channel_modal(None),
+                )),
+        )
+        .child(
+            text(t!("monitor.channels_hint"))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                inline_alert(
+                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Danger,
+                )
+            },
+        ))
+        .child(when(
+            move || notice.get().is_some(),
+            move || {
+                inline_alert(
+                    move || notice.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Success,
+                )
+            },
+        ))
+        .child(when(
+            move || result.get().is_some(),
+            move || {
+                inline_alert(
+                    move || result.get().map(|e| e.to_string()).unwrap_or_default(),
+                    move || {
+                        if result_ok.get() {
+                            Tone::Success
+                        } else {
+                            Tone::Danger
+                        }
+                    },
+                )
+            },
+        ))
+        .child(when(
+            move || loading.get() && channels.get().is_empty(),
+            move || {
+                text(t!("monitor.channels_loading"))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(when(
+            move || !loading.get() && channels.get().is_empty(),
+            move || {
+                card().child(
+                    text(t!("monitor.channels_empty"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+            },
+        ))
+        .child(dynamic(move || {
+            let list = channels.get();
+            let mut col = view().w_full().min_w(px(0.0)).flex_col().gap(px(8.0));
+            for channel in list {
+                col = col.child(alert_channel_row(list_state.clone(), channel));
+            }
+            col
+        }))
+}
+
+fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
+    let id = event.id;
+    let metric = if event.metric.is_empty() {
+        event.kind.clone()
+    } else {
+        event.metric.clone()
+    };
+    let metric_text = metric_label(&metric);
+    let level_text = level_label(&event.level);
+    let level_tone_value = level_tone(&event.level);
+    let status_text = event_status_label(&event.status);
+    let status_tone = if event.status == "resolved" {
+        Tone::Success
+    } else {
+        Tone::Danger
+    };
+    let is_open = event.status == "open";
+    let rule_name = if event.rule_name.is_empty() {
+        format!("#{}", event.rule_id.unwrap_or(0))
+    } else {
+        event.rule_name.clone()
+    };
+    let time = crate::pages::format_datetime_utc8(event.ts.max(0) as u64 * 1000);
+    let value_text = format!("{:.1}{}", event.value, metric_unit(&metric));
+    let threshold_text = format!("{:.1}{}", event.threshold, metric_unit(&metric));
+    let message = event.message.clone();
+    let delivery = t!(
+        "monitor.events_delivery",
+        sent = event.sent,
+        failed = event.failed
+    )
+    .to_string();
+    let ack_state = state.clone();
+    let delete_state = state.clone();
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(5.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(status_badge(
+                    move || level_text.clone(),
+                    move || level_tone_value,
+                ))
+                .child(
+                    text(rule_name)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(status_badge(
+                    move || status_text.clone(),
+                    move || status_tone,
+                ))
+                .child(
+                    text(time)
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(
+            text(format!("{metric_text} · {value_text} / {threshold_text}"))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(message)
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(delivery)
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(when(
+                    move || is_open,
+                    move || {
+                        let ack_state = ack_state.clone();
+                        button_secondary_state(
+                            t!("monitor.events_ack").to_string(),
+                            || false,
+                            move || ack_state.ack_event(id),
+                        )
+                    },
+                ))
+                .child(button_danger_outline(
+                    t!("monitor.events_delete").to_string(),
+                    || false,
+                    move || delete_state.delete_event(id),
+                )),
+        )
+}
+
+fn events_tab(state: MonitorState, _wide: Memo<bool>) -> View {
+    let status = state.events_status;
+    let level = state.events_level;
+    let metric = state.events_metric;
+    let events = state.events;
+    let loading = state.events_loading;
+    let error = state.events_error;
+    let notice = state.events_notice;
+    let list_state = state.clone();
+    let refresh_state = state.clone();
+
+    let mut status_row = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(t!("monitor.events_filter_status"))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    for (value, key) in [
+        ("all", "monitor.events_status_all"),
+        ("open", "monitor.events_status_open"),
+        ("resolved", "monitor.events_status_resolved"),
+    ] {
+        let click_state = state.clone();
+        let current = status;
+        status_row = status_row.child(filter_chip(
+            t!(key).to_string(),
+            move || current.get().as_ref() == value,
+            move || click_state.set_events_status(value),
+        ));
+    }
+
+    let mut level_row = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(t!("monitor.events_filter_level"))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    for (value, key) in [
+        ("all", "monitor.events_level_all"),
+        ("info", "monitor.level_info"),
+        ("warning", "monitor.level_warning"),
+        ("critical", "monitor.level_critical"),
+    ] {
+        let click_state = state.clone();
+        let current = level;
+        level_row = level_row.child(filter_chip(
+            t!(key).to_string(),
+            move || current.get().as_ref() == value,
+            move || click_state.set_events_level(value),
+        ));
+    }
+
+    let mut metric_row = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(t!("monitor.events_filter_metric"))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    for (value, key) in [
+        ("all", "monitor.events_metric_all"),
+        ("cpu", "monitor.metric_cpu"),
+        ("mem", "monitor.metric_mem"),
+        ("disk", "monitor.metric_disk"),
+        ("net", "monitor.metric_net"),
+        ("load", "monitor.metric_load"),
+        ("process", "monitor.metric_process"),
+    ] {
+        let click_state = state.clone();
+        let current = metric;
+        metric_row = metric_row.child(filter_chip(
+            t!(key).to_string(),
+            move || current.get().as_ref() == value,
+            move || click_state.set_events_metric(value),
+        ));
+    }
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(section_title("monitor.events_title"))
+                .child(button_secondary_state(
+                    t!("monitor.events_refresh").to_string(),
+                    move || loading.get(),
+                    move || refresh_state.refresh_events(),
+                )),
+        )
+        .child(status_row)
+        .child(level_row)
+        .child(metric_row)
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                inline_alert(
+                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Danger,
+                )
+            },
+        ))
+        .child(when(
+            move || notice.get().is_some(),
+            move || {
+                inline_alert(
+                    move || notice.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Success,
+                )
+            },
+        ))
+        .child(when(
+            move || loading.get() && events.get().is_empty(),
+            move || {
+                text(t!("monitor.events_loading"))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(when(
+            move || !loading.get() && events.get().is_empty(),
+            move || {
+                card().child(
+                    text(t!("monitor.events_empty"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+            },
+        ))
+        .child(dynamic(move || {
+            let list = events.get();
+            let mut col = view().w_full().min_w(px(0.0)).flex_col().gap(px(8.0));
+            for event in list {
+                col = col.child(alert_event_row(list_state.clone(), event));
+            }
+            col
+        }))
+}
+
+fn snapshots_card(state: MonitorState) -> View {
+    let snapshots = state.snapshots;
+    let loading = state.snapshots_loading;
+    let error = state.snapshots_error;
+    let refresh_state = state.clone();
+    card()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(section_title("monitor.snapshots_title"))
+                .child(button_secondary_state(
+                    t!("monitor.snapshots_refresh").to_string(),
+                    move || loading.get(),
+                    move || refresh_state.refresh_snapshots(),
+                )),
+        )
+        .child(
+            text(t!("monitor.snapshots_hint"))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                inline_alert(
+                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Danger,
+                )
+            },
+        ))
+        .child(when(
+            move || !loading.get() && snapshots.get().is_empty(),
+            move || {
+                text(t!("monitor.snapshots_empty"))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(dynamic(move || {
+            let list = snapshots.get();
+            let mut col = view().w_full().min_w(px(0.0)).flex_col().gap(px(8.0));
+            for group in list.iter().take(8) {
+                let time = crate::pages::format_datetime_utc8(group.ts.max(0) as u64 * 1000);
+                let mut procs = view().w_full().min_w(px(0.0)).flex_col().gap(px(2.0));
+                for proc_info in &group.procs {
+                    let line = format!(
+                        "{}（PID {}） CPU {:.1}% · 内存 {:.1}% · {}",
+                        proc_info.name,
+                        proc_info.pid,
+                        proc_info.cpu,
+                        proc_info.mem,
+                        if proc_info.cmd.is_empty() {
+                            "-"
+                        } else {
+                            proc_info.cmd.as_str()
+                        }
+                    );
+                    procs = procs.child(
+                        text(line)
+                            .text_size(px(11.0))
+                            .line_height(px(16.0))
+                            .text_color(move || theme().muted_foreground),
+                    );
+                }
+                col = col.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(4.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .child(
+                            text(time)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(procs),
+                );
+            }
+            col
+        }))
+}
+
+fn rule_modal(state: MonitorState) -> impl IntoElement {
+    let open_state = state.clone();
+    let save_state = state.clone();
+    let cancel_state = state.clone();
+    let chip_state = state.clone();
+    let name = state.rule_form_name;
+    let metric = state.rule_form_metric;
+    let operator = state.rule_form_operator;
+    let threshold = state.rule_form_threshold;
+    let duration = state.rule_form_duration;
+    let level = state.rule_form_level;
+    let enabled = state.rule_form_enabled;
+    let selected = state.rule_form_channels;
+    let error = state.rule_form_error;
+    let saving = state.rule_saving;
+    let editing = state.rule_editing;
+    let channels = state.channels;
+
+    let mut metric_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+    for (value, key) in [
+        ("cpu", "monitor.metric_cpu"),
+        ("mem", "monitor.metric_mem"),
+        ("disk", "monitor.metric_disk"),
+        ("net", "monitor.metric_net"),
+        ("load", "monitor.metric_load"),
+        ("process", "monitor.metric_process"),
+    ] {
+        metric_row = metric_row.child(filter_chip(
+            t!(key).to_string(),
+            move || metric.get() == value,
+            move || metric.set(value.to_string()),
+        ));
+    }
+
+    let mut operator_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+    for (value, key) in [("gt", "monitor.operator_gt"), ("lt", "monitor.operator_lt")] {
+        operator_row = operator_row.child(filter_chip(
+            t!(key).to_string(),
+            move || operator.get() == value,
+            move || operator.set(value.to_string()),
+        ));
+    }
+
+    let mut level_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+    for (value, key) in [
+        ("info", "monitor.level_info"),
+        ("warning", "monitor.level_warning"),
+        ("critical", "monitor.level_critical"),
+    ] {
+        level_row = level_row.child(filter_chip(
+            t!(key).to_string(),
+            move || level.get() == value,
+            move || level.set(value.to_string()),
+        ));
+    }
+
+    dialog()
+        .on_cancel(move || open_state.close_rule_modal())
+        .child(
+            view()
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .bg(move || theme().foreground.opacity(0.32))
+                .child(
+                    card()
+                        .w(move || px(560.0_f32.min((window().width.0 - 32.0).max(260.0))))
+                        .max_h(move || px((window().height.0 - 48.0).max(260.0)))
+                        .child(
+                            text(t!("monitor.rule_modal_title"))
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(
+                            scroll()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .max_h(move || px((window().height.0 - 210.0).max(180.0)))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .gap(px(10.0))
+                                        .child(field_group(
+                                            t!("monitor.rules_field_name").to_string(),
+                                            text_field(
+                                                t!("monitor.rules_name_placeholder").to_string(),
+                                                name,
+                                                move |value| name.set(value),
+                                            ),
+                                            None,
+                                        ))
+                                        .child(field_group(
+                                            t!("monitor.rules_field_metric").to_string(),
+                                            metric_row,
+                                            Some(t!("monitor.rules_metric_hint").to_string()),
+                                        ))
+                                        .child(field_group(
+                                            t!("monitor.rules_field_operator").to_string(),
+                                            operator_row,
+                                            None,
+                                        ))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .min_w(px(0.0))
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_start()
+                                                .gap(px(10.0))
+                                                .child(
+                                                    view().flex_1().min_w(px(0.0)).child(
+                                                        field_group(
+                                                            t!("monitor.rules_field_threshold")
+                                                                .to_string(),
+                                                            text_field(
+                                                                "90".to_string(),
+                                                                threshold,
+                                                                move |value| threshold.set(value),
+                                                            ),
+                                                            None,
+                                                        ),
+                                                    ),
+                                                )
+                                                .child(
+                                                    view().flex_1().min_w(px(0.0)).child(
+                                                        field_group(
+                                                            t!("monitor.rules_field_duration")
+                                                                .to_string(),
+                                                            text_field(
+                                                                "60".to_string(),
+                                                                duration,
+                                                                move |value| duration.set(value),
+                                                            ),
+                                                            Some(
+                                                                t!("monitor.rules_duration_hint")
+                                                                    .to_string(),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                        )
+                                        .child(field_group(
+                                            t!("monitor.rules_field_level").to_string(),
+                                            level_row,
+                                            None,
+                                        ))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .child(filter_chip(
+                                                    t!("monitor.rules_enabled").to_string(),
+                                                    move || enabled.get(),
+                                                    move || enabled.set(!enabled.get()),
+                                                ))
+                                                .child(
+                                                    text(move || {
+                                                        if enabled.get() {
+                                                            t!("monitor.alerts_state_on")
+                                                                .to_string()
+                                                        } else {
+                                                            t!("monitor.alerts_state_off")
+                                                                .to_string()
+                                                        }
+                                                    })
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || theme().muted_foreground),
+                                                ),
+                                        )
+                                        .child(field_group(
+                                            t!("monitor.rules_field_channels").to_string(),
+                                            dynamic(move || {
+                                                let list = channels.get();
+                                                let mut row = view()
+                                                    .w_full()
+                                                    .min_w(px(0.0))
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(6.0));
+                                                if list.is_empty() {
+                                                    row = row.child(
+                                                        text(t!(
+                                                            "monitor.rules_no_channel_options"
+                                                        ))
+                                                        .text_size(px(12.0))
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        }),
+                                                    );
+                                                } else {
+                                                    for channel in list {
+                                                        let id = channel.id;
+                                                        let label = format!(
+                                                            "{} · {}",
+                                                            channel.name,
+                                                            channel_kind_label(&channel.kind)
+                                                        );
+                                                        let st = chip_state.clone();
+                                                        row = row.child(filter_chip(
+                                                            label,
+                                                            move || selected.get().contains(&id),
+                                                            move || st.rule_toggle_channel(id),
+                                                        ));
+                                                    }
+                                                }
+                                                row
+                                            }),
+                                            Some(t!("monitor.rules_channels_hint").to_string()),
+                                        )),
+                                ),
+                        )
+                        .child(when(
+                            move || error.get().is_some(),
+                            move || {
+                                inline_alert(
+                                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                                    || Tone::Danger,
+                                )
+                            },
+                        ))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(when(
+                                    move || editing.get() > 0,
+                                    move || {
+                                        status_badge(
+                                            t!("monitor.notify_editing").to_string(),
+                                            || Tone::Info,
+                                        )
+                                    },
+                                ))
+                                .child(button_secondary_state(
+                                    t!("monitor.alerts_cancel").to_string(),
+                                    move || saving.get(),
+                                    move || cancel_state.close_rule_modal(),
+                                ))
+                                .child(button_primary_state(
+                                    t!("monitor.alerts_save").to_string(),
+                                    move || saving.get(),
+                                    move || save_state.save_rule(),
+                                )),
+                        ),
+                ),
+        )
+}
+
+fn channel_modal(state: MonitorState) -> impl IntoElement {
+    let open_state = state.clone();
+    let save_state = state.clone();
+    let cancel_state = state.clone();
+    let name = state.channel_form_name;
+    let kind = state.channel_form_kind;
+    let enabled = state.channel_form_enabled;
+    let has_password = state.channel_form_has_password;
+    let host = state.channel_form_host;
+    let port = state.channel_form_port;
+    let user = state.channel_form_user;
+    let password = state.channel_form_password;
+    let from = state.channel_form_from;
+    let to = state.channel_form_to;
+    let url = state.channel_form_url;
+    let error = state.channel_form_error;
+    let saving = state.channel_saving;
+    let editing = state.channel_editing;
+    let password_placeholder = if has_password.get_untracked() {
+        t!("monitor.channels_password_keep").to_string()
+    } else {
+        t!("monitor.channels_password_placeholder").to_string()
+    };
+
+    let mut kind_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+    for (value, key) in [
+        ("smtp", "monitor.channel_kind_smtp"),
+        ("webhook", "monitor.channel_kind_webhook"),
+        ("dashboard", "monitor.channel_kind_dashboard"),
+    ] {
+        kind_row = kind_row.child(filter_chip(
+            t!(key).to_string(),
+            move || kind.get() == value,
+            move || kind.set(value.to_string()),
+        ));
+    }
+
+    dialog()
+        .on_cancel(move || open_state.close_channel_modal())
+        .child(
+            view()
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .bg(move || theme().foreground.opacity(0.32))
+                .child(
+                    card()
+                        .w(move || px(560.0_f32.min((window().width.0 - 32.0).max(260.0))))
+                        .max_h(move || px((window().height.0 - 48.0).max(260.0)))
+                        .child(
+                            text(t!("monitor.channel_modal_title"))
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(
+                            scroll()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .max_h(move || px((window().height.0 - 210.0).max(180.0)))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .gap(px(10.0))
+                                        .child(field_group(
+                                            t!("monitor.channels_field_name").to_string(),
+                                            text_field(
+                                                t!("monitor.channels_name_placeholder").to_string(),
+                                                name,
+                                                move |value| name.set(value),
+                                            ),
+                                            None,
+                                        ))
+                                        .child(field_group(
+                                            t!("monitor.channels_field_kind").to_string(),
+                                            kind_row,
+                                            None,
+                                        ))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .child(filter_chip(
+                                                    t!("monitor.rules_enabled").to_string(),
+                                                    move || enabled.get(),
+                                                    move || enabled.set(!enabled.get()),
+                                                ))
+                                                .child(
+                                                    text(move || {
+                                                        if enabled.get() {
+                                                            t!("monitor.alerts_state_on")
+                                                                .to_string()
+                                                        } else {
+                                                            t!("monitor.alerts_state_off")
+                                                                .to_string()
+                                                        }
+                                                    })
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || {
+                                                        theme().muted_foreground
+                                                    }),
+                                                ),
+                                        )
+                                        .child(when(
+                                            move || kind.get() == "smtp",
+                                            move || {
+                                                view()
+                                                    .w_full()
+                                                    .min_w(px(0.0))
+                                                    .flex_col()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        view()
+                                                            .w_full()
+                                                            .min_w(px(0.0))
+                                                            .flex_row()
+                                                            .flex_wrap()
+                                                            .items_start()
+                                                            .gap(px(10.0))
+                                                            .child(view().flex_1().min_w(px(0.0)).child(
+                                                                field_group(
+                                                                    t!("monitor.channels_field_host")
+                                                                        .to_string(),
+                                                                    text_field(
+                                                                        "smtp.example.com".to_string(),
+                                                                        host,
+                                                                        move |value| host.set(value),
+                                                                    ),
+                                                                    None,
+                                                                ),
+                                                            ))
+                                                            .child(view().flex_1().min_w(px(0.0)).child(
+                                                                field_group(
+                                                                    t!("monitor.channels_field_port")
+                                                                        .to_string(),
+                                                                    text_field(
+                                                                        "25".to_string(),
+                                                                        port,
+                                                                        move |value| port.set(value),
+                                                                    ),
+                                                                    None,
+                                                                ),
+                                                            )),
+                                                    )
+                                                    .child(field_group(
+                                                        t!("monitor.channels_field_user")
+                                                            .to_string(),
+                                                        text_field(
+                                                            "ops@example.com".to_string(),
+                                                            user,
+                                                            move |value| user.set(value),
+                                                        ),
+                                                        None,
+                                                    ))
+                                                    .child(field_group(
+                                                        t!("monitor.channels_field_password")
+                                                            .to_string(),
+                                                        password_field(
+                                                            password_placeholder.clone(),
+                                                            password,
+                                                            move |value| password.set(value),
+                                                        ),
+                                                        Some(
+                                                            t!("monitor.channels_password_hint")
+                                                                .to_string(),
+                                                        ),
+                                                    ))
+                                                    .child(field_group(
+                                                        t!("monitor.channels_field_from")
+                                                            .to_string(),
+                                                        text_field(
+                                                            "ops@example.com".to_string(),
+                                                            from,
+                                                            move |value| from.set(value),
+                                                        ),
+                                                        None,
+                                                    ))
+                                                    .child(field_group(
+                                                        t!("monitor.channels_field_to")
+                                                            .to_string(),
+                                                        text_field(
+                                                            "a@example.com,b@example.com"
+                                                                .to_string(),
+                                                            to,
+                                                            move |value| to.set(value),
+                                                        ),
+                                                        Some(
+                                                            t!("monitor.channels_to_hint")
+                                                                .to_string(),
+                                                        ),
+                                                    ))
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || kind.get() == "webhook",
+                                            move || {
+                                                field_group(
+                                                    t!("monitor.channels_field_url").to_string(),
+                                                    text_field(
+                                                        "https://...".to_string(),
+                                                        url,
+                                                        move |value| url.set(value),
+                                                    ),
+                                                    Some(
+                                                        t!("monitor.channels_url_hint")
+                                                            .to_string(),
+                                                    ),
+                                                )
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || {
+                                                kind.get() != "smtp" && kind.get() != "webhook"
+                                            },
+                                            move || {
+                                                text(t!("monitor.channels_dashboard_hint"))
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || {
+                                                        theme().muted_foreground
+                                                    })
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(when(
+                            move || error.get().is_some(),
+                            move || {
+                                inline_alert(
+                                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                                    || Tone::Danger,
+                                )
+                            },
+                        ))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(when(move || editing.get() > 0, move || {
+                                    status_badge(
+                                        t!("monitor.notify_editing").to_string(),
+                                        || Tone::Info,
+                                    )
+                                }))
+                                .child(button_secondary_state(
+                                    t!("monitor.alerts_cancel").to_string(),
+                                    move || saving.get(),
+                                    move || cancel_state.close_channel_modal(),
+                                ))
+                                .child(button_primary_state(
+                                    t!("monitor.alerts_save").to_string(),
+                                    move || saving.get(),
+                                    move || save_state.save_channel(),
+                                )),
+                        ),
+                ),
+        )
+}
+
 pub fn monitor_page(state: MonitorState, wide: Memo<bool>) -> impl IntoElement {
     state.ensure_connected();
     state.ensure_history_started();
@@ -2739,10 +4936,18 @@ pub fn monitor_page(state: MonitorState, wide: Memo<bool>) -> impl IntoElement {
     let notice = state.alert_notice;
     let alert_open = state.alert_open;
     let notify_open = state.notify_open;
+    let rule_open = state.rule_open;
+    let channel_open = state.channel_open;
+    let tab = state.tab;
     let alert_state = state.clone();
     let notify_state = state.clone();
-    let open_state = state.clone();
-    let hist_state = state.clone();
+    let rule_modal_state = state.clone();
+    let channel_modal_state = state.clone();
+    let tab_state = state.clone();
+    let live_state = state.clone();
+    let rules_state = state.clone();
+    let channels_state = state.clone();
+    let events_state = state.clone();
 
     let content = view()
         .w_full()
@@ -2790,65 +4995,102 @@ pub fn monitor_page(state: MonitorState, wide: Memo<bool>) -> impl IntoElement {
                 )
             },
         ))
+        .child(tab_bar(tab_state))
         .child(when(
-            move || wide.get(),
+            move || tab.get().as_ref() == "live",
             move || {
+                let open_state = live_state.clone();
+                let hist_state = live_state.clone();
+                let snapshots_state = live_state.clone();
                 view()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex_col()
                     .gap(px(12.0))
+                    .child(when(
+                        move || wide.get(),
+                        move || {
+                            view()
+                                .flex_col()
+                                .gap(px(12.0))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .flex_row()
+                                        .gap(px(12.0))
+                                        .items_start()
+                                        .child(cpu_card(latest))
+                                        .child(memory_card(latest)),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .flex_row()
+                                        .gap(px(12.0))
+                                        .items_start()
+                                        .child(trend_card(
+                                            latest,
+                                            cpu_hist,
+                                            "monitor.cpu_trend",
+                                            true,
+                                        ))
+                                        .child(trend_card(
+                                            latest,
+                                            mem_hist,
+                                            "monitor.mem_trend",
+                                            false,
+                                        )),
+                                )
+                        },
+                    ))
+                    .child(when(
+                        move || !wide.get(),
+                        move || {
+                            view()
+                                .flex_col()
+                                .gap(px(12.0))
+                                .child(cpu_card(latest))
+                                .child(memory_card(latest))
+                                .child(trend_card(latest, cpu_hist, "monitor.cpu_trend", true))
+                                .child(trend_card(latest, mem_hist, "monitor.mem_trend", false))
+                        },
+                    ))
                     .child(
                         view()
                             .w_full()
                             .min_w(px(0.0))
                             .flex_row()
-                            .gap(px(12.0))
-                            .items_start()
-                            .child(cpu_card(latest))
-                            .child(memory_card(latest)),
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(button_secondary_state(
+                                t!("monitor.alerts_button"),
+                                || false,
+                                move || open_state.open_alert_modal(),
+                            )),
                     )
-                    .child(
-                        view()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .gap(px(12.0))
-                            .items_start()
-                            .child(trend_card(latest, cpu_hist, "monitor.cpu_trend", true))
-                            .child(trend_card(latest, mem_hist, "monitor.mem_trend", false)),
-                    )
+                    .child(history_section(hist_state))
+                    .child(snapshots_card(snapshots_state))
+                    .child(disks_card(latest))
+                    .child(filesystems_card(latest))
+                    .child(networks_card(latest))
             },
         ))
         .child(when(
-            move || !wide.get(),
-            move || {
-                view()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(cpu_card(latest))
-                    .child(memory_card(latest))
-                    .child(trend_card(latest, cpu_hist, "monitor.cpu_trend", true))
-                    .child(trend_card(latest, mem_hist, "monitor.mem_trend", false))
-            },
+            move || tab.get().as_ref() == "rules",
+            move || rules_tab(rules_state.clone(), wide),
         ))
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(button_secondary_state(
-                    t!("monitor.alerts_button"),
-                    || false,
-                    move || open_state.open_alert_modal(),
-                )),
-        )
-        .child(history_section(hist_state))
-        .child(disks_card(latest))
-        .child(filesystems_card(latest))
-        .child(networks_card(latest));
+        .child(when(
+            move || tab.get().as_ref() == "channels",
+            move || channels_tab(channels_state.clone(), wide),
+        ))
+        .child(when(
+            move || tab.get().as_ref() == "events",
+            move || events_tab(events_state.clone(), wide),
+        ));
 
     view()
         .w_full()
@@ -2863,6 +5105,14 @@ pub fn monitor_page(state: MonitorState, wide: Memo<bool>) -> impl IntoElement {
         .child(when(
             move || notify_open.get(),
             move || notify_modal(notify_state.clone()),
+        ))
+        .child(when(
+            move || rule_open.get(),
+            move || rule_modal(rule_modal_state.clone()),
+        ))
+        .child(when(
+            move || channel_open.get(),
+            move || channel_modal(channel_modal_state.clone()),
         ))
 }
 
@@ -2941,5 +5191,131 @@ mod tests {
         assert!(defaults.recovery);
         assert_eq!(defaults.duration_secs, 60);
         assert_eq!(defaults.repeat_secs, 1800);
+    }
+
+    #[test]
+    fn alert_center_types_decode_backend_payloads() {
+        let rule: AlertRuleItem = serde_json::from_value(json!({
+            "id": 3,
+            "name": "cpu",
+            "metric": "cpu",
+            "operator": "gt",
+            "threshold": 90.0,
+            "duration_sec": 60,
+            "level": "critical",
+            "enabled": true,
+            "channels": [1, 2],
+            "last_triggered_at": null,
+            "created_at": 10,
+            "updated_at": 20
+        }))
+        .unwrap();
+        assert_eq!(rule.channels, vec![1, 2]);
+        assert_eq!(rule.duration_sec, 60);
+
+        let channel: AlertChannelItem = serde_json::from_value(json!({
+            "id": 1,
+            "name": "mail",
+            "kind": "smtp",
+            "enabled": true,
+            "config": {
+                "host": "smtp.example.com",
+                "port": 25,
+                "user": "ops",
+                "from": "ops@example.com",
+                "to": "a@example.com"
+            },
+            "has_password": true,
+            "created_at": 0,
+            "updated_at": 0
+        }))
+        .unwrap();
+        assert!(channel.has_password);
+        assert_eq!(channel.config.port, 25);
+        assert!(channel_summary(&channel).contains("smtp.example.com:25"));
+        let webhook: AlertChannelItem = serde_json::from_value(json!({
+            "id": 2,
+            "name": "hook",
+            "kind": "webhook",
+            "enabled": true,
+            "config": { "url": "https://hooks.example/zaook" }
+        }))
+        .unwrap();
+        assert_eq!(channel_summary(&webhook), "https://hooks.example/zaook");
+
+        let event: AlertEventItem = serde_json::from_value(json!({
+            "id": 9,
+            "rule_id": 3,
+            "rule_name": "cpu",
+            "ts": 100,
+            "kind": "cpu",
+            "event": "firing",
+            "metric": "cpu",
+            "value": 95.0,
+            "threshold": 90.0,
+            "level": "critical",
+            "message": "msg",
+            "status": "open",
+            "triggered_at": 100,
+            "resolved_at": null,
+            "sent": 1,
+            "failed": 0,
+            "detail": "{}",
+            "created_at": 100
+        }))
+        .unwrap();
+        assert_eq!(event.status, "open");
+        assert_eq!(event.rule_name, "cpu");
+
+        let snapshots: SnapshotList = serde_json::from_value(json!({
+            "items": [{
+                "ts": 1000,
+                "procs": [{
+                    "ts": 1000,
+                    "pid": 42,
+                    "name": "nginx",
+                    "cpu": 12.5,
+                    "mem": 3.2,
+                    "cmd": "nginx -g daemon off"
+                }]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(snapshots.items[0].procs[0].cmd, "nginx -g daemon off");
+    }
+
+    #[test]
+    fn alert_center_labels_and_units_are_stable() {
+        assert_eq!(metric_unit("cpu"), "%");
+        assert_eq!(metric_unit("mem"), "%");
+        assert_eq!(metric_unit("disk"), "%");
+        assert_eq!(metric_unit("process"), "%");
+        assert_eq!(metric_unit("net"), " KB/s");
+        assert_eq!(metric_unit("load"), "");
+        assert!(matches!(level_tone("info"), Tone::Info));
+        assert!(matches!(level_tone("critical"), Tone::Danger));
+        assert!(matches!(level_tone("warning"), Tone::Warning));
+        crate::with_page_owner(|| {
+            assert_eq!(
+                channel_kind_label("smtp"),
+                nsh_core::t!("monitor.channel_kind_smtp").to_string()
+            );
+            assert_eq!(
+                event_status_label("resolved"),
+                nsh_core::t!("monitor.events_status_resolved").to_string()
+            );
+            assert_eq!(
+                metric_label("cpu"),
+                nsh_core::t!("monitor.metric_cpu").to_string()
+            );
+            assert_eq!(
+                operator_label("lt"),
+                nsh_core::t!("monitor.operator_lt").to_string()
+            );
+            assert_eq!(
+                level_label("critical"),
+                nsh_core::t!("monitor.level_critical").to_string()
+            );
+        });
     }
 }

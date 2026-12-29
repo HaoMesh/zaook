@@ -9,6 +9,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use crate::{
+    alert::{
+        AlertEventRecord, AlertRule, ChannelConfig, NotifyChannel, ProcessSnapshotRow, RuleInput,
+    },
     config::{ensure_dir, parent_dir},
     error::AppError,
     metrics::history::MetricPoint,
@@ -388,6 +391,53 @@ END;
     (
         17,
         "ALTER TABLE websites ADD COLUMN settings TEXT NOT NULL DEFAULT '{}';",
+    ),
+    (
+        18,
+        r#"
+CREATE TABLE IF NOT EXISTS alert_rules (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    name              TEXT NOT NULL,
+    metric            TEXT NOT NULL CHECK(metric IN ('cpu','mem','disk','net','load','process')),
+    operator          TEXT NOT NULL CHECK(operator IN ('gt','lt')),
+    threshold         REAL NOT NULL,
+    duration_sec      INTEGER NOT NULL DEFAULT 60,
+    level             TEXT NOT NULL DEFAULT 'warning' CHECK(level IN ('info','warning','critical')),
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    channels_json     TEXT NOT NULL DEFAULT '[]',
+    last_triggered_at INTEGER,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notify_channels (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK(kind IN ('smtp','webhook','dashboard')),
+    config_json TEXT NOT NULL DEFAULT '{}',
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+ALTER TABLE alert_events ADD COLUMN rule_id INTEGER REFERENCES alert_rules(id) ON DELETE SET NULL;
+ALTER TABLE alert_events ADD COLUMN metric TEXT NOT NULL DEFAULT '';
+ALTER TABLE alert_events ADD COLUMN level TEXT NOT NULL DEFAULT 'warning';
+ALTER TABLE alert_events ADD COLUMN message TEXT NOT NULL DEFAULT '';
+ALTER TABLE alert_events ADD COLUMN status TEXT NOT NULL DEFAULT 'open';
+ALTER TABLE alert_events ADD COLUMN triggered_at INTEGER;
+ALTER TABLE alert_events ADD COLUMN resolved_at INTEGER;
+CREATE INDEX IF NOT EXISTS idx_alert_events_rule ON alert_events(rule_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_alert_events_status ON alert_events(status);
+CREATE TABLE IF NOT EXISTS process_snapshots (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts   INTEGER NOT NULL,
+    pid  INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    cpu  REAL NOT NULL,
+    mem  REAL NOT NULL,
+    cmd  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_process_snapshots_ts ON process_snapshots(ts DESC);
+"#,
     ),
 ];
 
@@ -818,6 +868,470 @@ impl Db {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
         .await
+    }
+
+    // -----------------------------------------------------------------------
+    // 告警规则 / 通知渠道 / 告警记录 / Top 进程快照
+    // -----------------------------------------------------------------------
+
+    pub async fn list_alert_rules(&self) -> Result<Vec<AlertRule>, AppError> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, name, metric, operator, threshold, duration_sec, level, enabled,
+                        channels_json, last_triggered_at, created_at, updated_at
+                 FROM alert_rules ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], alert_rule_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn get_alert_rule(&self, id: i64) -> Result<Option<AlertRule>, AppError> {
+        self.with_conn(move |c| {
+            Ok(c.query_row(
+                "SELECT id, name, metric, operator, threshold, duration_sec, level, enabled,
+                        channels_json, last_triggered_at, created_at, updated_at
+                 FROM alert_rules WHERE id = ?1",
+                [id],
+                alert_rule_from_row,
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    pub async fn insert_alert_rule(&self, input: &RuleInput) -> Result<AlertRule, AppError> {
+        let name = input.name.clone();
+        let metric = input.metric.clone();
+        let operator = input.operator.clone();
+        let threshold = input.threshold;
+        let duration_sec = input.duration_sec;
+        let level = input.level.clone();
+        let enabled = input.enabled;
+        let channels_json = serde_json::to_string(&input.channels).unwrap_or_else(|_| "[]".into());
+        let now = now_unix();
+        let id = self
+            .with_conn(move |c| {
+                c.execute(
+                    "INSERT INTO alert_rules
+                     (name, metric, operator, threshold, duration_sec, level, enabled, channels_json,
+                      last_triggered_at, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?9)",
+                    params![
+                        name,
+                        metric,
+                        operator,
+                        threshold,
+                        duration_sec,
+                        level,
+                        enabled,
+                        channels_json,
+                        now
+                    ],
+                )?;
+                Ok(c.last_insert_rowid())
+            })
+            .await?;
+        self.get_alert_rule(id)
+            .await?
+            .ok_or_else(|| AppError::Internal("inserted alert rule missing".into()))
+    }
+
+    pub async fn update_alert_rule(
+        &self,
+        id: i64,
+        input: &RuleInput,
+    ) -> Result<Option<AlertRule>, AppError> {
+        let name = input.name.clone();
+        let metric = input.metric.clone();
+        let operator = input.operator.clone();
+        let threshold = input.threshold;
+        let duration_sec = input.duration_sec;
+        let level = input.level.clone();
+        let enabled = input.enabled;
+        let channels_json = serde_json::to_string(&input.channels).unwrap_or_else(|_| "[]".into());
+        let updated = self
+            .with_conn(move |c| {
+                Ok(c.execute(
+                    "UPDATE alert_rules SET name = ?2, metric = ?3, operator = ?4, threshold = ?5,
+                        duration_sec = ?6, level = ?7, enabled = ?8, channels_json = ?9,
+                        updated_at = ?10
+                     WHERE id = ?1",
+                    params![
+                        id,
+                        name,
+                        metric,
+                        operator,
+                        threshold,
+                        duration_sec,
+                        level,
+                        enabled,
+                        channels_json,
+                        now_unix()
+                    ],
+                )?)
+            })
+            .await?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        self.get_alert_rule(id).await
+    }
+
+    pub async fn delete_alert_rule(&self, id: i64) -> Result<bool, AppError> {
+        let deleted = self
+            .with_conn(move |c| Ok(c.execute("DELETE FROM alert_rules WHERE id = ?1", [id])?))
+            .await?;
+        Ok(deleted > 0)
+    }
+
+    pub async fn set_alert_rule_triggered(&self, id: i64, ts: i64) -> Result<(), AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "UPDATE alert_rules SET last_triggered_at = ?2 WHERE id = ?1",
+                params![id, ts],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_notify_channels(&self) -> Result<Vec<NotifyChannel>, AppError> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, name, kind, config_json, enabled, created_at, updated_at
+                 FROM notify_channels ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], notify_channel_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn get_notify_channel(&self, id: i64) -> Result<Option<NotifyChannel>, AppError> {
+        self.with_conn(move |c| {
+            Ok(c.query_row(
+                "SELECT id, name, kind, config_json, enabled, created_at, updated_at
+                 FROM notify_channels WHERE id = ?1",
+                [id],
+                notify_channel_from_row,
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    pub async fn insert_notify_channel(
+        &self,
+        name: &str,
+        kind: &str,
+        enabled: bool,
+        config: &ChannelConfig,
+    ) -> Result<NotifyChannel, AppError> {
+        let name = name.to_owned();
+        let kind = kind.to_owned();
+        let config_json = serde_json::to_string(config)
+            .map_err(|e| AppError::Internal(format!("serialize channel config: {e}")))?;
+        let now = now_unix();
+        let id = self
+            .with_conn(move |c| {
+                c.execute(
+                    "INSERT INTO notify_channels (name, kind, config_json, enabled, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                    params![name, kind, config_json, enabled, now],
+                )?;
+                Ok(c.last_insert_rowid())
+            })
+            .await?;
+        self.get_notify_channel(id)
+            .await?
+            .ok_or_else(|| AppError::Internal("inserted notify channel missing".into()))
+    }
+
+    pub async fn update_notify_channel(
+        &self,
+        id: i64,
+        name: &str,
+        kind: &str,
+        enabled: bool,
+        config: &ChannelConfig,
+    ) -> Result<Option<NotifyChannel>, AppError> {
+        let name = name.to_owned();
+        let kind = kind.to_owned();
+        let config_json = serde_json::to_string(config)
+            .map_err(|e| AppError::Internal(format!("serialize channel config: {e}")))?;
+        let updated = self
+            .with_conn(move |c| {
+                Ok(c.execute(
+                    "UPDATE notify_channels SET name = ?2, kind = ?3, config_json = ?4,
+                        enabled = ?5, updated_at = ?6
+                     WHERE id = ?1",
+                    params![id, name, kind, config_json, enabled, now_unix()],
+                )?)
+            })
+            .await?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        self.get_notify_channel(id).await
+    }
+
+    pub async fn delete_notify_channel(&self, id: i64) -> Result<bool, AppError> {
+        let deleted = self
+            .with_conn(move |c| Ok(c.execute("DELETE FROM notify_channels WHERE id = ?1", [id])?))
+            .await?;
+        Ok(deleted > 0)
+    }
+
+    pub async fn insert_rule_alert_event(
+        &self,
+        rule: &AlertRule,
+        event: &str,
+        value: f64,
+        ts: i64,
+        status: &str,
+        message: &str,
+    ) -> Result<i64, AppError> {
+        let rule_id = rule.id;
+        let metric = rule.metric.clone();
+        let threshold = rule.threshold;
+        let level = rule.level.clone();
+        let event = event.to_owned();
+        let status = status.to_owned();
+        let message = message.to_owned();
+        let resolved_at = (status == "resolved").then_some(ts);
+        self.with_conn(move |c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO alert_events
+                 (ts, kind, event, value, threshold, sent, failed, detail, created_at,
+                  rule_id, metric, level, message, status, triggered_at, resolved_at)
+                 VALUES (?1, ?7, ?2, ?3, ?4, 0, 0, '{}', ?5, ?6, ?7, ?8, ?9, ?10, ?1, ?11)",
+                params![
+                    ts,
+                    event,
+                    value,
+                    threshold,
+                    now_unix(),
+                    rule_id,
+                    metric,
+                    level,
+                    message,
+                    status,
+                    resolved_at
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "DELETE FROM alert_events WHERE id NOT IN
+                 (SELECT id FROM alert_events ORDER BY id DESC LIMIT 500)",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(id)
+        })
+        .await
+    }
+
+    pub async fn latest_open_rule_event(
+        &self,
+        rule_id: i64,
+    ) -> Result<Option<AlertEventRecord>, AppError> {
+        let sql = format!(
+            "{ALERT_EVENT_SELECT} WHERE e.rule_id = ?1 AND e.status = 'open' ORDER BY e.id DESC LIMIT 1"
+        );
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(&sql)?;
+            Ok(stmt.query_row([rule_id], alert_event_from_row).optional()?)
+        })
+        .await
+    }
+
+    pub async fn get_alert_event(&self, id: i64) -> Result<Option<AlertEventRecord>, AppError> {
+        let sql = format!("{ALERT_EVENT_SELECT} WHERE e.id = ?1");
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(&sql)?;
+            Ok(stmt.query_row([id], alert_event_from_row).optional()?)
+        })
+        .await
+    }
+
+    pub async fn list_alert_events_filtered(
+        &self,
+        status: Option<&str>,
+        level: Option<&str>,
+        metric: Option<&str>,
+        rule_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<AlertEventRecord>, AppError> {
+        let status = status.map(str::to_owned);
+        let level = level.map(str::to_owned);
+        let metric = metric.map(str::to_owned);
+        let limit = limit.clamp(1, 500) as i64;
+        let sql = format!(
+            "{ALERT_EVENT_SELECT}
+             WHERE (?1 IS NULL OR
+                    (CASE WHEN e.status = 'open' AND e.event = 'resolved' THEN 'resolved' ELSE e.status END) = ?1)
+               AND (?2 IS NULL OR e.level = ?2)
+               AND (?3 IS NULL OR (CASE WHEN e.metric = '' THEN e.kind ELSE e.metric END) = ?3)
+               AND (?4 IS NULL OR e.rule_id = ?4)
+             ORDER BY e.id DESC LIMIT ?5"
+        );
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![status, level, metric, rule_id, limit],
+                alert_event_from_row,
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_rule_event_delivery(
+        &self,
+        id: i64,
+        value: f64,
+        ts: i64,
+        message: &str,
+        sent: i64,
+        failed: i64,
+        detail: &str,
+    ) -> Result<(), AppError> {
+        let message = message.to_owned();
+        let detail = detail.to_owned();
+        self.with_conn(move |c| {
+            c.execute(
+                "UPDATE alert_events SET value = ?2, ts = ?3, message = ?4, sent = ?5,
+                    failed = ?6, detail = ?7
+                 WHERE id = ?1",
+                params![id, value, ts, message, sent, failed, detail],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn mark_rule_event_resolved(&self, id: i64, ts: i64) -> Result<(), AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "UPDATE alert_events SET status = 'resolved', event = 'resolved', resolved_at = ?2
+                 WHERE id = ?1",
+                params![id, ts],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_rule_event_resolution(
+        &self,
+        id: i64,
+        ts: i64,
+        value: f64,
+        sent: i64,
+        failed: i64,
+        detail: &str,
+    ) -> Result<(), AppError> {
+        let detail = detail.to_owned();
+        self.with_conn(move |c| {
+            c.execute(
+                "UPDATE alert_events SET status = 'resolved', event = 'resolved', resolved_at = ?2,
+                    value = ?3, sent = ?4, failed = ?5, detail = ?6
+                 WHERE id = ?1",
+                params![id, ts, value, sent, failed, detail],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn ack_alert_event(&self, id: i64, ts: i64) -> Result<bool, AppError> {
+        let updated = self
+            .with_conn(move |c| {
+                Ok(c.execute(
+                    "UPDATE alert_events SET status = 'resolved', event = 'resolved', resolved_at = ?2
+                     WHERE id = ?1 AND status = 'open'",
+                    params![id, ts],
+                )?)
+            })
+            .await?;
+        Ok(updated > 0)
+    }
+
+    pub async fn delete_alert_event(&self, id: i64) -> Result<bool, AppError> {
+        let deleted = self
+            .with_conn(move |c| Ok(c.execute("DELETE FROM alert_events WHERE id = ?1", [id])?))
+            .await?;
+        Ok(deleted > 0)
+    }
+
+    pub async fn insert_process_snapshots(
+        &self,
+        ts: i64,
+        rows: &[ProcessSnapshotRow],
+    ) -> Result<(), AppError> {
+        let rows = rows.to_vec();
+        self.with_conn(move |c| {
+            let tx = c.unchecked_transaction()?;
+            for row in &rows {
+                tx.execute(
+                    "INSERT INTO process_snapshots (ts, pid, name, cpu, mem, cmd)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![ts, row.pid, row.name, row.cpu, row.mem, row.cmd],
+                )?;
+            }
+            tx.execute("DELETE FROM process_snapshots WHERE ts < ?1", [ts - 86_400])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_process_snapshots(
+        &self,
+        from_ts: i64,
+        to_ts: i64,
+        frames: usize,
+    ) -> Result<Vec<ProcessSnapshotRow>, AppError> {
+        let frames = frames.clamp(1, 100) as i64;
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT ts, pid, name, cpu, mem, cmd FROM process_snapshots
+                 WHERE ts IN (
+                     SELECT DISTINCT ts FROM process_snapshots
+                     WHERE ts BETWEEN ?1 AND ?2 ORDER BY ts DESC LIMIT ?3
+                 )
+                 ORDER BY ts DESC, cpu DESC, pid ASC",
+            )?;
+            let rows = stmt.query_map(params![from_ts, to_ts, frames], |row| {
+                Ok(ProcessSnapshotRow {
+                    ts: row.get(0)?,
+                    pid: row.get(1)?,
+                    name: row.get(2)?,
+                    cpu: row.get(3)?,
+                    mem: row.get(4)?,
+                    cmd: row.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn delete_process_snapshots(
+        &self,
+        before_ts: Option<i64>,
+    ) -> Result<usize, AppError> {
+        let deleted = self
+            .with_conn(move |c| match before_ts {
+                Some(ts) => Ok(c.execute("DELETE FROM process_snapshots WHERE ts < ?1", [ts])?),
+                None => Ok(c.execute("DELETE FROM process_snapshots", [])?),
+            })
+            .await?;
+        Ok(deleted)
     }
 
     // -----------------------------------------------------------------------
@@ -1672,6 +2186,74 @@ impl Db {
         })
         .await
     }
+}
+
+const ALERT_EVENT_SELECT: &str =
+    "SELECT e.id, e.rule_id, COALESCE(r.name, ''), e.ts, e.kind, e.event,
+    CASE WHEN e.metric = '' THEN e.kind ELSE e.metric END,
+    e.value, e.threshold, e.level, e.message, e.status,
+    COALESCE(e.triggered_at, e.ts), e.resolved_at, e.sent, e.failed, e.detail, e.created_at
+    FROM alert_events e LEFT JOIN alert_rules r ON r.id = e.rule_id";
+
+fn alert_rule_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AlertRule> {
+    let raw: String = row.get(8)?;
+    Ok(AlertRule {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        metric: row.get(2)?,
+        operator: row.get(3)?,
+        threshold: row.get(4)?,
+        duration_sec: row.get(5)?,
+        level: row.get(6)?,
+        enabled: row.get::<_, i64>(7)? != 0,
+        channels: serde_json::from_str(&raw).unwrap_or_default(),
+        last_triggered_at: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+fn notify_channel_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NotifyChannel> {
+    let raw: String = row.get(3)?;
+    Ok(NotifyChannel {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: row.get(2)?,
+        config: serde_json::from_str(&raw).unwrap_or_default(),
+        enabled: row.get::<_, i64>(4)? != 0,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+fn alert_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AlertEventRecord> {
+    let event: String = row.get(5)?;
+    let raw_status: String = row.get(11)?;
+    let status = if raw_status == "open" && event == "resolved" {
+        "resolved".to_string()
+    } else {
+        raw_status
+    };
+    Ok(AlertEventRecord {
+        id: row.get(0)?,
+        rule_id: row.get(1)?,
+        rule_name: row.get(2)?,
+        ts: row.get(3)?,
+        kind: row.get(4)?,
+        event,
+        metric: row.get(6)?,
+        value: row.get(7)?,
+        threshold: row.get(8)?,
+        level: row.get(9)?,
+        message: row.get(10)?,
+        status,
+        triggered_at: row.get(12)?,
+        resolved_at: row.get(13)?,
+        sent: row.get(14)?,
+        failed: row.get(15)?,
+        detail: row.get(16)?,
+        created_at: row.get(17)?,
+    })
 }
 
 fn run_migrations(conn: &mut Connection) -> Result<(), AppError> {

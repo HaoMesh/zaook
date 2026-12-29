@@ -6,6 +6,7 @@ use axum::{
     routing::{delete, get, post},
 };
 
+pub mod alert;
 pub mod api;
 pub mod apps;
 pub mod audit;
@@ -176,6 +177,7 @@ pub fn api_router(state: api::AppState) -> Router {
         .merge(mail::routes())
         .merge(ftp::routes())
         .merge(backup_center::routes())
+        .merge(alert::routes())
         .fallback(api::api_not_found)
         .layer(middleware::from_fn_with_state(
             state.modules.clone(),
