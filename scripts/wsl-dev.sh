@@ -1,37 +1,43 @@
 #!/usr/bin/env bash
-# 在 WSL（Ubuntu）内启动 zaook Linux 开发环境：
-#   1. 同步 Windows 工作区源码到 ~/zaook
-#   2. 后端 zaook-server 监听 0.0.0.0:8080（数据目录 ~/zaook/.zaook-dev，Linux 数据）
-#   3. NSH Web 热更新监听 0.0.0.0:8790
+# 确保 WSL（Ubuntu）内 zaook 开发环境可用：
+#   1. 源码镜像同步到 Windows（/mnt/e/ROOT/zaook，可 --no-sync 跳过）
+#   2. 常驻服务：zaook-dev-server(8080 debug 后端)、zaook-dev-nsh(8791 nsh 热更新)、
+#      nginx(8790 反代 8791，gzip + /ws Origin 改写)
+#   3. 健康检查 8080 /api/v1/health 与 8790
 #
-# 用法（WSL 内）：bash /mnt/e/ROOT/zaook/scripts/wsl-dev.sh
+# WSL 需由 Windows 侧保活，避免空闲自动关机：
+#   wsl -d Ubuntu -u root -e sleep infinity
+#
+# 用法（WSL 内）：bash /root/zaook/scripts/wsl-dev.sh [--no-sync]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SRC="$(cd "$SCRIPT_DIR/.." && pwd)"
-DST="${ZAOOK_WSL_DIR:-$HOME/zaook}"
-
-bash "$SCRIPT_DIR/wsl-sync.sh" "$SRC" "$DST"
-
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-export CARGO_FORK_AUTO_UPDATE=0
-cd "$DST"
+export LANG="${LANG:-C.UTF-8}"
 
-mkdir -p "$DST/.zaook-dev"
-mkdir -p "$DST/crates/zaook-server/dist"
-
-# 首次启动或 dist 为空时，先打包一次前端供 rust-embed 内嵌（cargo 编译要求 dist 非空）
-if [ ! -f "$DST/crates/zaook-server/dist/index.html" ]; then
-  echo "[wsl-dev] packaging web assets for rust-embed..."
-  nsh package "$DST/crates/zaook-web" --target web
-  cp -r "$DST/.nsh/out/zaook"/* "$DST/crates/zaook-server/dist/"
-  find "$DST/crates/zaook-server/dist" -type f \( -name '*.br' -o -name '*.gz' \) -delete
+if [ "${1:-}" != "--no-sync" ] && [ -d /mnt/e/ROOT/zaook ]; then
+  bash "$SCRIPT_DIR/wsl-sync.sh" "$ROOT" /mnt/e/ROOT/zaook \
+    || echo "[wsl-dev] mirror sync skipped" >&2
 fi
 
-# 后端：debug 构建，默认读取/生成 $DST/.zaook-dev
-cargo run -p zaook-server -- --host 0.0.0.0 --port 8080 --data-dir "$DST/.zaook-dev" &
-BACK=$!
-trap 'kill "$BACK" 2>/dev/null || true' EXIT
+for unit in zaook-dev-server zaook-dev-nsh nginx; do
+  systemctl enable "$unit" >/dev/null 2>&1 || true
+  if ! systemctl is-active --quiet "$unit"; then
+    systemctl start "$unit"
+  fi
+done
 
-# 前端：NSH 开发服务器 + 自动重载（修改 crates/zaook-web 下 Rust 代码自动重建）
-nsh run --target web --port 8790 --auto-reload "$DST/crates/zaook-web"
+echo "[wsl-dev] waiting for services..."
+for _ in $(seq 1 45); do
+  if curl -fsS -m 2 http://127.0.0.1:8080/api/v1/health >/dev/null 2>&1 \
+    && curl -fsS -m 2 -o /dev/null http://127.0.0.1:8790/; then
+    echo "[wsl-dev] backend  http://127.0.0.1:8080 (health ok)"
+    echo "[wsl-dev] frontend http://127.0.0.1:8790 (dev, auto-reload)"
+    exit 0
+  fi
+  sleep 1
+done
+
+echo "[wsl-dev] services not ready; check: systemctl status zaook-dev-server zaook-dev-nsh nginx" >&2
+exit 1
