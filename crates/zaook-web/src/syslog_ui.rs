@@ -1,0 +1,584 @@
+//! 只读系统日志：刷新时重新发现来源，查询时仅提交当前筛选。
+use std::rc::Rc;
+
+use nsh_base::theme;
+use nsh_core::{prelude::*, t};
+use serde::Deserialize;
+
+use crate::{
+    api_get_authed, encode_segment,
+    icons::Icon,
+    pages::format_datetime_utc8,
+    ui::{
+        ModalFrame, Tone, button_primary_state, button_secondary_state, filter_chip, icon_button,
+        inline_alert, modal_frame, mono_font, status_badge, text_field,
+    },
+    ui_layout::{
+        BODY_SIZE, SECTION_GAP, action_group, chip_group, empty_state, error_state, loading_state,
+        page_shell, table_head, table_panel, table_row, td_mono, td_muted, th, toolbar,
+    },
+};
+
+const LEVELS: [&str; 9] = [
+    "all", "emerg", "alert", "crit", "err", "warning", "notice", "info", "debug",
+];
+
+#[derive(Deserialize)]
+struct Journal {
+    available: bool,
+}
+
+#[derive(Deserialize)]
+struct LogFile {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Sources {
+    journald: Journal,
+    files: Vec<LogFile>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Source {
+    Journal,
+    File(String),
+}
+
+impl Source {
+    fn label(&self) -> String {
+        match self {
+            Self::Journal => t!("syslog.journald"),
+            Self::File(name) => t!("syslog.file", name = name.clone()),
+        }
+    }
+
+    fn url(&self, level: &str, keyword: &str, lines: usize) -> String {
+        let source = match self {
+            Self::Journal => "journald".into(),
+            Self::File(name) => format!("file&name={}", encode_segment(name)),
+        };
+        format!(
+            "/api/v1/syslogs/query?source={source}&level={level}&keyword={}&lines={lines}",
+            encode_segment(keyword)
+        )
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(untagged)]
+enum LogTime {
+    Unix(u64),
+    Text(String),
+}
+
+impl LogTime {
+    fn label(&self) -> String {
+        match self {
+            Self::Unix(seconds) => format_datetime_utc8(seconds.saturating_mul(1000)),
+            Self::Text(s) if !s.is_empty() => s.clone(),
+            _ => t!("common.unknown"),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct Line {
+    time: LogTime,
+    level: String,
+    unit: String,
+    message: String,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct Logs {
+    lines: Vec<Line>,
+    total: usize,
+    truncated: bool,
+}
+
+#[derive(Clone, PartialEq)]
+enum Results {
+    NoSources,
+    Loading,
+    Failed(SharedString),
+    Ready(Logs),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Dialog {
+    Sources,
+    Detail(usize),
+}
+
+#[derive(Clone, Copy)]
+struct SyslogState {
+    owner: Owner,
+    sources: Signal<Vec<Source>>,
+    selected: Signal<usize>,
+    level: Signal<&'static str>,
+    lines: Signal<usize>,
+    keyword: Signal<String>,
+    results: Signal<Results>,
+    dialog: Signal<Option<Dialog>>,
+}
+
+impl SyslogState {
+    fn new() -> Self {
+        Self {
+            owner: Owner::current(),
+            sources: signal(Vec::new()),
+            selected: signal(0),
+            level: signal("all"),
+            lines: signal(200),
+            keyword: signal(String::new()),
+            results: signal(Results::NoSources),
+            dialog: signal(None),
+        }
+    }
+
+    fn set_sources(self, data: Sources) {
+        let mut choices = Vec::with_capacity(data.files.len() + 1);
+        if data.journald.available {
+            choices.push(Source::Journal);
+        }
+        choices.extend(data.files.into_iter().map(|file| Source::File(file.name)));
+        // 刷新后顺序可能改变；优先保留已选来源，不存在才退回第一项。
+        let selected = self.sources.with_untracked(|old| {
+            old.get(self.selected.get_untracked())
+                .and_then(|current| choices.iter().position(|s| s == current))
+                .unwrap_or(0)
+        });
+        self.sources.set(choices);
+        self.selected.set(selected);
+    }
+
+    fn loading(self) -> bool {
+        self.results
+            .with(|result| matches!(result, Results::Loading))
+    }
+
+    fn load(self, refresh: bool) {
+        if self
+            .results
+            .with_untracked(|result| matches!(result, Results::Loading))
+        {
+            return;
+        }
+        self.results.set(Results::Loading);
+        // 选择来源或重试会卸载触发按钮，查询必须跟随页面而非按钮的生命周期。
+        crate::spawn_root(self.owner, async move {
+            let result = self
+                .fetch(refresh)
+                .await
+                .unwrap_or_else(|e| Results::Failed(e.into()));
+            self.results.set(result);
+        });
+    }
+
+    async fn fetch(self, refresh: bool) -> Result<Results, String> {
+        if refresh {
+            self.set_sources(api_get_authed("/api/v1/syslogs/sources").await?);
+        }
+        let url = self.sources.with_untracked(|sources| {
+            let current = sources.get(self.selected.get_untracked())?;
+            Some(self.keyword.with_untracked(|keyword| {
+                current.url(
+                    self.level.get_untracked(),
+                    keyword,
+                    self.lines.get_untracked(),
+                )
+            }))
+        });
+        match url {
+            Some(url) => api_get_authed(&url).await.map(Results::Ready),
+            None => Ok(Results::NoSources),
+        }
+    }
+}
+
+pub fn syslog_page(wide: Memo<bool>) -> impl IntoElement {
+    let state = SyslogState::new();
+    state.load(true);
+    page_view(state, wide)
+}
+
+fn page_view(state: SyslogState, wide: Memo<bool>) -> View {
+    let disabled = move || state.loading() || state.sources.with(Vec::is_empty);
+    let source = button_secondary_state(
+        move || {
+            let label = state
+                .sources
+                .with(|items| items.get(state.selected.get()).map(Source::label))
+                .unwrap_or_else(|| t!("common.unknown"));
+            let short = label
+                .char_indices()
+                .nth(22)
+                .map(|(end, _)| format!("{}…", &label[..end]))
+                .unwrap_or(label);
+            SharedString::from(t!("syslog.source", name = short))
+        },
+        disabled,
+        move || state.dialog.set(Some(Dialog::Sources)),
+    );
+    let search = text_field(t!("syslog.keyword"), state.keyword, move |mut value| {
+        if let Some((end, _)) = value.char_indices().nth(128) {
+            value.truncate(end);
+        }
+        state.keyword.set(value);
+    })
+    .on_submit(move |_: &str| state.load(false));
+    let counts = chip_group().children([100, 200, 500].map(|n| {
+        filter_chip(
+            t!("syslog.lines", n = n),
+            move || state.lines.get() == n,
+            move || {
+                if !state.loading() && state.lines.get_untracked() != n {
+                    state.lines.set(n);
+                    state.load(false);
+                }
+            },
+        )
+    }));
+    let levels = chip_group().max_w_full().children(LEVELS.map(|level| {
+        filter_chip(
+            if level == "all" {
+                t!("syslog.all")
+            } else {
+                level.to_string()
+            },
+            move || state.level.get() == level,
+            move || {
+                if !state.loading() && state.level.get_untracked() != level {
+                    state.level.set(level);
+                    state.load(false);
+                }
+            },
+        )
+    }));
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toolbar(
+            action_group()
+                .max_w_full()
+                .child(source)
+                .child(view().w(px(206.0)).max_w_full().child(search))
+                .child(counts),
+            action_group()
+                .child(button_primary_state(
+                    t!("syslog.query"),
+                    disabled,
+                    move || state.load(false),
+                ))
+                .child(icon_button(
+                    Icon::Refresh,
+                    t!("common.refresh"),
+                    || false,
+                    move || state.loading(),
+                    move || state.load(true),
+                )),
+        ))
+        .child(toolbar(
+            levels,
+            dynamic(move || {
+                state.results.with(|result| match result {
+                    Results::Ready(data) => Some(td_muted(t!("syslog.total", n = data.total))),
+                    _ => None,
+                })
+            }),
+        ))
+        .child(dynamic(move || {
+            state
+                .results
+                .with(|result| results_view(state, result, wide.get()))
+        }));
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .flex_col()
+        .child(page_shell(body))
+        .child(dynamic(move || match state.dialog.get()? {
+            Dialog::Sources => Some(source_dialog(state).into_element()),
+            Dialog::Detail(i) => state.results.with(|result| {
+                let Results::Ready(data) = result else {
+                    return None;
+                };
+                data.lines
+                    .get(i)
+                    .map(|line| detail_dialog(state, line).into_element())
+            }),
+        }))
+}
+
+fn source_dialog(state: SyslogState) -> impl IntoElement {
+    let body = state.sources.with(|sources| {
+        chip_group()
+            .w_full()
+            .children(sources.iter().enumerate().map(|(i, source)| {
+                filter_chip(
+                    source.label(),
+                    move || state.selected.get() == i,
+                    move || {
+                        state.dialog.set(None);
+                        if state.selected.get_untracked() != i {
+                            state.selected.set(i);
+                            state.load(false);
+                        }
+                    },
+                )
+            }))
+    });
+    modal_frame(ModalFrame::new(
+        t!("syslog.select_source"),
+        640.0,
+        Rc::new(move || state.dialog.set(None)),
+        body,
+    ))
+}
+
+fn detail_dialog(state: SyslogState, line: &Line) -> impl IntoElement {
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(
+            action_group()
+                .child(badge(&line.level))
+                .child(td_mono(line.time.label())),
+        )
+        .child(
+            text(line.unit.clone())
+                .font_family(mono_font)
+                .text_size(px(BODY_SIZE))
+                .text_color(|| theme().muted_foreground),
+        )
+        .child(
+            text(line.message.clone())
+                .w_full()
+                .font_family(mono_font)
+                .text_size(px(BODY_SIZE))
+                .text_color(|| theme().foreground),
+        );
+    modal_frame(ModalFrame::new(
+        t!("syslog.detail"),
+        760.0,
+        Rc::new(move || state.dialog.set(None)),
+        body,
+    ))
+}
+
+fn badge(level: &str) -> View {
+    let tone = match level {
+        "emerg" | "alert" | "crit" | "err" => Tone::Danger,
+        "warning" => Tone::Warning,
+        "notice" => Tone::Success,
+        "info" => Tone::Info,
+        _ => Tone::Muted,
+    };
+    status_badge(level.to_string(), move || tone)
+}
+
+fn column(width: f32) -> View {
+    view().w(px(width)).flex_none().min_w(px(0.0))
+}
+
+fn flexible() -> View {
+    view().flex_1().min_w(px(0.0))
+}
+
+fn results_view(state: SyslogState, result: &Results, wide: bool) -> View {
+    let logs = match result {
+        Results::Loading => return table_panel().child(loading_state(t!("syslog.loading"))),
+        Results::Failed(err) => {
+            return view()
+                .w_full()
+                .flex_col()
+                .gap(px(SECTION_GAP))
+                .child(error_state(err.clone()))
+                .child(action_group().child(button_secondary_state(
+                    t!("common.retry"),
+                    move || state.loading(),
+                    move || state.load(true),
+                )));
+        }
+        Results::NoSources => {
+            return table_panel().child(empty_state(
+                t!("syslog.no_sources"),
+                Some(t!("syslog.no_sources_desc")),
+                None,
+            ));
+        }
+        Results::Ready(data) if data.lines.is_empty() => {
+            return table_panel().child(empty_state(
+                t!("syslog.empty"),
+                Some(t!("syslog.empty_desc")),
+                None,
+            ));
+        }
+        Results::Ready(data) => data,
+    };
+    let mut body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP));
+    if logs.truncated {
+        body = body.child(inline_alert(
+            t!("syslog.truncated", n = logs.lines.len()),
+            || Tone::Warning,
+        ));
+    }
+    let mut table = table_panel();
+    if wide {
+        table = table.child(
+            table_head()
+                .child(column(166.0).child(th(t!("syslog.time"))))
+                .child(column(78.0).child(th(t!("syslog.level"))))
+                .child(column(164.0).child(th(t!("syslog.unit"))))
+                .child(flexible().child(th(t!("syslog.message")))),
+        );
+    }
+    body.child(
+        table.children(logs.lines.iter().enumerate().map(|(index, line)| {
+            let row = table_row().on_press(move || state.dialog.set(Some(Dialog::Detail(index))));
+            let time = td_mono(line.time.label());
+            let unit = td_mono(if line.unit.is_empty() {
+                t!("common.unknown")
+            } else {
+                line.unit.clone()
+            });
+            let message = td_mono(line.message.clone());
+            if wide {
+                row.child(column(166.0).child(time))
+                    .child(column(78.0).child(badge(&line.level)))
+                    .child(column(164.0).child(unit))
+                    .child(flexible().child(message))
+            } else {
+                row.child(
+                    flexible()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            action_group()
+                                .child(badge(&line.level))
+                                .child(time)
+                                .child(unit),
+                        )
+                        .child(message),
+                )
+            }
+        })),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+
+    fn sources(available: bool, names: &[&str]) -> Sources {
+        Sources {
+            journald: Journal { available },
+            files: names
+                .iter()
+                .map(|name| LogFile {
+                    name: (*name).into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn source_selection_prefers_journald_and_survives_file_rotation() {
+        crate::with_page_owner(|| {
+            let state = SyslogState::new();
+            let current = || {
+                state
+                    .sources
+                    .with_untracked(|choices| choices.get(state.selected.get_untracked()).cloned())
+            };
+            state.set_sources(sources(true, &["app.log"]));
+            assert!(current() == Some(Source::Journal));
+            state.set_sources(sources(false, &["app.log", "old"]));
+            assert!(current() == Some(Source::File("app.log".into())));
+            state.set_sources(sources(true, &["new", "app.log"]));
+            assert!(current() == Some(Source::File("app.log".into())));
+            state.set_sources(sources(false, &[]));
+            assert!(current().is_none());
+        });
+    }
+
+    #[test]
+    fn query_encodes_file_and_keyword_separately() {
+        assert_eq!(
+            Source::File("a&b+ #.log".into()).url("err", "中&lines=1", 500),
+            "/api/v1/syslogs/query?source=file&name=a%26b%2B%20%23.log&level=err&keyword=%E4%B8%AD%26lines%3D1&lines=500"
+        );
+        assert_eq!(
+            Source::Journal.url("all", "", 200),
+            "/api/v1/syslogs/query?source=journald&level=all&keyword=&lines=200"
+        );
+    }
+
+    #[component]
+    fn SyslogSurface() -> impl IntoElement {
+        let state = SyslogState::new();
+        state.set_sources(sources(true, &["app.log"]));
+        state.results.set(Results::Ready(serde_json::from_str(r#"{
+            "total": 3, "truncated": true, "lines": [
+                {"time": 1700000000, "level":"err", "unit":"app.service", "message":"sample failure"},
+                {"time":"Dec 29 07:55:01", "level":"warning", "unit":"", "message":"retrying"}
+            ]}"#).unwrap()));
+        page_view(state, computed(|| window().width.0 >= 840.0))
+    }
+
+    #[test]
+    fn wide_and_narrow_rows_show_both_time_formats_and_open_details() {
+        for width in [1280.0, 390.0] {
+            let size = Size::new(Points(width), Points(800.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Web,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<SyslogSurface>(|| ()));
+            let items = core.commit().unwrap().items;
+            let find = |needle: &str| {
+                items.iter().find_map(|item| match item {
+                    MountItem::Text { id, text, .. } if text.text.ends_with(needle) => Some(*id),
+                    _ => None,
+                })
+            };
+            for label in [
+                "2023-11-15 06:13:20",
+                "Dec 29 07:55:01",
+                "app.service",
+                "retrying",
+                "syslog.truncated",
+            ] {
+                assert!(find(label).is_some(), "missing {label} at {width}");
+            }
+            let mut node = find("sample failure").unwrap();
+            while !core.listens(node, EventKind::Press) {
+                node = items
+                    .iter()
+                    .find_map(|item| match item {
+                        MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                        _ => None,
+                    })
+                    .unwrap();
+            }
+            core.component_event(node, EventKind::Press, &EventPayload::None);
+            let detail = core.commit().unwrap().items;
+            assert!(detail.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.text.ends_with("sample failure"))));
+        }
+    }
+}

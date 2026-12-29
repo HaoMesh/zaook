@@ -1,0 +1,18 @@
+[Unit]
+Description=zaook 单机服务器运维面板
+Documentation=https://github.com/HaoMesh/zaook
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/zaook-server --config /etc/zaook/config.toml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+TimeoutStopSec=15
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

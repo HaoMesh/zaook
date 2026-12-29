@@ -1,0 +1,746 @@
+//! SSH 管理：配置表单与授权公钥共用一次读取，公钥变更不覆盖未保存的配置。
+
+use std::rc::Rc;
+
+use nsh_base::{SelectEntry, SelectItem, number_input, select, theme};
+use nsh_core::{prelude::*, t};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::icons::{Icon, ui_icon};
+use crate::ui::{
+    ModalFrame, Tone, button_danger, button_primary_state, button_secondary_state, field_group,
+    icon_button, icon_button_danger, inline_alert, modal_frame, status_badge, text_field,
+};
+use crate::ui_layout::{
+    PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
+    loading_state, page_shell, section, table_head, table_panel, table_row, td, td_muted, th,
+    toolbar,
+};
+
+const API: &str = "/api/v1/ssh";
+
+#[derive(Deserialize)]
+struct Settings {
+    port: u16,
+    permit_root_login: String,
+    password_authentication: String,
+    pubkey_authentication: String,
+    permit_empty_passwords: String,
+    max_auth_tries: u32,
+    x11_forwarding: String,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+struct Service {
+    active: bool,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+struct PublicKey {
+    index: usize,
+    key_type: String,
+    bits: Option<u32>,
+    fingerprint: String,
+    comment: String,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+struct Info {
+    available: bool,
+    service: Service,
+    config_path: String,
+    keys_path: String,
+    keys: Vec<PublicKey>,
+}
+
+#[derive(Deserialize)]
+struct Overview {
+    #[serde(flatten)]
+    info: Info,
+    settings: Settings,
+}
+
+#[derive(Deserialize)]
+struct SaveResult {
+    reload_ok: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Form {
+    port: Signal<Option<f64>>,
+    root: Signal<String>,
+    password: Signal<String>,
+    pubkey: Signal<String>,
+    empty_passwords: Signal<String>,
+    tries: Signal<Option<f64>>,
+    x11: Signal<String>,
+}
+
+impl Form {
+    fn new() -> Self {
+        Self {
+            port: signal(None),
+            root: signal(String::new()),
+            password: signal(String::new()),
+            pubkey: signal(String::new()),
+            empty_passwords: signal(String::new()),
+            tries: signal(None),
+            x11: signal(String::new()),
+        }
+    }
+
+    fn fill(self, settings: Settings) {
+        self.port.set(Some(settings.port.into()));
+        self.root.set(settings.permit_root_login);
+        self.password.set(settings.password_authentication);
+        self.pubkey.set(settings.pubkey_authentication);
+        self.empty_passwords.set(settings.permit_empty_passwords);
+        self.tries.set(Some(settings.max_auth_tries.into()));
+        self.x11.set(settings.x11_forwarding);
+    }
+
+    fn payload(self) -> Result<Value, String> {
+        let integer = |field: Signal<Option<f64>>, max| {
+            field
+                .get_untracked()
+                .filter(|n| n.fract() == 0.0 && (1.0..=max).contains(n))
+                .map(|n| n as u32)
+        };
+        let port = integer(self.port, 65535.0).ok_or_else(|| t!("ssh.err_port"))?;
+        let tries = integer(self.tries, 100.0).ok_or_else(|| t!("ssh.err_tries"))?;
+        Ok(json!({
+            "port": port,
+            "permit_root_login": self.root.get_untracked(),
+            "password_authentication": self.password.get_untracked(),
+            "pubkey_authentication": self.pubkey.get_untracked(),
+            "permit_empty_passwords": self.empty_passwords.get_untracked(),
+            "max_auth_tries": tries,
+            "x11_forwarding": self.x11.get_untracked(),
+        }))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Dialog {
+    Add,
+    Remove(usize),
+}
+
+#[derive(Clone, Copy)]
+struct SshState {
+    info: Signal<Option<Info>>,
+    form: Form,
+    loading: Signal<bool>,
+    busy: Signal<bool>,
+    load_error: Signal<Option<String>>,
+    feedback: Signal<Option<(String, Tone)>>,
+    dialog: Signal<Option<Dialog>>,
+    draft: Signal<String>,
+    dialog_error: Signal<Option<String>>,
+}
+
+impl SshState {
+    fn new() -> Self {
+        Self {
+            info: signal(None),
+            form: Form::new(),
+            loading: signal(false),
+            busy: signal(false),
+            load_error: signal(None),
+            feedback: signal(None),
+            dialog: signal(None),
+            draft: signal(String::new()),
+            dialog_error: signal(None),
+        }
+    }
+
+    fn disabled(self) -> bool {
+        self.busy.get()
+            || self.loading.get()
+            || self.load_error.with(Option::is_some)
+            || crate::auth_signals()
+                .is_some_and(|auth| auth.role.with(|role| role.as_deref() == Some("viewer")))
+    }
+
+    fn populate(self, data: Overview, reset_form: bool) {
+        if reset_form {
+            self.form.fill(data.settings);
+        }
+        self.info.set(Some(data.info));
+    }
+
+    fn load(self, reset_form: bool) {
+        if self.loading.get_untracked() || self.busy.get_untracked() {
+            return;
+        }
+        self.loading.set(true);
+        self.load_error.set(None);
+        if reset_form {
+            self.feedback.set(None);
+        }
+        spawn(async move {
+            match crate::api_get_authed::<Overview>(API).await {
+                Ok(data) => self.populate(data, reset_form),
+                Err(e) => self.load_error.set(Some(e)),
+            }
+            self.loading.set(false);
+        });
+    }
+
+    fn save(self) {
+        if self.disabled() {
+            return;
+        }
+        let body = match self.form.payload() {
+            Ok(body) => body,
+            Err(e) => {
+                self.feedback.set(Some((e, Tone::Danger)));
+                return;
+            }
+        };
+        self.busy.set(true);
+        self.feedback.set(None);
+        spawn(async move {
+            let result =
+                crate::api_put_authed::<SaveResult>(&format!("{API}/settings"), &body).await;
+            self.busy.set(false);
+            match result {
+                Ok(saved) => {
+                    self.feedback.set(Some(if saved.reload_ok {
+                        (t!("ssh.saved"), Tone::Success)
+                    } else {
+                        (t!("ssh.reload_failed"), Tone::Warning)
+                    }));
+                    self.load(false);
+                }
+                Err(e) => self.feedback.set(Some((e, Tone::Danger))),
+            }
+        });
+    }
+
+    fn open(self, dialog: Dialog) {
+        self.feedback.set(None);
+        self.dialog_error.set(None);
+        self.draft.set(String::new());
+        self.dialog.set(Some(dialog));
+    }
+
+    fn close(self) {
+        if !self.busy.get_untracked() {
+            self.dialog.set(None);
+            self.draft.set(String::new());
+        }
+    }
+
+    fn submit_key(self, dialog: Dialog) {
+        if self.disabled() {
+            return;
+        }
+        if dialog == Dialog::Add && !self.draft.with(|key| valid_line(key)) {
+            self.dialog_error.set(Some(t!("ssh.err_key")));
+            return;
+        }
+        self.busy.set(true);
+        self.dialog_error.set(None);
+        spawn(async move {
+            let result = match dialog {
+                Dialog::Add => {
+                    let body = json!({"key": self.draft.get_untracked()});
+                    crate::api_post_ok_authed(&format!("{API}/keys"), &body)
+                        .await
+                        .map(|()| t!("ssh.added"))
+                }
+                Dialog::Remove(index) => {
+                    crate::api_delete_ok_authed(&format!("{API}/keys/{index}"))
+                        .await
+                        .map(|()| t!("ssh.removed"))
+                }
+            };
+            self.busy.set(false);
+            match result {
+                Ok(message) => {
+                    self.close();
+                    self.feedback.set(Some((message, Tone::Success)));
+                    self.load(false);
+                }
+                Err(e) => self.dialog_error.set(Some(e)),
+            }
+        });
+    }
+}
+
+fn valid_line(key: &str) -> bool {
+    key.len() <= 4096
+        && !key.chars().any(char::is_control)
+        && ["ssh-", "ecdsa-", "sk-ssh-", "sk-ecdsa-"]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+        && key.split_whitespace().nth(1).is_some()
+}
+
+pub fn ssh_page() -> impl IntoElement {
+    let state = SshState::new();
+    state.load(true);
+    page_view(state)
+}
+
+fn page_view(state: SshState) -> View {
+    let header = dynamic(move || {
+        state.info.with(|info| {
+            info.as_ref().map(|info| {
+                let (label, tone) = if !info.available {
+                    (t!("ssh.unavailable"), Tone::Muted)
+                } else if info.service.active {
+                    (t!("ssh.active"), Tone::Success)
+                } else {
+                    (t!("ssh.inactive"), Tone::Warning)
+                };
+                action_group()
+                    .max_w_full()
+                    .child(status_badge(label, move || tone))
+                    .child(td_muted(info.config_path.clone()))
+            })
+        })
+    });
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(PAGE_GAP))
+        .child(toolbar(
+            header,
+            action_group().child(icon_button(
+                Icon::Refresh,
+                t!("common.refresh"),
+                || false,
+                move || state.busy.get() || state.loading.get(),
+                move || state.load(true),
+            )),
+        ))
+        .child(dynamic(move || {
+            state.feedback.get().map(|(message, tone)| {
+                if tone == Tone::Danger {
+                    error_state(message)
+                } else {
+                    inline_alert(message, move || tone)
+                }
+            })
+        }))
+        .child(when(
+            move || state.info.with(Option::is_some),
+            move || settings_section(state),
+        ))
+        .child(dynamic(move || {
+            state.info.with(|info| {
+                info.as_ref().map(|info| {
+                    toolbar(
+                        action_group()
+                            .max_w_full()
+                            .child(
+                                text(t!("ssh.keys"))
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(td_muted(info.keys_path.clone())),
+                        action_group().child(button_primary_state(
+                            t!("ssh.add"),
+                            move || state.disabled(),
+                            move || state.open(Dialog::Add),
+                        )),
+                    )
+                })
+            })
+        }))
+        .child(table_panel().child(dynamic(move || {
+            if state.loading.get() {
+                return loading_state(t!("ssh.loading"));
+            }
+            if let Some(error) = state.load_error.get() {
+                return error_state(error);
+            }
+            state.info.with(|info| {
+                let Some(info) = info else { return view() };
+                if info.keys.is_empty() {
+                    return empty_state(t!("ssh.empty"), Some(t!("ssh.empty_desc")), None);
+                }
+                let narrow = window().width.0 < 680.0;
+                view()
+                    .w_full()
+                    .flex_col()
+                    .child((!narrow).then(key_header))
+                    .children(info.keys.iter().map(|key| key_row(state, key, narrow)))
+            })
+        })));
+    view()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .flex_col()
+        .child(page_shell(body))
+        .child(dynamic(move || {
+            state.dialog.get().map(|dialog| key_modal(state, dialog))
+        }))
+}
+
+fn settings_section(state: SshState) -> View {
+    let form = state.form;
+    let number = move |label: String, value: Signal<Option<f64>>, max: f64| {
+        form_cell(field_group(label.clone(),
+            number_input()
+                .w_full().h(px(32.0))
+                .app_class("flex-row items-center rounded-md border border-input bg-background disabled:opacity-50")
+                .input_class("flex-1 text-center text-foreground text-sm")
+                .input_style(|s| s.h(px(30.0)))
+                .accessibility_label(label)
+                .min(Some(1.0)).max(Some(max)).step(1.0)
+                .decrement_button(td("−")).increment_button(td("+"))
+                .decrement_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+                .increment_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+                .disabled(move || state.disabled())
+                .value(move || value.get())
+                .on_change(move |v: &Option<f64>| value.set(*v))
+                .on_submit(move |_: &Option<f64>| state.save()),
+            None))
+    };
+    let choice = move |label: String, value: Signal<String>, root: bool| {
+        let mut items = vec![
+            SelectItem::new("yes", t!("ssh.allow")),
+            SelectItem::new("no", t!("ssh.deny")),
+        ];
+        if root {
+            items.push(SelectItem::new("prohibit-password", t!("ssh.prohibit")));
+            items.push(SelectItem::new("forced-commands-only", t!("ssh.forced")));
+        }
+        let titles = items.clone();
+        let trigger = view()
+            .w_full()
+            .h(px(32.0))
+            .px(px(10.0))
+            .flex_row()
+            .items_center()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(move || theme().input)
+            .bg(move || theme().background)
+            .child(col().child(td(move || {
+                value.with(|v| {
+                    titles
+                        .iter()
+                        .find(|item| item.value.as_ref() == v.as_str())
+                        .map(|item| item.title.clone())
+                        .unwrap_or_else(|| v.clone().into())
+                })
+            })))
+            .child(ui_icon(Icon::ChevronDown, 15.0));
+        form_cell(field_group(
+            label.clone(),
+            select()
+                .w_full()
+                .accessibility_label(label)
+                .items(items)
+                .trigger(trigger)
+                .app_class("disabled:opacity-50")
+                .popup_class("rounded-md border border-border bg-card p-1")
+                .item_class(
+                    "rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent selected:bg-muted",
+                )
+                .render_item(|entry: &SelectEntry| td(entry.title.clone()))
+                .disabled(move || state.disabled())
+                .value(move || value.get())
+                .on_change(move |selected: &Option<SharedString>| {
+                    if let Some(selected) = selected {
+                        value.set(selected.to_string());
+                    }
+                }),
+            None,
+        ))
+    };
+    let fields = form_grid()
+        .child(number(t!("ssh.port"), form.port, 65535.0))
+        .child(choice(t!("ssh.root"), form.root, true))
+        .child(choice(t!("ssh.password"), form.password, false))
+        .child(choice(t!("ssh.pubkey"), form.pubkey, false))
+        .child(choice(
+            t!("ssh.empty_passwords"),
+            form.empty_passwords,
+            false,
+        ))
+        .child(number(t!("ssh.tries"), form.tries, 100.0))
+        .child(choice(t!("ssh.x11"), form.x11, false));
+    section(
+        t!("ssh.settings"),
+        Some(t!("ssh.caution")),
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(SECTION_GAP))
+            .child(fields)
+            .child(
+                action_group()
+                    .w_full()
+                    .justify_end()
+                    .child(button_primary_state(
+                        move || {
+                            if state.busy.get() && state.dialog.get().is_none() {
+                                t!("ssh.saving")
+                            } else {
+                                t!("ssh.save")
+                            }
+                        },
+                        move || state.disabled(),
+                        move || state.save(),
+                    )),
+            ),
+    )
+}
+
+fn col() -> View {
+    view().flex_1().min_w(px(0.0)).flex_col()
+}
+
+fn fixed(width: f32) -> View {
+    view().w(px(width)).flex_none()
+}
+
+fn key_header() -> View {
+    table_head()
+        .child(fixed(130.0).child(th(t!("ssh.key_type"))))
+        .child(fixed(54.0).child(th(t!("ssh.bits"))))
+        .child(col().child(th(t!("ssh.fingerprint"))))
+        .child(fixed(136.0).child(th(t!("ssh.comment"))))
+        .child(fixed(48.0).items_end().child(th(t!("ssh.actions"))))
+}
+
+fn key_row(state: SshState, key: &PublicKey, narrow: bool) -> View {
+    let index = key.index;
+    let actions = fixed(48.0).items_end().child(icon_button_danger(
+        Icon::Trash2,
+        t!("ssh.remove"),
+        move || state.disabled(),
+        move || state.open(Dialog::Remove(index)),
+    ));
+    let bits = key
+        .bits
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| t!("common.unknown"));
+    let fingerprint = if key.fingerprint.is_empty() {
+        t!("common.unknown")
+    } else {
+        key.fingerprint.clone()
+    };
+    if narrow {
+        return table_row()
+            .child(
+                col()
+                    .gap(px(4.0))
+                    .child(td(format!("{} · {bits}", key.key_type)))
+                    .child(td_muted(fingerprint))
+                    .child(td(key.comment.clone())),
+            )
+            .child(actions);
+    }
+    table_row()
+        .child(fixed(130.0).child(td(key.key_type.clone())))
+        .child(fixed(54.0).child(td_muted(bits)))
+        .child(col().child(td(fingerprint)))
+        .child(fixed(136.0).child(td_muted(key.comment.clone())))
+        .child(actions)
+}
+
+fn key_modal(state: SshState, dialog: Dialog) -> impl IntoElement {
+    let close: Rc<dyn Fn()> = Rc::new(move || state.close());
+    let mut body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP));
+    let mut footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            t!("common.cancel"),
+            move || state.busy.get(),
+            move || state.close(),
+        ));
+    let title = match dialog {
+        Dialog::Add => {
+            body = body.child(field_group(
+                t!("ssh.key"),
+                text_field(t!("ssh.key_placeholder"), state.draft, move |v| {
+                    state.draft.set(v)
+                })
+                .multiline(true)
+                .h(px(112.0))
+                .readonly(move || state.busy.get()),
+                Some(t!("ssh.key_hint")),
+            ));
+            footer = footer.child(button_primary_state(
+                t!("ssh.add"),
+                move || state.disabled(),
+                move || state.submit_key(dialog),
+            ));
+            t!("ssh.add")
+        }
+        Dialog::Remove(index) => {
+            body = body.child(
+                text(t!("ssh.confirm", line = index + 1))
+                    .text_size(px(13.0))
+                    .text_color(move || theme().foreground),
+            );
+            body = body.child(state.info.with(|info| {
+                info.as_ref()?
+                    .keys
+                    .iter()
+                    .find(|key| key.index == index)
+                    .map(|key| {
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(td(format!("{} {}", key.key_type, key.comment)))
+                            .child(
+                                text(key.fingerprint.clone())
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                    })
+            }));
+            footer = footer.child(
+                view()
+                    .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
+                    .child(button_danger(t!("ssh.remove"), move || {
+                        state.submit_key(dialog)
+                    })),
+            );
+            t!("ssh.remove")
+        }
+    };
+    body = body.child(dynamic(move || state.dialog_error.get().map(error_state)));
+    modal_frame(ModalFrame::new(title, 540.0, close, body).footer(footer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+
+    fn overview() -> Overview {
+        serde_json::from_value(json!({
+            "available":true, "service":{"name":"sshd", "state":"active", "active":true},
+            "config_path":"/test/sshd_config", "keys_path":"/test/authorized_keys",
+            "settings":{
+                "port":22, "permit_root_login":"prohibit-password", "password_authentication":"yes",
+                "pubkey_authentication":"yes", "permit_empty_passwords":"no", "max_auth_tries":6, "x11_forwarding":"no"
+            },
+            "keys":[{"index":3, "key_type":"ssh-ed25519", "bits":256, "fingerprint":"SHA256:example", "comment":"alice"}]
+        })).unwrap()
+    }
+
+    #[test]
+    fn key_reload_preserves_edits_and_settings_require_integer_ranges() {
+        crate::with_page_owner(|| {
+            let state = SshState::new();
+            state.populate(overview(), true);
+            let form = state.form;
+            form.root.set("forced-commands-only".into());
+            form.port.set(Some(65535.0));
+            form.tries.set(Some(100.0));
+            state.populate(overview(), false);
+            assert_eq!(
+                form.payload().unwrap(),
+                json!({
+                    "port":65535,"permit_root_login":"forced-commands-only","password_authentication":"yes",
+                    "pubkey_authentication":"yes","permit_empty_passwords":"no","max_auth_tries":100,"x11_forwarding":"no"
+                })
+            );
+            for value in [None, Some(0.0), Some(1.5), Some(65536.0)] {
+                form.port.set(value);
+                assert!(form.payload().is_err());
+            }
+            form.port.set(Some(1.0));
+            for value in [None, Some(0.0), Some(1.5), Some(101.0)] {
+                form.tries.set(value);
+                assert!(form.payload().is_err());
+            }
+            form.tries.set(Some(1.0));
+            assert!(form.payload().is_ok());
+        });
+    }
+
+    #[test]
+    fn reject_multiline_or_private_key_before_post() {
+        assert!(valid_line("ssh-ed25519 YQ== laptop"));
+        for line in [
+            "ssh-rsa",
+            "ssh-rsa YQ==\n",
+            "ssh-rsa YQ==\rX",
+            "ssh-rsa YQ==\t",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+        ] {
+            assert!(!valid_line(line));
+        }
+    }
+
+    #[component]
+    fn SshSurface() -> impl IntoElement {
+        let state = SshState::new();
+        state.populate(overview(), true);
+        page_view(state)
+    }
+
+    #[test]
+    fn rendered_ssh_page_opens_key_modal_and_shows_validation() {
+        let size = Size::new(Points(1280.0), Points(800.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<SshSurface>(|| ()));
+        let mut mounted = core.commit().unwrap().items;
+        let has = |items: &[MountItem], key: &str| {
+            items.iter().any(
+                |item| matches!(item, MountItem::Text { text, .. } if text.text.ends_with(key)),
+            )
+        };
+        for key in [
+            "ssh.active",
+            "/test/sshd_config",
+            "ssh.prohibit",
+            "ssh.save",
+            "SHA256:example",
+            "alice",
+        ] {
+            assert!(has(&mounted, key), "missing {key}");
+        }
+        for expected in ["ssh.key_hint", "ssh.err_key"] {
+            let mut node = mounted
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Text { id, text, .. } if text.text.ends_with("ssh.add") => Some(*id),
+                    _ => None,
+                })
+                .unwrap();
+            while !core.listens(node, EventKind::Press) {
+                node = mounted
+                    .iter()
+                    .rev()
+                    .find_map(|item| match item {
+                        MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                        _ => None,
+                    })
+                    .unwrap();
+            }
+            core.component_event(node, EventKind::Press, &EventPayload::None);
+            let changes = core.commit().unwrap().items;
+            assert!(has(&changes, expected), "missing {expected}");
+            mounted.extend(changes);
+        }
+    }
+}

@@ -1,0 +1,1864 @@
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+use crate::{
+    config::{ensure_dir, parent_dir},
+    error::AppError,
+    metrics::history::MetricPoint,
+    notify::{AlertEvent, AlertEventRow},
+};
+
+#[allow(dead_code)]
+pub const DEFAULT_THEME_KEY: &str = "ui.theme";
+#[allow(dead_code)]
+pub const DEFAULT_THEME_VALUE: &str = "system";
+pub const ONBOARDING_KEY: &str = "onboarding.completed";
+
+/// Ordered schema migrations. Append only; never edit an applied entry.
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        1,
+        r#"
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY NOT NULL,
+    value      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO settings (key, value, updated_at)
+VALUES ('ui.theme', 'system', CAST(strftime('%s', 'now') AS INTEGER));
+"#,
+    ),
+    (
+        2,
+        r#"
+CREATE TABLE IF NOT EXISTS users (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role          TEXT NOT NULL DEFAULT 'admin',
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id             TEXT PRIMARY KEY NOT NULL,
+    user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash     TEXT NOT NULL UNIQUE,
+    csrf_token     TEXT NOT NULL,
+    ip             TEXT NOT NULL,
+    user_agent     TEXT NOT NULL,
+    created_at     INTEGER NOT NULL,
+    last_active_at INTEGER NOT NULL,
+    expires_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor       TEXT NOT NULL,
+    ip          TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    target      TEXT NOT NULL,
+    result      TEXT NOT NULL,
+    detail      TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
+INSERT OR IGNORE INTO settings (key, value, updated_at)
+VALUES ('onboarding.completed', 'false', CAST(strftime('%s', 'now') AS INTEGER));
+"#,
+    ),
+    (
+        3,
+        r#"
+CREATE TABLE IF NOT EXISTS module_states (
+    id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    updated_at INTEGER NOT NULL
+);
+"#,
+    ),
+    (
+        4,
+        r#"
+CREATE TABLE IF NOT EXISTS metric_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    cpu_percent REAL NOT NULL,
+    mem_used_bytes INTEGER NOT NULL,
+    mem_total_bytes INTEGER NOT NULL,
+    load1 REAL NOT NULL,
+    net_rx_bytes INTEGER NOT NULL,
+    net_tx_bytes INTEGER NOT NULL,
+    disk_used_bytes INTEGER NOT NULL,
+    disk_total_bytes INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_metric_samples_ts ON metric_samples (ts);
+"#,
+    ),
+    (
+        5,
+        r#"
+CREATE TABLE IF NOT EXISTS alert_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts         INTEGER NOT NULL,
+    kind       TEXT NOT NULL,
+    event      TEXT NOT NULL,
+    value      REAL NOT NULL,
+    threshold  REAL NOT NULL,
+    sent       INTEGER NOT NULL DEFAULT 0,
+    failed     INTEGER NOT NULL DEFAULT 0,
+    detail     TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alert_events_created_at ON alert_events(created_at DESC);
+"#,
+    ),
+    (
+        6,
+        r#"
+ALTER TABLE metric_samples ADD COLUMN top_procs TEXT NOT NULL DEFAULT '[]';
+"#,
+    ),
+    (
+        7,
+        r#"
+CREATE TABLE IF NOT EXISTS app_plans (
+    id         TEXT PRIMARY KEY NOT NULL,
+    actor      TEXT NOT NULL,
+    app_id     TEXT NOT NULL,
+    variant_id TEXT NOT NULL,
+    driver     TEXT NOT NULL,
+    action     TEXT NOT NULL,
+    executable INTEGER NOT NULL,
+    digest     TEXT NOT NULL,
+    plan_json  TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_app_plans_expires_at ON app_plans(expires_at);
+
+CREATE TABLE IF NOT EXISTS app_operations (
+    id              TEXT PRIMARY KEY NOT NULL,
+    plan_id         TEXT NOT NULL UNIQUE,
+    task_id         TEXT NOT NULL,
+    app_id          TEXT NOT NULL,
+    variant_id      TEXT NOT NULL,
+    action          TEXT NOT NULL,
+    actor           TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    error           TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_app_operations_actor_idem
+    ON app_operations(actor, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_app_operations_created_at
+    ON app_operations(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS app_operation_steps (
+    operation_id TEXT NOT NULL,
+    step_index   INTEGER NOT NULL,
+    name         TEXT NOT NULL,
+    state        TEXT NOT NULL,
+    receipt      TEXT NOT NULL DEFAULT '',
+    error        TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (operation_id, step_index),
+    FOREIGN KEY (operation_id) REFERENCES app_operations(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS app_metadata (
+    key        TEXT PRIMARY KEY NOT NULL,
+    value      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#,
+    ),
+    (
+        8,
+        r#"
+CREATE TABLE IF NOT EXISTS app_instances (
+    id           TEXT PRIMARY KEY NOT NULL,
+    app_id       TEXT NOT NULL,
+    variant_id   TEXT NOT NULL,
+    driver       TEXT NOT NULL,
+    ownership    TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    version      TEXT NOT NULL DEFAULT '',
+    config_json  TEXT NOT NULL DEFAULT '{}',
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_app_instances_app_id ON app_instances(app_id);
+"#,
+    ),
+    (
+        9,
+        r#"
+ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0;
+"#,
+    ),
+    (
+        10,
+        r#"
+CREATE TABLE IF NOT EXISTS websites (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL UNIQUE,
+    domains     TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    root_dir    TEXT NOT NULL DEFAULT '',
+    upstream    TEXT NOT NULL DEFAULT '',
+    listen_port INTEGER NOT NULL DEFAULT 80,
+    ssl_cert    TEXT NOT NULL DEFAULT '',
+    ssl_key     TEXT NOT NULL DEFAULT '',
+    enabled     INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+"#,
+    ),
+    (
+        11,
+        r#"
+CREATE TABLE IF NOT EXISTS database_instances (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL UNIQUE,
+    driver        TEXT NOT NULL,
+    host          TEXT NOT NULL DEFAULT '',
+    port          INTEGER NOT NULL DEFAULT 0,
+    username      TEXT NOT NULL DEFAULT '',
+    password      TEXT NOT NULL DEFAULT '',
+    database_path TEXT NOT NULL DEFAULT '',
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+"#,
+    ),
+    (
+        12,
+        r#"
+CREATE TABLE IF NOT EXISTS mail_domains (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain     TEXT NOT NULL UNIQUE,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mail_mailboxes (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain_id     INTEGER NOT NULL REFERENCES mail_domains(id) ON DELETE CASCADE,
+    local_part    TEXT NOT NULL,
+    password_hash TEXT NOT NULL DEFAULT '',
+    quota_mb      INTEGER NOT NULL DEFAULT 1024,
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    UNIQUE(domain_id, local_part)
+);
+CREATE INDEX IF NOT EXISTS idx_mail_mailboxes_domain_id ON mail_mailboxes(domain_id);
+"#,
+    ),
+];
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SchemaMigration {
+    pub version: i64,
+    pub applied_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppInstanceRow {
+    pub id: String,
+    pub app_id: String,
+    pub variant_id: String,
+    pub driver: String,
+    pub ownership: String,
+    pub display_name: String,
+    pub version: String,
+    pub config_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl AppInstanceRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            app_id: row.get(1)?,
+            variant_id: row.get(2)?,
+            driver: row.get(3)?,
+            ownership: row.get(4)?,
+            display_name: row.get(5)?,
+            version: row.get(6)?,
+            config_json: row.get(7)?,
+            created_at: row.get(8)?,
+            updated_at: row.get(9)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppPlanRow {
+    pub id: String,
+    pub actor: String,
+    pub app_id: String,
+    pub variant_id: String,
+    pub driver: String,
+    pub action: String,
+    pub executable: bool,
+    pub digest: String,
+    pub plan_json: String,
+    pub expires_at: i64,
+    pub created_at: i64,
+}
+
+impl AppPlanRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            actor: row.get(1)?,
+            app_id: row.get(2)?,
+            variant_id: row.get(3)?,
+            driver: row.get(4)?,
+            action: row.get(5)?,
+            executable: row.get::<_, i64>(6)? != 0,
+            digest: row.get(7)?,
+            plan_json: row.get(8)?,
+            expires_at: row.get(9)?,
+            created_at: row.get(10)?,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModuleStateRow {
+    pub id: String,
+    pub enabled: bool,
+    pub config_json: String,
+    pub updated_at: i64,
+}
+
+impl ModuleStateRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            enabled: row.get(1)?,
+            config_json: row.get(2)?,
+            updated_at: row.get(3)?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UserRow {
+    pub id: i64,
+    pub username: String,
+    pub password_hash: String,
+    pub role: String,
+    pub totp_secret: String,
+    pub totp_enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct SessionRow {
+    pub id: String,
+    pub user_id: i64,
+    pub username: String,
+    pub role: String,
+    pub csrf_token: String,
+    pub ip: String,
+    pub user_agent: String,
+    pub created_at: i64,
+    pub last_active_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionInfo {
+    pub id: String,
+    pub ip: String,
+    pub user_agent: String,
+    pub created_at: i64,
+    pub last_active_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditRow {
+    pub id: i64,
+    pub actor: String,
+    pub ip: String,
+    pub action: String,
+    pub target: String,
+    pub result: String,
+    pub detail: String,
+    pub duration_ms: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone)]
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self, AppError> {
+        ensure_dir(parent_dir(path), 0o750)?;
+        let mut conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        run_migrations(&mut conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub async fn open_async(path: PathBuf) -> Result<Self, AppError> {
+        tokio::task::spawn_blocking(move || Self::open(&path))
+            .await
+            .map_err(|e| AppError::Internal(format!("db open task failed: {e}")))?
+    }
+
+    fn lock_conn(
+        conn: &Arc<Mutex<Connection>>,
+    ) -> Result<std::sync::MutexGuard<'_, Connection>, AppError> {
+        conn.lock()
+            .map_err(|_| AppError::Internal("database lock poisoned".into()))
+    }
+
+    pub(crate) async fn with_conn<F, T>(&self, f: F) -> Result<T, AppError>
+    where
+        F: FnOnce(&Connection) -> Result<T, AppError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || -> Result<T, AppError> {
+            let c = Self::lock_conn(&conn)?;
+            f(&c)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("db task failed: {e}")))?
+    }
+
+    pub async fn ping(&self) -> Result<(), AppError> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            let c = Self::lock_conn(&conn)?;
+            c.query_row("SELECT 1", [], |_| Ok(()))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("db ping task failed: {e}")))?
+    }
+
+    pub async fn journal_mode(&self) -> Result<String, AppError> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || -> Result<String, AppError> {
+            let c = Self::lock_conn(&conn)?;
+            let mode: String = c.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+            Ok(mode.to_ascii_lowercase())
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("db pragma task failed: {e}")))?
+    }
+
+    #[allow(dead_code)]
+    pub async fn migrations(&self) -> Result<Vec<SchemaMigration>, AppError> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<SchemaMigration>, AppError> {
+            let c = Self::lock_conn(&conn)?;
+            let mut stmt =
+                c.prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version")?;
+            let rows = stmt.query_map([], |row| {
+                Ok(SchemaMigration {
+                    version: row.get(0)?,
+                    applied_at: row.get(1)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("db migrations task failed: {e}")))?
+    }
+
+    pub async fn all_settings(&self) -> Result<BTreeMap<String, String>, AppError> {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || -> Result<BTreeMap<String, String>, AppError> {
+            let c = Self::lock_conn(&conn)?;
+            let mut stmt = c.prepare("SELECT key, value FROM settings ORDER BY key")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut map = BTreeMap::new();
+            for r in rows {
+                let (k, v) = r?;
+                map.insert(k, v);
+            }
+            Ok(map)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("db settings task failed: {e}")))?
+    }
+
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>, AppError> {
+        let conn = self.conn.clone();
+        let key = key.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<String>, AppError> {
+            let c = Self::lock_conn(&conn)?;
+            let v = c
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(v)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("db setting task failed: {e}")))?
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<(), AppError> {
+        let db = self.clone();
+        let key = key.to_owned();
+        let value = value.to_owned();
+        tokio::task::spawn_blocking(move || db.set_setting_blocking(&key, &value))
+            .await
+            .map_err(|e| AppError::Internal(format!("db write task failed: {e}")))?
+    }
+
+    pub fn set_setting_blocking(&self, key: &str, value: &str) -> Result<(), AppError> {
+        Self::lock_conn(&self.conn)?.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now_unix()],
+        )?;
+        Ok(())
+    }
+
+    pub async fn record_metric(&self, point: MetricPoint) -> Result<(), AppError> {
+        self.with_conn(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let top_procs = serde_json::to_string(&point.top_procs).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "INSERT INTO metric_samples
+                 (ts, cpu_percent, mem_used_bytes, mem_total_bytes, load1,
+                  net_rx_bytes, net_tx_bytes, disk_used_bytes, disk_total_bytes, top_procs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    point.ts,
+                    point.cpu_percent,
+                    point.mem_used_bytes,
+                    point.mem_total_bytes,
+                    point.load1,
+                    point.net_rx_bytes,
+                    point.net_tx_bytes,
+                    point.disk_used_bytes,
+                    point.disk_total_bytes,
+                    top_procs,
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM metric_samples WHERE ts < ?1",
+                [point.ts - 86_400],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn metric_samples(
+        &self,
+        from_ts: i64,
+        to_ts: i64,
+    ) -> Result<Vec<MetricPoint>, AppError> {
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT ts, cpu_percent, mem_used_bytes, mem_total_bytes, load1,
+                        net_rx_bytes, net_tx_bytes, disk_used_bytes, disk_total_bytes, top_procs
+                 FROM metric_samples WHERE ts BETWEEN ?1 AND ?2 ORDER BY ts",
+            )?;
+            let rows = stmt.query_map([from_ts, to_ts], |row| {
+                let top_raw: String = row.get(9)?;
+                Ok(MetricPoint {
+                    ts: row.get(0)?,
+                    cpu_percent: row.get(1)?,
+                    mem_used_bytes: row.get(2)?,
+                    mem_total_bytes: row.get(3)?,
+                    load1: row.get(4)?,
+                    net_rx_bytes: row.get(5)?,
+                    net_tx_bytes: row.get(6)?,
+                    disk_used_bytes: row.get(7)?,
+                    disk_total_bytes: row.get(8)?,
+                    top_procs: serde_json::from_str(&top_raw).unwrap_or_default(),
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn recent_alerts(&self) -> Result<Vec<(i64, String)>, AppError> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT created_at, detail FROM audit_logs
+                 WHERE action = 'system.alert' ORDER BY id DESC LIMIT 20",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn insert_alert_event(
+        &self,
+        event: &AlertEvent,
+        sent: i64,
+        failed: i64,
+        detail: &str,
+    ) -> Result<(), AppError> {
+        let event = event.clone();
+        let detail = detail.to_owned();
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO alert_events (ts, kind, event, value, threshold, sent, failed, detail, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    event.ts,
+                    event.kind,
+                    event.event,
+                    event.value,
+                    event.threshold,
+                    sent,
+                    failed,
+                    detail,
+                    now_unix()
+                ],
+            )?;
+            c.execute(
+                "DELETE FROM alert_events WHERE id NOT IN (SELECT id FROM alert_events ORDER BY id DESC LIMIT 200)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn list_alert_events(&self, limit: usize) -> Result<Vec<AlertEventRow>, AppError> {
+        let limit = limit.clamp(1, 200) as i64;
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT id, ts, kind, event, value, threshold, sent, failed, detail
+                 FROM alert_events ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([limit], |row| {
+                Ok(AlertEventRow {
+                    id: row.get(0)?,
+                    ts: row.get(1)?,
+                    kind: row.get(2)?,
+                    event: row.get(3)?,
+                    value: row.get(4)?,
+                    threshold: row.get(5)?,
+                    sent: row.get(6)?,
+                    failed: row.get(7)?,
+                    detail: row.get(8)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Modules
+    // -----------------------------------------------------------------------
+
+    pub async fn list_module_states(&self) -> Result<Vec<ModuleStateRow>, AppError> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, enabled, config_json, updated_at FROM module_states ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], ModuleStateRow::from_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn get_module_state(&self, id: &str) -> Result<Option<ModuleStateRow>, AppError> {
+        let id = id.to_owned();
+        self.with_conn(move |c| {
+            Ok(c.query_row(
+                "SELECT id, enabled, config_json, updated_at FROM module_states WHERE id = ?1",
+                [id],
+                ModuleStateRow::from_row,
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    /// Another instance may have seeded or changed the row since our initial read.
+    pub async fn seed_module_state(&self, row: ModuleStateRow) -> Result<ModuleStateRow, AppError> {
+        let (row, inserted) = self
+            .with_conn(move |c| {
+                let inserted = c.execute(
+                    "INSERT INTO module_states (id, enabled, config_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO NOTHING",
+                    params![row.id, row.enabled, row.config_json, row.updated_at],
+                )?;
+                Ok((row, inserted))
+            })
+            .await?;
+        if inserted == 1 {
+            return Ok(row);
+        }
+        self.get_module_state(&row.id)
+            .await?
+            .ok_or_else(|| AppError::Internal(format!("missing module: {}", row.id)))
+    }
+
+    pub async fn upsert_app_instance(&self, row: AppInstanceRow) -> Result<(), AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO app_instances (id, app_id, variant_id, driver, ownership, display_name, version, config_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(app_id) DO UPDATE SET
+                   id = excluded.id, variant_id = excluded.variant_id, driver = excluded.driver,
+                   ownership = excluded.ownership, display_name = excluded.display_name,
+                   version = excluded.version, config_json = excluded.config_json,
+                   updated_at = excluded.updated_at",
+                params![
+                    row.id,
+                    row.app_id,
+                    row.variant_id,
+                    row.driver,
+                    row.ownership,
+                    row.display_name,
+                    row.version,
+                    row.config_json,
+                    row.created_at,
+                    row.updated_at
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_app_instance(&self, app_id: &str) -> Result<bool, AppError> {
+        let app_id = app_id.to_owned();
+        self.with_conn(move |c| {
+            let removed = c.execute(
+                "DELETE FROM app_instances WHERE app_id = ?1",
+                params![app_id],
+            )?;
+            Ok(removed > 0)
+        })
+        .await
+    }
+
+    pub async fn list_app_instances(&self) -> Result<Vec<AppInstanceRow>, AppError> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, app_id, variant_id, driver, ownership, display_name, version, config_json, created_at, updated_at
+                 FROM app_instances ORDER BY app_id",
+            )?;
+            let rows = stmt.query_map([], AppInstanceRow::from_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn get_app_meta(&self, key: &str) -> Result<Option<String>, AppError> {
+        let key = key.to_owned();
+        self.with_conn(move |c| {
+            Ok(c.query_row(
+                "SELECT value FROM app_metadata WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    pub async fn set_app_meta(&self, key: &str, value: &str) -> Result<(), AppError> {
+        let key = key.to_owned();
+        let value = value.to_owned();
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO app_metadata (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, value, now_unix()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn insert_app_plan(&self, row: AppPlanRow) -> Result<(), AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO app_plans (id, actor, app_id, variant_id, driver, action, executable, digest, plan_json, expires_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    row.id,
+                    row.actor,
+                    row.app_id,
+                    row.variant_id,
+                    row.driver,
+                    row.action,
+                    i64::from(row.executable),
+                    row.digest,
+                    row.plan_json,
+                    row.expires_at,
+                    row.created_at
+                ],
+            )?;
+            // 顺带清理已过期超过 1 小时的旧计划，避免表膨胀
+            let cutoff = now_unix() - 3600;
+            let _ = c.execute("DELETE FROM app_plans WHERE expires_at < ?1", params![cutoff]);
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_app_plan(&self, id: &str) -> Result<Option<AppPlanRow>, AppError> {
+        let id = id.to_owned();
+        self.with_conn(move |c| {
+            Ok(c.query_row(
+                "SELECT id, actor, app_id, variant_id, driver, action, executable, digest, plan_json, expires_at, created_at
+                 FROM app_plans WHERE id = ?1",
+                params![id],
+                AppPlanRow::from_row,
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_app_operation(
+        &self,
+        id: &str,
+        plan_id: &str,
+        task_id: &str,
+        app_id: &str,
+        variant_id: &str,
+        action: &str,
+        actor: &str,
+        state: &str,
+        idempotency_key: Option<&str>,
+        now: i64,
+    ) -> Result<(), AppError> {
+        let id = id.to_owned();
+        let plan_id = plan_id.to_owned();
+        let task_id = task_id.to_owned();
+        let app_id = app_id.to_owned();
+        let variant_id = variant_id.to_owned();
+        let action = action.to_owned();
+        let actor = actor.to_owned();
+        let state = state.to_owned();
+        let idem = idempotency_key.map(str::to_owned);
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO app_operations (id, plan_id, task_id, app_id, variant_id, action, actor, state, error, idempotency_key, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9, ?10, ?11)",
+                params![id, plan_id, task_id, app_id, variant_id, action, actor, state, idem, now, now],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_app_operation_state(
+        &self,
+        id: &str,
+        state: &str,
+        error: &str,
+        updated_at: i64,
+    ) -> Result<(), AppError> {
+        let id = id.to_owned();
+        let state = state.to_owned();
+        let error = error.to_owned();
+        self.with_conn(move |c| {
+            c.execute(
+                "UPDATE app_operations SET state = ?2, error = ?3, updated_at = ?4 WHERE id = ?1",
+                params![id, state, error, updated_at],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn replace_app_operation_steps(
+        &self,
+        op_id: &str,
+        steps: &[crate::apps::model::OperationStepView],
+    ) -> Result<(), AppError> {
+        let op_id = op_id.to_owned();
+        let steps = steps.to_vec();
+        self.with_conn(move |c| {
+            c.execute(
+                "DELETE FROM app_operation_steps WHERE operation_id = ?1",
+                params![op_id],
+            )?;
+            for step in steps {
+                c.execute(
+                    "INSERT INTO app_operation_steps (operation_id, step_index, name, state, receipt, error)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        op_id,
+                        step.step_index,
+                        step.name,
+                        step.state,
+                        step.receipt,
+                        step.error
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    fn load_app_operation_steps(
+        c: &Connection,
+        op_id: &str,
+    ) -> Result<Vec<crate::apps::model::OperationStepView>, rusqlite::Error> {
+        let mut stmt = c.prepare(
+            "SELECT step_index, name, state, receipt, error
+             FROM app_operation_steps WHERE operation_id = ?1 ORDER BY step_index ASC",
+        )?;
+        let rows = stmt.query_map(params![op_id], |row| {
+            Ok(crate::apps::model::OperationStepView {
+                step_index: row.get(0)?,
+                name: row.get(1)?,
+                state: row.get(2)?,
+                receipt: row.get(3)?,
+                error: row.get(4)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    fn read_app_operation_row(
+        c: &Connection,
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<crate::apps::model::OperationView> {
+        let id: String = row.get(0)?;
+        let steps = Self::load_app_operation_steps(c, &id)?;
+        Ok(crate::apps::model::OperationView {
+            id,
+            plan_id: row.get(1)?,
+            task_id: row.get(2)?,
+            app_id: row.get(3)?,
+            variant_id: row.get(4)?,
+            action: row.get(5)?,
+            actor: row.get(6)?,
+            state: row.get(7)?,
+            error: row.get(8)?,
+            created_at: row.get(9)?,
+            updated_at: row.get(10)?,
+            steps,
+        })
+    }
+
+    pub async fn get_app_operation(
+        &self,
+        op_id: &str,
+    ) -> Result<Option<crate::apps::model::OperationView>, AppError> {
+        let op_id = op_id.to_owned();
+        self.with_conn(move |c| {
+            Ok(c.query_row(
+                "SELECT id, plan_id, task_id, app_id, variant_id, action, actor, state, error, created_at, updated_at
+                 FROM app_operations WHERE id = ?1",
+                params![op_id],
+                |row| Self::read_app_operation_row(c, row),
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    pub async fn find_app_operation_by_plan(
+        &self,
+        plan_id: &str,
+    ) -> Result<Option<crate::apps::model::OperationView>, AppError> {
+        let plan_id = plan_id.to_owned();
+        self.with_conn(move |c| {
+            Ok(c.query_row(
+                "SELECT id, plan_id, task_id, app_id, variant_id, action, actor, state, error, created_at, updated_at
+                 FROM app_operations WHERE plan_id = ?1",
+                params![plan_id],
+                |row| Self::read_app_operation_row(c, row),
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    pub async fn find_app_operation_by_idempotency(
+        &self,
+        actor: &str,
+        key: &str,
+    ) -> Result<Option<crate::apps::model::OperationView>, AppError> {
+        let actor = actor.to_owned();
+        let key = key.to_owned();
+        self.with_conn(move |c| {
+            Ok(c.query_row(
+                "SELECT id, plan_id, task_id, app_id, variant_id, action, actor, state, error, created_at, updated_at
+                 FROM app_operations WHERE actor = ?1 AND idempotency_key = ?2",
+                params![actor, key],
+                |row| Self::read_app_operation_row(c, row),
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    pub async fn upsert_module_state(
+        &self,
+        id: &str,
+        enabled: bool,
+        config_json: &str,
+        updated_at: i64,
+    ) -> Result<(), AppError> {
+        let id = id.to_owned();
+        let config_json = config_json.to_owned();
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO module_states (id, enabled, config_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET
+                 enabled = excluded.enabled, config_json = excluded.config_json,
+                 updated_at = excluded.updated_at",
+                params![id, enabled, config_json, updated_at],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Users
+    // -----------------------------------------------------------------------
+
+    pub async fn count_users(&self) -> Result<i64, AppError> {
+        self.with_conn(|c| {
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
+            Ok(n)
+        })
+        .await
+    }
+
+    pub async fn create_user(
+        &self,
+        username: String,
+        password_hash: String,
+        now: i64,
+    ) -> Result<i64, AppError> {
+        self.create_user_with_role(username, password_hash, "admin", now)
+            .await
+    }
+
+    pub async fn create_user_with_role(
+        &self,
+        username: String,
+        password_hash: String,
+        role: &str,
+        now: i64,
+    ) -> Result<i64, AppError> {
+        let role = role.to_string();
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO users (username, password_hash, role, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![username, password_hash, role, now],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+    }
+
+    fn map_user_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
+        Ok(UserRow {
+            id: row.get(0)?,
+            username: row.get(1)?,
+            password_hash: row.get(2)?,
+            role: row.get(3)?,
+            totp_secret: row.get(4)?,
+            totp_enabled: row.get::<_, i64>(5)? != 0,
+            created_at: row.get(6)?,
+            updated_at: row.get(7)?,
+        })
+    }
+
+    const USER_COLUMNS: &'static str =
+        "id, username, password_hash, role, totp_secret, totp_enabled, created_at, updated_at";
+
+    pub async fn find_user_by_username(&self, username: &str) -> Result<Option<UserRow>, AppError> {
+        let username = username.to_string();
+        self.with_conn(move |c| {
+            let u = c
+                .query_row(
+                    &format!(
+                        "SELECT {} FROM users WHERE username = ?1",
+                        Self::USER_COLUMNS
+                    ),
+                    params![username],
+                    Self::map_user_row,
+                )
+                .optional()?;
+            Ok(u)
+        })
+        .await
+    }
+
+    pub async fn find_user_by_id(&self, user_id: i64) -> Result<Option<UserRow>, AppError> {
+        self.with_conn(move |c| {
+            let u = c
+                .query_row(
+                    &format!("SELECT {} FROM users WHERE id = ?1", Self::USER_COLUMNS),
+                    params![user_id],
+                    Self::map_user_row,
+                )
+                .optional()?;
+            Ok(u)
+        })
+        .await
+    }
+
+    pub async fn list_users(&self) -> Result<Vec<UserRow>, AppError> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {} FROM users ORDER BY id ASC",
+                Self::USER_COLUMNS
+            ))?;
+            let rows = stmt
+                .query_map([], Self::map_user_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn count_admins(&self) -> Result<i64, AppError> {
+        self.with_conn(|c| {
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM users WHERE role = 'admin'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(n)
+        })
+        .await
+    }
+
+    pub async fn update_user_role(&self, user_id: i64, role: String) -> Result<usize, AppError> {
+        self.with_conn(move |c| {
+            let n = c.execute(
+                "UPDATE users SET role = ?1, updated_at = ?2 WHERE id = ?3",
+                params![role, now_unix(), user_id],
+            )?;
+            Ok(n)
+        })
+        .await
+    }
+
+    pub async fn delete_user(&self, user_id: i64) -> Result<usize, AppError> {
+        self.with_conn(move |c| {
+            let n = c.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+            Ok(n)
+        })
+        .await
+    }
+
+    pub async fn set_totp(
+        &self,
+        user_id: i64,
+        secret: String,
+        enabled: bool,
+    ) -> Result<(), AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "UPDATE users SET totp_secret = ?1, totp_enabled = ?2, updated_at = ?3 WHERE id = ?4",
+                params![secret, i64::from(enabled), now_unix(), user_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_password(
+        &self,
+        user_id: i64,
+        password_hash: String,
+    ) -> Result<(), AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
+                params![password_hash, now_unix(), user_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Sessions
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session(
+        &self,
+        user_id: i64,
+        token_hash: String,
+        csrf_token: String,
+        ip: String,
+        user_agent: String,
+        created_at: i64,
+        expires_at: i64,
+    ) -> Result<String, AppError> {
+        let id = crate::auth::random_hex(16);
+        let session_id = id.clone();
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO sessions
+                 (id, user_id, token_hash, csrf_token, ip, user_agent, created_at, last_active_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+                params![
+                    session_id,
+                    user_id,
+                    token_hash,
+                    csrf_token,
+                    ip,
+                    user_agent,
+                    created_at,
+                    expires_at
+                ],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn find_session_by_token_hash(
+        &self,
+        token_hash: String,
+    ) -> Result<Option<SessionRow>, AppError> {
+        self.with_conn(move |c| {
+            let s = c
+                .query_row(
+                    "SELECT s.id, s.user_id, u.username, u.role, s.csrf_token, s.ip, s.user_agent,
+                            s.created_at, s.last_active_at, s.expires_at
+                     FROM sessions s JOIN users u ON u.id = s.user_id
+                     WHERE s.token_hash = ?1",
+                    params![token_hash],
+                    |row| {
+                        Ok(SessionRow {
+                            id: row.get(0)?,
+                            user_id: row.get(1)?,
+                            username: row.get(2)?,
+                            role: row.get(3)?,
+                            csrf_token: row.get(4)?,
+                            ip: row.get(5)?,
+                            user_agent: row.get(6)?,
+                            created_at: row.get(7)?,
+                            last_active_at: row.get(8)?,
+                            expires_at: row.get(9)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(s)
+        })
+        .await
+    }
+
+    pub async fn touch_session(&self, session_id: String, now: i64) -> Result<(), AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "UPDATE sessions SET last_active_at = ?1 WHERE id = ?2",
+                params![now, session_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn delete_all_sessions(&self) -> Result<(), AppError> {
+        self.with_conn(|c| {
+            c.execute("DELETE FROM sessions", [])?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn delete_session_by_token_hash(
+        &self,
+        token_hash: String,
+    ) -> Result<usize, AppError> {
+        self.with_conn(move |c| {
+            let n = c.execute(
+                "DELETE FROM sessions WHERE token_hash = ?1",
+                params![token_hash],
+            )?;
+            Ok(n)
+        })
+        .await
+    }
+
+    pub async fn delete_session_for_user(
+        &self,
+        session_id: String,
+        user_id: i64,
+    ) -> Result<usize, AppError> {
+        self.with_conn(move |c| {
+            let n = c.execute(
+                "DELETE FROM sessions WHERE id = ?1 AND user_id = ?2",
+                params![session_id, user_id],
+            )?;
+            Ok(n)
+        })
+        .await
+    }
+
+    pub async fn delete_other_sessions(
+        &self,
+        user_id: i64,
+        keep_session_id: String,
+    ) -> Result<usize, AppError> {
+        self.with_conn(move |c| {
+            let n = c.execute(
+                "DELETE FROM sessions WHERE user_id = ?1 AND id <> ?2",
+                params![user_id, keep_session_id],
+            )?;
+            Ok(n)
+        })
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn delete_user_sessions(&self, user_id: i64) -> Result<usize, AppError> {
+        self.with_conn(move |c| {
+            let n = c.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
+            Ok(n)
+        })
+        .await
+    }
+
+    pub async fn list_sessions(&self, user_id: i64) -> Result<Vec<SessionInfo>, AppError> {
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT id, ip, user_agent, created_at, last_active_at, expires_at
+                 FROM sessions WHERE user_id = ?1 ORDER BY last_active_at DESC",
+            )?;
+            let rows = stmt.query_map(params![user_id], |row| {
+                Ok(SessionInfo {
+                    id: row.get(0)?,
+                    ip: row.get(1)?,
+                    user_agent: row.get(2)?,
+                    created_at: row.get(3)?,
+                    last_active_at: row.get(4)?,
+                    expires_at: row.get(5)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Audit logs
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_audit(
+        &self,
+        actor: String,
+        ip: String,
+        action: String,
+        target: String,
+        result: String,
+        detail: String,
+        duration_ms: i64,
+        created_at: i64,
+    ) -> Result<i64, AppError> {
+        self.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO audit_logs
+                 (actor, ip, action, target, result, detail, duration_ms, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    actor,
+                    ip,
+                    action,
+                    target,
+                    result,
+                    detail,
+                    duration_ms,
+                    created_at
+                ],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+    }
+
+    pub async fn list_audit(
+        &self,
+        page: u64,
+        page_size: u64,
+        action: Option<String>,
+    ) -> Result<(Vec<AuditRow>, u64), AppError> {
+        self.with_conn(move |c| {
+            let (total, mut rows): (u64, Vec<AuditRow>) = match action.as_deref() {
+                Some(a) if !a.is_empty() => {
+                    if let Some(stem) = a.strip_suffix('.') {
+                        let upper = format!("{stem}/");
+                        let total: i64 = c.query_row(
+                            "SELECT COUNT(*) FROM audit_logs WHERE action >= ?1 AND action < ?2",
+                            params![a, upper],
+                            |row| row.get(0),
+                        )?;
+                        let mut stmt = c.prepare(
+                            "SELECT id, actor, ip, action, target, result, detail, duration_ms, created_at
+                             FROM audit_logs WHERE action >= ?1 AND action < ?2
+                             ORDER BY id DESC LIMIT ?3 OFFSET ?4",
+                        )?;
+                        let mapped = stmt.query_map(
+                            params![a, upper, page_size as i64, ((page - 1) * page_size) as i64],
+                            |row| {
+                                Ok(AuditRow {
+                                    id: row.get(0)?,
+                                    actor: row.get(1)?,
+                                    ip: row.get(2)?,
+                                    action: row.get(3)?,
+                                    target: row.get(4)?,
+                                    result: row.get(5)?,
+                                    detail: row.get(6)?,
+                                    duration_ms: row.get(7)?,
+                                    created_at: row.get(8)?,
+                                })
+                            },
+                        )?;
+                        let mut v = Vec::new();
+                        for r in mapped {
+                            v.push(r?);
+                        }
+                        (total.max(0) as u64, v)
+                    } else {
+                        let total: i64 = c.query_row(
+                            "SELECT COUNT(*) FROM audit_logs WHERE action = ?1",
+                            params![a],
+                            |row| row.get(0),
+                        )?;
+                        let mut stmt = c.prepare(
+                            "SELECT id, actor, ip, action, target, result, detail, duration_ms, created_at
+                             FROM audit_logs WHERE action = ?1
+                             ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+                        )?;
+                        let mapped = stmt.query_map(
+                            params![a, page_size as i64, ((page - 1) * page_size) as i64],
+                            |row| {
+                                Ok(AuditRow {
+                                    id: row.get(0)?,
+                                    actor: row.get(1)?,
+                                    ip: row.get(2)?,
+                                    action: row.get(3)?,
+                                    target: row.get(4)?,
+                                    result: row.get(5)?,
+                                    detail: row.get(6)?,
+                                    duration_ms: row.get(7)?,
+                                    created_at: row.get(8)?,
+                                })
+                            },
+                        )?;
+                        let mut v = Vec::new();
+                        for r in mapped {
+                            v.push(r?);
+                        }
+                        (total.max(0) as u64, v)
+                    }
+                }
+                _ => {
+                    let total: i64 =
+                        c.query_row("SELECT COUNT(*) FROM audit_logs", [], |row| row.get(0))?;
+                    let mut stmt = c.prepare(
+                        "SELECT id, actor, ip, action, target, result, detail, duration_ms, created_at
+                         FROM audit_logs ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+                    )?;
+                    let mapped = stmt.query_map(
+                        params![page_size as i64, ((page - 1) * page_size) as i64],
+                        |row| {
+                            Ok(AuditRow {
+                                id: row.get(0)?,
+                                actor: row.get(1)?,
+                                ip: row.get(2)?,
+                                action: row.get(3)?,
+                                target: row.get(4)?,
+                                result: row.get(5)?,
+                                detail: row.get(6)?,
+                                duration_ms: row.get(7)?,
+                                created_at: row.get(8)?,
+                            })
+                        },
+                    )?;
+                    let mut v = Vec::new();
+                    for r in mapped {
+                        v.push(r?);
+                    }
+                    (total.max(0) as u64, v)
+                }
+            };
+            rows.shrink_to_fit();
+            Ok((rows, total))
+        })
+        .await
+    }
+}
+
+fn run_migrations(conn: &mut Connection) -> Result<(), AppError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version    INTEGER PRIMARY KEY NOT NULL,
+            applied_at INTEGER NOT NULL
+        );",
+    )?;
+    let mut applied: Vec<i64> = {
+        let mut stmt = conn.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
+        let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+        let mut v = Vec::new();
+        for r in rows {
+            v.push(r?);
+        }
+        v
+    };
+    for (version, sql) in MIGRATIONS {
+        if applied.contains(version) {
+            continue;
+        }
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![version, now_unix()],
+        )?;
+        tx.commit()?;
+        applied.push(*version);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, future::Future};
+
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut)
+    }
+
+    fn temp_db(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zaook-db-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir.join("zaook.db")
+    }
+
+    #[test]
+    fn opens_with_wal_and_seeds_theme() {
+        block_on(async {
+            let path = temp_db("wal");
+            let db = Db::open(&path).unwrap();
+            assert_eq!(db.journal_mode().await.unwrap(), "wal");
+            let migrations = db.migrations().await.unwrap();
+            assert_eq!(migrations.len(), MIGRATIONS.len());
+            assert_eq!(migrations[1].version, 2);
+
+            let settings = db.all_settings().await.unwrap();
+            assert_eq!(
+                settings.get(DEFAULT_THEME_KEY).map(String::as_str),
+                Some(DEFAULT_THEME_VALUE)
+            );
+            assert_eq!(
+                settings.get(ONBOARDING_KEY).map(String::as_str),
+                Some("false")
+            );
+            db.ping().await.unwrap();
+
+            db.set_setting(DEFAULT_THEME_KEY, "dark").await.unwrap();
+            let settings = db.all_settings().await.unwrap();
+            assert_eq!(
+                settings.get(DEFAULT_THEME_KEY).map(String::as_str),
+                Some("dark")
+            );
+
+            drop(db);
+            let reopened = Db::open(&path).unwrap();
+            assert_eq!(reopened.migrations().await.unwrap(), migrations);
+            let settings = reopened.all_settings().await.unwrap();
+            assert_eq!(
+                settings.get(DEFAULT_THEME_KEY).map(String::as_str),
+                Some("dark")
+            );
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+        });
+    }
+
+    #[tokio::test]
+    async fn metric_samples_migrate_roundtrip_and_expire_at_24_hours() {
+        let path = temp_db("metrics");
+        let db = Db::open(&path).unwrap();
+        let index: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT name FROM pragma_index_info('idx_metric_samples_ts')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, "ts");
+        let point = |ts| MetricPoint {
+            ts,
+            cpu_percent: 12.3,
+            mem_used_bytes: 123456,
+            mem_total_bytes: 456789,
+            load1: 0.42,
+            net_rx_bytes: 1000,
+            net_tx_bytes: 2000,
+            disk_used_bytes: 3000,
+            disk_total_bytes: 4000,
+            top_procs: Vec::new(),
+        };
+        for ts in [101, 100, 86_500] {
+            db.record_metric(point(ts)).await.unwrap();
+        }
+        assert_eq!(
+            db.metric_samples(100, 101).await.unwrap(),
+            [point(100), point(101)]
+        );
+        db.record_metric(point(86_501)).await.unwrap();
+        drop(db);
+        let reopened = Db::open(&path).unwrap();
+        assert_eq!(
+            reopened.metric_samples(0, 86_501).await.unwrap(),
+            [point(101), point(86_500), point(86_501)]
+        );
+        drop(reopened);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn user_session_and_audit_roundtrip() {
+        block_on(async {
+            let path = temp_db("auth");
+            let db = Db::open(&path).unwrap();
+            assert_eq!(db.count_users().await.unwrap(), 0);
+            let uid = db
+                .create_user("admin".into(), "hash".into(), 100)
+                .await
+                .unwrap();
+            assert_eq!(db.count_users().await.unwrap(), 1);
+            let u = db.find_user_by_username("admin").await.unwrap().unwrap();
+            assert_eq!(u.id, uid);
+            assert_eq!(u.password_hash, "hash");
+
+            let sid = db
+                .create_session(
+                    uid,
+                    "token-hash".into(),
+                    "csrf".into(),
+                    "127.0.0.1".into(),
+                    "ua".into(),
+                    100,
+                    1000,
+                )
+                .await
+                .unwrap();
+            let s = db
+                .find_session_by_token_hash("token-hash".into())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(s.id, sid);
+            assert_eq!(s.username, "admin");
+            assert_eq!(db.list_sessions(uid).await.unwrap().len(), 1);
+
+            let sid2 = db
+                .create_session(
+                    uid,
+                    "token-hash-2".into(),
+                    "csrf2".into(),
+                    "127.0.0.1".into(),
+                    "ua".into(),
+                    100,
+                    2000,
+                )
+                .await
+                .unwrap();
+            assert_eq!(db.delete_other_sessions(uid, sid).await.unwrap(), 1);
+            assert!(
+                db.find_session_by_token_hash("token-hash-2".into())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(db.list_sessions(uid).await.unwrap().len(), 1);
+            assert_eq!(db.delete_session_for_user(sid2, uid).await.unwrap(), 0);
+
+            db.insert_audit(
+                "admin".into(),
+                "127.0.0.1".into(),
+                "login".into(),
+                "admin".into(),
+                "success".into(),
+                "{}".into(),
+                5,
+                100,
+            )
+            .await
+            .unwrap();
+            db.insert_audit(
+                "admin".into(),
+                "127.0.0.1".into(),
+                "logout".into(),
+                "admin".into(),
+                "success".into(),
+                "{}".into(),
+                3,
+                101,
+            )
+            .await
+            .unwrap();
+            let (rows, total) = db.list_audit(1, 20, None).await.unwrap();
+            assert_eq!(total, 2);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].action, "logout");
+            let (rows, total) = db.list_audit(1, 20, Some("login".into())).await.unwrap();
+            assert_eq!(total, 1);
+            assert_eq!(rows.len(), 1);
+
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+        });
+    }
+
+    #[test]
+    fn audit_action_prefix_and_exact_filter() {
+        block_on(async {
+            let path = temp_db("audit-filter");
+            let db = Db::open(&path).unwrap();
+
+            let actions = [
+                "process.signal",
+                "process_other",
+                "service.action",
+                "service.unit_save",
+                "service.unit_rollback",
+                "foo%bar.x",
+                "fooXbar.x",
+                "foo_bar.y",
+            ];
+            for (i, act) in actions.iter().enumerate() {
+                db.insert_audit(
+                    "admin".into(),
+                    "127.0.0.1".into(),
+                    (*act).into(),
+                    "target".into(),
+                    "success".into(),
+                    "{}".into(),
+                    1,
+                    100 + i as i64,
+                )
+                .await
+                .unwrap();
+            }
+
+            // Prefix match: "process." matches only "process.signal"
+            let (rows, total) = db.list_audit(1, 20, Some("process.".into())).await.unwrap();
+            assert_eq!(total, 1);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].action, "process.signal");
+
+            // Prefix match with pagination and DESC order: "service."
+            let (rows, total) = db.list_audit(1, 2, Some("service.".into())).await.unwrap();
+            assert_eq!(total, 3);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].action, "service.unit_rollback");
+            assert_eq!(rows[1].action, "service.unit_save");
+
+            let (rows, total) = db.list_audit(2, 2, Some("service.".into())).await.unwrap();
+            assert_eq!(total, 3);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].action, "service.action");
+
+            // Exact match: "service.action" matches only itself; "service" matches none
+            let (rows, total) = db
+                .list_audit(1, 20, Some("service.action".into()))
+                .await
+                .unwrap();
+            assert_eq!(total, 1);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].action, "service.action");
+
+            let (rows, total) = db.list_audit(1, 20, Some("service".into())).await.unwrap();
+            assert_eq!(total, 0);
+            assert!(rows.is_empty());
+
+            // Wildcard characters in prefix must not over-match
+            let (rows, total) = db.list_audit(1, 20, Some("foo%bar.".into())).await.unwrap();
+            assert_eq!(total, 1);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].action, "foo%bar.x");
+
+            let (rows, total) = db.list_audit(1, 20, Some("foo_bar.".into())).await.unwrap();
+            assert_eq!(total, 1);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].action, "foo_bar.y");
+
+            let _ = fs::remove_dir_all(path.parent().unwrap());
+        });
+    }
+}

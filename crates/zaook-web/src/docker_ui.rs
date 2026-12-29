@@ -1,0 +1,1478 @@
+//! 阶段 7 前端：Docker 管理（容器 / 镜像 / 网络 / 卷 / Compose + 日志流 + 进容器终端）。
+
+mod compose;
+mod containers;
+mod logs;
+mod resources;
+
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::ops::Deref;
+use std::rc::Rc;
+use std::time::Duration;
+
+use nsh_base::theme;
+use nsh_core::{prelude::*, t};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::encode_segment;
+use crate::ui::mono_font;
+use crate::ui::{
+    Tone, button_danger, button_danger_outline, button_primary, button_secondary,
+    button_secondary_state, card, filter_chip, inline_alert, modal, status_badge,
+};
+
+const POLL_INTERVAL: Duration = Duration::from_secs(8);
+const NOTICE_TTL: Duration = Duration::from_secs(4);
+
+// ---------------------------------------------------------------------------
+// 后端 API 数据结构（严格对齐阶段 7 契约）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(super) struct ContainersSummary {
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub running: u64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub paused: u64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub stopped: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(super) struct CountSummary {
+    #[serde(default)]
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[allow(dead_code)]
+pub(super) struct DiskUsageItem {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub total_count: u64,
+    #[serde(default)]
+    pub active: u64,
+    #[serde(default)]
+    pub size: String,
+    #[serde(default)]
+    pub reclaimable: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(super) struct DockerSummary {
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub server_version: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub api_version: Option<String>,
+    #[serde(default)]
+    pub compose_version: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub os: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub containers: ContainersSummary,
+    #[serde(default)]
+    pub images: CountSummary,
+    #[serde(default)]
+    pub volumes: CountSummary,
+    #[serde(default)]
+    pub networks: CountSummary,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub disk_usage: Vec<DiskUsageItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(super) struct ContainerView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub short_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub image_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub command: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub created_at: String,
+    #[serde(default)]
+    pub ports: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub service: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub workdir: Option<String>,
+    #[serde(default)]
+    pub config_files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(super) struct ImageView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub short_id: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub dangling: bool,
+    #[serde(default)]
+    pub size: String,
+    #[serde(default)]
+    pub created: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(super) struct NetworkView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub short_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub internal: bool,
+    #[serde(default)]
+    pub ipv6: bool,
+    #[serde(default)]
+    pub containers: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(super) struct VolumeView {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub mountpoint: String,
+    #[serde(default)]
+    pub dangling: bool,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[allow(dead_code)]
+pub(super) struct ComposeContainerRef {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub service: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(super) struct ComposeProject {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub working_dir: String,
+    #[serde(default)]
+    pub config_files: Vec<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub services: Vec<String>,
+    #[serde(default)]
+    pub containers: Vec<ComposeContainerRef>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ItemsData<T> {
+    #[serde(default)]
+    items: Vec<T>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct ActionMessageData {
+    #[serde(default)]
+    pub message: String,
+}
+
+// ---------------------------------------------------------------------------
+// API 与辅助原语
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(super) struct DockerApiError {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+}
+
+pub(super) async fn api_req<T: DeserializeOwned>(
+    method: &str,
+    endpoint: &str,
+    body: Option<&Value>,
+) -> Result<T, DockerApiError> {
+    let path = format!("/api/v1/docker/{}", endpoint.trim_start_matches('/'));
+    let (status, raw) = crate::api_send(
+        method,
+        &path,
+        body,
+        crate::session_token().as_deref(),
+        crate::session_csrf().as_deref(),
+    )
+    .await
+    .map_err(|message| DockerApiError {
+        status: 0,
+        code: String::new(),
+        message,
+    })?;
+
+    if (200..300).contains(&status) {
+        crate::decode_api::<T>(status, &raw).map_err(|message| DockerApiError {
+            status,
+            code: String::new(),
+            message,
+        })
+    } else if let Ok(env) = serde_json::from_str::<crate::ApiErrorEnvelope>(&raw) {
+        let code = env.error.code;
+        let msg = env.error.message.trim().to_owned();
+        let message = if !msg.is_empty() {
+            msg
+        } else {
+            match code.as_str() {
+                "docker_unavailable" => t!("docker_ui.err_unavailable"),
+                "module_disabled" => t!("docker_ui.err_module_disabled"),
+                "container_not_running" => t!("docker_ui.err_container_not_running"),
+                _ => crate::decode_api_error(status, &raw),
+            }
+        };
+        Err(DockerApiError {
+            status,
+            code,
+            message,
+        })
+    } else {
+        Err(DockerApiError {
+            status,
+            code: String::new(),
+            message: crate::decode_api_error(status, &raw),
+        })
+    }
+}
+
+pub(super) fn dark_bg() -> AdaptiveColor {
+    let c = theme().background.dark;
+    AdaptiveColor { light: c, dark: c }
+}
+
+pub(super) fn dark_fg() -> AdaptiveColor {
+    let c = theme().foreground.dark;
+    AdaptiveColor { light: c, dark: c }
+}
+
+pub(super) fn dark_muted() -> AdaptiveColor {
+    let c = theme().muted_foreground.dark;
+    AdaptiveColor { light: c, dark: c }
+}
+
+pub(super) fn dark_err() -> AdaptiveColor {
+    let c = theme().destructive.dark;
+    AdaptiveColor { light: c, dark: c }
+}
+
+pub(super) fn small_btn(
+    label: impl IntoReactive<SharedString> + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    button_secondary_state(label, disabled, on_press)
+        .h(px(28.0))
+        .px(px(10.0))
+}
+
+pub(super) fn small_danger_btn(
+    label: impl IntoReactive<SharedString> + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    button_danger_outline(label, disabled, on_press)
+        .h(px(28.0))
+        .px(px(10.0))
+}
+
+pub(super) fn pill(label: impl IntoReactive<SharedString>) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .max_w_full()
+        .overflow_hidden()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(999.0))
+        .bg(move || theme().muted)
+        .child(
+            text(label)
+                .max_w_full()
+                .truncate()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// 状态与确认弹窗定义
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DockerTab {
+    Containers,
+    Images,
+    Networks,
+    Volumes,
+    Compose,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum ConfirmModal {
+    ContainerRemove { id: String, name: String },
+    ImageRemove { id: String, label: String },
+    PruneImages,
+    NetworkRemove { id: String, name: String },
+    VolumeRemove { name: String },
+    PruneVolumes,
+    ComposeDown { project: String },
+    ComposeRollback { path: String, backup: String },
+}
+
+impl ConfirmModal {
+    fn title(&self) -> String {
+        match self {
+            Self::ContainerRemove { .. } => t!("docker_ui.confirm_container_remove_title"),
+            Self::ImageRemove { .. } => t!("docker_ui.confirm_image_remove_title"),
+            Self::PruneImages => t!("docker_ui.confirm_prune_images_title"),
+            Self::NetworkRemove { .. } => t!("docker_ui.confirm_network_remove_title"),
+            Self::VolumeRemove { .. } => t!("docker_ui.confirm_volume_remove_title"),
+            Self::PruneVolumes => t!("docker_ui.confirm_prune_volumes_title"),
+            Self::ComposeDown { .. } => t!("docker_ui.confirm_compose_down_title"),
+            Self::ComposeRollback { .. } => t!("docker_ui.confirm_compose_rollback_title"),
+        }
+    }
+
+    fn body(&self) -> String {
+        match self {
+            Self::ContainerRemove { name, .. } => {
+                t!(
+                    "docker_ui.confirm_container_remove_body",
+                    name = name.clone()
+                )
+            }
+            Self::ImageRemove { label, .. } => {
+                t!("docker_ui.confirm_image_remove_body", name = label.clone())
+            }
+            Self::PruneImages => t!("docker_ui.confirm_prune_images_body"),
+            Self::NetworkRemove { name, .. } => {
+                t!("docker_ui.confirm_network_remove_body", name = name.clone())
+            }
+            Self::VolumeRemove { name } => {
+                t!("docker_ui.confirm_volume_remove_body", name = name.clone())
+            }
+            Self::PruneVolumes => t!("docker_ui.confirm_prune_volumes_body"),
+            Self::ComposeDown { project } => {
+                t!(
+                    "docker_ui.confirm_compose_down_body",
+                    name = project.clone()
+                )
+            }
+            Self::ComposeRollback { backup, .. } => {
+                t!(
+                    "docker_ui.confirm_compose_rollback_body",
+                    backup = backup.clone()
+                )
+            }
+        }
+    }
+
+    fn confirm_label(&self) -> String {
+        match self {
+            Self::ContainerRemove { .. }
+            | Self::ImageRemove { .. }
+            | Self::NetworkRemove { .. }
+            | Self::VolumeRemove { .. } => t!("docker_ui.delete"),
+            _ => t!("docker_ui.confirm"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct ComposeCreateResp {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub dir: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct PullResp {
+    #[serde(default)]
+    pub message: String,
+}
+
+pub(crate) struct DockerInner {
+    owner: Owner,
+    alive: Rc<Cell<bool>>,
+    paused: Rc<Cell<bool>>,
+    started: Rc<Cell<bool>>,
+    poll_gen: Cell<u64>,
+    notice_gen: Cell<u64>,
+    tab: Signal<DockerTab>,
+    summary: Signal<Option<DockerSummary>>,
+    summary_loading: Signal<bool>,
+    tab_loading: Signal<bool>,
+    busy: Signal<bool>,
+    error: Signal<Option<SharedString>>,
+    notice: Signal<Option<SharedString>>,
+    containers: Signal<Vec<ContainerView>>,
+    containers_loaded: Signal<bool>,
+    collapsed_groups: Signal<BTreeSet<String>>,
+    images: Signal<Vec<ImageView>>,
+    images_loaded: Signal<bool>,
+    networks: Signal<Vec<NetworkView>>,
+    networks_loaded: Signal<bool>,
+    volumes: Signal<Vec<VolumeView>>,
+    volumes_loaded: Signal<bool>,
+    compose_projects: Signal<Vec<ComposeProject>>,
+    compose_loaded: Signal<bool>,
+    confirm: Signal<Option<ConfirmModal>>,
+    logs: logs::LogModalState,
+    editor: compose::ComposeEditorState,
+    pub(super) create_open: Signal<bool>,
+    pub(super) create_name: Signal<String>,
+    pub(super) create_dir: Signal<String>,
+    pub(super) create_content: Signal<String>,
+    pub(super) create_error: Signal<Option<SharedString>>,
+    pub(super) create_busy: Signal<bool>,
+    pub(super) pull_open: Signal<bool>,
+    pub(super) pull_image: Signal<String>,
+    pub(super) pull_error: Signal<Option<SharedString>>,
+    pub(super) pull_busy: Signal<bool>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DockerState {
+    inner: Rc<DockerInner>,
+}
+
+impl Deref for DockerState {
+    type Target = DockerInner;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DockerState {
+    pub(crate) fn new() -> Self {
+        let owner = Owner::current();
+        Self {
+            inner: Rc::new(DockerInner {
+                owner,
+                alive: Rc::new(Cell::new(false)),
+                paused: Rc::new(Cell::new(false)),
+                started: Rc::new(Cell::new(false)),
+                poll_gen: Cell::new(0),
+                notice_gen: Cell::new(0),
+                tab: signal(DockerTab::Containers),
+                summary: signal(None),
+                summary_loading: signal(false),
+                tab_loading: signal(false),
+                busy: signal(false),
+                error: signal(None),
+                notice: signal(None),
+                containers: signal(Vec::new()),
+                containers_loaded: signal(false),
+                collapsed_groups: signal(BTreeSet::new()),
+                images: signal(Vec::new()),
+                images_loaded: signal(false),
+                networks: signal(Vec::new()),
+                networks_loaded: signal(false),
+                volumes: signal(Vec::new()),
+                volumes_loaded: signal(false),
+                compose_projects: signal(Vec::new()),
+                compose_loaded: signal(false),
+                confirm: signal(None),
+                logs: logs::LogModalState::new(owner),
+                editor: compose::ComposeEditorState::new(owner),
+                create_open: signal(false),
+                create_name: signal(String::new()),
+                create_dir: signal("/opt/".to_string()),
+                create_content: signal(String::new()),
+                create_error: signal(None),
+                create_busy: signal(false),
+                pull_open: signal(false),
+                pull_image: signal(String::new()),
+                pull_error: signal(None),
+                pull_busy: signal(false),
+            }),
+        }
+    }
+
+    pub(crate) fn ensure_started(&self) {
+        if !self.started.replace(true) {
+            self.alive.set(true);
+            self.load_summary(false, true);
+        }
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        let was_paused = self.paused.replace(paused);
+        // 首次探测失败或 Docker 不可用时没有轮询，重新打开页面需再次探测。
+        if was_paused
+            && !paused
+            && self.started.get()
+            && !self.summary_loading.get_untracked()
+            && self
+                .summary
+                .with_untracked(|s| s.as_ref().is_none_or(|v| !v.available))
+        {
+            self.load_summary(false, true);
+        }
+    }
+
+    // App 随后释放本次登录的 Owner，连同列表、日志缓存、编辑器草稿和在途任务。
+    pub(crate) fn reset(&self) {
+        self.alive.set(false);
+        self.started.set(false);
+        self.paused.set(false);
+        self.poll_gen.set(self.poll_gen.get().wrapping_add(1));
+        self.logs.close();
+    }
+
+    pub(super) fn set_error(&self, msg: String) {
+        self.error.set(Some(SharedString::from(msg)));
+    }
+
+    pub(super) fn set_notice(&self, msg: String) {
+        self.notice.set(Some(SharedString::from(msg)));
+        let token = self.notice_gen.get().wrapping_add(1);
+        self.notice_gen.set(token);
+        let st = self.clone();
+        self.owner.run(move || {
+            set_timeout(NOTICE_TTL, move || {
+                if st.alive.get() && st.notice_gen.get() == token {
+                    st.notice.set(None);
+                }
+            });
+        });
+    }
+
+    pub(super) fn load_summary(&self, silent: bool, load_active_tab: bool) {
+        if !silent {
+            self.summary_loading.set(true);
+            self.error.set(None);
+        }
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let res = api_req::<DockerSummary>("GET", "summary", None).await;
+            if !st.alive.get() {
+                return;
+            }
+            if !silent {
+                st.summary_loading.set(false);
+            }
+            match res {
+                Ok(data) => {
+                    let available = data.available;
+                    st.summary.set(Some(data));
+                    if available && load_active_tab && (!silent || !st.paused.get()) {
+                        st.load_tab(st.tab.get_untracked(), silent);
+                    }
+                    if available && !silent {
+                        st.schedule_poll();
+                    }
+                }
+                Err(e) => {
+                    if !silent {
+                        st.set_error(e.message);
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn load_tab(&self, tab: DockerTab, silent: bool) {
+        if !silent {
+            self.tab_loading.set(true);
+            self.error.set(None);
+        }
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let err = match tab {
+                DockerTab::Containers => {
+                    match api_req::<ItemsData<ContainerView>>("GET", "containers", None).await {
+                        Ok(d) => {
+                            if st.alive.get() {
+                                st.containers.set(d.items);
+                                st.containers_loaded.set(true);
+                            }
+                            None
+                        }
+                        Err(e) => Some(e.message),
+                    }
+                }
+                DockerTab::Images => {
+                    match api_req::<ItemsData<ImageView>>("GET", "images", None).await {
+                        Ok(d) => {
+                            if st.alive.get() {
+                                st.images.set(d.items);
+                                st.images_loaded.set(true);
+                            }
+                            None
+                        }
+                        Err(e) => Some(e.message),
+                    }
+                }
+                DockerTab::Networks => {
+                    match api_req::<ItemsData<NetworkView>>("GET", "networks", None).await {
+                        Ok(d) => {
+                            if st.alive.get() {
+                                st.networks.set(d.items);
+                                st.networks_loaded.set(true);
+                            }
+                            None
+                        }
+                        Err(e) => Some(e.message),
+                    }
+                }
+                DockerTab::Volumes => {
+                    match api_req::<ItemsData<VolumeView>>("GET", "volumes", None).await {
+                        Ok(d) => {
+                            if st.alive.get() {
+                                st.volumes.set(d.items);
+                                st.volumes_loaded.set(true);
+                            }
+                            None
+                        }
+                        Err(e) => Some(e.message),
+                    }
+                }
+                DockerTab::Compose => {
+                    match api_req::<ItemsData<ComposeProject>>("GET", "compose", None).await {
+                        Ok(d) => {
+                            if st.alive.get() {
+                                st.compose_projects.set(d.items);
+                                st.compose_loaded.set(true);
+                            }
+                            None
+                        }
+                        Err(e) => Some(e.message),
+                    }
+                }
+            };
+            if !st.alive.get() {
+                return;
+            }
+            if !silent {
+                st.tab_loading.set(false);
+            }
+            if let Some(msg) = err
+                && !silent
+            {
+                st.set_error(msg);
+            }
+        });
+    }
+
+    pub(super) fn refresh_all(&self, silent: bool) {
+        self.load_summary(silent, true);
+    }
+
+    pub(super) fn select_tab(&self, tab: DockerTab) {
+        if self.tab.get_untracked() == tab {
+            return;
+        }
+        self.tab.set(tab);
+        self.error.set(None);
+        let already_loaded = match tab {
+            DockerTab::Containers => self.containers_loaded.get_untracked(),
+            DockerTab::Images => self.images_loaded.get_untracked(),
+            DockerTab::Networks => self.networks_loaded.get_untracked(),
+            DockerTab::Volumes => self.volumes_loaded.get_untracked(),
+            DockerTab::Compose => self.compose_loaded.get_untracked(),
+        };
+        self.load_tab(tab, already_loaded);
+        self.schedule_poll();
+    }
+
+    pub(super) fn schedule_poll(&self) {
+        let token = self.poll_gen.get().wrapping_add(1);
+        self.poll_gen.set(token);
+        let st = self.clone();
+        self.owner.run(move || {
+            set_timeout(POLL_INTERVAL, move || {
+                if !st.alive.get() || st.poll_gen.get() != token {
+                    return;
+                }
+                let available = st
+                    .summary
+                    .with_untracked(|s| s.as_ref().is_some_and(|v| v.available));
+                if !st.paused.get()
+                    && available
+                    && !st.busy.get_untracked()
+                    && !st.editor.is_open()
+                    && !st.logs.is_open()
+                {
+                    st.load_summary(true, true);
+                }
+                st.schedule_poll();
+            });
+        });
+    }
+
+    pub(super) fn run_container_action(&self, id: String, action: &'static str) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        self.error.set(None);
+        let st = self.clone();
+        let endpoint = format!("containers/{}/action", encode_segment(&id));
+        let body = json!({ "action": action });
+        crate::spawn_root(self.owner, async move {
+            let res = api_req::<ActionMessageData>("POST", &endpoint, Some(&body)).await;
+            if !st.alive.get() {
+                return;
+            }
+            st.busy.set(false);
+            match res {
+                Ok(data) => {
+                    let msg = if data.message.trim().is_empty() {
+                        t!("docker_ui.action_done")
+                    } else {
+                        data.message
+                    };
+                    st.set_notice(msg);
+                    st.refresh_all(true);
+                }
+                Err(e) => st.set_error(e.message),
+            }
+        });
+    }
+
+    pub(super) fn run_compose_action(&self, project: String, action: &'static str, confirm: bool) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        self.error.set(None);
+        let st = self.clone();
+        let endpoint = format!("compose/{}/action", encode_segment(&project));
+        let body = json!({ "action": action, "confirm": confirm });
+        crate::spawn_root(self.owner, async move {
+            let res = api_req::<ActionMessageData>("POST", &endpoint, Some(&body)).await;
+            if !st.alive.get() {
+                return;
+            }
+            st.busy.set(false);
+            match res {
+                Ok(data) => {
+                    let msg = if data.message.trim().is_empty() {
+                        t!("docker_ui.action_done")
+                    } else {
+                        data.message
+                    };
+                    st.set_notice(msg);
+                    st.refresh_all(true);
+                }
+                Err(e) => st.set_error(e.message),
+            }
+        });
+    }
+
+    pub(super) fn open_confirm(&self, modal: ConfirmModal) {
+        self.confirm.set(Some(modal));
+    }
+
+    pub(super) fn open_logs(&self, id: String, short_id: String, name: String) {
+        self.logs.open(id, short_id, name);
+    }
+
+    pub(super) fn open_create_compose(&self) {
+        self.create_name.set(String::new());
+        self.create_dir.set("/opt/".to_string());
+        self.create_content.set(
+            "services:\n  web:\n    image: nginx:latest\n    ports:\n      - \"8080:80\"\n"
+                .to_string(),
+        );
+        self.create_error.set(None);
+        self.create_open.set(true);
+    }
+
+    pub(super) fn close_create_compose(&self) {
+        if !self.create_busy.get_untracked() {
+            self.create_open.set(false);
+        }
+    }
+
+    pub(super) fn submit_create_compose(&self) {
+        if self.create_busy.get_untracked() {
+            return;
+        }
+        let name = self.create_name.get_untracked().trim().to_string();
+        let dir = self.create_dir.get_untracked().trim().to_string();
+        let content = self.create_content.get_untracked();
+        if name.is_empty() || dir.is_empty() || content.trim().is_empty() {
+            self.create_error.set(Some(SharedString::from(t!(
+                "docker_ui.compose_create_required"
+            ))));
+            return;
+        }
+        self.create_busy.set(true);
+        self.create_error.set(None);
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let body = json!({"name": name, "dir": dir, "content": content});
+            let result = api_req::<ComposeCreateResp>("POST", "compose/create", Some(&body)).await;
+            if !st.alive.get() {
+                return;
+            }
+            match result {
+                Ok(resp) => {
+                    st.create_busy.set(false);
+                    st.create_open.set(false);
+                    st.set_notice(t!("docker_ui.compose_created", name = resp.name).to_string());
+                    st.load_tab(DockerTab::Compose, false);
+                    st.load_summary(true, false);
+                }
+                Err(e) => {
+                    st.create_busy.set(false);
+                    st.create_error.set(Some(SharedString::from(e.message)));
+                }
+            }
+        });
+    }
+
+    pub(super) fn open_pull_image(&self) {
+        self.pull_image.set(String::new());
+        self.pull_error.set(None);
+        self.pull_open.set(true);
+    }
+
+    pub(super) fn close_pull_image(&self) {
+        if !self.pull_busy.get_untracked() {
+            self.pull_open.set(false);
+        }
+    }
+
+    pub(super) fn submit_pull_image(&self) {
+        if self.pull_busy.get_untracked() {
+            return;
+        }
+        let image = self.pull_image.get_untracked().trim().to_string();
+        if image.is_empty() {
+            self.pull_error
+                .set(Some(SharedString::from(t!("docker_ui.pull_required"))));
+            return;
+        }
+        self.pull_busy.set(true);
+        self.pull_error.set(None);
+        let st = self.clone();
+        let image_req = image.clone();
+        crate::spawn_root(self.owner, async move {
+            let body = json!({"image": image_req});
+            let result = api_req::<PullResp>("POST", "images/pull", Some(&body)).await;
+            if !st.alive.get() {
+                return;
+            }
+            match result {
+                Ok(resp) => {
+                    st.pull_busy.set(false);
+                    st.pull_open.set(false);
+                    let message = if resp.message.trim().is_empty() {
+                        t!("docker_ui.pull_done", image = image.clone()).to_string()
+                    } else {
+                        t!(
+                            "docker_ui.pull_done_detail",
+                            image = image.clone(),
+                            detail = resp.message.trim()
+                        )
+                        .to_string()
+                    };
+                    st.set_notice(message);
+                    st.load_tab(DockerTab::Images, false);
+                    st.load_summary(true, false);
+                }
+                Err(e) => {
+                    st.pull_busy.set(false);
+                    st.pull_error.set(Some(SharedString::from(e.message)));
+                }
+            }
+        });
+    }
+
+    pub(super) fn open_compose_editor(&self, project: String, config_files: Vec<String>) {
+        if config_files.is_empty() {
+            return;
+        }
+        self.editor.open(project, config_files);
+    }
+
+    fn execute_confirm(&self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        let Some(action) = self.confirm.get_untracked() else {
+            return;
+        };
+        if let ConfirmModal::ComposeRollback { path, backup } = action {
+            self.confirm.set(None);
+            self.editor.execute_rollback(path, backup);
+            return;
+        }
+        self.busy.set(true);
+        self.error.set(None);
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let res = match action {
+                ConfirmModal::ContainerRemove { id, .. } => {
+                    let ep = format!("containers/{}/remove", encode_segment(&id));
+                    api_req::<ActionMessageData>(
+                        "POST",
+                        &ep,
+                        Some(&json!({ "force": false, "volumes": false, "confirm": true })),
+                    )
+                    .await
+                }
+                ConfirmModal::ImageRemove { id, .. } => {
+                    let ep = format!("images/{}/remove", encode_segment(&id));
+                    api_req::<ActionMessageData>(
+                        "POST",
+                        &ep,
+                        Some(&json!({ "force": false, "confirm": true })),
+                    )
+                    .await
+                }
+                ConfirmModal::PruneImages => {
+                    api_req::<ActionMessageData>(
+                        "POST",
+                        "prune",
+                        Some(&json!({ "scope": "images", "confirm": true })),
+                    )
+                    .await
+                }
+                ConfirmModal::NetworkRemove { id, .. } => {
+                    let ep = format!("networks/{}/remove", encode_segment(&id));
+                    api_req::<ActionMessageData>("POST", &ep, Some(&json!({ "confirm": true })))
+                        .await
+                }
+                ConfirmModal::VolumeRemove { name } => {
+                    let ep = format!("volumes/{}/remove", encode_segment(&name));
+                    api_req::<ActionMessageData>("POST", &ep, Some(&json!({ "confirm": true })))
+                        .await
+                }
+                ConfirmModal::PruneVolumes => {
+                    api_req::<ActionMessageData>(
+                        "POST",
+                        "volumes/prune",
+                        Some(&json!({ "confirm": true })),
+                    )
+                    .await
+                }
+                ConfirmModal::ComposeDown { project } => {
+                    let ep = format!("compose/{}/action", encode_segment(&project));
+                    api_req::<ActionMessageData>(
+                        "POST",
+                        &ep,
+                        Some(&json!({ "action": "down", "confirm": true })),
+                    )
+                    .await
+                }
+                ConfirmModal::ComposeRollback { .. } => unreachable!(),
+            };
+            if !st.alive.get() {
+                return;
+            }
+            st.busy.set(false);
+            st.confirm.set(None);
+            match res {
+                Ok(data) => {
+                    let msg = if data.message.trim().is_empty() {
+                        t!("docker_ui.action_done")
+                    } else {
+                        data.message
+                    };
+                    st.set_notice(msg);
+                    st.refresh_all(true);
+                }
+                Err(e) => st.set_error(e.message),
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 视图渲染
+// ---------------------------------------------------------------------------
+
+fn status_bar(state: DockerState) -> View {
+    let summary = state.summary;
+    let loading = state.summary_loading;
+    let busy = state.busy;
+    let refresh_st = state.clone();
+
+    card()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .px(px(16.0))
+        .py(px(12.0))
+        .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(status_badge(
+                            move || {
+                                let ver = summary
+                                    .get()
+                                    .and_then(|s| s.server_version)
+                                    .filter(|v| !v.trim().is_empty())
+                                    .unwrap_or_else(|| t!("common.unknown"));
+                                t!("docker_ui.version_docker", ver = ver)
+                            },
+                            || Tone::Success,
+                        ))
+                        .child(pill(move || {
+                            let ver = summary
+                                .get()
+                                .and_then(|s| s.compose_version)
+                                .filter(|v| !v.trim().is_empty())
+                                .unwrap_or_else(|| t!("docker_ui.compose_not_installed"));
+                            t!("docker_ui.version_compose", ver = ver)
+                        }))
+                        .child(pill(move || {
+                            let (running, total) = summary
+                                .get()
+                                .map(|s| (s.containers.running, s.containers.total))
+                                .unwrap_or((0, 0));
+                            t!(
+                                "docker_ui.stat_containers",
+                                running = running,
+                                total = total
+                            )
+                        }))
+                        .child(pill(move || {
+                            let total = summary.get().map(|s| s.images.total).unwrap_or(0);
+                            t!("docker_ui.stat_images", total = total)
+                        }))
+                        .child(pill(move || {
+                            let total = summary.get().map(|s| s.volumes.total).unwrap_or(0);
+                            t!("docker_ui.stat_volumes", total = total)
+                        }))
+                        .child(pill(move || {
+                            let total = summary.get().map(|s| s.networks.total).unwrap_or(0);
+                            t!("docker_ui.stat_networks", total = total)
+                        })),
+                )
+                .child(button_secondary_state(
+                    move || {
+                        if loading.get() {
+                            t!("docker_ui.refreshing")
+                        } else {
+                            t!("docker_ui.refresh")
+                        }
+                    },
+                    move || loading.get() || busy.get(),
+                    move || refresh_st.refresh_all(false),
+                )),
+        )
+        .child(tab_chips(state))
+}
+
+fn tab_chips(state: DockerState) -> View {
+    let tab_sig = state.tab;
+    let items: [(DockerTab, &'static str); 5] = [
+        (DockerTab::Containers, "docker_ui.tab_containers"),
+        (DockerTab::Images, "docker_ui.tab_images"),
+        (DockerTab::Networks, "docker_ui.tab_networks"),
+        (DockerTab::Volumes, "docker_ui.tab_volumes"),
+        (DockerTab::Compose, "docker_ui.tab_compose"),
+    ];
+    let mut row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0));
+    for (target, key) in items {
+        let st = state.clone();
+        row = row.child(filter_chip(
+            t!(key),
+            move || tab_sig.get() == target,
+            move || st.select_tab(target),
+        ));
+    }
+    row
+}
+
+fn unavailable_card(state: DockerState) -> View {
+    let summary = state.summary;
+    let loading = state.summary_loading;
+    let retry_st = state.clone();
+    view()
+        .w_full()
+        .flex_1()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .py(px(40.0))
+        .child(
+            card()
+                .w(move || px(540.0_f32.min((window().width.0 - 32.0).max(260.0))))
+                .max_w_full()
+                .overflow_hidden()
+                .items_start()
+                .gap(px(14.0))
+                .child(
+                    text(t!("docker_ui.unavailable_title"))
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(inline_alert(
+                    move || {
+                        let msg = summary.get().map(|s| s.message).unwrap_or_default();
+                        if msg.trim().is_empty() {
+                            t!("docker_ui.err_unavailable")
+                        } else {
+                            msg
+                        }
+                    },
+                    || Tone::Warning,
+                ))
+                .child(
+                    text(t!("docker_ui.unavailable_hint"))
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .justify_end()
+                        .child(button_primary(t!("docker_ui.redetect"), move || {
+                            if !loading.get_untracked() {
+                                retry_st.load_summary(false, true);
+                            }
+                        })),
+                ),
+        )
+}
+
+fn banners(state: DockerState) -> View {
+    let error = state.error;
+    let notice = state.notice;
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(8.0))
+        .child(when(
+            move || error.with(Option::is_some),
+            move || {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .min_w(px(0.0))
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(inline_alert(
+                                move || error.get().map(|s| s.to_string()).unwrap_or_default(),
+                                || Tone::Danger,
+                            )),
+                    )
+                    .child(small_btn(
+                        t!("docker_ui.close"),
+                        || false,
+                        move || {
+                            error.set(None);
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || notice.with(Option::is_some),
+            move || {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .min_w(px(0.0))
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(inline_alert(
+                                move || notice.get().map(|s| s.to_string()).unwrap_or_default(),
+                                || Tone::Success,
+                            )),
+                    )
+                    .child(small_btn(
+                        t!("docker_ui.close"),
+                        || false,
+                        move || {
+                            notice.set(None);
+                        },
+                    ))
+            },
+        ))
+}
+
+fn confirm_overlay(state: DockerState) -> AnyElement {
+    let confirm = state.confirm;
+    let busy = state.busy;
+    when(
+        move || confirm.with(Option::is_some),
+        move || {
+            let st_exec = state.clone();
+            let content = card()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .gap(px(14.0))
+                .child(
+                    text(move || confirm.get().map(|c| c.title()).unwrap_or_default())
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(move || confirm.get().map(|c| c.body()).unwrap_or_default())
+                        .text_size(px(13.0))
+                        .line_height(px(20.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(button_secondary(t!("docker_ui.cancel"), move || {
+                            if !busy.get_untracked() {
+                                confirm.set(None);
+                            }
+                        }))
+                        .child(button_danger(
+                            move || {
+                                confirm
+                                    .get()
+                                    .map(|c| c.confirm_label())
+                                    .unwrap_or_else(|| t!("docker_ui.confirm"))
+                            },
+                            move || st_exec.execute_confirm(),
+                        )),
+                );
+            modal(460.0, content, move || {
+                if !busy.get_untracked() {
+                    confirm.set(None);
+                }
+            })
+        },
+    )
+    .into_element()
+}
+
+/// 独立挂载时，页面自身拥有会话；经典与桌面布局使用 App 传入的状态。
+#[allow(dead_code)]
+pub fn page() -> View {
+    let state = DockerState::new();
+    let session = state.clone();
+    cleanup(move || session.reset());
+    page_with_state(state)
+}
+
+pub(crate) fn page_with_state(state: DockerState) -> View {
+    state.ensure_started();
+    state.set_paused(false);
+    let mounted = state.clone();
+    cleanup(move || mounted.set_paused(true));
+
+    let summary = state.summary;
+    let summary_loading = state.summary_loading;
+    let tab = state.tab;
+    let st_body = state.clone();
+    let st_unavail = state.clone();
+    let st_bar = state.clone();
+    let st_banners = state.clone();
+    let st_confirm = state.clone();
+    let st_editor = state.clone();
+    let st_logs = state.clone();
+    let st_create = state.clone();
+    let st_pull = state.clone();
+
+    view()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .flex_col()
+        .child(
+            scroll().flex_1().min_w(px(0.0)).child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(14.0))
+                    .px(px(16.0))
+                    .py(px(14.0))
+                    .child(banners(st_banners))
+                    .child(dynamic(move || {
+                        let sum = summary.get();
+                        match sum {
+                            None => {
+                                if summary_loading.get() {
+                                    view()
+                                        .py(px(24.0))
+                                        .child(
+                                            text(t!("docker_ui.loading"))
+                                                .text_size(px(13.0))
+                                                .text_color(move || theme().muted_foreground),
+                                        )
+                                        .into_element()
+                                } else {
+                                    view().into_element()
+                                }
+                            }
+                            Some(s) if !s.available => {
+                                unavailable_card(st_unavail.clone()).into_element()
+                            }
+                            Some(_) => {
+                                let body_st = st_body.clone();
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex_col()
+                                    .gap(px(14.0))
+                                    .child(status_bar(st_bar.clone()))
+                                    .child(dynamic(move || match tab.get() {
+                                        DockerTab::Containers => {
+                                            containers::tab_view(body_st.clone()).into_element()
+                                        }
+                                        DockerTab::Images => {
+                                            resources::images_view(body_st.clone()).into_element()
+                                        }
+                                        DockerTab::Networks => {
+                                            resources::networks_view(body_st.clone()).into_element()
+                                        }
+                                        DockerTab::Volumes => {
+                                            resources::volumes_view(body_st.clone()).into_element()
+                                        }
+                                        DockerTab::Compose => {
+                                            compose::tab_view(body_st.clone()).into_element()
+                                        }
+                                    }))
+                                    .into_element()
+                            }
+                        }
+                    })),
+            ),
+        )
+        .child(confirm_overlay(st_confirm))
+        .child(compose::editor_overlay(st_editor))
+        .child(logs::overlay(st_logs))
+        .child(compose::create_overlay(st_create))
+        .child(resources::pull_overlay(st_pull))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remount_keeps_compose_draft_and_does_not_restart_loading() {
+        crate::with_page_owner(|| {
+            let state = DockerState::new();
+            let (page, _) = nsh_core::element::create_root(|| page_with_state(state.clone()));
+            state.summary.set(Some(DockerSummary {
+                available: true,
+                ..Default::default()
+            }));
+            state.summary_loading.set(false);
+            state.select_tab(DockerTab::Compose);
+            state.open_create_compose();
+            state.create_content.set("services: {}".to_owned());
+            page.dispose();
+            assert!(state.paused.get());
+            let (page, _) = nsh_core::element::create_root(|| page_with_state(state.clone()));
+            assert!(!state.paused.get());
+            assert!(!state.summary_loading.get_untracked());
+            assert_eq!(state.tab.get_untracked(), DockerTab::Compose);
+            assert!(state.create_open.get_untracked());
+            assert_eq!(state.create_content.get_untracked(), "services: {}");
+            state.open_logs("abc".into(), "abc".into(), "app".into());
+            page.dispose();
+            state.reset();
+            assert!(!state.logs.is_open());
+        });
+    }
+}

@@ -1,0 +1,202 @@
+use std::time::Duration;
+
+use nsh_base::{button, theme};
+use nsh_core::{prelude::*, t};
+
+use super::{CHROME_Z, Desktop, TOPBAR_HEIGHT};
+use crate::{
+    ThemeMode,
+    icons::{Icon, ui_icon},
+    monitor::{MonitorState, Sample, fmt_bytes},
+    now_ms,
+};
+
+fn rate(values: impl Iterator<Item = f64>) -> String {
+    match values.reduce(|a, b| a + b) {
+        Some(sum) => format!("{}/s", fmt_bytes(sum.round() as u64)),
+        None => t!("common.unknown"),
+    }
+}
+
+pub(crate) fn cpu_label(sample: Option<&Sample>) -> String {
+    sample
+        .and_then(|s| s.cpu.usage_pct)
+        .map_or_else(|| t!("common.unknown"), |pct| format!("{pct:.0}%"))
+}
+
+pub(crate) fn memory_label(sample: Option<&Sample>, compact: bool) -> String {
+    match sample.map(|s| &s.memory) {
+        Some(m) if m.total_bytes > 0 && compact => {
+            format!("{:.0}%", m.used_bytes as f64 / m.total_bytes as f64 * 100.0)
+        }
+        Some(m) if m.total_bytes > 0 => {
+            format!("{} / {}", fmt_bytes(m.used_bytes), fmt_bytes(m.total_bytes))
+        }
+        _ => t!("common.unknown"),
+    }
+}
+
+pub(crate) fn network_rates(sample: Option<&Sample>) -> (String, String) {
+    let interfaces = sample.map_or(&[][..], |s| s.networks.as_slice());
+    let rx = rate(interfaces.iter().filter_map(|n| n.rx_bytes_per_sec));
+    let tx = rate(interfaces.iter().filter_map(|n| n.tx_bytes_per_sec));
+    (rx, tx)
+}
+
+fn metrics(sample: Option<&Sample>, compact: bool) -> String {
+    let (rx, tx) = network_rates(sample);
+    t!(
+        "desktop_ui.metrics",
+        cpu = cpu_label(sample),
+        memory = memory_label(sample, compact),
+        rx = rx,
+        tx = tx
+    )
+}
+
+pub(crate) fn metrics_label(sample: Option<&Sample>, compact: bool) -> String {
+    metrics(sample, compact)
+}
+
+fn clock() -> impl IntoElement {
+    // 与面板其他时间一样按 UTC+8 显示。定时器随本次桌面挂载的 Owner 一起释放。
+    let minute = signal(now_ms() / 60_000);
+    set_interval(Duration::from_secs(1), move || {
+        minute.set(now_ms() / 60_000)
+    });
+    text(move || {
+        let mut value = crate::pages::format_clock_utc8(minute.get() * 60_000);
+        value.truncate(5);
+        value
+    })
+    .text_size(px(12.0))
+    .font_weight(FontWeight::SEMIBOLD)
+    .text_color(move || theme().foreground)
+}
+
+fn tool(label: String, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
+    button()
+        .flex_none()
+        .h(px(25.0))
+        .px(px(6.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .rounded(px(6.0))
+        .hover(|s| s.bg(move || theme().accent))
+        .accessibility_label(label)
+        .on_press(press)
+}
+
+pub(super) fn topbar(
+    desk: Desktop,
+    monitor: &MonitorState,
+    theme_mode: Signal<ThemeMode>,
+    username: Signal<Option<SharedString>>,
+    logout_busy: Signal<bool>,
+    on_cycle_theme: impl Fn() + 'static,
+    on_logout: impl Fn() + 'static,
+) -> View {
+    monitor.ensure_connected();
+    let latest = monitor.latest;
+    let compact = computed(move || desk.viewport.get().0 < 1000.0);
+    let switch = t!("desktop_ui.mode_switch_classic");
+    view()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .w_full()
+        .h(px(TOPBAR_HEIGHT))
+        .z_index(CHROME_Z)
+        .flex_row()
+        .items_center()
+        .gap(move || px(if compact.get() { 4.0 } else { 10.0 }))
+        .px(px(10.0))
+        .bg(move || theme().background.opacity(0.82))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .w(px(8.0))
+                .h(px(8.0))
+                .rounded(px(4.0))
+                .bg(move || theme().primary),
+        )
+        .child(
+            text(t!("app.name"))
+                .text_size(px(14.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(move || {
+                desk.active.get().map_or_else(
+                    || t!("desktop_ui.desktop_title"),
+                    |app| app.to_page().title(),
+                )
+            })
+            .truncate()
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().foreground),
+        )
+        .child(
+            tool(switch.clone(), move || desk.switch_mode(false))
+                .child(ui_icon(Icon::PanelRight, 14.0).text_color(move || theme().primary))
+                .child(
+                    text(switch)
+                        .text_size(px(11.0))
+                        .text_color(move || theme().primary),
+                ),
+        )
+        .child(view().flex_1())
+        .child(
+            text(move || latest.with(|sample| metrics(sample.as_ref(), compact.get())))
+                .truncate()
+                .text_size(px(11.0))
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            tool(t!("common.toggle_theme"), on_cycle_theme)
+                .child(crate::theme_icon(theme_mode))
+                .child(when(
+                    move || !compact.get(),
+                    move || {
+                        text(move || theme_mode.get().label())
+                            .text_size(px(11.0))
+                            .text_color(move || theme().foreground)
+                    },
+                )),
+        )
+        .child(
+            tool(t!("desktop_ui.wallpaper_picker"), move || {
+                desk.wallpaper_open.update(|open| *open = !*open);
+            })
+            .child(ui_icon(Icon::Images, 16.0).text_color(move || theme().foreground)),
+        )
+        .child(clock())
+        .child(
+            text(move || username.get().unwrap_or_default())
+                .max_w(move || px(if compact.get() { 54.0 } else { 110.0 }))
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            tool(t!("auth.logout"), on_logout)
+                .disabled(move || logout_busy.get())
+                .disabled_style(|s| s.opacity(0.6))
+                .child(
+                    text(move || {
+                        if logout_busy.get() {
+                            t!("auth.logout_busy")
+                        } else {
+                            t!("auth.logout")
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .text_color(move || theme().destructive),
+                ),
+        )
+}

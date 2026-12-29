@@ -1,0 +1,746 @@
+//! 后台任务中心组件：支持轮询、任务状态展示、任务取消、清空已完成及完整的单元测试。
+//!
+//! 本文件由主控在合并时通过 `mod task_ui;` 接入导航，接入前允许整体 dead_code。
+
+#![allow(dead_code)]
+
+use std::time::Duration;
+
+use nsh_base::{button, theme};
+use nsh_core::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::icons::{Icon, icon, ui_icon};
+use crate::ui::{
+    Tone, button_danger_outline, button_secondary_state, card, inline_alert, modal, status_badge,
+};
+
+/// 轮询间隔：4 秒
+const POLL_INTERVAL: Duration = Duration::from_secs(4);
+
+// ---------------------------------------------------------------------------
+// 后端 API 契约数据类型
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
+pub struct TaskItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub status: String, // "running" | "done" | "failed" | "cancelled"
+    #[serde(default)]
+    pub progress: Option<u8>,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub cancellable: bool,
+    #[serde(default)]
+    pub ref_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
+pub struct TaskList {
+    #[serde(default)]
+    pub items: Vec<TaskItem>,
+    #[serde(default)]
+    pub running: usize,
+    #[serde(default)]
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
+pub struct CancelTaskResp {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
+pub struct ClearTasksResp {
+    #[serde(default)]
+    pub cleared: usize,
+}
+
+// ---------------------------------------------------------------------------
+// 格式化与状态辅助函数（公开供单元测试验证）
+// ---------------------------------------------------------------------------
+
+/// 格式化耗时：
+/// - `< 60,000 ms` 为 `"{secs}s"`
+/// - `>= 60,000 ms` 为 `"{mins}m {rem_secs}s"`
+pub fn fmt_elapsed(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    if total_secs < 60 {
+        format!("{}s", total_secs)
+    } else {
+        let mins = total_secs / 60;
+        let rem_secs = total_secs % 60;
+        format!("{}m {}s", mins, rem_secs)
+    }
+}
+
+/// 状态元数据映射：返回 `(文案, Tone)`
+pub fn status_meta(status: &str) -> (&'static str, Tone) {
+    match status {
+        "running" => ("运行中", Tone::Info),
+        "done" => ("已完成", Tone::Success),
+        "failed" => ("失败", Tone::Danger),
+        "cancelled" => ("已取消", Tone::Muted),
+        _ => ("已取消", Tone::Muted),
+    }
+}
+
+/// 根据任务 `kind` 选择对应的图标
+pub fn task_kind_icon(kind: &str) -> Icon {
+    match kind {
+        "archive" | "compress" | "extract" => Icon::FileArchive,
+        "upload" => Icon::Upload,
+        "download" => Icon::Download,
+        "docker" => Icon::Docker,
+        "copy" => Icon::Copy,
+        "delete" | "remove" => Icon::Trash2,
+        _ => Icon::Refresh,
+    }
+}
+
+/// 计算有效耗时（优先取 `elapsed_ms`，若为 0 且有 `finished_at_ms` 则用时间差兜底）
+pub fn effective_elapsed_ms(item: &TaskItem) -> u64 {
+    if item.elapsed_ms > 0 {
+        item.elapsed_ms
+    } else if let Some(fin) = item.finished_at_ms {
+        fin.saturating_sub(item.started_at_ms)
+    } else {
+        0
+    }
+}
+
+/// 判断是否有已结束（可清空）的任务
+pub fn has_finished_tasks(items: &[TaskItem]) -> bool {
+    items.iter().any(|i| i.status != "running")
+}
+
+// ---------------------------------------------------------------------------
+// 状态管理器
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub struct TaskCenterState {
+    pub open: Signal<bool>,
+    pub items: Signal<Vec<TaskItem>>,
+    pub running_count: Signal<usize>,
+    pub total_count: Signal<usize>,
+    pub error_msg: Signal<Option<String>>,
+    pub action_busy: Signal<bool>,
+    pub alive: Signal<bool>,
+    pub poll_gen: Signal<u64>,
+    pub owner: Owner,
+}
+
+impl TaskCenterState {
+    pub fn new() -> Self {
+        let owner = Owner::current();
+        Self {
+            open: signal(false),
+            items: signal(Vec::new()),
+            running_count: signal(0),
+            total_count: signal(0),
+            error_msg: signal(None),
+            action_busy: signal(false),
+            alive: signal(true),
+            poll_gen: signal(0),
+            owner,
+        }
+    }
+
+    pub fn stop(self) {
+        self.alive.set(false);
+        self.poll_gen
+            .set(self.poll_gen.get_untracked().wrapping_add(1));
+    }
+
+    pub fn fetch_tasks(self, silent: bool) {
+        let st = self;
+        crate::spawn_root(st.owner, async move {
+            if !st.alive.get_untracked() {
+                return;
+            }
+            match crate::api_get_authed::<TaskList>("/api/v1/tasks").await {
+                Ok(list) => {
+                    if !st.alive.get_untracked() {
+                        return;
+                    }
+                    st.items.set(list.items);
+                    st.running_count.set(list.running);
+                    st.total_count.set(list.total);
+                    if !silent {
+                        st.error_msg.set(None);
+                    }
+                }
+                Err(err) => {
+                    if !st.alive.get_untracked() {
+                        return;
+                    }
+                    if !silent {
+                        st.error_msg.set(Some(format!("加载后台任务失败: {}", err)));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn cancel_task(self, id: String) {
+        let st = self;
+        if st.action_busy.get_untracked() {
+            return;
+        }
+        st.action_busy.set(true);
+        st.error_msg.set(None);
+
+        crate::spawn_root(st.owner, async move {
+            let path = format!("/api/v1/tasks/{}/cancel", urlencoding_path(&id));
+            match crate::api_post_authed::<CancelTaskResp>(&path, &json!({})).await {
+                Ok(_) => {
+                    if !st.alive.get_untracked() {
+                        return;
+                    }
+                    st.action_busy.set(false);
+                    st.fetch_tasks(false);
+                }
+                Err(err) => {
+                    if !st.alive.get_untracked() {
+                        return;
+                    }
+                    st.action_busy.set(false);
+                    st.error_msg.set(Some(format!("取消任务失败: {}", err)));
+                }
+            }
+        });
+    }
+
+    pub fn clear_finished(self) {
+        let st = self;
+        if st.action_busy.get_untracked() {
+            return;
+        }
+        st.action_busy.set(true);
+        st.error_msg.set(None);
+
+        crate::spawn_root(st.owner, async move {
+            match crate::api_post_authed::<ClearTasksResp>("/api/v1/tasks/clear", &json!({})).await
+            {
+                Ok(_) => {
+                    if !st.alive.get_untracked() {
+                        return;
+                    }
+                    st.action_busy.set(false);
+                    // 本地先行过滤保留 running 项，提升响应感并同步刷新
+                    let current_items = st.items.get_untracked();
+                    let remaining: Vec<TaskItem> = current_items
+                        .into_iter()
+                        .filter(|i| i.status == "running")
+                        .collect();
+                    let run_cnt = remaining.len();
+                    st.items.set(remaining);
+                    st.running_count.set(run_cnt);
+                    st.total_count.set(run_cnt);
+                    st.fetch_tasks(true);
+                }
+                Err(err) => {
+                    if !st.alive.get_untracked() {
+                        return;
+                    }
+                    st.action_busy.set(false);
+                    st.error_msg
+                        .set(Some(format!("清空已完成任务失败: {}", err)));
+                }
+            }
+        });
+    }
+}
+
+/// 简易路径安全编码（替换斜杠等防注入，一般 id 不含特殊字符）
+fn urlencoding_path(s: &str) -> String {
+    s.replace('/', "%2F")
+}
+
+// ---------------------------------------------------------------------------
+// 顶栏入口按钮与弹出面板组件
+// ---------------------------------------------------------------------------
+
+/// 后台任务中心入口及弹出面板
+pub fn task_center() -> impl IntoElement {
+    let state = TaskCenterState::new();
+
+    // 挂载时初始抓取一次
+    state.fetch_tasks(true);
+
+    // 启动 4 秒循环轮询
+    {
+        let st = state;
+        set_interval(POLL_INTERVAL, move || {
+            if !st.alive.get_untracked() {
+                return;
+            }
+            st.fetch_tasks(true);
+        });
+    }
+
+    // 组件清理时销毁生命周期
+    cleanup({
+        let st = state;
+        move || st.stop()
+    });
+
+    let st_btn = state;
+    let st_panel = state;
+
+    view()
+        .flex_row()
+        .items_center()
+        .child(
+            // 入口按钮
+            button()
+                .h(px(32.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
+                .hover(move |s| s.bg(move || theme().accent))
+                .on_press(move || {
+                    st_btn.open.set(true);
+                    st_btn.fetch_tasks(false);
+                })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(Icon::Refresh).text_color(move || theme().foreground))
+                        .child(
+                            text("后台任务")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(when(
+                            move || st_btn.running_count.get() > 0,
+                            move || {
+                                let running = st_btn.running_count;
+                                view()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(999.0))
+                                    .bg(move || theme().primary)
+                                    .child(
+                                        text(move || format!("{}", running.get()))
+                                            .text_color(move || theme().primary_foreground)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                            },
+                        )),
+                ),
+        )
+        .child(when(
+            move || st_panel.open.get(),
+            move || {
+                let st_m = st_panel;
+                let cancel_fn = move || {
+                    st_m.open.set(false);
+                };
+
+                let content_view = {
+                    let st_c = st_panel;
+                    render_task_panel_content(st_c)
+                };
+
+                modal(460.0, content_view, cancel_fn)
+            },
+        ))
+}
+
+/// 渲染后台任务弹出面板内部主体
+fn render_task_panel_content(st: TaskCenterState) -> View {
+    let st_head = st;
+    let st_list = st;
+    let st_clear = st;
+    let st_close = st;
+    let st_alert = st;
+    let st_empty = st;
+
+    card()
+        .w_full()
+        .p(px(0.0))
+        .gap(px(0.0))
+        .overflow_hidden()
+        .child(
+            // 头部
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .p(px(16.0))
+                .border_b_1()
+                .border_color(move || theme().border)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text("后台任务")
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            text(move || {
+                                let run = st_head.running_count.get();
+                                format!("运行中 {} 项", run)
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            // 清空已完成按钮
+                            button_secondary_state(
+                                "清空已完成",
+                                move || {
+                                    let items = st_clear.items.get();
+                                    let busy = st_clear.action_busy.get();
+                                    busy || !has_finished_tasks(&items)
+                                },
+                                move || {
+                                    st_clear.clear_finished();
+                                },
+                            ),
+                        )
+                        .child(
+                            // 关闭按钮
+                            button()
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(6.0))
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .bg(move || theme().muted)
+                                .hover(move |s| s.bg(move || theme().accent))
+                                .accessibility_label("关闭")
+                                .on_press(move || {
+                                    st_close.open.set(false);
+                                })
+                                .child(
+                                    text("×")
+                                        .text_size(px(16.0))
+                                        .text_color(move || theme().foreground),
+                                ),
+                        ),
+                ),
+        )
+        .child(when(
+            move || st_alert.error_msg.get().is_some(),
+            move || {
+                let err_sig = st_alert.error_msg;
+                view().p(px(12.0)).child(inline_alert(
+                    move || err_sig.get().unwrap_or_default(),
+                    || Tone::Danger,
+                ))
+            },
+        ))
+        .child(
+            // 列表区域或空状态
+            view()
+                .flex_col()
+                .child(when(
+                    move || st_empty.items.with(Vec::is_empty),
+                    move || {
+                        view()
+                            .flex_row()
+                            .justify_center()
+                            .items_center()
+                            .p(px(40.0))
+                            .child(
+                                text("暂无后台任务")
+                                    .text_size(px(14.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || !st_empty.items.with(Vec::is_empty),
+                    move || {
+                        scroll().max_h(px(400.0)).p(px(12.0)).child(each(
+                            move || st_list.items.get(),
+                            |item| item.id.clone(),
+                            move |item, _index| render_task_item(st_list, item),
+                        ))
+                    },
+                )),
+        )
+}
+
+/// 渲染单条任务卡片（接收 ReadSignal<TaskItem> 确保响应式）
+fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
+    let st_cancel = st;
+    let task_id_for_cancel = item;
+
+    card().mb(px(8.0)).p(px(12.0)).child(
+        view()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                // 第一行：图标 + 标题 + 状态徽标
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(dynamic(move || {
+                                let kind = item.with(|t| t.kind.clone());
+                                ui_icon(task_kind_icon(&kind), 16.0)
+                                    .text_color(move || theme().muted_foreground)
+                            }))
+                            .child(
+                                text(move || {
+                                    let t = item.get();
+                                    if t.title.is_empty() { t.id } else { t.title }
+                                })
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                text(move || {
+                                    let t = item.get();
+                                    fmt_elapsed(effective_elapsed_ms(&t))
+                                })
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground),
+                            )
+                            .child(status_badge(
+                                move || {
+                                    let st_str = item.with(|t| t.status.clone());
+                                    status_meta(&st_str).0
+                                },
+                                move || {
+                                    let st_str = item.with(|t| t.status.clone());
+                                    status_meta(&st_str).1
+                                },
+                            )),
+                    ),
+            )
+            .child(when(
+                move || !item.with(|t| t.target.is_empty()),
+                move || {
+                    let target_sig = item;
+                    text(move || target_sig.with(|t| t.target.clone()))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground)
+                        .truncate()
+                },
+            ))
+            .child(when(
+                move || item.with(|t| t.progress.is_some()),
+                move || {
+                    let prog_sig = item;
+                    view()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            view().flex_row().items_center().justify_between().child(
+                                text(move || {
+                                    let pct = prog_sig.with(|t| t.progress.unwrap_or(0).min(100));
+                                    format!("进度: {}%", pct)
+                                })
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground),
+                            ),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .h(px(6.0))
+                                .rounded(px(999.0))
+                                .bg(move || theme().muted)
+                                .overflow_hidden()
+                                .child(
+                                    // 响应式自适应宽度进度条
+                                    view()
+                                        .h(px(6.0))
+                                        .w(move || {
+                                            let pct = prog_sig
+                                                .with(|t| t.progress.unwrap_or(0).min(100))
+                                                as f32
+                                                / 100.0;
+                                            let panel_w =
+                                                460.0_f32.min((window().width.0 - 32.0).max(160.0));
+                                            let track_w = (panel_w - 52.0).max(60.0);
+                                            px(track_w * pct)
+                                        })
+                                        .bg(move || theme().primary),
+                                ),
+                        )
+                },
+            ))
+            .child(when(
+                move || !item.with(|t| t.detail.is_empty()),
+                move || {
+                    let detail_sig = item;
+                    text(move || detail_sig.with(|t| t.detail.clone()))
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground)
+                },
+            ))
+            .child(when(
+                move || item.with(|t| t.cancellable && t.status == "running"),
+                move || {
+                    let st_c = st_cancel;
+                    let tid_sig = task_id_for_cancel;
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .mt(px(4.0))
+                        .child(button_danger_outline(
+                            "取消",
+                            move || st_c.action_busy.get(),
+                            move || {
+                                let tid = tid_sig.get_untracked().id;
+                                st_c.cancel_task(tid);
+                            },
+                        ))
+                },
+            )),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 单元测试
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fmt_elapsed() {
+        assert_eq!(fmt_elapsed(0), "0s");
+        assert_eq!(fmt_elapsed(999), "0s");
+        assert_eq!(fmt_elapsed(45_200), "45s");
+        assert_eq!(fmt_elapsed(60_000), "1m 0s");
+        assert_eq!(fmt_elapsed(125_000), "2m 5s");
+        assert_eq!(fmt_elapsed(3_661_000), "61m 1s");
+    }
+
+    #[test]
+    fn test_status_meta() {
+        let (lbl_r, tone_r) = status_meta("running");
+        assert_eq!(lbl_r, "运行中");
+        assert!(tone_r == Tone::Info);
+
+        let (lbl_d, tone_d) = status_meta("done");
+        assert_eq!(lbl_d, "已完成");
+        assert!(tone_d == Tone::Success);
+
+        let (lbl_f, tone_f) = status_meta("failed");
+        assert_eq!(lbl_f, "失败");
+        assert!(tone_f == Tone::Danger);
+
+        let (lbl_c, tone_c) = status_meta("cancelled");
+        assert_eq!(lbl_c, "已取消");
+        assert!(tone_c == Tone::Muted);
+
+        let (lbl_u, tone_u) = status_meta("unknown_val");
+        assert_eq!(lbl_u, "已取消");
+        assert!(tone_u == Tone::Muted);
+    }
+
+    #[test]
+    fn test_has_finished_tasks() {
+        let items_all_running = vec![TaskItem {
+            id: "1".into(),
+            status: "running".into(),
+            ..Default::default()
+        }];
+        assert!(!has_finished_tasks(&items_all_running));
+
+        let items_mixed = vec![
+            TaskItem {
+                id: "1".into(),
+                status: "running".into(),
+                ..Default::default()
+            },
+            TaskItem {
+                id: "2".into(),
+                status: "done".into(),
+                ..Default::default()
+            },
+        ];
+        assert!(has_finished_tasks(&items_mixed));
+    }
+
+    #[test]
+    fn test_effective_elapsed_ms() {
+        let item1 = TaskItem {
+            elapsed_ms: 12000,
+            started_at_ms: 1000,
+            finished_at_ms: Some(15000),
+            ..Default::default()
+        };
+        assert_eq!(effective_elapsed_ms(&item1), 12000);
+
+        let item2 = TaskItem {
+            elapsed_ms: 0,
+            started_at_ms: 1000,
+            finished_at_ms: Some(6000),
+            ..Default::default()
+        };
+        assert_eq!(effective_elapsed_ms(&item2), 5000);
+    }
+
+    #[test]
+    fn test_task_center_state_init() {
+        crate::with_page_owner(|| {
+            let state = TaskCenterState::new();
+            assert!(!state.open.get());
+            assert_eq!(state.running_count.get(), 0);
+            assert_eq!(state.total_count.get(), 0);
+            assert!(state.items.get().is_empty());
+            state.stop();
+            assert!(!state.alive.get());
+        });
+    }
+}

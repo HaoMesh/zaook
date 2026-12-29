@@ -1,0 +1,959 @@
+//! 文件管理。同步文件操作由接口层放在阻塞线程中运行，不执行 shell 命令。
+use std::{
+    collections::HashSet,
+    ffi::{CString, OsStr},
+    fs::{self, File, Metadata, OpenOptions, Permissions},
+    io::{self, Read, Write},
+    os::fd::AsRawFd,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use axum::http::StatusCode;
+use flate2::{Compression, write::GzEncoder};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    auth::{random_hex, sha256_hex},
+    error::AppError,
+};
+
+mod batch_rename;
+mod extract;
+mod find;
+mod preview;
+mod upload;
+pub use batch_rename::{BatchRenameBody, BatchRenamed, batch_rename};
+pub use extract::{ExtractBody, Extracted, extract};
+pub use find::{FindQuery, FindResult, find};
+pub use preview::preview;
+pub use upload::{UPLOAD_LIMIT, UploadQuery, Uploaded, upload};
+
+const TEXT_LIMIT: u64 = 2 * 1024 * 1024;
+
+fn error(status: StatusCode, code: &'static str) -> AppError {
+    let key = format!("files.{code}");
+    AppError::api(status, code, rust_i18n::t!(key.as_str()).to_string())
+}
+
+fn bad(code: &'static str) -> AppError {
+    error(StatusCode::BAD_REQUEST, code)
+}
+
+fn io_error(e: io::Error) -> AppError {
+    match e.kind() {
+        io::ErrorKind::NotFound => error(StatusCode::NOT_FOUND, "file_not_found"),
+        io::ErrorKind::AlreadyExists => error(StatusCode::CONFLICT, "target_exists"),
+        io::ErrorKind::PermissionDenied => error(StatusCode::FORBIDDEN, "permission_denied"),
+        io::ErrorKind::NotADirectory => bad("not_directory"),
+        io::ErrorKind::IsADirectory => bad("is_directory"),
+        _ => {
+            tracing::error!(error = %e, "filesystem operation failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "file_io_error")
+        }
+    }
+}
+
+fn confirm(confirmed: bool) -> Result<(), AppError> {
+    if !confirmed {
+        return Err(bad("confirm_required"));
+    }
+    Ok(())
+}
+
+fn checked_path(raw: &str) -> Result<PathBuf, AppError> {
+    if !raw.starts_with('/') || raw.contains('\0') {
+        return Err(bad("invalid_path"));
+    }
+    // 去掉重复分隔符和末尾斜杠，防止 lstat("link/") 跟随链接。
+    // 保留 .. 让内核解析中间的符号链接；新目标不要求已存在。
+    Ok(Path::new(raw).components().collect())
+}
+
+fn basename(path: &Path) -> Result<&OsStr, AppError> {
+    path.file_name().ok_or_else(|| bad("invalid_path"))
+}
+
+fn lstat(path: &Path) -> Result<Option<Metadata>, AppError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_error(e)),
+    }
+}
+
+fn kind(meta: &Metadata) -> &'static str {
+    if meta.is_file() {
+        "file"
+    } else if meta.is_dir() {
+        "dir"
+    } else if meta.is_symlink() {
+        "symlink"
+    } else {
+        "other"
+    }
+}
+
+fn mtime_ms(meta: &Metadata) -> i64 {
+    meta.mtime() * 1000 + meta.mtime_nsec() / 1_000_000
+}
+
+#[derive(Debug, Serialize)]
+pub struct Entry {
+    name: String,
+    path: String,
+    kind: &'static str,
+    size: u64,
+    blocks_bytes: u64,
+    mtime_ms: i64,
+    mode: String,
+    uid: u32,
+    gid: u32,
+    is_hidden: bool,
+    symlink_target: Option<String>,
+}
+
+fn entry(path: PathBuf, meta: &Metadata) -> Result<Entry, AppError> {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
+    let symlink_target = if meta.is_symlink() {
+        Some(
+            fs::read_link(&path)
+                .map_err(io_error)?
+                .to_string_lossy()
+                .into_owned(),
+        )
+    } else {
+        None
+    };
+    Ok(Entry {
+        is_hidden: name.starts_with('.'),
+        name,
+        path: path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| bad("invalid_path"))?,
+        kind: kind(meta),
+        size: meta.size(),
+        blocks_bytes: meta.blocks() * 512,
+        mtime_ms: mtime_ms(meta),
+        mode: format!("{:04o}", meta.mode() & 0o7777),
+        uid: meta.uid(),
+        gid: meta.gid(),
+        symlink_target,
+    })
+}
+
+pub fn stat(raw: &str) -> Result<Entry, AppError> {
+    let path = checked_path(raw)?;
+    let meta = fs::symlink_metadata(&path).map_err(io_error)?;
+    entry(path, &meta)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct ListQuery {
+    pub path: String,
+    page: usize,
+    page_size: usize,
+    sort: String,
+    order: String,
+    q: String,
+    ext: String,
+    show_hidden: Option<String>,
+}
+
+impl Default for ListQuery {
+    fn default() -> Self {
+        Self {
+            path: "/".into(),
+            page: 1,
+            page_size: 80,
+            sort: "name".into(),
+            order: "asc".into(),
+            q: String::new(),
+            ext: String::new(),
+            show_hidden: None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct FileList {
+    path: PathBuf,
+    page: usize,
+    page_size: usize,
+    total: usize,
+    entries: Vec<Entry>,
+}
+
+impl ListQuery {
+    fn filter(&self) -> impl Fn(&str, bool) -> bool {
+        let needle = self.q.to_lowercase();
+        move |name, is_dir| {
+            (needle.is_empty() || name.to_lowercase().contains(&needle))
+                && (is_dir
+                    || self.ext.is_empty()
+                    || Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case(OsStr::new(&self.ext))))
+        }
+    }
+
+    fn paginate(&self, path: PathBuf, mut entries: Vec<Entry>) -> FileList {
+        entries.sort_unstable_by(|a, b| {
+            let order = match self.sort.as_str() {
+                "size" => a.size.cmp(&b.size),
+                "mtime" => a.mtime_ms.cmp(&b.mtime_ms),
+                _ => a
+                    .name
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .cmp(b.name.chars().flat_map(char::to_lowercase)),
+            }
+            .then_with(|| a.name.cmp(&b.name));
+            if self.order == "desc" {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+        let page = self.page.max(1);
+        let page_size = self.page_size.clamp(1, 200);
+        let total = entries.len();
+        let offset = (page - 1).saturating_mul(page_size);
+        let entries = entries.into_iter().skip(offset).take(page_size).collect();
+        FileList {
+            path,
+            page,
+            page_size,
+            total,
+            entries,
+        }
+    }
+}
+
+pub fn list(query: ListQuery) -> Result<FileList, AppError> {
+    let path = checked_path(&query.path)?;
+    if !matches!(query.sort.as_str(), "name" | "size" | "mtime")
+        || !matches!(query.order.as_str(), "asc" | "desc")
+    {
+        return Err(bad("invalid_sort"));
+    }
+    if !fs::symlink_metadata(&path).map_err(io_error)?.is_dir() {
+        return Err(bad("not_directory"));
+    }
+    let matches = query.filter();
+    let show_hidden = !matches!(query.show_hidden.as_deref(), Some("0" | "false"));
+    let mut entries = Vec::new();
+    for child in fs::read_dir(&path).map_err(io_error)? {
+        let child = child.map_err(io_error)?.path();
+        // 目录枚举期间文件可能已消失。不可逆的非 UTF-8 名称不能作为操作路径返回。
+        let Some(name) = child.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        let Some(meta) = lstat(&child)? else { continue };
+        if matches(name, meta.is_dir()) {
+            entries.push(entry(child, &meta)?);
+        }
+    }
+    Ok(query.paginate(path, entries))
+}
+
+fn regular(meta: &Metadata) -> Result<(), AppError> {
+    if meta.is_dir() {
+        return Err(bad("is_directory"));
+    }
+    if !meta.is_file() {
+        return Err(bad("not_regular_file"));
+    }
+    Ok(())
+}
+
+// 即使在 lstat 和 open 之间路径被替换，也不跟随软链或阻塞在 FIFO 上。
+fn open_file(path: &Path) -> Result<(File, Metadata), AppError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    regular(&meta)?;
+    Ok((file, meta))
+}
+
+#[derive(Debug, Serialize)]
+pub struct TextFile {
+    path: PathBuf,
+    content: String,
+    sha256: String,
+    size: u64,
+    mtime_ms: i64,
+}
+
+pub fn read(raw: &str) -> Result<TextFile, AppError> {
+    let path = checked_path(raw)?;
+    regular(&fs::symlink_metadata(&path).map_err(io_error)?)?;
+    let (file, meta) = open_file(&path)?;
+    let too_large = || error(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large");
+    if meta.size() > TEXT_LIMIT {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(meta.size() as usize);
+    file.take(TEXT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    let size = bytes.len() as u64;
+    if size > TEXT_LIMIT {
+        return Err(too_large());
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| error(StatusCode::UNPROCESSABLE_ENTITY, "file_not_text"))?;
+    Ok(TextFile {
+        path,
+        sha256: sha256_hex(&content),
+        content,
+        size,
+        mtime_ms: mtime_ms(&meta),
+    })
+}
+
+#[derive(Deserialize)]
+pub struct WriteBody {
+    pub path: String,
+    content: String,
+    base_sha256: Option<String>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+// 固定目录句柄，后续只拼接单个文件名，避免校验后重新解析可能被换成软链的父目录。
+pub(crate) struct Directory(File);
+
+impl Directory {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .map(Self)
+    }
+
+    pub(crate) fn path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+    }
+
+    pub(crate) fn child(&self, name: &OsStr) -> PathBuf {
+        debug_assert_eq!(Path::new(name).file_name(), Some(name));
+        self.path().join(name)
+    }
+}
+
+// 只在独占创建成功后持有清理责任，包括上传 future 被取消的情况。
+pub(crate) struct StagedFile {
+    dir: Directory,
+    path: PathBuf,
+}
+
+impl StagedFile {
+    pub(crate) fn new(dir: Directory, name: &str) -> Result<(Self, File), AppError> {
+        let path = dir.child(OsStr::new(name));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(io_error)?;
+        Ok((Self { dir, path }, file))
+    }
+
+    pub(crate) fn commit(mut self, name: &OsStr, replace: bool) -> Result<(), AppError> {
+        let target = self.dir.child(name);
+        if replace {
+            fs::rename(&self.path, target).map_err(io_error)?;
+        } else {
+            rename_new(&self.path, &target)?;
+        }
+        self.path.clear();
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+// 独占创建，失败时仅清理本次创建的文件。
+fn create_new(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(io_error)?;
+    if let Err(e) = write(&mut file) {
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn backup(path: &Path, dir: &Path, base: Option<&str>) -> Result<PathBuf, AppError> {
+    let (mut source, _) = open_file(path)?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let target = dir.join(format!("{ts}-{}.bak", basename(path)?.to_string_lossy()));
+    fs::create_dir_all(dir).map_err(io_error)?;
+    create_new(&target, |out| {
+        if let Some(expected) = base {
+            // 校验和备份使用相同的字节流，无需把整个旧文件载入内存。
+            let mut sha = Sha256::new();
+            let mut buf = [0; 64 * 1024];
+            loop {
+                let n = source.read(&mut buf).map_err(io_error)?;
+                if n == 0 {
+                    break;
+                }
+                sha.update(&buf[..n]);
+                out.write_all(&buf[..n]).map_err(io_error)?;
+            }
+            if hex::encode(sha.finalize()) != expected {
+                return Err(error(StatusCode::CONFLICT, "file_conflict"));
+            }
+        } else {
+            io::copy(&mut source, out).map_err(io_error)?;
+        }
+        out.sync_all().map_err(io_error)
+    })?;
+    Ok(target)
+}
+
+pub fn write(body: WriteBody, data_dir: &Path) -> Result<Value, AppError> {
+    confirm(body.confirm)?;
+    let path = checked_path(&body.path)?;
+    basename(&path)?;
+    // 避免两个面板请求同时通过相同的 base_sha256 校验。
+    static WRITES: Mutex<()> = Mutex::new(());
+    let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let original = lstat(&path)?;
+    let backup_path = if let Some(meta) = &original {
+        regular(meta)?;
+        Some(backup(
+            &path,
+            &data_dir.join("backups/files"),
+            body.base_sha256.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let tmp = path.with_file_name(format!(".zaook-{}", random_hex(16)));
+    create_new(&tmp, |file| {
+        file.write_all(body.content.as_bytes()).map_err(io_error)?;
+        let permissions = match &original {
+            Some(meta) => {
+                std::os::unix::fs::fchown(&*file, Some(meta.uid()), Some(meta.gid()))
+                    .map_err(io_error)?;
+                meta.permissions()
+            }
+            None => Permissions::from_mode(0o644),
+        };
+        file.set_permissions(permissions).map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
+        if let Some(old) = &original {
+            if !lstat(&path)?.is_some_and(|current| {
+                Stamp::from(&current) == Stamp::from(old)
+                    && current.ctime() == old.ctime()
+                    && current.ctime_nsec() == old.ctime_nsec()
+            }) {
+                return Err(error(StatusCode::CONFLICT, "file_conflict"));
+            }
+            fs::rename(&tmp, &path).map_err(io_error)
+        } else {
+            rename_new(&tmp, &path)
+        }
+    })?;
+    Ok(
+        json!({"ok": true, "path": path, "sha256": sha256_hex(&body.content), "backup_path": backup_path}),
+    )
+}
+
+pub fn new_file(raw: &str) -> Result<Value, AppError> {
+    let path = checked_path(raw)?;
+    if raw.ends_with('/') || raw.ends_with("/.") || path.file_name().is_none() {
+        return Err(bad("invalid_name"));
+    }
+    // 由内核在同一次创建中检查父目录和目标，含悬空软链在内均不覆盖。
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&path)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => error(StatusCode::NOT_FOUND, "parent_not_found"),
+            _ if e.raw_os_error() == Some(libc::ENAMETOOLONG) => bad("invalid_name"),
+            _ => io_error(e),
+        })?;
+    Ok(json!({"path": path, "size": 0}))
+}
+
+pub fn mkdir(raw: &str) -> Result<(), AppError> {
+    fs::create_dir(checked_path(raw)?).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            error(StatusCode::NOT_FOUND, "parent_not_found")
+        } else {
+            io_error(e)
+        }
+    })
+}
+
+#[derive(Deserialize)]
+pub struct RenameBody {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+fn c_path(path: &Path) -> Result<CString, AppError> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| bad("invalid_path"))
+}
+
+fn rename_new(from: &Path, to: &Path) -> Result<(), AppError> {
+    let from = c_path(from)?;
+    let to = c_path(to)?;
+    // SAFETY: 两个 C 字符串在调用期间有效。内核在重命名的同时检查目标不存在。
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(move_error(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+pub fn rename(body: RenameBody) -> Result<(), AppError> {
+    confirm(body.confirm)?;
+    let from = checked_path(&body.from)?;
+    let to = checked_path(&body.to)?;
+    rename_new(&from, &to)
+}
+
+#[derive(Deserialize)]
+pub struct ChmodBody {
+    pub path: String,
+    pub mode: String,
+}
+
+fn parse_mode(mode: &str) -> Result<u32, AppError> {
+    if !(mode.len() == 3 || (mode.len() == 4 && mode.starts_with('0')))
+        || !mode.bytes().all(|b| matches!(b, b'0'..=b'7'))
+    {
+        return Err(bad("invalid_mode"));
+    }
+    u32::from_str_radix(mode, 8).map_err(|_| bad("invalid_mode"))
+}
+
+pub fn chmod(body: ChmodBody) -> Result<(), AppError> {
+    let path = checked_path(&body.path)?;
+    let mode = parse_mode(&body.mode)?;
+    if fs::symlink_metadata(&path).map_err(io_error)?.is_symlink() {
+        return Err(bad("not_regular_file"));
+    }
+    fs::set_permissions(path, Permissions::from_mode(mode)).map_err(io_error)
+}
+
+#[derive(Deserialize)]
+pub struct PathsBody {
+    pub paths: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ms: i64,
+}
+
+impl From<&Metadata> for Stamp {
+    fn from(meta: &Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime_ms: mtime_ms(meta),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeleteItem {
+    pub path: String,
+    #[serde(flatten)]
+    stamp: Stamp,
+}
+
+#[derive(Debug, Serialize)]
+struct PlanItem {
+    #[serde(flatten)]
+    item: DeleteItem,
+    exists: bool,
+    kind: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeletePlan {
+    items: Vec<PlanItem>,
+}
+
+pub fn delete_plan(paths: Vec<String>) -> Result<DeletePlan, AppError> {
+    if paths.is_empty() {
+        return Err(bad("invalid_path"));
+    }
+    let mut items = Vec::with_capacity(paths.len());
+    for path in paths {
+        let meta = lstat(&checked_path(&path)?)?;
+        items.push(PlanItem {
+            item: DeleteItem {
+                path,
+                stamp: meta.as_ref().map(Stamp::from).unwrap_or_default(),
+            },
+            exists: meta.is_some(),
+            kind: meta.as_ref().map(kind),
+        });
+    }
+    Ok(DeletePlan { items })
+}
+
+#[derive(Deserialize)]
+pub struct DeleteBody {
+    pub items: Vec<DeleteItem>,
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default)]
+    pub recursive: bool,
+}
+
+fn file_changed(path: &Path) -> AppError {
+    AppError::api(
+        StatusCode::CONFLICT,
+        "file_changed",
+        rust_i18n::t!("files.file_changed", path = path.display().to_string()).to_string(),
+    )
+    .with_detail(json!({"path": path}))
+}
+
+fn verify_item(path: &Path, expected: Stamp, recursive: bool) -> Result<bool, AppError> {
+    let Some(meta) = lstat(path)? else {
+        return Err(file_changed(path));
+    };
+    if Stamp::from(&meta) != expected {
+        return Err(file_changed(path));
+    }
+    if meta.is_dir() && !recursive {
+        return Err(bad("is_directory"));
+    }
+    Ok(meta.is_dir())
+}
+
+pub fn delete(body: DeleteBody) -> Result<(), AppError> {
+    confirm(body.confirm)?;
+    if body.items.is_empty() {
+        return Err(bad("invalid_path"));
+    }
+    let mut checked = Vec::with_capacity(body.items.len());
+    for item in body.items {
+        let path = checked_path(&item.path)?;
+        // 不允许对根目录或末尾为 .. 的目录执行递归删除。
+        basename(&path)?;
+        verify_item(&path, item.stamp, body.recursive)?;
+        checked.push((path, item.stamp));
+    }
+    for (path, stamp) in checked {
+        // 批次预检后，紧邻实际删除再次 lstat（目录只校验顶层）。
+        if verify_item(&path, stamp, body.recursive)? {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        }
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                file_changed(&path)
+            } else {
+                io_error(e)
+            }
+        })?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct TransferBody {
+    pub sources: Vec<String>,
+    pub dest_dir: String,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Transfer {
+    Copy,
+    Move,
+}
+
+fn move_error(e: io::Error) -> AppError {
+    if e.raw_os_error() == Some(libc::EXDEV) {
+        bad("cross_device_move")
+    } else {
+        io_error(e)
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), AppError> {
+    let meta = fs::symlink_metadata(from).map_err(io_error)?;
+    if meta.is_symlink() {
+        let link = c_path(&fs::read_link(from).map_err(io_error)?)?;
+        let dest = c_path(to)?;
+        // SAFETY: 两个 C 字符串在调用期间有效，保留链接的原始相对或绝对目标。
+        if unsafe { libc::symlink(link.as_ptr(), dest.as_ptr()) } != 0 {
+            return Err(io_error(io::Error::last_os_error()));
+        }
+    } else if meta.is_dir() {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(to)
+            .map_err(io_error)?;
+        for child in fs::read_dir(from).map_err(io_error)? {
+            let child = child.map_err(io_error)?;
+            copy_tree(&child.path(), &to.join(child.file_name()))?;
+        }
+        fs::set_permissions(to, Permissions::from_mode(meta.mode() & 0o777)).map_err(io_error)?;
+    } else {
+        regular(&meta)?;
+        let (mut source, _) = open_file(from)?;
+        create_new(to, |file| {
+            io::copy(&mut source, file).map_err(io_error)?;
+            file.set_permissions(Permissions::from_mode(meta.mode() & 0o777))
+                .map_err(io_error)
+        })?;
+    }
+    Ok(())
+}
+
+pub fn transfer(body: TransferBody, op: Transfer) -> Result<(), AppError> {
+    confirm(body.confirm)?;
+    let dest = checked_path(&body.dest_dir)?;
+    if body.sources.is_empty() {
+        return Err(bad("invalid_path"));
+    }
+    let dest_meta = fs::metadata(&dest).map_err(io_error)?;
+    if !dest_meta.is_dir() {
+        return Err(bad("not_directory"));
+    }
+    // 只解析已存在的目录，避免经软链别名把目录复制到自己里面。
+    let dest = fs::canonicalize(dest).map_err(io_error)?;
+    let mut names = HashSet::new();
+    let mut plan = Vec::with_capacity(body.sources.len());
+    for raw in &body.sources {
+        let source = checked_path(raw)?;
+        let name = basename(&source)?;
+        let target = dest.join(name);
+        if !names.insert(name.to_owned()) || lstat(&target)?.is_some() {
+            return Err(error(StatusCode::CONFLICT, "target_exists"));
+        }
+        let meta = fs::symlink_metadata(&source).map_err(io_error)?;
+        if meta.is_dir() && dest.starts_with(fs::canonicalize(&source).map_err(io_error)?) {
+            return Err(bad("invalid_destination"));
+        }
+        if op == Transfer::Move && meta.dev() != dest_meta.dev() {
+            return Err(bad("cross_device_move"));
+        }
+        if op == Transfer::Copy && !meta.is_dir() && !meta.is_symlink() {
+            regular(&meta)?;
+        }
+        plan.push((source, target));
+    }
+    for (source, target) in plan {
+        match op {
+            Transfer::Copy => copy_tree(&source, &target)?,
+            Transfer::Move => {
+                if lstat(&target)?.is_some() {
+                    return Err(error(StatusCode::CONFLICT, "target_exists"));
+                }
+                fs::rename(source, target).map_err(move_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn download(raw: &str) -> Result<(File, String), AppError> {
+    let path = checked_path(raw)?;
+    if !fs::symlink_metadata(&path).map_err(io_error)?.is_file() {
+        return Err(error(StatusCode::NOT_FOUND, "file_not_found"));
+    }
+    const ESCAPE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    let name = percent_encoding::percent_encode(basename(&path)?.as_bytes(), ESCAPE);
+    Ok((
+        open_file(&path)?.0,
+        format!("attachment; filename*=UTF-8''{name}"),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// tar.gz：相对路径、512 字节块，按条目输出，不生成中间 tar 文件。
+// ---------------------------------------------------------------------------
+
+pub struct Archive {
+    roots: Vec<PathBuf>,
+}
+
+pub fn archive(paths: Vec<String>) -> Result<Archive, AppError> {
+    if paths.is_empty() {
+        return Err(bad("invalid_path"));
+    }
+    let mut names = HashSet::new();
+    let mut roots = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let path = checked_path(&raw)?;
+        if !names.insert(basename(&path)?.to_owned()) {
+            return Err(error(StatusCode::CONFLICT, "target_exists"));
+        }
+        let meta = fs::symlink_metadata(&path).map_err(io_error)?;
+        if !meta.is_file() && !meta.is_dir() && !meta.is_symlink() {
+            return Err(bad("not_regular_file"));
+        }
+        roots.push(path);
+    }
+    Ok(Archive { roots })
+}
+
+impl Archive {
+    pub fn write(self, out: impl Write) -> Result<(), AppError> {
+        let mut gzip = GzEncoder::new(out, Compression::fast());
+        for path in self.roots {
+            append_tar(&mut gzip, &path, Path::new(basename(&path)?))?;
+        }
+        gzip.write_all(&[0; 1024]).map_err(io_error)?;
+        gzip.finish().map_err(io_error)?;
+        Ok(())
+    }
+}
+
+fn tar_number(field: &mut [u8], mut value: u64) {
+    let len = field.len();
+    if value >= 1 << (3 * (len - 1)) {
+        // 超过八进制字段范围（例如 >= 8 GiB 的文件）使用 GNU base-256。
+        for byte in field.iter_mut().rev() {
+            *byte = value as u8;
+            value >>= 8;
+        }
+        field[0] |= 0x80;
+    } else {
+        for byte in field[..len - 1].iter_mut().rev() {
+            *byte = b'0' + (value & 7) as u8;
+            value >>= 3;
+        }
+    }
+}
+
+fn tar_header(name: &[u8], meta: &Metadata, flag: u8, size: u64, link: &[u8]) -> [u8; 512] {
+    let mut block = [0; 512];
+    let n = name.len().min(100);
+    block[..n].copy_from_slice(&name[..n]);
+    tar_number(&mut block[100..108], (meta.mode() & 0o7777) as u64);
+    tar_number(&mut block[108..116], meta.uid() as u64);
+    tar_number(&mut block[116..124], meta.gid() as u64);
+    tar_number(&mut block[124..136], size);
+    tar_number(&mut block[136..148], meta.mtime().max(0) as u64);
+    block[148..156].fill(b' ');
+    block[156] = flag;
+    let n = link.len().min(100);
+    block[157..157 + n].copy_from_slice(&link[..n]);
+    block[257..265].copy_from_slice(b"ustar\x0000");
+    let checksum = block.iter().map(|&byte| byte as u64).sum();
+    tar_number(&mut block[148..155], checksum);
+    block[154] = 0;
+    block
+}
+
+fn pad_tar(out: &mut impl Write, len: u64) -> io::Result<()> {
+    let padding = (512 - len % 512) % 512;
+    out.write_all(&[0; 512][..padding as usize])
+}
+
+fn append_tar(out: &mut impl Write, path: &Path, relative: &Path) -> Result<(), AppError> {
+    let meta = fs::symlink_metadata(path).map_err(io_error)?;
+    let mut link = PathBuf::new();
+    let (flag, size) = if meta.is_file() {
+        (b'0', meta.size())
+    } else if meta.is_dir() {
+        (b'5', 0)
+    } else if meta.is_symlink() {
+        link = fs::read_link(path).map_err(io_error)?;
+        (b'2', 0)
+    } else {
+        // 不打开目录树内的设备、管道或套接字。
+        return Ok(());
+    };
+    let name = relative.as_os_str().as_bytes();
+    let target = link.as_os_str().as_bytes();
+    for (data, extension) in [(name, b'L'), (target, b'K')] {
+        if data.len() > 100 {
+            let len = data.len() as u64 + 1;
+            out.write_all(&tar_header(b"././@LongLink", &meta, extension, len, &[]))?;
+            out.write_all(data)?;
+            out.write_all(&[0])?;
+            pad_tar(out, len)?;
+        }
+    }
+    out.write_all(&tar_header(name, &meta, flag, size, target))?;
+    if meta.is_dir() {
+        for child in fs::read_dir(path).map_err(io_error)? {
+            let child = child.map_err(io_error)?;
+            append_tar(out, &child.path(), &relative.join(child.file_name()))?;
+        }
+    } else if meta.is_file() {
+        let mut input = open_file(path)?.0.take(size);
+        if io::copy(&mut input, out)? != size {
+            return Err(file_changed(path));
+        }
+        pad_tar(out, size)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

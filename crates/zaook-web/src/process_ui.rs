@@ -1,0 +1,2836 @@
+//! 进程管理页：进程列表（按 ppid 缩进的进程树）、端口占用与终止进程确认。
+//!
+//! 页面自带 [`ProcessState`]，在挂载时创建 Signal 与定时器；所有异步写回统一经
+//! `crate::spawn_root`。终止进程必须二次确认，并把进程原始 `start_ticks` 回传后端，
+//! 由服务端校验，避免 PID 复用造成误杀。
+//!
+//! 本文件由主控在合并时通过 `mod process_ui;` 接入导航，接入前允许整体 dead_code。
+
+#![allow(dead_code)]
+
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Duration;
+
+use nsh_base::{button, theme};
+use nsh_core::prelude::*;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::icons::{Icon, icon};
+use crate::monitor::fmt_bytes;
+use crate::ui::{
+    Tone, button_secondary, button_secondary_state, card, inline_alert, modal, status_badge,
+    text_field,
+};
+
+/// 自动轮询间隔。
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// 进程树最多展示 4 层（缩进 0..=3）。
+const MAX_TREE_DEPTH: usize = 4;
+
+const W_PID: f32 = 64.0;
+const W_PPID: f32 = 64.0;
+const W_NAME: f32 = 200.0;
+const W_USER: f32 = 90.0;
+const W_STATE: f32 = 118.0;
+const W_CPU: f32 = 64.0;
+const W_MEM: f32 = 64.0;
+const W_RSS: f32 = 84.0;
+const W_ACTIONS: f32 = 240.0;
+const PROCESS_MIN_WIDTH: f32 = 1240.0;
+
+const W_PROTO: f32 = 60.0;
+const W_ADDRESS: f32 = 230.0;
+const W_PORT: f32 = 70.0;
+const W_PORT_STATE: f32 = 118.0;
+const W_PORT_PID: f32 = 70.0;
+const W_PROCESS: f32 = 160.0;
+const PORT_MIN_WIDTH: f32 = 780.0;
+
+// ---------------------------------------------------------------------------
+// API 数据类型（对齐 /api/v1/processes 与 /api/v1/ports）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct ProcessInfo {
+    pid: u32,
+    ppid: u32,
+    name: String,
+    user: String,
+    state: String,
+    cpu_pct: f64,
+    rss_bytes: u64,
+    mem_pct: f64,
+    started_at: u64,
+    start_ticks: u64,
+    cmdline: String,
+    #[serde(default)]
+    exe: String,
+    #[serde(default)]
+    cwd: String,
+    #[serde(default)]
+    nice: i32,
+    #[serde(default)]
+    threads: u32,
+    #[serde(default)]
+    fds: u32,
+    #[serde(default)]
+    io_read_bytes: u64,
+    #[serde(default)]
+    io_write_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct SmapsSummary {
+    pss_kb: u64,
+    rss_kb: u64,
+    shared_clean_kb: u64,
+    private_dirty_kb: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct FdEntry {
+    fd: i32,
+    target: String,
+    kind: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct MapEntry {
+    perms: String,
+    size_kb: u64,
+    path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct ThreadEntry {
+    tid: u32,
+    name: String,
+    state: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct ProcessDetail {
+    #[serde(flatten)]
+    info: ProcessInfo,
+    #[serde(default)]
+    environ: Vec<String>,
+    #[serde(default)]
+    cpus_allowed: Vec<u32>,
+    #[serde(default, rename = "fd_list")]
+    fds: Vec<FdEntry>,
+    #[serde(default)]
+    fds_total: usize,
+    #[serde(default)]
+    maps: Vec<MapEntry>,
+    #[serde(default)]
+    maps_total: usize,
+    #[serde(default)]
+    smaps: SmapsSummary,
+    #[serde(default, rename = "thread_list")]
+    threads: Vec<ThreadEntry>,
+    #[serde(default)]
+    threads_total: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct ConnInfo {
+    proto: String,
+    local_addr: String,
+    local_port: u16,
+    #[serde(default)]
+    remote_addr: String,
+    #[serde(default)]
+    remote_port: u16,
+    state: String,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    process: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ConnectionsData {
+    #[serde(default)]
+    items: Vec<ConnInfo>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct Occupant {
+    pid: u32,
+    name: String,
+    user: String,
+    kind: String,
+    detail: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct OccupancyData {
+    #[serde(default)]
+    items: Vec<Occupant>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct BatchResult {
+    #[serde(default)]
+    total: usize,
+    #[serde(default)]
+    succeeded: usize,
+    #[serde(default)]
+    results: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ProcessListData {
+    items: Vec<ProcessInfo>,
+    total: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct PortInfo {
+    proto: String,
+    address: String,
+    port: u16,
+    state: String,
+    inode: u64,
+    pid: Option<u32>,
+    process: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct PortsData {
+    items: Vec<PortInfo>,
+}
+
+// ---------------------------------------------------------------------------
+// 状态与展示模型
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessTab {
+    Processes,
+    Ports,
+    Occupancy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SortKey {
+    Cpu,
+    Memory,
+    Rss,
+}
+
+impl SortKey {
+    /// 服务端支持的排序键；RSS 由客户端重新排序，先按内存取回全量候选。
+    fn api_value(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Memory | Self::Rss => "mem",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignalKind {
+    Term,
+    Kill,
+}
+
+impl SignalKind {
+    fn api_value(self) -> &'static str {
+        match self {
+            Self::Term => "TERM",
+            Self::Kill => "KILL",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ConfirmTarget {
+    pid: u32,
+    name: String,
+    user: String,
+    cmdline: String,
+    start_ticks: u64,
+    signal: SignalKind,
+}
+
+/// 一行进程：原始数据加进程树缩进层级。
+#[derive(Clone, Debug, PartialEq)]
+struct ProcessRow {
+    info: Rc<ProcessInfo>,
+    depth: usize,
+}
+
+struct ProcessInner {
+    owner: Owner,
+    tab: Signal<ProcessTab>,
+    // 进程
+    procs: Signal<Vec<Rc<ProcessInfo>>>,
+    proc_total: Signal<usize>,
+    procs_loaded: Signal<bool>,
+    proc_error: Signal<Option<SharedString>>,
+    search: Signal<String>,
+    sort: Signal<SortKey>,
+    // 端口
+    ports: Signal<Vec<Rc<PortInfo>>>,
+    ports_loaded: Signal<bool>,
+    port_error: Signal<Option<SharedString>>,
+    port_filter: Signal<String>,
+    // 跳转高亮
+    highlight: Signal<Option<u32>>,
+    // 终止确认
+    confirm: Signal<Option<ConfirmTarget>>,
+    confirm_error: Signal<Option<SharedString>>,
+    busy: Signal<bool>,
+    notice: Signal<Option<SharedString>>,
+    // 批量选择与批量确认
+    selected: Signal<Vec<u32>>,
+    batch_confirm: Signal<Option<SignalKind>>,
+    batch_busy: Signal<bool>,
+    batch_error: Signal<Option<SharedString>>,
+    // 进程详情
+    detail: Signal<Option<ProcessDetail>>,
+    detail_pid: Signal<Option<u32>>,
+    detail_busy: Signal<bool>,
+    detail_error: Signal<Option<SharedString>>,
+    detail_notice: Signal<Option<SharedString>>,
+    nice_input: Signal<String>,
+    affinity_input: Signal<String>,
+    // 端口连接与断开
+    conn_port: Signal<Option<u16>>,
+    conn_items: Signal<Vec<ConnInfo>>,
+    conn_error: Signal<Option<SharedString>>,
+    conn_notice: Signal<Option<SharedString>>,
+    conn_busy: Signal<bool>,
+    conn_confirm: Signal<bool>,
+    // 文件占用
+    occ_path: Signal<String>,
+    occ_items: Signal<Vec<Occupant>>,
+    occ_loaded: Signal<bool>,
+    occ_error: Signal<Option<SharedString>>,
+    occ_busy: Signal<bool>,
+    // 轮询与请求代际：新请求会作废旧响应
+    load_gen: Signal<u64>,
+    poll_gen: Signal<u64>,
+    started: Rc<Cell<bool>>,
+}
+
+#[derive(Clone)]
+struct ProcessState {
+    inner: Rc<ProcessInner>,
+}
+
+impl std::ops::Deref for ProcessState {
+    type Target = ProcessInner;
+
+    fn deref(&self) -> &ProcessInner {
+        &self.inner
+    }
+}
+
+impl ProcessState {
+    fn new() -> Self {
+        Self {
+            inner: Rc::new(ProcessInner {
+                owner: Owner::current(),
+                tab: signal(ProcessTab::Processes),
+                procs: signal(Vec::<Rc<ProcessInfo>>::new()),
+                proc_total: signal(0usize),
+                procs_loaded: signal(false),
+                proc_error: signal(None),
+                search: signal(String::new()),
+                sort: signal(SortKey::Cpu),
+                ports: signal(Vec::<Rc<PortInfo>>::new()),
+                ports_loaded: signal(false),
+                port_error: signal(None),
+                port_filter: signal(String::new()),
+                highlight: signal(None),
+                confirm: signal(None),
+                confirm_error: signal(None),
+                busy: signal(false),
+                notice: signal(None),
+                selected: signal(Vec::<u32>::new()),
+                batch_confirm: signal(None),
+                batch_busy: signal(false),
+                batch_error: signal(None),
+                detail: signal(None),
+                detail_pid: signal(None),
+                detail_busy: signal(false),
+                detail_error: signal(None),
+                detail_notice: signal(None),
+                nice_input: signal(String::new()),
+                affinity_input: signal(String::new()),
+                conn_port: signal(None),
+                conn_items: signal(Vec::<ConnInfo>::new()),
+                conn_error: signal(None),
+                conn_notice: signal(None),
+                conn_busy: signal(false),
+                conn_confirm: signal(false),
+                occ_path: signal(String::new()),
+                occ_items: signal(Vec::<Occupant>::new()),
+                occ_loaded: signal(false),
+                occ_error: signal(None),
+                occ_busy: signal(false),
+                load_gen: signal(0u64),
+                poll_gen: signal(0u64),
+                started: Rc::new(Cell::new(false)),
+            }),
+        }
+    }
+
+    /// 页面挂载时加载首屏并启动 5 秒轮询；重复调用只生效一次。
+    fn start(&self) {
+        if self.started.replace(true) {
+            return;
+        }
+        self.load_processes(false);
+        self.schedule_poll();
+    }
+
+    fn next_load_generation(&self) -> u64 {
+        let generation = self.load_gen.get_untracked().wrapping_add(1);
+        self.load_gen.set(generation);
+        generation
+    }
+
+    fn load_processes(&self, silent: bool) {
+        let generation = self.next_load_generation();
+        let search = self.search.get_untracked();
+        let sort = self.sort.get_untracked();
+        if !silent {
+            self.proc_error.set(None);
+        }
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let path = format!(
+                "/api/v1/processes?search={}&sort={}&order=desc&limit=500",
+                url_encode(search.trim()),
+                sort.api_value(),
+            );
+            match crate::api_get_authed::<ProcessListData>(&path).await {
+                Ok(data) => {
+                    if st.load_gen.get_untracked() != generation {
+                        return;
+                    }
+                    st.procs
+                        .set(data.items.into_iter().map(Rc::new).collect::<Vec<_>>());
+                    st.proc_total.set(data.total);
+                    st.proc_error.set(None);
+                    st.procs_loaded.set(true);
+                }
+                Err(message) => {
+                    if st.load_gen.get_untracked() != generation {
+                        return;
+                    }
+                    st.proc_error.set(Some(SharedString::from(message)));
+                    st.procs_loaded.set(true);
+                }
+            }
+        });
+    }
+
+    fn load_ports(&self, silent: bool) {
+        let generation = self.next_load_generation();
+        if !silent {
+            self.port_error.set(None);
+        }
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            match crate::api_get_authed::<PortsData>("/api/v1/ports").await {
+                Ok(data) => {
+                    if st.load_gen.get_untracked() != generation {
+                        return;
+                    }
+                    st.ports
+                        .set(data.items.into_iter().map(Rc::new).collect::<Vec<_>>());
+                    st.port_error.set(None);
+                    st.ports_loaded.set(true);
+                }
+                Err(message) => {
+                    if st.load_gen.get_untracked() != generation {
+                        return;
+                    }
+                    st.port_error.set(Some(SharedString::from(message)));
+                    st.ports_loaded.set(true);
+                }
+            }
+        });
+    }
+
+    /// 切换标签：旧标签在途的请求与轮询令牌都会失效，再按新标签加载一次。
+    fn select_tab(&self, tab: ProcessTab) {
+        if self.tab.get_untracked() == tab {
+            return;
+        }
+        self.tab.set(tab);
+        self.schedule_poll();
+        match tab {
+            ProcessTab::Processes => self.load_processes(false),
+            ProcessTab::Ports => self.load_ports(false),
+            ProcessTab::Occupancy => {}
+        }
+    }
+
+    /// 安排下一次轮询：令牌变化后，旧超时回调直接退出。
+    fn schedule_poll(&self) {
+        let token = self.poll_gen.get_untracked().wrapping_add(1);
+        self.poll_gen.set(token);
+        let st = self.clone();
+        let owner = self.owner;
+        owner.run(move || {
+            set_timeout(POLL_INTERVAL, move || {
+                if st.poll_gen.get_untracked() != token {
+                    return;
+                }
+                st.poll_tick();
+                st.schedule_poll();
+            });
+        });
+    }
+
+    fn poll_tick(&self) {
+        if self.busy.get_untracked() || self.confirm.get_untracked().is_some() {
+            return;
+        }
+        match self.tab.get_untracked() {
+            ProcessTab::Processes => self.load_processes(true),
+            ProcessTab::Ports => self.load_ports(true),
+            ProcessTab::Occupancy => {}
+        }
+    }
+
+    fn open_confirm(&self, info: &ProcessInfo, signal: SignalKind) {
+        if !can_signal(info.pid) {
+            return;
+        }
+        self.confirm_error.set(None);
+        self.confirm.set(Some(ConfirmTarget {
+            pid: info.pid,
+            name: info.name.clone(),
+            user: info.user.clone(),
+            cmdline: info.cmdline.clone(),
+            start_ticks: info.start_ticks,
+            signal,
+        }));
+    }
+
+    fn close_confirm(&self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.confirm.set(None);
+        self.confirm_error.set(None);
+    }
+
+    fn submit_signal(&self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        let Some(target) = self.confirm.get_untracked() else {
+            return;
+        };
+        self.busy.set(true);
+        self.confirm_error.set(None);
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let body = json!({
+                "signal": target.signal.api_value(),
+                "start_ticks": target.start_ticks,
+                "confirm": true,
+            });
+            let path = format!("/api/v1/processes/{}/signal", target.pid);
+            let result = crate::api_post_ok_authed(&path, &body).await;
+            st.busy.set(false);
+            match result {
+                Ok(()) => {
+                    st.confirm.set(None);
+                    st.confirm_error.set(None);
+                    st.notice.set(Some(SharedString::from(format!(
+                        "已向进程 {}（{}）发送 SIG{}",
+                        target.pid,
+                        target.name,
+                        target.signal.api_value(),
+                    ))));
+                    st.load_processes(false);
+                }
+                Err(message) => {
+                    // 失败保留弹窗，错误信息内联展示。
+                    st.confirm_error.set(Some(SharedString::from(message)));
+                }
+            }
+        });
+    }
+
+    fn toggle_selected(&self, pid: u32) {
+        self.selected.update(|list| {
+            if let Some(index) = list.iter().position(|item| *item == pid) {
+                list.remove(index);
+            } else if can_signal(pid) {
+                list.push(pid);
+            }
+        });
+    }
+
+    fn select_all_visible(&self) {
+        let candidates: Vec<u32> = self
+            .procs
+            .get_untracked()
+            .iter()
+            .map(|item| item.pid)
+            .filter(|pid| can_signal(*pid))
+            .collect();
+        self.selected.set(candidates);
+    }
+
+    fn clear_selected(&self) {
+        self.selected.set(Vec::new());
+    }
+
+    fn open_batch_confirm(&self, kind: SignalKind) {
+        if self.selected.get_untracked().is_empty() {
+            return;
+        }
+        self.batch_error.set(None);
+        self.batch_confirm.set(Some(kind));
+    }
+
+    fn close_batch_confirm(&self) {
+        if self.batch_busy.get_untracked() {
+            return;
+        }
+        self.batch_confirm.set(None);
+    }
+
+    fn submit_batch(&self) {
+        if self.batch_busy.get_untracked() {
+            return;
+        }
+        let Some(kind) = self.batch_confirm.get_untracked() else {
+            return;
+        };
+        let selected = self.selected.get_untracked();
+        let targets: Vec<serde_json::Value> = self
+            .procs
+            .get_untracked()
+            .iter()
+            .filter(|item| selected.contains(&item.pid) && can_signal(item.pid))
+            .map(|item| json!({"pid": item.pid, "start_ticks": item.start_ticks}))
+            .collect();
+        if targets.is_empty() {
+            self.batch_error
+                .set(Some(SharedString::from("没有可操作的已选进程")));
+            return;
+        }
+        self.batch_busy.set(true);
+        self.batch_error.set(None);
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let body = json!({"targets": targets, "signal": kind.api_value(), "confirm": true});
+            match crate::api_post_authed::<BatchResult>("/api/v1/processes/signal", &body).await {
+                Ok(result) => {
+                    st.batch_busy.set(false);
+                    st.batch_confirm.set(None);
+                    st.selected.set(Vec::new());
+                    let failed: Vec<String> = result
+                        .results
+                        .iter()
+                        .filter(|item| item["ok"] != json!(true))
+                        .map(|item| {
+                            format!(
+                                "{}: {}",
+                                item["pid"],
+                                item["message"].as_str().unwrap_or("失败")
+                            )
+                        })
+                        .collect();
+                    let mut text = format!(
+                        "批量 SIG{}：成功 {} / 共 {}",
+                        kind.api_value(),
+                        result.succeeded,
+                        result.total
+                    );
+                    if !failed.is_empty() {
+                        text.push_str("；失败 ");
+                        text.push_str(
+                            &failed
+                                .iter()
+                                .take(3)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("，"),
+                        );
+                    }
+                    st.notice.set(Some(SharedString::from(text)));
+                    st.load_processes(true);
+                }
+                Err(message) => {
+                    st.batch_busy.set(false);
+                    st.batch_error.set(Some(SharedString::from(message)));
+                }
+            }
+        });
+    }
+
+    fn open_detail(&self, info: &ProcessInfo) {
+        self.detail_pid.set(Some(info.pid));
+        self.detail.set(None);
+        self.detail_error.set(None);
+        self.detail_notice.set(None);
+        self.nice_input.set(info.nice.to_string());
+        self.affinity_input.set(String::new());
+        self.load_detail();
+    }
+
+    fn close_detail(&self) {
+        if self.detail_busy.get_untracked() {
+            return;
+        }
+        self.detail_pid.set(None);
+        self.detail.set(None);
+        self.detail_error.set(None);
+        self.detail_notice.set(None);
+    }
+
+    fn load_detail(&self) {
+        let Some(pid) = self.detail_pid.get_untracked() else {
+            return;
+        };
+        let st = self.clone();
+        self.detail_busy.set(true);
+        self.detail_error.set(None);
+        crate::spawn_root(self.owner, async move {
+            match crate::api_get_authed::<ProcessDetail>(&format!("/api/v1/processes/{pid}")).await
+            {
+                Ok(detail) => {
+                    st.nice_input.set(detail.info.nice.to_string());
+                    st.affinity_input.set(format_cpu_list(&detail.cpus_allowed));
+                    st.detail.set(Some(detail));
+                    st.detail_error.set(None);
+                }
+                Err(message) => st.detail_error.set(Some(SharedString::from(message))),
+            }
+            st.detail_busy.set(false);
+        });
+    }
+
+    fn detail_renice(&self) {
+        if self.detail_busy.get_untracked() {
+            return;
+        }
+        let Some(detail) = self.detail.get_untracked() else {
+            return;
+        };
+        let Ok(nice) = self.nice_input.get_untracked().trim().parse::<i32>() else {
+            self.detail_error
+                .set(Some(SharedString::from("nice 值须为 -20 到 19 之间的整数")));
+            return;
+        };
+        if !(-20..=19).contains(&nice) {
+            self.detail_error
+                .set(Some(SharedString::from("nice 值须为 -20 到 19 之间的整数")));
+            return;
+        }
+        let st = self.clone();
+        self.detail_busy.set(true);
+        self.detail_error.set(None);
+        self.detail_notice.set(None);
+        crate::spawn_root(self.owner, async move {
+            let body =
+                json!({"nice": nice, "start_ticks": detail.info.start_ticks, "confirm": true});
+            let path = format!("/api/v1/processes/{}/nice", detail.info.pid);
+            match crate::api_post_ok_authed(&path, &body).await {
+                Ok(()) => {
+                    st.detail_notice
+                        .set(Some(SharedString::from(format!("已将 nice 调整为 {nice}"))));
+                    st.detail_busy.set(false);
+                    st.load_detail();
+                    st.load_processes(true);
+                }
+                Err(message) => {
+                    st.detail_error.set(Some(SharedString::from(message)));
+                    st.detail_busy.set(false);
+                }
+            }
+        });
+    }
+
+    fn detail_affinity(&self) {
+        if self.detail_busy.get_untracked() {
+            return;
+        }
+        let Some(detail) = self.detail.get_untracked() else {
+            return;
+        };
+        let Some(cpus) = parse_cpu_input(&self.affinity_input.get_untracked()) else {
+            self.detail_error.set(Some(SharedString::from(
+                "CPU 亲和须为逗号分隔的核心编号，如 0,1",
+            )));
+            return;
+        };
+        let st = self.clone();
+        self.detail_busy.set(true);
+        self.detail_error.set(None);
+        self.detail_notice.set(None);
+        crate::spawn_root(self.owner, async move {
+            let body =
+                json!({"cpus": cpus, "start_ticks": detail.info.start_ticks, "confirm": true});
+            let path = format!("/api/v1/processes/{}/affinity", detail.info.pid);
+            match crate::api_post_ok_authed(&path, &body).await {
+                Ok(()) => {
+                    st.detail_notice.set(Some(SharedString::from(format!(
+                        "已设置 CPU 亲和：{}",
+                        format_cpu_list(&cpus)
+                    ))));
+                    st.detail_busy.set(false);
+                    st.load_detail();
+                }
+                Err(message) => {
+                    st.detail_error.set(Some(SharedString::from(message)));
+                    st.detail_busy.set(false);
+                }
+            }
+        });
+    }
+
+    fn open_connections(&self, port: u16) {
+        self.conn_port.set(Some(port));
+        self.conn_items.set(Vec::new());
+        self.conn_error.set(None);
+        self.conn_notice.set(None);
+        self.conn_confirm.set(false);
+        self.load_connections();
+    }
+
+    fn close_connections(&self) {
+        if self.conn_busy.get_untracked() {
+            return;
+        }
+        self.conn_port.set(None);
+        self.conn_items.set(Vec::new());
+        self.conn_error.set(None);
+    }
+
+    fn load_connections(&self) {
+        let Some(port) = self.conn_port.get_untracked() else {
+            return;
+        };
+        let st = self.clone();
+        self.conn_busy.set(true);
+        self.conn_error.set(None);
+        crate::spawn_root(self.owner, async move {
+            match crate::api_get_authed::<ConnectionsData>(&format!(
+                "/api/v1/ports/{port}/connections"
+            ))
+            .await
+            {
+                Ok(data) => {
+                    st.conn_items.set(data.items);
+                    st.conn_error.set(None);
+                }
+                Err(message) => st.conn_error.set(Some(SharedString::from(message))),
+            }
+            st.conn_busy.set(false);
+        });
+    }
+
+    fn toggle_conn_confirm(&self) {
+        self.conn_confirm.set(!self.conn_confirm.get_untracked());
+    }
+
+    fn disconnect_connections(&self) {
+        if self.conn_busy.get_untracked() || !self.conn_confirm.get_untracked() {
+            return;
+        }
+        let Some(port) = self.conn_port.get_untracked() else {
+            return;
+        };
+        let st = self.clone();
+        self.conn_busy.set(true);
+        self.conn_error.set(None);
+        self.conn_notice.set(None);
+        self.conn_confirm.set(false);
+        crate::spawn_root(self.owner, async move {
+            let body = json!({"confirm": true});
+            match crate::api_post_authed::<serde_json::Value>(
+                &format!("/api/v1/ports/{port}/disconnect"),
+                &body,
+            )
+            .await
+            {
+                Ok(data) => {
+                    let detail = data["detail"].as_str().unwrap_or("已断开").to_string();
+                    st.conn_notice.set(Some(SharedString::from(detail)));
+                    st.load_connections();
+                    st.load_ports(true);
+                }
+                Err(message) => st.conn_error.set(Some(SharedString::from(message))),
+            }
+            st.conn_busy.set(false);
+        });
+    }
+
+    fn search_occupancy(&self) {
+        let path = self.occ_path.get_untracked().trim().to_string();
+        if path.is_empty() || !path.starts_with('/') {
+            self.occ_error.set(Some(SharedString::from(
+                "请输入绝对路径，如 /var/log/syslog",
+            )));
+            self.occ_items.set(Vec::new());
+            self.occ_loaded.set(true);
+            return;
+        }
+        let st = self.clone();
+        self.occ_busy.set(true);
+        self.occ_error.set(None);
+        crate::spawn_root(self.owner, async move {
+            match crate::api_get_authed::<OccupancyData>(&format!(
+                "/api/v1/processes/occupying?path={}",
+                url_encode(&path)
+            ))
+            .await
+            {
+                Ok(data) => {
+                    st.occ_items.set(data.items);
+                    st.occ_loaded.set(true);
+                    st.occ_error.set(None);
+                }
+                Err(message) => {
+                    st.occ_items.set(Vec::new());
+                    st.occ_loaded.set(true);
+                    st.occ_error.set(Some(SharedString::from(message)));
+                }
+            }
+            st.occ_busy.set(false);
+        });
+    }
+
+    /// 端口页点击 PID：切回进程标签，按 PID 搜索并高亮该进程。
+    fn jump_to_process(&self, pid: u32) {
+        self.tab.set(ProcessTab::Processes);
+        self.search.set(pid.to_string());
+        self.highlight.set(Some(pid));
+        self.schedule_poll();
+        self.load_processes(false);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 纯逻辑：过滤、排序与进程树缩进
+// ---------------------------------------------------------------------------
+
+fn matches_process(info: &ProcessInfo, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    info.pid.to_string() == query
+        || info.name.to_ascii_lowercase().contains(query)
+        || info.user.to_ascii_lowercase().contains(query)
+        || info.cmdline.to_ascii_lowercase().contains(query)
+        || info.exe.to_ascii_lowercase().contains(query)
+}
+
+fn sort_processes(items: &mut [Rc<ProcessInfo>], key: SortKey) {
+    match key {
+        SortKey::Cpu => items.sort_by(|a, b| {
+            b.cpu_pct
+                .partial_cmp(&a.cpu_pct)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.pid.cmp(&b.pid))
+        }),
+        SortKey::Memory => items.sort_by(|a, b| {
+            b.mem_pct
+                .partial_cmp(&a.mem_pct)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| b.rss_bytes.cmp(&a.rss_bytes))
+                .then_with(|| a.pid.cmp(&b.pid))
+        }),
+        SortKey::Rss => items.sort_by(|a, b| {
+            b.rss_bytes
+                .cmp(&a.rss_bytes)
+                .then_with(|| a.pid.cmp(&b.pid))
+        }),
+    }
+}
+
+/// 沿 ppid 链向上找层级；父进程不在当前列表（含根进程）时按顶层处理。
+fn tree_depth(pid: u32, listed: &HashMap<u32, u32>) -> usize {
+    let mut depth = 0;
+    let mut cursor = pid;
+    while depth + 1 < MAX_TREE_DEPTH {
+        let Some(&parent) = listed.get(&cursor) else {
+            break;
+        };
+        if parent == cursor || !listed.contains_key(&parent) {
+            break;
+        }
+        depth += 1;
+        cursor = parent;
+    }
+    depth
+}
+
+fn process_rows(items: &[Rc<ProcessInfo>], query: &str, sort: SortKey) -> Vec<ProcessRow> {
+    let query = query.trim().to_ascii_lowercase();
+    let mut selected: Vec<Rc<ProcessInfo>> = items
+        .iter()
+        .filter(|info| matches_process(info, &query))
+        .cloned()
+        .collect();
+    sort_processes(&mut selected, sort);
+    let parents: HashMap<u32, u32> = selected.iter().map(|info| (info.pid, info.ppid)).collect();
+    selected
+        .into_iter()
+        .map(|info| ProcessRow {
+            depth: tree_depth(info.pid, &parents),
+            info,
+        })
+        .collect()
+}
+
+fn matches_port(info: &PortInfo, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    info.port.to_string().contains(query)
+        || info
+            .process
+            .as_deref()
+            .is_some_and(|name| name.to_ascii_lowercase().contains(query))
+        || info.pid.is_some_and(|pid| pid.to_string() == query)
+}
+
+fn filter_ports(items: &[Rc<PortInfo>], query: &str) -> Vec<Rc<PortInfo>> {
+    let query = query.trim().to_ascii_lowercase();
+    items
+        .iter()
+        .filter(|info| matches_port(info, &query))
+        .cloned()
+        .collect()
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn format_cpu_list(cpus: &[u32]) -> String {
+    cpus.iter()
+        .map(|cpu| cpu.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn parse_cpu_input(raw: &str) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let cpu: u32 = part.parse().ok()?;
+        if !out.contains(&cpu) {
+            out.push(cpu);
+        }
+    }
+    if out.is_empty() || out.len() > 64 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn occupant_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "fd" => "打开文件",
+        "map" => "内存映射",
+        "cwd" => "工作目录",
+        "exe" => "可执行文件",
+        _ => "其他",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 展示辅助
+// ---------------------------------------------------------------------------
+
+fn state_tone(state: &str) -> Tone {
+    match state {
+        "running" => Tone::Success,
+        "sleeping" | "idle" => Tone::Muted,
+        "disk-sleep" | "stopped" | "zombie" => Tone::Warning,
+        "dead" => Tone::Danger,
+        _ => Tone::Info,
+    }
+}
+
+fn port_tone(state: &str) -> Tone {
+    match state {
+        "LISTEN" => Tone::Success,
+        "ESTABLISHED" => Tone::Info,
+        "TIME_WAIT" | "CLOSE_WAIT" => Tone::Warning,
+        _ => Tone::Muted,
+    }
+}
+
+/// 面板自身进程（仅原生端可知）与 PID 1 不允许发送信号。
+#[cfg(not(target_arch = "wasm32"))]
+fn current_pid() -> Option<u32> {
+    Some(std::process::id())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn current_pid() -> Option<u32> {
+    None
+}
+
+fn can_signal(pid: u32) -> bool {
+    pid > 1 && current_pid() != Some(pid)
+}
+
+fn cell_text(
+    value: impl Fn() -> String + Copy + 'static,
+    width: f32,
+    muted: bool,
+) -> impl IntoElement {
+    text(value)
+        .w(px(width))
+        .text_size(px(12.0))
+        .text_color(move || {
+            if muted {
+                theme().muted_foreground
+            } else {
+                theme().foreground
+            }
+        })
+        .overflow_hidden()
+        .truncate()
+}
+
+fn th(label: &'static str, width: f32) -> impl IntoElement {
+    text(label)
+        .w(px(width))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(move || theme().muted_foreground)
+}
+
+fn th_flex(label: &'static str) -> impl IntoElement {
+    text(label)
+        .flex_1()
+        .min_w(px(180.0))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(move || theme().muted_foreground)
+}
+
+fn empty_hint(message: &'static str) -> impl IntoElement {
+    text(message)
+        .text_size(px(12.0))
+        .text_color(move || theme().muted_foreground)
+}
+
+fn small_button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(move |s| s.bg(move || theme().accent))
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(11.0))
+                .text_color(move || theme().foreground),
+        )
+}
+
+fn row_signal_button(
+    label: &'static str,
+    danger: bool,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .h(px(24.0))
+        .px(px(8.0))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .bg(move || theme().background)
+        .border_1()
+        .border_color(move || {
+            if danger {
+                theme().destructive.opacity(0.45)
+            } else {
+                theme().border
+            }
+        })
+        .hover(move |s| {
+            s.bg(move || {
+                if danger {
+                    theme().destructive.opacity(0.08)
+                } else {
+                    theme().accent
+                }
+            })
+        })
+        .disabled(disabled)
+        .disabled_style(|s| s.opacity(0.45))
+        .on_press(press)
+        .child(text(label).text_size(px(11.0)).text_color(move || {
+            if danger {
+                theme().destructive
+            } else {
+                theme().foreground
+            }
+        }))
+}
+
+fn danger_confirm_button(
+    disabled: impl Fn() -> bool + Copy + 'static,
+    press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .h(px(34.0))
+        .px(px(14.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.0))
+        .bg(move || theme().destructive)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.8))
+        .disabled(disabled)
+        .disabled_style(|s| s.opacity(0.5))
+        .on_press(press)
+        .child(
+            text("确认终止")
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    theme()
+                        .color("destructive-foreground")
+                        .unwrap_or_else(|| theme().background)
+                }),
+        )
+}
+
+fn detail_row(label: &'static str, value: impl IntoReactive<SharedString> + 'static) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_start()
+        .gap(px(8.0))
+        .child(
+            text(label)
+                .w(px(48.0))
+                .flex_none()
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(value)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(move || theme().foreground),
+        )
+}
+
+fn tab_button(
+    label: &'static str,
+    tab: ProcessTab,
+    current: Signal<ProcessTab>,
+    on_select: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .h(px(32.0))
+        .px(px(14.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(8.0))
+        .bg(move || {
+            if current.get() == tab {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .border_1()
+        .border_color(move || {
+            if current.get() == tab {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .on_press(on_select)
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if current.get() == tab {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+fn sort_chip(
+    key: SortKey,
+    label: &'static str,
+    sort: Signal<SortKey>,
+    state: ProcessState,
+) -> impl IntoElement {
+    button()
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(move || {
+            if sort.get() == key {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if sort.get() == key {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .on_press(move || {
+            state.sort.set(key);
+            state.load_processes(false);
+        })
+        .child(text(label).text_size(px(11.0)).text_color(move || {
+            if sort.get() == key {
+                theme().primary_foreground
+            } else {
+                theme().foreground
+            }
+        }))
+}
+
+// ---------------------------------------------------------------------------
+// 页面局部
+// ---------------------------------------------------------------------------
+
+/// 页内工具栏行：页面标题与副标题由顶栏统一展示，页内不再重复。
+fn page_header(state: ProcessState) -> impl IntoElement {
+    let st_processes = state.clone();
+    let st_ports = state.clone();
+    let st_occ = state.clone();
+    crate::ui_layout::action_group()
+        .child(tab_button(
+            "进程",
+            ProcessTab::Processes,
+            state.tab,
+            move || st_processes.select_tab(ProcessTab::Processes),
+        ))
+        .child(tab_button(
+            "端口占用",
+            ProcessTab::Ports,
+            state.tab,
+            move || st_ports.select_tab(ProcessTab::Ports),
+        ))
+        .child(tab_button(
+            "文件占用",
+            ProcessTab::Occupancy,
+            state.tab,
+            move || st_occ.select_tab(ProcessTab::Occupancy),
+        ))
+}
+
+fn processes_toolbar(state: ProcessState) -> impl IntoElement {
+    let st_input = state.clone();
+    let st_search = state.clone();
+    let st_clear = state.clone();
+    let st_refresh = state.clone();
+    let search = state.search;
+    let sort = state.sort;
+    let procs = state.procs;
+    let total = state.proc_total;
+    let selected = state.selected;
+    let st_all = state.clone();
+    let st_batch_term = state.clone();
+    let st_batch_kill = state.clone();
+    let st_clear_sel = state.clone();
+
+    view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(icon(Icon::Search).text_color(move || theme().muted_foreground))
+        .child(view().flex_1().min_w(px(220.0)).child(text_field(
+            "按 PID / 名称 / 用户 / 命令过滤".to_string(),
+            search,
+            move |value| {
+                st_input.search.set(value);
+                st_input.highlight.set(None);
+            },
+        )))
+        .child(small_button("搜索", move || {
+            st_search.load_processes(false);
+        }))
+        .child(when(
+            move || !search.with(String::is_empty),
+            move || {
+                let st_clear_inner = st_clear.clone();
+                small_button("清除", move || {
+                    st_clear_inner.search.set(String::new());
+                    st_clear_inner.highlight.set(None);
+                    st_clear_inner.load_processes(false);
+                })
+            },
+        ))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text("排序")
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(sort_chip(SortKey::Cpu, "CPU", sort, state.clone()))
+                .child(sort_chip(SortKey::Memory, "内存", sort, state.clone()))
+                .child(sort_chip(SortKey::Rss, "RSS", sort, state.clone())),
+        )
+        .child(
+            text(move || {
+                format!(
+                    "已加载 {} / 共 {} 个进程",
+                    procs.with(Vec::len),
+                    total.get()
+                )
+            })
+            .text_size(px(11.0))
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text("每 5 秒自动刷新")
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(small_button("全选", move || st_all.select_all_visible()))
+        .child(button_secondary("刷新".to_string(), move || {
+            st_refresh.load_processes(false);
+        }))
+        .child(when(
+            move || !selected.with(Vec::is_empty),
+            move || {
+                let st_term = st_batch_term.clone();
+                let st_kill = st_batch_kill.clone();
+                let st_clear = st_clear_sel.clone();
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        text(move || format!("已选 {} 个进程", selected.with(Vec::len)))
+                            .text_size(px(11.0))
+                            .text_color(move || theme().primary),
+                    )
+                    .child(small_button("批量终止(TERM)", move || {
+                        st_term.open_batch_confirm(SignalKind::Term);
+                    }))
+                    .child(small_button("批量强杀(KILL)", move || {
+                        st_kill.open_batch_confirm(SignalKind::Kill);
+                    }))
+                    .child(small_button("清空选择", move || {
+                        st_clear.clear_selected()
+                    }))
+            },
+        ))
+}
+
+fn process_table_header() -> impl IntoElement {
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(4.0))
+        .child(th("", 22.0))
+        .child(th("PID", W_PID))
+        .child(th("父进程", W_PPID))
+        .child(th("名称", W_NAME))
+        .child(th("用户", W_USER))
+        .child(th("状态", W_STATE))
+        .child(th("CPU%", W_CPU))
+        .child(th("内存%", W_MEM))
+        .child(th("RSS", W_RSS))
+        .child(th_flex("命令"))
+        .child(th("操作", W_ACTIONS))
+}
+
+fn process_row(state: ProcessState, item: ReadSignal<ProcessRow>) -> impl IntoElement {
+    let st_term = state.clone();
+    let st_kill = state.clone();
+    let st_select = state.clone();
+    let st_detail = state.clone();
+    let highlight = state.highlight;
+    let selected = state.selected;
+    let blocked = move || !can_signal(item.get().info.pid);
+
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(5.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .bg(move || {
+            if highlight.get() == Some(item.get().info.pid) {
+                theme().accent
+            } else {
+                theme().card
+            }
+        })
+        .child(
+            button()
+                .w(px(22.0))
+                .h(px(22.0))
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(move || {
+                    if selected.get().contains(&item.get().info.pid) {
+                        theme().primary
+                    } else {
+                        theme().border
+                    }
+                })
+                .bg(move || {
+                    if selected.get().contains(&item.get().info.pid) {
+                        theme().primary
+                    } else {
+                        theme().background
+                    }
+                })
+                .on_press(move || {
+                    let row = item.get();
+                    if can_signal(row.info.pid) {
+                        st_select.toggle_selected(row.info.pid);
+                    }
+                })
+                .child(
+                    text(move || {
+                        if selected.get().contains(&item.get().info.pid) {
+                            "✓"
+                        } else {
+                            ""
+                        }
+                    })
+                    .text_size(px(11.0))
+                    .text_color(move || theme().primary_foreground),
+                ),
+        )
+        .child(cell_text(
+            move || item.get().info.pid.to_string(),
+            W_PID,
+            false,
+        ))
+        .child(cell_text(
+            move || item.get().info.ppid.to_string(),
+            W_PPID,
+            true,
+        ))
+        .child(
+            view()
+                .w(px(W_NAME))
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .w(move || px(item.get().depth as f32 * 14.0))
+                        .flex_none(),
+                )
+                .child(
+                    text(move || item.get().info.name.clone())
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground)
+                        .overflow_hidden()
+                        .truncate(),
+                ),
+        )
+        .child(cell_text(
+            move || item.get().info.user.clone(),
+            W_USER,
+            true,
+        ))
+        .child(
+            view()
+                .w(px(W_STATE))
+                .flex_row()
+                .items_center()
+                .child(status_badge(
+                    move || item.get().info.state.clone(),
+                    move || state_tone(&item.get().info.state),
+                )),
+        )
+        .child(cell_text(
+            move || format!("{:.1}%", item.get().info.cpu_pct),
+            W_CPU,
+            true,
+        ))
+        .child(cell_text(
+            move || format!("{:.1}%", item.get().info.mem_pct),
+            W_MEM,
+            true,
+        ))
+        .child(cell_text(
+            move || fmt_bytes(item.get().info.rss_bytes),
+            W_RSS,
+            true,
+        ))
+        .child(
+            text(move || item.get().info.cmdline.clone())
+                .flex_1()
+                .min_w(px(180.0))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground)
+                .overflow_hidden()
+                .truncate(),
+        )
+        .child(
+            view()
+                .w(px(W_ACTIONS))
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(row_signal_button(
+                    "详情",
+                    false,
+                    || false,
+                    move || {
+                        let row = item.get();
+                        st_detail.open_detail(&row.info);
+                    },
+                ))
+                .child(row_signal_button(
+                    "终止(TERM)",
+                    false,
+                    blocked,
+                    move || {
+                        let row = item.get();
+                        if can_signal(row.info.pid) {
+                            st_term.open_confirm(&row.info, SignalKind::Term);
+                        }
+                    },
+                ))
+                .child(row_signal_button(
+                    "强杀(KILL)",
+                    true,
+                    blocked,
+                    move || {
+                        let row = item.get();
+                        if can_signal(row.info.pid) {
+                            st_kill.open_confirm(&row.info, SignalKind::Kill);
+                        }
+                    },
+                )),
+        )
+}
+
+fn processes_panel(state: ProcessState) -> impl IntoElement {
+    let st_rows = state.clone();
+    let procs = state.procs;
+    let search = state.search;
+    let sort = state.sort;
+    let error = state.proc_error;
+    let loaded = state.procs_loaded;
+
+    let rows = each(
+        move || {
+            let query = search.get();
+            let key = sort.get();
+            procs.with(|list| process_rows(list, &query, key))
+        },
+        |row: &ProcessRow| row.info.pid,
+        move |item, _index| process_row(st_rows.clone(), item),
+    );
+
+    card()
+        .child(processes_toolbar(state))
+        .child(when(
+            move || error.with(Option::is_some),
+            move || {
+                inline_alert(
+                    move || {
+                        error
+                            .get()
+                            .map(|value| value.to_string())
+                            .unwrap_or_default()
+                    },
+                    || Tone::Danger,
+                )
+            },
+        ))
+        .child(
+            scroll().horizontal().w_full().min_w(px(0.0)).child(
+                view()
+                    .w_full()
+                    .min_w(px(PROCESS_MIN_WIDTH))
+                    .flex_col()
+                    .child(process_table_header())
+                    .child(
+                        scroll()
+                            .w_full()
+                            .h(px(430.0))
+                            .child(view().w_full().flex_col().child(rows)),
+                    ),
+            ),
+        )
+        .child(when(
+            move || loaded.get() && error.with(Option::is_none) && procs.with(Vec::is_empty),
+            move || empty_hint("没有符合条件的进程"),
+        ))
+}
+
+fn ports_toolbar(state: ProcessState) -> impl IntoElement {
+    let st_input = state.clone();
+    let st_clear = state.clone();
+    let st_refresh = state.clone();
+    let filter = state.port_filter;
+    let ports = state.ports;
+
+    view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(icon(Icon::Search).text_color(move || theme().muted_foreground))
+        .child(view().flex_1().min_w(px(220.0)).child(text_field(
+            "按端口 / 进程名 / PID 过滤".to_string(),
+            filter,
+            move |value| st_input.port_filter.set(value),
+        )))
+        .child(when(
+            move || !filter.with(String::is_empty),
+            move || {
+                let st_clear_inner = st_clear.clone();
+                small_button("清除", move || {
+                    st_clear_inner.port_filter.set(String::new());
+                })
+            },
+        ))
+        .child(
+            text("点击 PID 可跳转到进程并高亮")
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(move || format!("共 {} 条端口记录", ports.with(Vec::len)))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(button_secondary("刷新".to_string(), move || {
+            st_refresh.load_ports(false);
+        }))
+}
+
+fn port_table_header() -> impl IntoElement {
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(4.0))
+        .child(th("协议", W_PROTO))
+        .child(th("监听地址", W_ADDRESS))
+        .child(th("端口", W_PORT))
+        .child(th("状态", W_PORT_STATE))
+        .child(th("PID", W_PORT_PID))
+        .child(th("进程", W_PROCESS))
+}
+
+fn port_row(state: ProcessState, item: ReadSignal<Rc<PortInfo>>) -> impl IntoElement {
+    let st_jump = state.clone();
+    let st_conn = state.clone();
+
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(5.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(cell_text(move || item.get().proto.clone(), W_PROTO, true))
+        .child(cell_text(
+            move || format!("{}:{}", item.get().address, item.get().port),
+            W_ADDRESS,
+            false,
+        ))
+        .child(cell_text(
+            move || item.get().port.to_string(),
+            W_PORT,
+            false,
+        ))
+        .child(
+            view()
+                .w(px(W_PORT_STATE))
+                .flex_row()
+                .items_center()
+                .child(status_badge(
+                    move || item.get().state.clone(),
+                    move || port_tone(&item.get().state),
+                )),
+        )
+        .child(
+            view().w(px(W_PORT_PID)).flex_row().items_center().child(
+                button()
+                    .h(px(22.0))
+                    .px(px(6.0))
+                    .rounded(px(5.0))
+                    .flex_row()
+                    .items_center()
+                    .hover(move |s| s.bg(move || theme().accent))
+                    .disabled(move || item.get().pid.is_none())
+                    .disabled_style(|s| s.opacity(0.6))
+                    .on_press(move || {
+                        if let Some(pid) = item.get().pid {
+                            st_jump.jump_to_process(pid);
+                        }
+                    })
+                    .child(
+                        text(move || {
+                            item.get()
+                                .pid
+                                .map(|pid| pid.to_string())
+                                .unwrap_or_else(|| "—".to_string())
+                        })
+                        .text_size(px(12.0))
+                        .text_color(move || {
+                            if item.get().pid.is_some() {
+                                theme().primary
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                    ),
+            ),
+        )
+        .child(cell_text(
+            move || {
+                item.get()
+                    .process
+                    .clone()
+                    .unwrap_or_else(|| "—".to_string())
+            },
+            W_PROCESS,
+            true,
+        ))
+        .child(row_signal_button(
+            "连接",
+            false,
+            || false,
+            move || {
+                st_conn.open_connections(item.get().port);
+            },
+        ))
+}
+
+fn ports_panel(state: ProcessState) -> impl IntoElement {
+    let st_rows = state.clone();
+    let ports = state.ports;
+    let filter = state.port_filter;
+    let error = state.port_error;
+    let loaded = state.ports_loaded;
+
+    let rows = each(
+        move || {
+            let query = filter.get();
+            ports.with(|list| filter_ports(list, &query))
+        },
+        |port: &Rc<PortInfo>| {
+            (
+                port.proto.clone(),
+                port.address.clone(),
+                port.port,
+                port.inode,
+            )
+        },
+        move |item, _index| port_row(st_rows.clone(), item),
+    );
+
+    card()
+        .child(ports_toolbar(state))
+        .child(when(
+            move || error.with(Option::is_some),
+            move || {
+                inline_alert(
+                    move || {
+                        error
+                            .get()
+                            .map(|value| value.to_string())
+                            .unwrap_or_default()
+                    },
+                    || Tone::Danger,
+                )
+            },
+        ))
+        .child(
+            scroll().horizontal().w_full().min_w(px(0.0)).child(
+                view()
+                    .w_full()
+                    .min_w(px(PORT_MIN_WIDTH))
+                    .flex_col()
+                    .child(port_table_header())
+                    .child(
+                        scroll()
+                            .w_full()
+                            .h(px(430.0))
+                            .child(view().w_full().flex_col().child(rows)),
+                    ),
+            ),
+        )
+        .child(when(
+            move || loaded.get() && error.with(Option::is_none) && ports.with(Vec::is_empty),
+            move || empty_hint("暂无端口占用记录"),
+        ))
+}
+
+fn confirm_modal(state: ProcessState) -> impl IntoElement {
+    let target = state.confirm;
+    let error = state.confirm_error;
+    let busy = state.busy;
+    let st_cancel = state.clone();
+    let st_confirm = state.clone();
+    let st_backdrop = state.clone();
+
+    when(
+        move || target.get().is_some(),
+        move || {
+            let cancel_backdrop = {
+                let st = st_backdrop.clone();
+                move || st.close_confirm()
+            };
+            let st_cancel_button = st_cancel.clone();
+            let st_confirm_button = st_confirm.clone();
+            let content = card()
+                .w_full()
+                .gap(px(10.0))
+                .child(
+                    text(move || match target.get() {
+                        Some(item) => format!("终止进程（SIG{}）", item.signal.api_value()),
+                        None => String::new(),
+                    })
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().card_foreground),
+                )
+                .child(detail_row("PID", move || {
+                    target
+                        .get()
+                        .map(|item| item.pid.to_string())
+                        .unwrap_or_default()
+                }))
+                .child(detail_row("名称", move || {
+                    target.get().map(|item| item.name).unwrap_or_default()
+                }))
+                .child(detail_row("用户", move || {
+                    target.get().map(|item| item.user).unwrap_or_default()
+                }))
+                .child(detail_row("命令", move || {
+                    target.get().map(|item| item.cmdline).unwrap_or_default()
+                }))
+                .child(
+                    text(move || match target.get().map(|item| item.signal) {
+                        Some(SignalKind::Kill) => {
+                            "SIGKILL 会立即强制结束进程，进程无法保存数据或清理资源，未保存的内容会丢失。"
+                        }
+                        _ => {
+                            "SIGTERM 请求进程正常退出，进程可以保存数据并释放资源；若进程未响应仍可使用「强杀」。"
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .line_height(px(19.0))
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text("服务端会校验进程启动时间（start_ticks）；PID 已被复用时操作会被拒绝，不会误杀新进程。")
+                        .text_size(px(11.0))
+                        .line_height(px(17.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(when(
+                    move || error.with(Option::is_some),
+                    move || {
+                        inline_alert(
+                            move || {
+                                error
+                                    .get()
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_default()
+                            },
+                            || Tone::Danger,
+                        )
+                    },
+                ))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(button_secondary_state(
+                            "取消",
+                            move || busy.get(),
+                            move || st_cancel_button.close_confirm(),
+                        ))
+                        .child(danger_confirm_button(
+                            move || busy.get(),
+                            move || st_confirm_button.submit_signal(),
+                        )),
+                );
+            modal(480.0, content, cancel_backdrop)
+        },
+    )
+}
+
+fn occupancy_panel(state: ProcessState) -> impl IntoElement {
+    let st_input = state.clone();
+    let st_search = state.clone();
+    let st_row_state = state.clone();
+    let path = state.occ_path;
+    let items_sig = state.occ_items;
+    let loaded = state.occ_loaded;
+    let error = state.occ_error;
+    let busy = state.occ_busy;
+
+    let rows = each(
+        move || items_sig.get().into_iter().enumerate().collect::<Vec<_>>(),
+        |item: &(usize, Occupant)| item.0,
+        move |item, _index| {
+            let st = st_row_state.clone();
+            let occ = item.get_untracked().1;
+            let pid = occ.pid;
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .border_b_1()
+                .border_color(move || theme().border)
+                .child(
+                    text(occ.pid.to_string())
+                        .w(px(64.0))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(occ.name)
+                        .w(px(150.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(occ.user)
+                        .w(px(80.0))
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(status_badge(occupant_kind_label(&occ.kind), || Tone::Info))
+                .child(
+                    text(occ.detail)
+                        .flex_1()
+                        .min_w(px(120.0))
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(row_signal_button(
+                    "查看进程",
+                    false,
+                    || false,
+                    move || {
+                        st.jump_to_process(pid);
+                    },
+                ))
+        },
+    );
+
+    card()
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon(Icon::Search).text_color(move || theme().muted_foreground))
+                .child(view().flex_1().min_w(px(240.0)).child(text_field(
+                    "输入文件或目录绝对路径，如 /var/log/syslog".to_string(),
+                    path,
+                    move |value| st_input.occ_path.set(value),
+                )))
+                .child(button_secondary_state(
+                    "查询",
+                    move || busy.get(),
+                    move || st_search.search_occupancy(),
+                ))
+                .child(
+                    text("扫描 /proc/*/{fd,cwd,exe,maps} 找出占用进程")
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(when(
+            move || error.with(Option::is_some),
+            move || {
+                inline_alert(
+                    move || {
+                        error
+                            .get()
+                            .map(|value| value.to_string())
+                            .unwrap_or_default()
+                    },
+                    || Tone::Danger,
+                )
+            },
+        ))
+        .child(
+            scroll()
+                .w_full()
+                .min_w(px(0.0))
+                .child(view().w_full().flex_col().child(rows)),
+        )
+        .child(when(
+            move || loaded.get() && error.with(Option::is_none) && items_sig.with(Vec::is_empty),
+            || empty_hint("没有进程占用该路径"),
+        ))
+}
+
+fn batch_modal(state: ProcessState) -> impl IntoElement {
+    let kind = state.batch_confirm;
+    let error = state.batch_error;
+    let busy = state.batch_busy;
+    let selected = state.selected;
+    let st_backdrop = state.clone();
+    let st_cancel = state.clone();
+    let st_confirm = state.clone();
+
+    when(
+        move || kind.get().is_some(),
+        move || {
+            let cancel = st_cancel.clone();
+            let confirm = st_confirm.clone();
+            let back = st_backdrop.clone();
+            let content = card()
+                .w_full()
+                .gap(px(10.0))
+                .child(
+                    text(move || match kind.get() {
+                        Some(item) => format!("批量终止进程（SIG{}）", item.api_value()),
+                        None => String::new(),
+                    })
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(move || {
+                        format!(
+                            "将对已选的 {} 个进程发送 SIG{}；服务端逐个校验启动时间，PID 已变化的进程会被跳过并在结果中列出。",
+                            selected.with(Vec::len),
+                            kind.get().map(|item| item.api_value()).unwrap_or("")
+                        )
+                    })
+                    .text_size(px(12.0))
+                    .line_height(px(19.0))
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(when(
+                    move || error.with(Option::is_some),
+                    move || {
+                        inline_alert(
+                            move || {
+                                error
+                                    .get()
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_default()
+                            },
+                            || Tone::Danger,
+                        )
+                    },
+                ))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(button_secondary_state(
+                            "取消",
+                            move || busy.get(),
+                            move || cancel.close_batch_confirm(),
+                        ))
+                        .child(danger_confirm_button(
+                            move || busy.get(),
+                            move || confirm.submit_batch(),
+                        )),
+                );
+            modal(460.0, content, move || back.close_batch_confirm())
+        },
+    )
+}
+
+fn section_hint(label: &'static str) -> impl IntoElement {
+    text(label)
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(move || theme().muted_foreground)
+}
+
+fn mono_block(value: impl IntoReactive<SharedString> + 'static) -> impl IntoElement {
+    text(value)
+        .w_full()
+        .min_w(px(0.0))
+        .text_size(px(11.0))
+        .line_height(px(16.0))
+        .text_color(move || theme().muted_foreground)
+}
+
+fn detail_modal(state: ProcessState) -> impl IntoElement {
+    let detail = state.detail;
+    let pid_sig = state.detail_pid;
+    let error = state.detail_error;
+    let notice = state.detail_notice;
+    let busy = state.detail_busy;
+    let nice = state.nice_input;
+    let affinity = state.affinity_input;
+    let st_backdrop = state.clone();
+    let st_close = state.clone();
+    let st_refresh = state.clone();
+    let st_nice = state.clone();
+    let st_aff = state.clone();
+
+    when(
+        move || pid_sig.get().is_some(),
+        move || {
+            let close = st_close.clone();
+            let refresh = st_refresh.clone();
+            let apply_nice = st_nice.clone();
+            let apply_aff = st_aff.clone();
+            let back = st_backdrop.clone();
+            let content = card()
+                .w_full()
+                .gap(px(8.0))
+                .child(
+                    text(move || {
+                        format!(
+                            "进程详情 #{}",
+                            pid_sig.get().unwrap_or_default()
+                        )
+                    })
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().card_foreground),
+                )
+                .child(when(
+                    move || error.with(Option::is_some),
+                    move || {
+                        inline_alert(
+                            move || {
+                                error
+                                    .get()
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_default()
+                            },
+                            || Tone::Danger,
+                        )
+                    },
+                ))
+                .child(when(
+                    move || notice.with(Option::is_some),
+                    move || {
+                        inline_alert(
+                            move || {
+                                notice
+                                    .get()
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_default()
+                            },
+                            || Tone::Success,
+                        )
+                    },
+                ))
+                .child(when(
+                    move || detail.get().is_none(),
+                    || empty_hint("正在加载进程详情…"),
+                ))
+                .child(when(
+                    move || detail.get().is_some(),
+                    move || {
+                        let apply_nice = apply_nice.clone();
+                        let apply_aff = apply_aff.clone();
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                scroll()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .max_h(px(440.0))
+                                    .child(
+                                        view()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(detail_row("名称", move || {
+                                                detail.get().map(|d| format!("{}（{}）", d.info.name, d.info.state)).unwrap_or_default()
+                                            }))
+                                            .child(detail_row("用户", move || {
+                                                detail.get().map(|d| format!("{} · PPID {}", d.info.user, d.info.ppid)).unwrap_or_default()
+                                            }))
+                                            .child(detail_row("优先级", move || {
+                                                detail.get().map(|d| format!("nice {}", d.info.nice)).unwrap_or_default()
+                                            }))
+                                            .child(detail_row("线程", move || {
+                                                detail.get().map(|d| format!("{} 个（列表显示 {}）", d.info.threads, d.threads.len())).unwrap_or_default()
+                                            }))
+                                            .child(detail_row("句柄", move || {
+                                                detail.get().map(|d| format!("{} 个（列表明细 {}）", d.info.fds, d.fds_total)).unwrap_or_default()
+                                            }))
+                                            .child(detail_row("启动", move || {
+                                                detail.get().map(|d| crate::pages::format_datetime_utc8(d.info.started_at.saturating_mul(1000))).unwrap_or_default()
+                                            }))
+                                            .child(detail_row("资源", move || {
+                                                detail.get().map(|d| format!("CPU {:.1}% · 内存 {:.1}% · RSS {}", d.info.cpu_pct, d.info.mem_pct, fmt_bytes(d.info.rss_bytes))).unwrap_or_default()
+                                            }))
+                                            .child(detail_row("IO", move || {
+                                                detail.get().map(|d| format!("读 {} · 写 {}", fmt_bytes(d.info.io_read_bytes), fmt_bytes(d.info.io_write_bytes))).unwrap_or_default()
+                                            }))
+                                            .child(detail_row("亲和", move || {
+                                                detail.get().map(|d| format_cpu_list(&d.cpus_allowed)).unwrap_or_default()
+                                            }))
+                                            .child(detail_row("命令行", move || {
+                                                detail.get().map(|d| d.info.cmdline).unwrap_or_default()
+                                            }))
+                                            .child(detail_row("可执行", move || {
+                                                detail.get().map(|d| d.info.exe).unwrap_or_default()
+                                            }))
+                                            .child(detail_row("工作目录", move || {
+                                                detail.get().map(|d| d.info.cwd).unwrap_or_default()
+                                            }))
+                                            .child(section_hint("环境变量（最多显示 12 项）"))
+                                            .child(mono_block(move || {
+                                                detail.get().map(|d| {
+                                                    if d.environ.is_empty() {
+                                                        "（无权限读取或为空）".to_string()
+                                                    } else {
+                                                        d.environ.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+                                                    }
+                                                }).unwrap_or_default()
+                                            }))
+                                            .child(section_hint("打开的文件句柄（最多显示 20 个）"))
+                                            .child(mono_block(move || {
+                                                detail.get().map(|d| {
+                                                    if d.fds.is_empty() {
+                                                        "（无句柄明细或权限不足）".to_string()
+                                                    } else {
+                                                        format!("共 {} 个句柄：\n{}", d.fds_total, d.fds.iter().take(20).map(|f| format!("fd {} [{}] {}", f.fd, f.kind, f.target)).collect::<Vec<_>>().join("\n"))
+                                                    }
+                                                }).unwrap_or_default()
+                                            }))
+                                            .child(section_hint("内存映射（Top 12）与 Smaps 摘要"))
+                                            .child(mono_block(move || {
+                                                detail.get().map(|d| {
+                                                    let maps = if d.maps.is_empty() {
+                                                        "（无权限读取）".to_string()
+                                                    } else {
+                                                        d.maps.iter().take(12).map(|m| format!("{:>8} KB  {}  {}", m.size_kb, m.perms, m.path)).collect::<Vec<_>>().join("\n")
+                                                    };
+                                                    format!("{} 个映射路径\n{}\nSmaps: Pss {} kB · Rss {} kB · Shared_Clean {} kB · Private_Dirty {} kB", d.maps_total, maps, d.smaps.pss_kb, d.smaps.rss_kb, d.smaps.shared_clean_kb, d.smaps.private_dirty_kb)
+                                                }).unwrap_or_default()
+                                            }))
+                                            .child(section_hint("线程（最多显示 16 个）"))
+                                            .child(mono_block(move || {
+                                                detail.get().map(|d| {
+                                                    if d.threads.is_empty() {
+                                                        "（无线程信息）".to_string()
+                                                    } else {
+                                                        format!("共 {} 个线程：\n{}", d.threads_total, d.threads.iter().take(16).map(|t| format!("{}  {}  {}", t.tid, t.name, t.state)).collect::<Vec<_>>().join("\n"))
+                                                    }
+                                                }).unwrap_or_default()
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        view().flex_row().items_center().gap(px(4.0))
+                                            .child(section_hint("nice"))
+                                            .child(view().w(px(64.0)).child(text_field("0".to_string(), nice, move |value| nice.set(value))))
+                                            .child(small_button("应用 nice", move || apply_nice.detail_renice())),
+                                    )
+                                    .child(
+                                        view().flex_row().items_center().gap(px(4.0))
+                                            .child(section_hint("CPU 亲和"))
+                                            .child(view().w(px(130.0)).child(text_field("0,1".to_string(), affinity, move |value| affinity.set(value))))
+                                            .child(small_button("应用亲和", move || apply_aff.detail_affinity())),
+                                    ),
+                            )
+                    },
+                ))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(button_secondary_state(
+                            "刷新",
+                            move || busy.get(),
+                            move || refresh.load_detail(),
+                        ))
+                        .child(button_secondary_state(
+                            "关闭",
+                            move || busy.get(),
+                            move || close.close_detail(),
+                        )),
+                );
+            modal(660.0, content, move || back.close_detail())
+        },
+    )
+}
+
+fn connections_modal(state: ProcessState) -> impl IntoElement {
+    let port = state.conn_port;
+    let items = state.conn_items;
+    let error = state.conn_error;
+    let notice = state.conn_notice;
+    let busy = state.conn_busy;
+    let confirming = state.conn_confirm;
+    let st_backdrop = state.clone();
+    let st_close = state.clone();
+    let st_refresh = state.clone();
+    let st_toggle = state.clone();
+    let st_disconnect = state.clone();
+
+    when(
+        move || port.get().is_some(),
+        move || {
+            let close = st_close.clone();
+            let refresh = st_refresh.clone();
+            let toggle = st_toggle.clone();
+            let disconnect = st_disconnect.clone();
+            let back = st_backdrop.clone();
+            let rows = each(
+                move || items.get().into_iter().enumerate().collect::<Vec<_>>(),
+                |item: &(usize, ConnInfo)| item.0,
+                |item, _index| {
+                    let conn = item.get_untracked().1;
+                    let owner = match (&conn.process, conn.pid) {
+                        (Some(name), Some(pid)) => format!("{name}（{pid}）"),
+                        (None, Some(pid)) => format!("{pid}"),
+                        _ => "—".to_string(),
+                    };
+                    text(format!(
+                        "{} {}:{} → {}:{}  {}  {}",
+                        conn.proto,
+                        conn.local_addr,
+                        conn.local_port,
+                        conn.remote_addr,
+                        conn.remote_port,
+                        conn.state,
+                        owner
+                    ))
+                    .w_full()
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .line_height(px(17.0))
+                    .text_color(move || theme().foreground)
+                },
+            );
+            let content = card()
+                .w_full()
+                .gap(px(8.0))
+                .child(
+                    text(move || {
+                        format!("端口 {} 的连接", port.get().unwrap_or_default())
+                    })
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().card_foreground),
+                )
+                .child(when(
+                    move || error.with(Option::is_some),
+                    move || {
+                        inline_alert(
+                            move || {
+                                error
+                                    .get()
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_default()
+                            },
+                            || Tone::Danger,
+                        )
+                    },
+                ))
+                .child(when(
+                    move || notice.with(Option::is_some),
+                    move || {
+                        inline_alert(
+                            move || {
+                                notice
+                                    .get()
+                                    .map(|value| value.to_string())
+                                    .unwrap_or_default()
+                            },
+                            || Tone::Success,
+                        )
+                    },
+                ))
+                .child(when(
+                    move || items.with(Vec::is_empty),
+                    || empty_hint("该端口当前没有连接记录"),
+                ))
+                .child(
+                    scroll()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .max_h(px(340.0))
+                        .child(view().w_full().flex_col().gap(px(3.0)).child(rows)),
+                )
+                .child(when(
+                    move || confirming.get(),
+                    || {
+                        inline_alert(
+                            "再次点击红色按钮确认：将通过 ss -K 断开该端口当前已建立的 TCP 连接（sport/dport），需要 root 或 CAP_NET_ADMIN。",
+                            || Tone::Warning,
+                        )
+                    },
+                ))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(button_secondary_state(
+                            "刷新",
+                            move || busy.get(),
+                            move || refresh.load_connections(),
+                        ))
+                        .child(when(
+                            move || confirming.get(),
+                            move || {
+                                let disconnect = disconnect.clone();
+                                danger_confirm_button(
+                                    move || busy.get(),
+                                    move || disconnect.disconnect_connections(),
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || !confirming.get(),
+                            move || {
+                                let toggle = toggle.clone();
+                                row_signal_button(
+                                    "断开全部连接",
+                                    true,
+                                    || false,
+                                    move || toggle.toggle_conn_confirm(),
+                                )
+                            },
+                        ))
+                        .child(button_secondary_state(
+                            "关闭",
+                            move || busy.get(),
+                            move || close.close_connections(),
+                        )),
+                );
+            modal(620.0, content, move || back.close_connections())
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 页面入口
+// ---------------------------------------------------------------------------
+
+pub fn process_page() -> impl IntoElement {
+    let state = ProcessState::new();
+    state.start();
+
+    let st_processes = state.clone();
+    let st_ports = state.clone();
+    let st_occ = state.clone();
+    let st_batch = state.clone();
+    let st_detail = state.clone();
+    let st_conn = state.clone();
+    let tab = state.tab;
+    let notice = state.notice;
+
+    crate::ui_layout::page_shell(
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(12.0))
+            .child(page_header(state.clone()))
+            .child(when(
+                move || notice.with(Option::is_some),
+                move || {
+                    inline_alert(
+                        move || {
+                            notice
+                                .get()
+                                .map(|value| value.to_string())
+                                .unwrap_or_default()
+                        },
+                        || Tone::Success,
+                    )
+                },
+            ))
+            .child(when(
+                move || tab.get() == ProcessTab::Processes,
+                move || processes_panel(st_processes.clone()),
+            ))
+            .child(when(
+                move || tab.get() == ProcessTab::Ports,
+                move || ports_panel(st_ports.clone()),
+            ))
+            .child(when(
+                move || tab.get() == ProcessTab::Occupancy,
+                move || occupancy_panel(st_occ.clone()),
+            ))
+            .child(confirm_modal(state.clone()))
+            .child(batch_modal(st_batch))
+            .child(detail_modal(st_detail))
+            .child(connections_modal(st_conn)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(
+        pid: u32,
+        ppid: u32,
+        name: &str,
+        user: &str,
+        cmdline: &str,
+        cpu_pct: f64,
+        rss_bytes: u64,
+    ) -> Rc<ProcessInfo> {
+        Rc::new(ProcessInfo {
+            pid,
+            ppid,
+            name: name.to_string(),
+            user: user.to_string(),
+            state: "sleeping".to_string(),
+            cpu_pct,
+            rss_bytes,
+            mem_pct: 0.0,
+            started_at: 0,
+            start_ticks: 0,
+            cmdline: cmdline.to_string(),
+            exe: String::new(),
+            cwd: String::new(),
+            nice: 0,
+            threads: 1,
+            fds: 0,
+            io_read_bytes: 0,
+            io_write_bytes: 0,
+        })
+    }
+
+    #[test]
+    fn cpu_affinity_input_roundtrip_and_validation() {
+        assert_eq!(parse_cpu_input("0, 1,1,3"), Some(vec![0, 1, 3]));
+        assert_eq!(parse_cpu_input("2"), Some(vec![2]));
+        assert_eq!(parse_cpu_input("0,,1"), Some(vec![0, 1]));
+        assert_eq!(parse_cpu_input(""), None);
+        assert_eq!(parse_cpu_input("a,b"), None);
+        assert_eq!(parse_cpu_input("-1"), None);
+        assert_eq!(format_cpu_list(&[0, 1, 2]), "0,1,2");
+    }
+
+    #[test]
+    fn process_search_matches_exe_and_occupant_kinds() {
+        let mut info = Rc::try_unwrap(sample(9, 1, "nginx", "root", "nginx -g", 0.0, 0))
+            .ok()
+            .unwrap();
+        info.exe = "/usr/sbin/nginx".to_string();
+        assert!(matches_process(&info, "sbin"));
+        assert!(matches_process(&info, "nginx"));
+        assert!(!matches_process(&info, "postgres"));
+        assert_eq!(occupant_kind_label("fd"), "打开文件");
+        assert_eq!(occupant_kind_label("map"), "内存映射");
+        assert_eq!(occupant_kind_label("cwd"), "工作目录");
+        assert_eq!(occupant_kind_label("exe"), "可执行文件");
+    }
+
+    fn port_entry(
+        proto: &str,
+        address: &str,
+        port: u16,
+        state: &str,
+        pid: Option<u32>,
+        process: Option<&str>,
+    ) -> Rc<PortInfo> {
+        Rc::new(PortInfo {
+            proto: proto.to_string(),
+            address: address.to_string(),
+            port,
+            state: state.to_string(),
+            inode: 0,
+            pid,
+            process: process.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn process_tree_indents_at_most_four_levels_and_orphans_are_roots() {
+        let items = vec![
+            sample(1, 0, "init", "root", "/sbin/init", 0.0, 0),
+            sample(2, 1, "systemd", "root", "", 0.0, 0),
+            sample(3, 2, "sshd", "root", "", 0.0, 0),
+            sample(4, 3, "bash", "alice", "", 0.0, 0),
+            sample(5, 4, "vim", "alice", "", 0.0, 0),
+            sample(9, 999, "orphan", "root", "", 0.0, 0),
+        ];
+
+        let rows = process_rows(&items, "", SortKey::Cpu);
+        let depth = |pid: u32| {
+            rows.iter()
+                .find(|row| row.info.pid == pid)
+                .expect("进程应在结果中")
+                .depth
+        };
+
+        assert_eq!(depth(1), 0, "无父进程的进程视为顶层");
+        assert_eq!(depth(2), 1);
+        assert_eq!(depth(3), 2);
+        assert_eq!(depth(4), 3);
+        assert_eq!(depth(5), 3, "超过四层时截断在最深一级");
+        assert_eq!(depth(9), 0, "父进程不在列表中时按顶层显示");
+    }
+
+    #[test]
+    fn process_filter_matches_pid_name_user_and_cmdline() {
+        let items = vec![
+            sample(
+                100,
+                1,
+                "nginx",
+                "www-data",
+                "nginx: worker process",
+                3.0,
+                1024,
+            ),
+            sample(
+                200,
+                1,
+                "postgres",
+                "postgres",
+                "/usr/lib/postgresql/bin/postgres -D /var/lib/pg",
+                1.0,
+                2048,
+            ),
+            sample(300, 1, "bash", "alice", "bash -l", 0.0, 512),
+        ];
+        let pids = |query: &str| {
+            process_rows(&items, query, SortKey::Cpu)
+                .iter()
+                .map(|row| row.info.pid)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(pids("NGINX"), vec![100], "名称匹配不区分大小写");
+        assert_eq!(pids("300"), vec![300], "PID 精确匹配");
+        assert_eq!(pids("alice"), vec![300], "用户匹配");
+        assert_eq!(pids("postgres -D"), vec![200], "命令行匹配");
+        assert!(pids("不存在的进程").is_empty());
+    }
+
+    #[test]
+    fn port_filter_matches_port_process_name_and_pid() {
+        let ports = vec![
+            port_entry("tcp", "0.0.0.0", 80, "LISTEN", Some(100), Some("nginx")),
+            port_entry("tcp", "127.0.0.1", 8080, "LISTEN", None, None),
+            port_entry("udp", "0.0.0.0", 53, "UNCONN", Some(456), Some("dnsmasq")),
+        ];
+        let matched = |query: &str| {
+            filter_ports(&ports, query)
+                .iter()
+                .map(|port| port.port)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(matched("80"), vec![80, 8080], "端口按子串匹配");
+        assert_eq!(matched("NGINX"), vec![80], "进程名匹配不区分大小写");
+        assert_eq!(matched("456"), vec![53], "PID 精确匹配");
+        assert!(matched("9999").is_empty());
+    }
+}

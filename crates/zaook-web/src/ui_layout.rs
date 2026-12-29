@@ -1,0 +1,721 @@
+//! 全站统一布局原语（页面骨架、分栏、表格、空态、分页）。
+//!
+//! 规范正文见 `docs/ui-spec.md`。页面层只允许通过这些原语拼装骨架，
+//! 不再逐页手写页头、工具栏、表格行、留白与 `max_w`。
+//! 所有颜色来自 `theme()` 语义 Token，不写颜色字面量。
+
+use std::cell::RefCell;
+
+use nsh_base::{button, theme};
+use nsh_core::prelude::*;
+
+use crate::ui::{Tone, inline_alert};
+
+thread_local! {
+    /// 当前正在渲染的页面标题/副标题，由 [`with_page_heading`] 设置、[`page_shell`] 消费。
+    static PAGE_HEADING: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+/// 渲染某个页面期间提供页面标题/副标题，供 [`page_shell`] 输出到内容区顶部。
+/// 页面标题属于页面内容，不再放进固定顶栏。
+pub(crate) fn with_page_heading<R>(title: String, subtitle: String, f: impl FnOnce() -> R) -> R {
+    let prev = PAGE_HEADING.with(|slot| slot.borrow_mut().replace((title, subtitle)));
+    let out = f();
+    PAGE_HEADING.with(|slot| *slot.borrow_mut() = prev);
+    out
+}
+
+fn take_page_heading() -> Option<(String, String)> {
+    PAGE_HEADING.with(|slot| slot.borrow_mut().take())
+}
+
+fn page_heading(title: String, subtitle: String) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            text(title)
+                .text_size(px(TITLE_SIZE))
+                .font_weight(FontWeight::BOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(subtitle)
+                .text_size(px(SUBTITLE_SIZE))
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Design Tokens（与 docs/ui-spec.md 一一对应）
+// ---------------------------------------------------------------------------
+
+/// 页面内容区左右内边距。
+pub const PAGE_PAD_X: f32 = 16.0;
+/// 页面内容区上下内边距。
+pub const PAGE_PAD_Y: f32 = 14.0;
+/// 页面区块之间的垂直间距。
+pub const PAGE_GAP: f32 = 14.0;
+/// 同一区块内元素间距。
+pub const SECTION_GAP: f32 = 12.0;
+/// 页头标题字号。
+#[allow(dead_code)]
+pub const TITLE_SIZE: f32 = 18.0;
+/// 页头副标题字号。
+pub const SUBTITLE_SIZE: f32 = 12.0;
+/// 正文 / 表格数据字号。
+pub const BODY_SIZE: f32 = 12.0;
+/// 表头 / 辅助说明字号。
+pub const CAPTION_SIZE: f32 = 11.0;
+/// 面板 / 表格圆角。
+pub const PANEL_RADIUS: f32 = 8.0;
+/// 标准控件高度（按钮 / 输入框）。
+#[allow(dead_code)]
+pub const CONTROL_H: f32 = 30.0;
+/// 表格表头高度。
+pub const TABLE_HEAD_H: f32 = 34.0;
+/// 表格数据行最小高度。
+pub const TABLE_ROW_H: f32 = 44.0;
+/// 左侧分栏导航默认宽度。
+pub const SIDE_NAV_W: f32 = 208.0;
+
+// ---------------------------------------------------------------------------
+// 页面骨架
+// ---------------------------------------------------------------------------
+
+/// 页面根容器：占满父级剩余高度，内容区整体滚动，宽度始终填满视口。
+pub fn page_shell(body: impl IntoElement) -> View {
+    let content = match take_page_heading() {
+        Some((title, subtitle)) => view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(PAGE_GAP))
+            .px(px(PAGE_PAD_X))
+            .py(px(PAGE_PAD_Y))
+            .child(page_heading(title, subtitle))
+            .child(body),
+        None => page_body(body),
+    };
+    view()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_col()
+        .overflow_hidden()
+        .child(
+            scroll()
+                .flex_1()
+                .w_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .child(content),
+        )
+}
+
+/// 页面内容列：全宽自适应，**禁止**再套任意 `max_w` 造成右侧大片留白。
+pub fn page_body(body: impl IntoElement) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(PAGE_GAP))
+        .px(px(PAGE_PAD_X))
+        .py(px(PAGE_PAD_Y))
+        .child(body)
+}
+
+/// 标准页头：左侧标题 + 副标题，右侧操作区（用 [`action_group`] 组织按钮）。
+#[allow(dead_code)]
+pub fn page_header(
+    title: impl IntoReactive<SharedString> + 'static,
+    subtitle: impl IntoReactive<SharedString> + 'static,
+    actions: impl IntoElement,
+) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            view()
+                .flex_col()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    text(title)
+                        .text_size(px(TITLE_SIZE))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(subtitle)
+                        .text_size(px(SUBTITLE_SIZE))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
+        .child(actions)
+}
+
+/// 页头 / 工具栏右侧操作组：横向排列、可换行、6px 间距。
+pub fn action_group() -> View {
+    view().flex_row().items_center().flex_wrap().gap(px(6.0))
+}
+
+/// 工具栏行：左侧搜索 / 筛选，右侧刷新 / 操作，窄屏自动换行。
+pub fn toolbar(left: impl IntoElement, right: impl IntoElement) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(left)
+        .child(right)
+}
+
+/// 横向排列的一组筛选芯片 / 按钮。
+pub fn chip_group() -> View {
+    view().flex_row().items_center().flex_wrap().gap(px(6.0))
+}
+
+/// 表单栅格：横向排列、自动换行，字段自动分列、窄屏堆叠（字段请用 [`form_cell`] 包裹）。
+pub fn form_grid() -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_start()
+        .gap(px(12.0))
+}
+
+/// 表单栅格单元：自适应宽度，最小 240px。
+pub fn form_cell(control: impl IntoElement) -> View {
+    view().flex_1().min_w(px(240.0)).child(control)
+}
+
+// ---------------------------------------------------------------------------
+// 分组面板
+// ---------------------------------------------------------------------------
+
+/// 轻量分组面板：标题 + 可选说明 + 内容。
+/// 仅用于设置分区、详情区块这类独立语义单元；列表与表格不套面板。
+#[allow(dead_code)]
+pub fn section(
+    title: impl IntoReactive<SharedString> + 'static,
+    desc: Option<String>,
+    children: impl IntoElement,
+) -> View {
+    let mut panel = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .px(px(14.0))
+        .py(px(12.0))
+        .rounded(px(PANEL_RADIUS))
+        .bg(move || theme().card)
+        .border_1()
+        .border_color(move || theme().border)
+        .child(
+            text(title)
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+        );
+    if let Some(desc) = desc
+        && !desc.is_empty()
+    {
+        panel = panel.child(
+            text(SharedString::from(desc))
+                .text_size(px(SUBTITLE_SIZE))
+                .text_color(move || theme().muted_foreground),
+        );
+    }
+    panel.child(children)
+}
+
+// ---------------------------------------------------------------------------
+// 左右分栏（设置 / 详情类页面）
+// ---------------------------------------------------------------------------
+
+/// 左右分栏：左侧固定宽导航栏（自带右边框与独立滚动），右侧内容区填满剩余宽度。
+pub fn split_layout(sidebar_w: f32, sidebar: View, content: View) -> View {
+    view()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_row()
+        .overflow_hidden()
+        .child(
+            view()
+                .w(px(sidebar_w))
+                .h_full()
+                .flex_none()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .flex_col()
+                .border_r_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .child(
+                    scroll()
+                        .flex_1()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(2.0))
+                                .p(px(8.0))
+                                .child(sidebar),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .flex_col()
+                .child(content),
+        )
+}
+
+/// 分栏右侧的滚动内容区（全宽、统一内边距）。
+pub fn split_content(body: impl IntoElement) -> View {
+    view()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_col()
+        .overflow_hidden()
+        .child(
+            scroll()
+                .flex_1()
+                .w_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(SECTION_GAP))
+                        .px(px(PAGE_PAD_X))
+                        .py(px(PAGE_PAD_Y))
+                        .child(body),
+                ),
+        )
+}
+
+/// 左侧导航分组标题。
+#[allow(dead_code)]
+pub fn side_nav_label(label: impl IntoReactive<SharedString> + 'static) -> View {
+    view().w_full().px(px(10.0)).pt(px(8.0)).pb(px(4.0)).child(
+        text(label)
+            .text_size(px(CAPTION_SIZE))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().muted_foreground),
+    )
+}
+
+/// 左侧导航项：选中态加粗 + 强调底色，未选中为次要文字色。
+pub fn side_nav_item(
+    label: impl IntoReactive<SharedString> + 'static,
+    active: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .w_full()
+        .h(px(32.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(6.0))
+        .bg(move || {
+            if active() {
+                theme().accent
+            } else {
+                theme().accent.opacity(0.0)
+            }
+        })
+        .hover(move |s| s.bg(move || theme().accent.opacity(0.55)))
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if active() {
+                        theme().foreground
+                    } else {
+                        theme().muted_foreground
+                    }
+                }),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// 数据表格
+// ---------------------------------------------------------------------------
+
+/// 表格容器：描边 + 圆角 + 卡片底；行之间用 1px 分隔线，不逐行套卡片。
+pub fn table_panel() -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .rounded(px(PANEL_RADIUS))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .overflow_hidden()
+}
+
+/// 表头行：34px 高，背景用页面底色与表体区分。
+pub fn table_head() -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .h(px(TABLE_HEAD_H))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+}
+
+/// 数据行：最小 44px 高，hover 高亮，底部 1px 分隔线。
+pub fn table_row() -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(TABLE_ROW_H))
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
+}
+
+/// 表头单元格文字。
+pub fn th(label: impl IntoReactive<SharedString> + 'static) -> impl IntoElement {
+    text(label)
+        .text_size(px(CAPTION_SIZE))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(move || theme().muted_foreground)
+        .max_w_full()
+        .truncate()
+}
+
+/// 数据单元格文字（主色，单行截断）。
+pub fn td(value: impl IntoReactive<SharedString> + 'static) -> impl IntoElement {
+    text(value)
+        .text_size(px(BODY_SIZE))
+        .text_color(move || theme().foreground)
+        .max_w_full()
+        .truncate()
+}
+
+/// 日志等需要等宽对齐的表格数据。
+pub fn td_mono(value: impl IntoReactive<SharedString> + 'static) -> impl IntoElement {
+    text(value)
+        .font_family(crate::ui::mono_font)
+        .text_size(px(BODY_SIZE))
+        .text_color(move || theme().foreground)
+        .max_w_full()
+        .truncate()
+}
+
+/// 数据单元格文字（次要色，单行截断）。
+pub fn td_muted(value: impl IntoReactive<SharedString> + 'static) -> impl IntoElement {
+    text(value)
+        .text_size(px(BODY_SIZE))
+        .text_color(move || theme().muted_foreground)
+        .max_w_full()
+        .truncate()
+}
+
+// ---------------------------------------------------------------------------
+// 状态占位：空态 / 加载态 / 错误态
+// ---------------------------------------------------------------------------
+
+/// 空态：居中标题 + 可选说明 + 可选操作按钮。
+pub fn empty_state(
+    title: impl IntoReactive<SharedString> + 'static,
+    desc: Option<String>,
+    action: Option<AnyElement>,
+) -> View {
+    let mut col = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .px(px(16.0))
+        .py(px(32.0))
+        .child(
+            text(title)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        );
+    if let Some(desc) = desc
+        && !desc.is_empty()
+    {
+        col = col.child(
+            text(SharedString::from(desc))
+                .text_size(px(SUBTITLE_SIZE))
+                .text_color(move || theme().muted_foreground),
+        );
+    }
+    if let Some(action) = action {
+        col = col.child(view().mt(px(4.0)).child(action));
+    }
+    col
+}
+
+/// 加载态：居中次要文字。
+pub fn loading_state(label: impl IntoReactive<SharedString> + 'static) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .py(px(28.0))
+        .child(
+            text(label)
+                .text_size(px(BODY_SIZE))
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+/// 错误态：统一危险色提示条。
+pub fn error_state(message: impl IntoReactive<SharedString> + 'static) -> View {
+    inline_alert(message, || Tone::Danger)
+}
+
+// ---------------------------------------------------------------------------
+// 分页条
+// ---------------------------------------------------------------------------
+
+/// 分页条：左侧统计文字，右侧分页控件（每页条数 / 上一页 / 页码 / 下一页）。
+pub fn pagination_bar(summary: impl IntoReactive<SharedString> + 'static, controls: View) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(
+            text(summary)
+                .text_size(px(11.5))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(controls),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::element::Environment;
+    use nsh_core::platform::Os;
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem, NodeId, element::Root, geometry::Points, geometry::Size,
+    };
+
+    fn new_core() -> Core<ApproxTextEngine> {
+        let size = Size::new(Points(1280.0), Points(800.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core
+    }
+
+    fn node_for(items: &[MountItem], label: &str) -> NodeId {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == label => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text: {label}"))
+    }
+
+    fn ancestors(items: &[MountItem], child: NodeId) -> Vec<NodeId> {
+        let mut out = vec![child];
+        let mut cur = child;
+        while let Some(parent) = items.iter().rev().find_map(|item| match item {
+            MountItem::Insert {
+                parent, child: c, ..
+            } if *c == cur => Some(*parent),
+            _ => None,
+        }) {
+            out.push(parent);
+            cur = parent;
+        }
+        out
+    }
+
+    fn ancestor_sizes(
+        core: &Core<ApproxTextEngine>,
+        items: &[MountItem],
+        label: &str,
+    ) -> Vec<Size<Points>> {
+        let node = node_for(items, label);
+        ancestors(items, node)
+            .into_iter()
+            .filter_map(|id| core.measure(id).map(|m| m.frame.size))
+            .collect()
+    }
+
+    #[component]
+    fn PageSurface() -> impl IntoElement {
+        page_shell(page_body(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(PAGE_GAP))
+                .child(page_header(
+                    SharedString::from("PAGE TITLE"),
+                    SharedString::from("PAGE SUB"),
+                    action_group().child(text("ACT")),
+                )),
+        ))
+    }
+
+    #[test]
+    fn page_body_is_full_width_without_max_w() {
+        let mut core = new_core();
+        core.mount_root(&Root::new::<PageSurface>(|| ()));
+        let items = core.commit().unwrap().items;
+        let sizes = ancestor_sizes(&core, &items, "PAGE TITLE");
+        assert!(sizes.iter().any(|s| s.width.0 == 1280.0 - PAGE_PAD_X * 2.0));
+        node_for(&items, "PAGE SUB");
+        node_for(&items, "ACT");
+    }
+
+    #[component]
+    fn HeadingSurface() -> impl IntoElement {
+        with_page_heading("PAGE TITLE".into(), "PAGE SUB".into(), || {
+            page_shell(view().w_full().child(text("BODY")))
+        })
+    }
+
+    #[test]
+    fn page_shell_renders_current_page_heading_from_context() {
+        let mut core = new_core();
+        core.mount_root(&Root::new::<HeadingSurface>(|| ()));
+        let items = core.commit().unwrap().items;
+        node_for(&items, "PAGE TITLE");
+        node_for(&items, "PAGE SUB");
+        node_for(&items, "BODY");
+    }
+
+    #[component]
+    fn SplitSurface() -> impl IntoElement {
+        view().w_full().h_full().flex_col().child(split_layout(
+            SIDE_NAV_W,
+            view().child(side_nav_item("NAV ITEM", || true, || {})),
+            split_content(view().child(text("MAIN BODY"))),
+        ))
+    }
+
+    #[test]
+    fn split_layout_gives_content_the_remaining_width() {
+        let mut core = new_core();
+        core.mount_root(&Root::new::<SplitSurface>(|| ()));
+        let items = core.commit().unwrap().items;
+        let sizes = ancestor_sizes(&core, &items, "MAIN BODY");
+        assert!(
+            sizes
+                .iter()
+                .any(|s| s.width.0 == 1280.0 - SIDE_NAV_W - PAGE_PAD_X * 2.0)
+        );
+        node_for(&items, "NAV ITEM");
+    }
+
+    #[component]
+    fn TableSurface() -> impl IntoElement {
+        page_shell(page_body(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(PAGE_GAP))
+                .child(
+                    table_panel().child(table_head().child(th("COL"))).child(
+                        table_row()
+                            .child(view().flex_1().min_w(px(0.0)).child(td("ROW CELL")))
+                            .child(view().flex_1().min_w(px(0.0)).child(td_mono("LOG CELL"))),
+                    ),
+                )
+                .child(empty_state(
+                    SharedString::from("EMPTY TITLE"),
+                    Some("EMPTY DESC".into()),
+                    None,
+                ))
+                .child(loading_state("LOADING LABEL")),
+        ))
+    }
+
+    #[test]
+    fn table_rows_keep_the_standard_height_and_full_width() {
+        let mut core = new_core();
+        core.mount_root(&Root::new::<TableSurface>(|| ()));
+        let items = core.commit().unwrap().items;
+        let full = 1280.0 - PAGE_PAD_X * 2.0;
+        let sizes = ancestor_sizes(&core, &items, "ROW CELL");
+        assert!(
+            sizes
+                .iter()
+                .any(|s| s.width.0 == full && s.height.0 >= TABLE_ROW_H)
+        );
+        assert!(
+            ancestor_sizes(&core, &items, "LOG CELL")
+                .iter()
+                .any(|s| s.width.0 == full && s.height.0 >= TABLE_ROW_H)
+        );
+        let head = ancestor_sizes(&core, &items, "COL");
+        assert!(head.iter().any(|s| s.height.0 >= TABLE_HEAD_H));
+        node_for(&items, "EMPTY TITLE");
+        node_for(&items, "EMPTY DESC");
+        node_for(&items, "LOADING LABEL");
+    }
+}

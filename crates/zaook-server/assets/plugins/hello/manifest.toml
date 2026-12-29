@@ -1,0 +1,8 @@
+id = "hello"
+name = "Hello 示例插件"
+description = "演示第三方插件：独立子进程 JSON-RPC、能力声明与宿主声明式界面渲染"
+version = "1.0.0"
+category = "tools"
+risk = "low"
+executable = "run.sh"
+capabilities = ["notify.send"]

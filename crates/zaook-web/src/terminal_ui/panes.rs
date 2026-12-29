@@ -1,0 +1,462 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum Direction {
+    Horizontal,
+    Vertical,
+}
+
+pub(super) enum SplitNode {
+    Leaf(Id),
+    Split {
+        id: Id,
+        dir: Direction,
+        ratio: f32,
+        a: Box<Self>,
+        b: Box<Self>,
+    },
+}
+
+impl SplitNode {
+    pub(super) fn first(&self) -> Id {
+        match self {
+            Self::Leaf(id) => *id,
+            Self::Split { a, .. } => a.first(),
+        }
+    }
+
+    pub(super) fn split(&mut self, anchor: Id, new: Id, dir: Direction) -> bool {
+        match self {
+            Self::Leaf(id) if *id == anchor => {
+                *self = Self::Split {
+                    id: new,
+                    dir,
+                    ratio: 0.5,
+                    a: Box::new(Self::Leaf(anchor)),
+                    b: Box::new(Self::Leaf(new)),
+                };
+                true
+            }
+            Self::Leaf(_) => false,
+            Self::Split { a, b, .. } => a.split(anchor, new, dir) || b.split(anchor, new, dir),
+        }
+    }
+
+    pub(super) fn remove(&mut self, id: Id) -> bool {
+        let Self::Split { a, b, .. } = self else {
+            return false;
+        };
+        let sibling = match (&**a, &**b) {
+            (Self::Leaf(n), _) if *n == id => b,
+            (_, Self::Leaf(n)) if *n == id => a,
+            _ => return a.remove(id) || b.remove(id),
+        };
+        *self = std::mem::replace(sibling.as_mut(), Self::Leaf(id));
+        true
+    }
+
+    fn cycle(&mut self, split: Id) -> bool {
+        let Self::Split {
+            id, ratio, a, b, ..
+        } = self
+        else {
+            return false;
+        };
+        if *id != split {
+            return a.cycle(split) || b.cycle(split);
+        }
+        *ratio = if *ratio == 0.75 { 0.25 } else { *ratio + 0.25 };
+        true
+    }
+
+    fn minimum(&self) -> (f32, f32) {
+        match self {
+            Self::Leaf(_) => (220.0, 180.0),
+            Self::Split { dir, a, b, .. } => {
+                let (w, h) = a.minimum();
+                let (x, y) = b.minimum();
+                match dir {
+                    Direction::Horizontal => (w + x + 6.0, h.max(y)),
+                    Direction::Vertical => (w.max(x), h + y + 6.0),
+                }
+            }
+        }
+    }
+}
+
+struct Layout<'a> {
+    state: &'a State,
+    tab: &'a Tab,
+    files: OpenFiles,
+}
+
+impl Layout<'_> {
+    fn render(&self, node: &SplitNode, ancestors: &mut Vec<(Id, Direction, f32)>) -> View {
+        match node {
+            SplitNode::Leaf(id) => self.leaf(self.tab.panes[id].clone(), ancestors),
+            SplitNode::Split {
+                id,
+                dir,
+                ratio,
+                a,
+                b,
+            } => {
+                let group = match dir {
+                    Direction::Horizontal => view().flex_row(),
+                    Direction::Vertical => view().flex_col(),
+                };
+                ancestors.push((*id, *dir, *ratio));
+                let child = |node: &SplitNode, grow, path: &mut Vec<_>| {
+                    let (w, h) = node.minimum();
+                    self.render(node, path)
+                        .flex_1()
+                        .flex_grow(grow)
+                        .min_w(px(w))
+                        .min_h(px(h))
+                };
+                let group = group
+                    .gap(px(6.0))
+                    .child(child(a, *ratio, ancestors))
+                    .child(child(b, 1.0 - *ratio, ancestors));
+                ancestors.pop();
+                group
+            }
+        }
+    }
+
+    fn leaf(&self, pane: Rc<Pane>, ancestors: &[(Id, Direction, f32)]) -> View {
+        let id = pane.id;
+        let focused = self.state.focused;
+        let keyboard_enabled = self.state.keyboard_enabled;
+        let area = element_ref();
+        let selected = self.state.clone();
+        area.on_focus_in(move || selected.focus(id));
+        let header = self.header(pane.clone(), ancestors);
+        let status = pane.status;
+        let reconnect = self.state.clone();
+        let old = pane.clone();
+        let live = self.state.clone();
+        let prefs = self.state.prefs;
+        let retry = dynamic(move || {
+            let message = match status.get() {
+                #[cfg(target_arch = "wasm32")]
+                Status::Exited(code) => t!("terminal_ui.exited", code = code),
+                Status::Error(detail) => detail,
+                Status::Connecting => t!("terminal_ui.connecting"),
+                Status::Ready => return None,
+            };
+            let connecting = status.get_untracked() == Status::Connecting;
+            let pane = old.clone();
+            let state = reconnect.clone();
+            Some(
+                row()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px(px(6.0))
+                    .h(px(30.0))
+                    .child(
+                        text(message)
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(move || {
+                                if connecting {
+                                    theme().muted_foreground
+                                } else {
+                                    tone_fg(Tone::Danger)
+                                }
+                            }),
+                    )
+                    .child(when(!connecting, move || {
+                        let p = pane.clone();
+                        let s = state.clone();
+                        action(t!("terminal_ui.reconnect"), move || {
+                            p.status.set(Status::Connecting);
+                            s.create(
+                                p.cwd.clone(),
+                                p.container.clone(),
+                                p.dims.get(),
+                                Destination::Reconnect(id),
+                            );
+                        })
+                    })),
+            )
+        });
+        view()
+            .flex_col()
+            .overflow_hidden()
+            .element_ref(&area)
+            .bg(move || theme().card)
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(move || {
+                if focused.get() == id {
+                    theme().primary
+                } else {
+                    theme().border
+                }
+            })
+            .child(header)
+            .child(dynamic(move || {
+                screen::Screen::Live(pane.clone()).provide();
+                let title = pane.title;
+                let resized = pane.clone();
+                let state = live.clone();
+                terminal()
+                    .component_ref(&pane.term)
+                    .flex_1()
+                    .min_h(px(120.0))
+                    .font_family(terminal_font_family)
+                    .font_size(move || px(prefs.get().font_size))
+                    .line_height(move || px(prefs.get().line_height()))
+                    .scrollback(move || prefs.get().scrollback)
+                    .cursor_blink(move || prefs.get().cursor_blink)
+                    .send_composing(false)
+                    .read_only(move || !keyboard_enabled.get() || status.get() != Status::Ready)
+                    .on_data(move |data: &SharedString| {
+                        state.pane_input(id, data);
+                    })
+                    .on_resize(move |event: &TerminalEvent| {
+                        if let TerminalEvent::Resize(cols, rows) = event {
+                            resized.resize(TerminalSize::new(*cols as u16, *rows as u16));
+                        }
+                    })
+                    .on_title_change(move |v: &SharedString| {
+                        if !v.is_empty() {
+                            title.set(v.to_string());
+                        }
+                    })
+            }))
+            .child(retry)
+    }
+
+    fn header(&self, pane: Rc<Pane>, ancestors: &[(Id, Direction, f32)]) -> View {
+        let Pane {
+            id,
+            status,
+            title,
+            recording,
+            record_busy,
+            ..
+        } = *pane;
+        let broadcast = self.state.broadcast;
+        let path = match &pane.container {
+            Some(c) => format!("exec:{}", short_container_label(c)),
+            None => page::short_path(&pane.cwd),
+        };
+        let focus = self.state.clone();
+        let selected = pane.clone();
+        let split = |label, dir| {
+            let state = self.state.clone();
+            let p = pane.clone();
+            action(label, move || {
+                state.create(
+                    p.cwd.clone(),
+                    p.container.clone(),
+                    p.dims.get(),
+                    Destination::Split(id, dir),
+                )
+            })
+        };
+        let mut tools = row()
+            .gap(px(4.0))
+            .child(tone_dot(move || match status.get() {
+                Status::Ready => Tone::Success,
+                Status::Connecting => Tone::Warning,
+                #[cfg(target_arch = "wasm32")]
+                Status::Exited(_) => Tone::Muted,
+                Status::Error(_) => Tone::Danger,
+            }))
+            .child(when(recording, || tone_dot(|| Tone::Danger)))
+            .child(when(broadcast, || {
+                status_badge(t!("terminal_ui.broadcast_mark"), || Tone::Warning)
+            }))
+            .child(
+                view()
+                    .on_press(move || {
+                        focus.focus(id);
+                        selected.focus();
+                    })
+                    .child(
+                        text(move || format!("{} · {path}", title.get()))
+                            .max_w(px(200.0))
+                            .truncate()
+                            .text_size(px(12.0)),
+                    ),
+            )
+            .child(split(t!("terminal_ui.horizontal"), Direction::Horizontal))
+            .child(split(t!("terminal_ui.vertical"), Direction::Vertical));
+        let single = self.tab.panes.len() == 1;
+        if !single {
+            let state = self.state.clone();
+            let zoom = self.tab.zoom.is_none();
+            tools = tools.child(action(
+                if zoom {
+                    t!("terminal_ui.maximize")
+                } else {
+                    t!("terminal_ui.restore")
+                },
+                move || {
+                    state.focus(id);
+                    if let Some(tab) = state
+                        .tabs
+                        .borrow_mut()
+                        .iter_mut()
+                        .find(|t| t.panes.contains_key(&id))
+                    {
+                        tab.zoom = zoom.then_some(id);
+                    }
+                    state.changed();
+                },
+            ));
+        }
+        // 从直接父分区往外列出；两侧都继续分屏后仍能调节最外层。
+        for &(split, dir, ratio) in ancestors.iter().rev() {
+            let arrow = match dir {
+                Direction::Horizontal => "⇆",
+                Direction::Vertical => "⇅",
+            };
+            let state = self.state.clone();
+            tools = tools.child(action(
+                t!(
+                    "terminal_ui.ratio",
+                    arrow = arrow,
+                    percent = (ratio * 100.0) as u8
+                ),
+                move || {
+                    if let Some(tab) = state
+                        .tabs
+                        .borrow_mut()
+                        .iter_mut()
+                        .find(|t| t.panes.contains_key(&id))
+                    {
+                        tab.layout.cycle(split);
+                    }
+                    state.changed();
+                },
+            ));
+        }
+        let record = pane.clone();
+        let capture = pane.clone();
+        let files = self.files.clone();
+        let rec = self.state.clone();
+        let save = self.state.clone();
+        let close = self.state.clone();
+        tools = tools
+            .child(
+                button_secondary_state(
+                    move || {
+                        if recording.get() {
+                            t!("terminal_ui.stop")
+                        } else {
+                            t!("terminal_ui.record")
+                        }
+                    },
+                    move || record_busy.get() || status.get() != Status::Ready,
+                    move || replay::record(rec.clone(), record.clone()),
+                )
+                .h(px(26.0))
+                .px(px(7.0)),
+            )
+            .child(action(t!("terminal_ui.save_screen"), move || {
+                if let Some(api) = capture.term.api::<TerminalApi>() {
+                    let name = format!("terminal-{}.txt", crate::now_ms());
+                    if let Err(e) = browser::download(&name, &api.text()) {
+                        save.error(e);
+                    }
+                }
+            }))
+            .child(action(t!("terminal_ui.open_files"), move || {
+                files(pane.cwd.clone())
+            }))
+            .child(
+                button_danger_outline(
+                    t!("terminal_ui.close_pane"),
+                    move || single,
+                    move || close.close_pane(id),
+                )
+                .h(px(26.0))
+                .px(px(7.0)),
+            );
+        view()
+            .h(px(32.0))
+            .flex_none()
+            .px(px(5.0))
+            .bg(move || {
+                if broadcast.get() {
+                    tone_fg(Tone::Warning).opacity(0.13)
+                } else {
+                    theme().muted
+                }
+            })
+            .child(
+                scroll()
+                    .horizontal()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .child(tools.h(px(31.0))),
+            )
+    }
+}
+
+pub(super) fn workspace(state: State, tab: &Tab, files: OpenFiles) -> View {
+    let layout = Layout {
+        state: &state,
+        tab,
+        files,
+    };
+    let zoomed;
+    let root = if let Some(id) = tab.zoom {
+        zoomed = SplitNode::Leaf(id);
+        &zoomed
+    } else {
+        &tab.layout
+    };
+    let (w, h) = root.minimum();
+    let size = signal((w, h));
+    // 过窄/过矮时滚动整个工作区，避免末级窗格被挤到无法操作。
+    view()
+        .flex_1()
+        .w_full()
+        .h_full()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .on_layout(move |b: &Bounds<Points>| {
+            size.set((b.size.width.0.max(w), b.size.height.0.max(h)))
+        })
+        .child(
+            scroll().horizontal().w_full().h_full().child(
+                scroll().w(move || px(size.get().0)).h_full().child(
+                    layout
+                        .render(root, &mut Vec::new())
+                        .w(move || px(size.get().0))
+                        .h(move || px(size.get().1)),
+                ),
+            ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nested_split_ratio_and_collapse() {
+        let mut root = SplitNode::Leaf(1);
+        root.split(1, 2, Direction::Horizontal);
+        root.split(2, 3, Direction::Vertical);
+        root.split(1, 4, Direction::Horizontal);
+        for expected in [0.75, 0.25, 0.5] {
+            assert!(root.cycle(2));
+            assert!(matches!(root, SplitNode::Split {ratio,..} if ratio == expected));
+        }
+        assert!(root.remove(1));
+        assert_eq!(root.first(), 4);
+        assert!(root.remove(4));
+        assert!(root.remove(3));
+        assert!(matches!(root, SplitNode::Leaf(2)));
+        assert!(!root.remove(2));
+    }
+}

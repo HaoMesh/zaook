@@ -1,0 +1,3120 @@
+//! zaook 面板前端（纯 Rust · NSH 0.11.1 · Web 后端）
+//!
+//! 阶段 2：账号、安全与引导 —— 首次启动引导、登录/登出、修改密码、
+//! 活跃会话与审计日志；鉴权态经 `/api/v1/auth/status` 恢复。
+
+mod apps_ui;
+mod auth_pages;
+mod certificate_ui;
+mod command_ui;
+mod database_ui;
+mod desktop_ui;
+mod docker_ui;
+mod files_ui;
+mod firewall_ui;
+mod icons;
+mod mail_ui;
+mod modules_ui;
+mod monitor;
+mod network_ui;
+mod ops_ui;
+mod pages;
+mod process_ui;
+mod ssh_ui;
+mod syslog_ui;
+mod task_ui;
+mod terminal_ui;
+mod ui;
+mod ui_layout;
+mod website_ui;
+mod workspace_ui;
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use nsh_base::{button, dialog, theme};
+use nsh_core::element::desktop::window as app_window;
+use nsh_core::platform::{Appearance, Locale};
+use nsh_core::prelude::*;
+use nsh_core::url_scheme::HistoryBehavior;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+
+use crate::apps_ui::{AppsState, apps_page};
+use crate::auth_pages::{
+    LoginContext, OnboardingContext, auth_loading_view, login_page, onboarding_page,
+};
+use crate::desktop_ui::{AppId, Desktop, DesktopState, RenderPage};
+use crate::modules_ui::{ModulesState, module_disabled_card};
+use crate::monitor::{MonitorState, monitor_page};
+use crate::ops_ui::{OpsState, cron_page, ops_overlays, services_page};
+use crate::pages::{
+    AccountCardState, AuditPageState, PasswordCardState, SessionsCardState, TotpSetupData,
+    UserListData, UsersCardState, audit_logs_page, overview_page, placeholder_page, settings_page,
+};
+use crate::ui::{
+    SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, Tone, nav_item, section_label, status_badge,
+};
+
+#[native_module("zaook-web/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<App>();
+}
+
+// ---------------------------------------------------------------------------
+// 后端 API 数据类型
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct HealthData {
+    pub status: String,
+    pub version: String,
+    #[allow(dead_code)]
+    pub message: String,
+    pub uptime_seconds: u64,
+    pub database: String,
+    #[allow(dead_code)]
+    pub timestamp_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct SystemInfoData {
+    pub panel_version: String,
+    pub os: String,
+    pub arch: String,
+    pub hostname: String,
+    pub config_path: String,
+    pub db_path: String,
+    pub log_dir: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SettingsData {
+    #[serde(rename = "ui.theme")]
+    pub ui_theme: String,
+}
+
+#[derive(Deserialize)]
+struct ApiEnvelope<T> {
+    data: T,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorEnvelope {
+    error: ApiErrorBody,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorBody {
+    #[serde(default)]
+    #[allow(dead_code)]
+    code: String,
+    message: String,
+}
+
+fn now_ms() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Date.now() in the browser page is the wall clock the host shows.
+        nsh_core::time::unix_ms() as u64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 鉴权与安全 API 数据类型
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct AuthStatusData {
+    #[serde(default)]
+    pub initialized: bool,
+    #[serde(default)]
+    pub authenticated: bool,
+    pub username: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub totp_enabled: bool,
+    pub csrf_token: Option<String>,
+    #[serde(default)]
+    pub dev: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct AuthSessionData {
+    pub username: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub totp_enabled: bool,
+    pub token: String,
+    pub csrf_token: String,
+}
+
+/// Timestamps that may arrive as epoch milliseconds / seconds or as text.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ApiTime {
+    Millis(u64),
+    Text(String),
+}
+
+impl Default for ApiTime {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+
+impl<'de> Deserialize<'de> for ApiTime {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value {
+            serde_json::Value::Number(n) => {
+                let raw = n
+                    .as_u64()
+                    .or_else(|| n.as_i64().map(|v| v.max(0) as u64))
+                    .or_else(|| n.as_f64().map(|v| v.max(0.0).round() as u64))
+                    .unwrap_or(0);
+                let millis = if raw < 100_000_000_000 {
+                    raw.saturating_mul(1000)
+                } else {
+                    raw
+                };
+                Self::Millis(millis)
+            }
+            serde_json::Value::String(s) => Self::Text(s),
+            _ => Self::Text(String::new()),
+        })
+    }
+}
+
+impl ApiTime {
+    pub fn format(&self) -> String {
+        match self {
+            Self::Millis(ms) => crate::pages::format_datetime_utc8(*ms),
+            Self::Text(text) if text.trim().is_empty() => nsh_core::t!("common.unknown"),
+            Self::Text(text) => text.clone(),
+        }
+    }
+}
+
+fn lenient_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    })
+}
+
+fn lenient_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_i64().map(|v| v.max(0) as u64))
+            .or_else(|| n.as_f64().map(|v| v.max(0.0).round() as u64))
+            .unwrap_or(0),
+        serde_json::Value::String(s) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+fn json_id_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct SessionItem {
+    #[serde(default)]
+    pub id: serde_json::Value,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub ip: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub user_agent: String,
+    #[serde(default)]
+    pub created_at: ApiTime,
+    #[serde(default)]
+    pub last_active_at: ApiTime,
+    #[serde(default)]
+    pub expires_at: ApiTime,
+    #[serde(default)]
+    pub current: bool,
+}
+
+impl SessionItem {
+    pub fn id_text(&self) -> String {
+        json_id_text(&self.id)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct SessionsData {
+    #[serde(default)]
+    pub items: Vec<SessionItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct AuditLogItem {
+    #[serde(default)]
+    pub id: serde_json::Value,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub actor: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub ip: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub action: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub target: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub result: String,
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub detail: String,
+    #[serde(default, deserialize_with = "lenient_u64")]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub created_at: ApiTime,
+}
+
+impl AuditLogItem {
+    pub fn id_text(&self) -> String {
+        json_id_text(&self.id)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct AuditLogsData {
+    #[serde(default)]
+    pub items: Vec<AuditLogItem>,
+    #[serde(default, deserialize_with = "lenient_u64")]
+    pub total: u64,
+    #[serde(default, deserialize_with = "lenient_u64")]
+    pub page: u64,
+    #[serde(default, deserialize_with = "lenient_u64")]
+    pub page_size: u64,
+}
+
+pub const AUDIT_PAGE_SIZE: u64 = 20;
+
+/// Audit action filter categories: query value (prefix) + locale key.
+pub const AUDIT_ACTIONS: [(&str, &str); 13] = [
+    ("", "audit.filter_all"),
+    ("auth.login", "audit.filter_login"),
+    ("auth.logout", "audit.filter_logout"),
+    ("onboarding.", "audit.filter_onboarding"),
+    ("password.", "audit.filter_password"),
+    ("session.", "audit.filter_session"),
+    ("settings.", "audit.filter_settings"),
+    ("process.", "audit.filter_process"),
+    ("service.", "audit.filter_service"),
+    ("cron.", "audit.filter_cron"),
+    ("module.", "audit.filter_module"),
+    ("docker.", "audit.filter_docker"),
+    ("network.", "audit.filter_network"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthState {
+    Checking,
+    NeedsOnboarding,
+    Unauthenticated,
+    Authenticated,
+}
+/// In dev the app is served by `nsh run --target web` at :8790 while the
+/// backend API lives at :8080; in production both share the page origin.
+pub(crate) fn api_base() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(win) = web_sys::window() {
+            let loc = win.location();
+            let proto = loc.protocol().unwrap_or_else(|_| "http:".into());
+            let host = loc.host().unwrap_or_else(|_| "127.0.0.1:8080".into());
+            let hostname = loc.hostname().unwrap_or_else(|_| "127.0.0.1".into());
+            if host.ends_with(":8790") || host.ends_with(":8791") {
+                let http_proto = if proto == "https:" { "https" } else { "http" };
+                return format!("{http_proto}://{hostname}:8080");
+            }
+            return String::new();
+        }
+        return "http://127.0.0.1:8080".to_string();
+    }
+    #[allow(unreachable_code)]
+    "http://127.0.0.1:8080".to_string()
+}
+
+#[derive(Clone, Copy)]
+struct AuthSignals {
+    state: Signal<AuthState>,
+    username: Signal<Option<SharedString>>,
+    role: Signal<Option<SharedString>>,
+    totp_enabled: Signal<bool>,
+    token: Signal<Option<SharedString>>,
+    csrf: Signal<Option<SharedString>>,
+}
+
+thread_local! {
+    static AUTH_SIGNALS: Cell<Option<AuthSignals>> = const { Cell::new(None) };
+}
+
+fn set_auth_signals(auth: AuthSignals) {
+    AUTH_SIGNALS.with(|slot| slot.set(Some(auth)));
+}
+
+fn auth_signals() -> Option<AuthSignals> {
+    AUTH_SIGNALS.with(|slot| slot.get())
+}
+
+pub(crate) fn session_token() -> Option<String> {
+    auth_signals()
+        .and_then(|auth| auth.token.get_untracked())
+        .map(|token| token.to_string())
+}
+
+pub(crate) fn session_csrf() -> Option<String> {
+    auth_signals()
+        .and_then(|auth| auth.csrf.get_untracked())
+        .map(|token| token.to_string())
+}
+
+/// A 401 from any endpoint clears the local session and shows the login page.
+fn handle_unauthorized() {
+    let Some(auth) = auth_signals() else {
+        return;
+    };
+    let already_signed_out = auth.state.get_untracked() == AuthState::Unauthenticated;
+    auth.token.set(None);
+    auth.csrf.set(None);
+    auth.username.set(None);
+    auth.role.set(None);
+    auth.totp_enabled.set(false);
+    if !already_signed_out {
+        auth.state.set(AuthState::Unauthenticated);
+        let _ = set_app_url_with("#/login", HistoryBehavior::Replace);
+    }
+}
+
+fn decode_api_error(status: u16, body: &str) -> String {
+    if let Ok(err) = serde_json::from_str::<ApiErrorEnvelope>(body) {
+        err.error.message
+    } else {
+        format!("HTTP {status}")
+    }
+}
+
+fn decode_api<T: DeserializeOwned>(status: u16, body: &str) -> Result<T, String> {
+    if (200..300).contains(&status) {
+        let envelope: ApiEnvelope<T> =
+            serde_json::from_str(body).map_err(|e| format!("response decode error: {e}"))?;
+        Ok(envelope.data)
+    } else {
+        Err(decode_api_error(status, body))
+    }
+}
+
+async fn api_send(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    token: Option<&str>,
+    csrf: Option<&str>,
+) -> Result<(u16, String), String> {
+    let url = format!("{}{}", api_base(), path);
+    let method = method.to_ascii_uppercase();
+    let mut request = HttpRequest::new(method.as_str(), url).header("Accept", "application/json");
+    if let Some(token) = token.filter(|value| !value.is_empty()) {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    if matches!(method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH")
+        && let Some(csrf) = csrf.filter(|value| !value.is_empty())
+    {
+        request = request.header("X-CSRF-Token", csrf);
+    }
+    if let Some(body) = body {
+        request = request
+            .header("Content-Type", "application/json")
+            .body(body.to_string().into_bytes());
+    }
+    let response = fetch(request).await?;
+    let status = response.status();
+    let text = response.text();
+    if status == 401 {
+        handle_unauthorized();
+    }
+    Ok((status, text))
+}
+
+/// Unified API request: bearer auth when `token` is present, CSRF on writes,
+/// and 401 responses clear the local session and fall back to login.
+#[allow(dead_code)]
+pub(crate) async fn api_request<T: DeserializeOwned>(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    token: Option<&str>,
+    csrf: Option<&str>,
+) -> Result<T, String> {
+    let (status, text) = api_send(method, path, body, token, csrf).await?;
+    decode_api::<T>(status, &text)
+}
+
+pub(crate) async fn api_request_ok(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    token: Option<&str>,
+    csrf: Option<&str>,
+) -> Result<(), String> {
+    let (status, text) = api_send(method, path, body, token, csrf).await?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(decode_api_error(status, &text))
+    }
+}
+
+fn encode_segment(raw: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Public GET without a session: used before login/onboarding completes.
+async fn api_get<T: DeserializeOwned>(path: &str) -> Result<T, String> {
+    api_request("GET", path, None, None, None).await
+}
+
+pub(crate) async fn api_get_authed<T: DeserializeOwned>(path: &str) -> Result<T, String> {
+    let token = session_token();
+    let csrf = session_csrf();
+    api_request("GET", path, None, token.as_deref(), csrf.as_deref()).await
+}
+
+pub(crate) async fn api_put_authed<T: DeserializeOwned>(
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<T, String> {
+    let token = session_token();
+    let csrf = session_csrf();
+    api_request("PUT", path, Some(body), token.as_deref(), csrf.as_deref()).await
+}
+
+pub(crate) async fn api_post_authed<T: DeserializeOwned>(
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<T, String> {
+    let token = session_token();
+    let csrf = session_csrf();
+    api_request("POST", path, Some(body), token.as_deref(), csrf.as_deref()).await
+}
+
+pub(crate) async fn api_post_ok_authed(path: &str, body: &serde_json::Value) -> Result<(), String> {
+    let token = session_token();
+    let csrf = session_csrf();
+    api_request_ok("POST", path, Some(body), token.as_deref(), csrf.as_deref()).await
+}
+
+pub(crate) async fn api_delete_ok_authed(path: &str) -> Result<(), String> {
+    let token = session_token();
+    let csrf = session_csrf();
+    api_request_ok("DELETE", path, None, token.as_deref(), csrf.as_deref()).await
+}
+
+async fn api_put_settings(body: &serde_json::Value) -> Result<SettingsData, String> {
+    api_put_authed("/api/v1/settings", body).await
+}
+
+fn apply_session(auth: AuthSignals, data: AuthSessionData) {
+    auth.username.set(Some(SharedString::from(data.username)));
+    auth.role.set(Some(SharedString::from(data.role)));
+    auth.totp_enabled.set(data.totp_enabled);
+    auth.token.set(Some(SharedString::from(data.token)));
+    auth.csrf.set(Some(SharedString::from(data.csrf_token)));
+    auth.state.set(AuthState::Authenticated);
+}
+
+/// Loads settings (and applies the theme), health and system info after a
+/// session becomes authenticated.
+async fn load_after_auth(
+    theme_mode: Signal<ThemeMode>,
+    health: Signal<Option<HealthData>>,
+    sysinfo: Signal<Option<SystemInfoData>>,
+    load_error: Signal<Option<SharedString>>,
+    last_updated: Signal<u64>,
+) {
+    match api_get_authed::<SettingsData>("/api/v1/settings").await {
+        Ok(settings) => {
+            let mode = ThemeMode::parse(&settings.ui_theme);
+            theme_mode.set(mode);
+            mode.apply();
+        }
+        Err(_) => {
+            let signed_out = auth_signals()
+                .map(|auth| auth.state.get_untracked() == AuthState::Unauthenticated)
+                .unwrap_or(false);
+            if !signed_out {
+                theme_mode.set(ThemeMode::System);
+                ThemeMode::System.apply();
+            }
+        }
+    }
+    let mut errors: Vec<String> = Vec::new();
+    match api_get_authed::<HealthData>("/api/v1/health").await {
+        Ok(v) => health.set(Some(v)),
+        Err(e) => errors.push(e),
+    }
+    match api_get_authed::<SystemInfoData>("/api/v1/system/info").await {
+        Ok(v) => sysinfo.set(Some(v)),
+        Err(e) => errors.push(e),
+    }
+    if errors.is_empty() {
+        load_error.set(None);
+        last_updated.set(now_ms());
+    } else {
+        load_error.set(Some(SharedString::from(errors.join("; "))));
+    }
+}
+
+async fn fetch_sessions() -> Result<Vec<SessionItem>, String> {
+    let data = api_get_authed::<SessionsData>("/api/v1/auth/sessions").await?;
+    Ok(data.items)
+}
+
+// ---------------------------------------------------------------------------
+// 主题模式
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn apply(self) {
+        set_color_scheme(match self {
+            Self::System => Appearance::System,
+            Self::Light => Appearance::Light,
+            Self::Dark => Appearance::Dark,
+        });
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::System => nsh_core::t!("settings.theme_system"),
+            Self::Light => nsh_core::t!("settings.theme_light"),
+            Self::Dark => nsh_core::t!("settings.theme_dark"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 页面 / 路由
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Overview,
+    Monitor,
+    Processes,
+    Files,
+    Terminal,
+    Services,
+    Cron,
+    Logs,
+    Syslog,
+    Docker,
+    Network,
+    Website,
+    Certificate,
+    Database,
+    Firewall,
+    Ssh,
+    Mail,
+    Apps,
+    Settings,
+}
+
+impl Page {
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Monitor => "monitor",
+            Self::Processes => "processes",
+            Self::Files => "files",
+            Self::Terminal => "terminal",
+            Self::Services => "services",
+            Self::Cron => "cron",
+            Self::Logs => "logs",
+            Self::Syslog => "syslogs",
+            Self::Docker => "docker",
+            Self::Network => "network",
+            Self::Website => "website",
+            Self::Certificate => "certificate",
+            Self::Database => "database",
+            Self::Firewall => "firewall",
+            Self::Ssh => "ssh",
+            Self::Mail => "mail",
+            Self::Apps => "apps",
+            Self::Settings => "settings",
+        }
+    }
+
+    fn is_core(self) -> bool {
+        matches!(
+            self,
+            Self::Overview | Self::Logs | Self::Apps | Self::Settings
+        )
+    }
+
+    fn from_url(url: &str) -> Self {
+        let frag = url.split('#').nth(1).unwrap_or("").trim_start_matches('/');
+        match frag {
+            "monitor" => Self::Monitor,
+            "processes" => Self::Processes,
+            "files" => Self::Files,
+            "terminal" => Self::Terminal,
+            "services" => Self::Services,
+            "cron" => Self::Cron,
+            "logs" => Self::Logs,
+            "syslogs" => Self::Syslog,
+            "docker" => Self::Docker,
+            "network" => Self::Network,
+            "website" => Self::Website,
+            "certificate" => Self::Certificate,
+            "database" => Self::Database,
+            "firewall" => Self::Firewall,
+            "ssh" => Self::Ssh,
+            "mail" => Self::Mail,
+            "apps" | "modules" => Self::Apps,
+            "settings" => Self::Settings,
+            _ => Self::Overview,
+        }
+    }
+
+    fn title(self) -> String {
+        nsh_core::t!(self.title_key())
+    }
+
+    fn subtitle(self) -> String {
+        nsh_core::t!(self.subtitle_key())
+    }
+
+    fn title_key(self) -> &'static str {
+        match self {
+            Self::Overview => "pages.overview.title",
+            Self::Monitor => "pages.monitor.title",
+            Self::Processes => "pages.processes.title",
+            Self::Files => "pages.files.title",
+            Self::Terminal => "pages.terminal.title",
+            Self::Services => "pages.services.title",
+            Self::Cron => "pages.cron.title",
+            Self::Logs => "pages.logs.title",
+            Self::Syslog => "pages.syslog.title",
+            Self::Docker => "pages.docker.title",
+            Self::Network => "pages.network.title",
+            Self::Website => "pages.website.title",
+            Self::Certificate => "pages.certificate.title",
+            Self::Database => "pages.database.title",
+            Self::Firewall => "pages.firewall.title",
+            Self::Ssh => "pages.ssh.title",
+            Self::Mail => "pages.mail.title",
+            Self::Apps => "pages.apps.title",
+            Self::Settings => "pages.settings.title",
+        }
+    }
+
+    fn subtitle_key(self) -> &'static str {
+        match self {
+            Self::Overview => "pages.overview.subtitle",
+            Self::Monitor => "pages.monitor.subtitle",
+            Self::Processes => "pages.processes.subtitle",
+            Self::Files => "pages.files.subtitle",
+            Self::Terminal => "pages.terminal.subtitle",
+            Self::Services => "pages.services.subtitle",
+            Self::Cron => "pages.cron.subtitle",
+            Self::Logs => "pages.logs.subtitle",
+            Self::Syslog => "pages.syslog.subtitle",
+            Self::Docker => "pages.docker.subtitle",
+            Self::Network => "pages.network.subtitle",
+            Self::Website => "pages.website.subtitle",
+            Self::Certificate => "pages.certificate.subtitle",
+            Self::Database => "pages.database.subtitle",
+            Self::Firewall => "pages.firewall.subtitle",
+            Self::Ssh => "pages.ssh.subtitle",
+            Self::Mail => "pages.mail.subtitle",
+            Self::Apps => "pages.apps.subtitle",
+            Self::Settings => "pages.settings.subtitle",
+        }
+    }
+
+    fn nav_key(self) -> &'static str {
+        match self {
+            Self::Overview => "nav.overview",
+            Self::Monitor => "nav.monitor",
+            Self::Processes => "nav.processes",
+            Self::Files => "nav.files",
+            Self::Terminal => "nav.terminal",
+            Self::Services => "nav.services",
+            Self::Cron => "nav.cron",
+            Self::Logs => "nav.logs",
+            Self::Syslog => "nav.syslog",
+            Self::Docker => "nav.docker",
+            Self::Network => "nav.network",
+            Self::Website => "nav.website",
+            Self::Certificate => "nav.certificate",
+            Self::Database => "nav.database",
+            Self::Firewall => "nav.firewall",
+            Self::Ssh => "nav.ssh",
+            Self::Mail => "nav.mail",
+            Self::Apps => "nav.apps",
+            Self::Settings => "nav.settings",
+        }
+    }
+
+    fn icon(self) -> crate::icons::Icon {
+        use crate::icons::Icon;
+        match self {
+            Self::Overview => Icon::Overview,
+            Self::Monitor => Icon::Monitor,
+            Self::Processes => Icon::Processes,
+            Self::Files => Icon::Files,
+            Self::Terminal => Icon::Terminal,
+            Self::Services => Icon::Services,
+            Self::Cron => Icon::Cron,
+            Self::Logs => Icon::Logs,
+            Self::Syslog => Icon::Syslog,
+            Self::Docker => Icon::Docker,
+            Self::Network => Icon::Network,
+            Self::Website => Icon::Website,
+            Self::Certificate => Icon::Shield,
+            Self::Database => Icon::Database,
+            Self::Firewall => Icon::Firewall,
+            Self::Ssh => Icon::Ssh,
+            Self::Mail => Icon::Mail,
+            Self::Apps => Icon::Modules,
+            Self::Settings => Icon::Settings,
+        }
+    }
+
+    fn placeholder_phase_key(self) -> Option<&'static str> {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NavSignals {
+    page: Signal<Page>,
+    mobile_open: Signal<bool>,
+    current_url: Signal<SharedString>,
+    desk: Desktop,
+    container_request: Signal<u64>,
+}
+
+impl NavSignals {
+    fn open(self, target: Page) -> bool {
+        if self.desk.enabled.get_untracked() {
+            self.desk.open(AppId::from_page(target))
+        } else {
+            go(target, self.page, self.mobile_open, self.current_url);
+            true
+        }
+    }
+}
+
+thread_local! {
+    static NAV_SIGNALS: Cell<Option<NavSignals>> = const { Cell::new(None) };
+}
+
+fn set_nav_signals(nav: NavSignals) {
+    NAV_SIGNALS.with(|slot| slot.set(Some(nav)));
+}
+
+pub(crate) fn navigate(slug: &str) {
+    let target = Page::from_url(&format!("#/{}", slug.trim_start_matches('/')));
+    if let Some(nav) = NAV_SIGNALS.with(|slot| slot.get()) {
+        let opened = nav.open(target);
+        if target == Page::Terminal && nav.desk.enabled.get_untracked() {
+            if opened {
+                // Docker 发起的终端请求可能命中已经挂载的窗口。
+                nav.container_request
+                    .update(|seq| *seq = seq.wrapping_add(1));
+            } else {
+                terminal_ui::take_pending_container();
+            }
+        }
+    }
+}
+
+pub(crate) const NAV_GROUPS: [(&str, &[Page]); 6] = [
+    ("nav.section_core", &[Page::Overview]),
+    (
+        "nav.section_ops",
+        &[
+            Page::Monitor,
+            Page::Processes,
+            Page::Files,
+            Page::Terminal,
+            Page::Services,
+            Page::Cron,
+            Page::Network,
+            Page::Logs,
+            Page::Firewall,
+            Page::Ssh,
+            Page::Syslog,
+        ],
+    ),
+    ("nav.section_container", &[Page::Docker]),
+    ("nav.section_web", &[Page::Website, Page::Certificate]),
+    ("nav.section_data", &[Page::Database, Page::Mail]),
+    ("nav.section_system", &[Page::Apps, Page::Settings]),
+];
+
+fn hash_of(url: &str) -> String {
+    match url.find('#') {
+        Some(idx) => url[idx..].to_string(),
+        None => "#/overview".to_string(),
+    }
+}
+
+fn go(
+    target: Page,
+    page: Signal<Page>,
+    mobile_open: Signal<bool>,
+    current_url: Signal<SharedString>,
+) {
+    navigate_to(target, page, mobile_open, current_url);
+}
+
+fn navigate_to(
+    target: Page,
+    page: Signal<Page>,
+    mobile_open: Signal<bool>,
+    current_url: Signal<SharedString>,
+) {
+    workspace_ui::sync_page(target);
+    page.set(target);
+    mobile_open.set(false);
+    let hash = format!("#/{}", target.slug());
+    current_url.set(SharedString::from(hash.clone()));
+    let _ = set_app_url_with(hash, HistoryBehavior::Push);
+}
+
+// ---------------------------------------------------------------------------
+// 状态辅助
+// ---------------------------------------------------------------------------
+
+fn health_tone(health: Option<&HealthData>) -> Tone {
+    match health {
+        Some(h) if h.status == "ok" => Tone::Success,
+        Some(_) => Tone::Warning,
+        None => Tone::Muted,
+    }
+}
+
+fn health_label(health: Option<&HealthData>) -> String {
+    match health {
+        Some(h) if h.status == "ok" => nsh_core::t!("app.online"),
+        Some(_) => nsh_core::t!("app.degraded"),
+        None => nsh_core::t!("app.checking"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 侧边栏
+// ---------------------------------------------------------------------------
+
+fn brand_logo() -> View {
+    view()
+        .w(px(28.0))
+        .h(px(28.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.0))
+        .bg(move || theme().sidebar_primary)
+        .child(
+            text("z")
+                .text_size(px(15.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(move || theme().sidebar_primary_foreground),
+        )
+}
+
+fn sidebar_panel(
+    collapsed: Signal<bool>,
+    active: Signal<Page>,
+    mobile_open: Signal<bool>,
+    current_url: Signal<SharedString>,
+    modules_state: ModulesState,
+) -> View {
+    let mut nav_children: Vec<AnyElement> = Vec::new();
+    for (group_key, pages) in NAV_GROUPS {
+        let group_modules = modules_state.clone();
+        nav_children.push(
+            when(
+                move || {
+                    pages
+                        .iter()
+                        .any(|p| p.is_core() || group_modules.is_page_enabled(p.slug()))
+                },
+                move || section_label(nsh_core::t!(group_key), collapsed),
+            )
+            .into_element(),
+        );
+        for &p in pages {
+            if p.is_core() {
+                nav_children.push(
+                    nav_item(
+                        nsh_core::t!(p.nav_key()),
+                        p.icon(),
+                        move || active.get() == p,
+                        collapsed,
+                        move || go(p, active, mobile_open, current_url),
+                    )
+                    .into_element(),
+                );
+            } else {
+                let item_modules = modules_state.clone();
+                nav_children.push(
+                    when(
+                        move || item_modules.is_page_enabled(p.slug()),
+                        move || {
+                            nav_item(
+                                nsh_core::t!(p.nav_key()),
+                                p.icon(),
+                                move || active.get() == p,
+                                collapsed,
+                                move || go(p, active, mobile_open, current_url),
+                            )
+                        },
+                    )
+                    .into_element(),
+                );
+            }
+        }
+    }
+
+    view()
+        .h_full()
+        .flex_none()
+        .overflow_hidden()
+        .flex_col()
+        .bg(move || theme().sidebar)
+        .border_r_1()
+        .border_color(move || theme().sidebar_border)
+        .w(move || {
+            px(if collapsed.get() {
+                SIDEBAR_COLLAPSED_WIDTH
+            } else {
+                SIDEBAR_WIDTH
+            })
+        })
+        // Brand row: the logo itself toggles the sidebar between expanded and rail.
+        .child(
+            view()
+                .h(px(56.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .child(when(
+                    move || collapsed.get(),
+                    move || {
+                        button()
+                            .w_full()
+                            .h(px(40.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.0))
+                            .hover(move |s| s.bg(move || theme().sidebar_accent))
+                            .active(|s| s.opacity(0.85))
+                            .accessibility_label(nsh_core::t!("nav.expand"))
+                            .on_press(move || collapsed.set(false))
+                            .child(brand_logo())
+                    },
+                ))
+                .child(when(
+                    move || !collapsed.get(),
+                    move || {
+                        button()
+                            .w_full()
+                            .h(px(40.0))
+                            .px(px(4.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .rounded(px(8.0))
+                            .hover(move |s| s.bg(move || theme().sidebar_accent))
+                            .active(|s| s.opacity(0.85))
+                            .accessibility_label(nsh_core::t!("nav.collapse"))
+                            .on_press(move || collapsed.set(true))
+                            .child(brand_logo())
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        text(nsh_core::t!("app.name"))
+                                            .text_size(px(15.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(move || theme().sidebar_foreground),
+                                    )
+                                    .child(
+                                        text(nsh_core::t!("app.subtitle"))
+                                            .text_size(px(10.0))
+                                            .text_color(move || theme().muted_foreground),
+                                    ),
+                            )
+                    },
+                )),
+        )
+        // Navigation
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .py(px(6.0))
+                    .children(nav_children),
+            ),
+        )
+        // Footer (hidden while collapsed to icon rail)
+        .child(when(
+            move || !collapsed.get(),
+            move || {
+                view()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(move || theme().sidebar_border)
+                    .child(
+                        text(move || {
+                            nsh_core::t!("nav.footer", version = env!("CARGO_PKG_VERSION"))
+                        })
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                    )
+            },
+        ))
+}
+
+// ---------------------------------------------------------------------------
+// 顶栏
+// ---------------------------------------------------------------------------
+
+fn theme_icon(mode: Signal<ThemeMode>) -> AnyElement {
+    dynamic(move || {
+        use icons::Icon;
+        icons::icon(match mode.get() {
+            ThemeMode::System => Icon::System,
+            ThemeMode::Light => Icon::Light,
+            ThemeMode::Dark => Icon::Dark,
+        })
+        .text_color(move || theme().foreground)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn topbar(
+    desktop: Memo<bool>,
+    desk: Desktop,
+    collapsed: Signal<bool>,
+    theme_mode: Signal<ThemeMode>,
+    health: Signal<Option<HealthData>>,
+    monitor: MonitorState,
+    mobile_open: Signal<bool>,
+    auth_username: Signal<Option<SharedString>>,
+    logout_busy: Signal<bool>,
+    on_cycle_theme: impl Fn() + 'static,
+    on_logout: impl Fn() + 'static,
+    on_open_palette: Rc<dyn Fn()>,
+) -> View {
+    monitor.ensure_connected();
+    let latest = monitor.latest;
+    let compact = computed(move || {
+        let sidebar_w = if desktop.get() {
+            if collapsed.get() {
+                SIDEBAR_COLLAPSED_WIDTH
+            } else {
+                SIDEBAR_WIDTH
+            }
+        } else {
+            0.0
+        };
+        window().width.0 - sidebar_w < 680.0
+    });
+    view()
+        .h(px(56.0))
+        .px(move || px(if compact.get() { 14.0 } else { 24.0 }))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(move || px(if compact.get() { 8.0 } else { 16.0 }))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(when(
+                    move || !desktop.get(),
+                    move || {
+                        button()
+                            .w(px(32.0))
+                            .h(px(32.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .on_press(move || mobile_open.set(true))
+                            .child(
+                                text("≡")
+                                    .text_size(px(16.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || !desktop.get(),
+                    move || {
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                text(nsh_core::t!("app.name"))
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_size(px(16.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(nsh_core::t!("app.subtitle"))
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                    },
+                )),
+        )
+        .child(
+            view()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(when(
+                    move || !compact.get(),
+                    move || {
+                        view()
+                            .flex_none()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(999.0))
+                            .bg(move || theme().muted.opacity(0.75))
+                            .child(
+                                text(move || {
+                                    latest.with(|s| {
+                                        desktop_ui::topbar::metrics_label(s.as_ref(), true)
+                                    })
+                                })
+                                .text_size(px(11.0))
+                                .text_color(move || theme().foreground),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || desktop.get() && !compact.get(),
+                    move || {
+                        status_badge(
+                            move || health_label(health.get().as_ref()),
+                            move || health_tone(health.get().as_ref()),
+                        )
+                    },
+                ))
+                .child(task_ui::task_center())
+                .child(
+                    button()
+                        .h(px(32.0))
+                        .px(move || px(if compact.get() { 8.0 } else { 10.0 }))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().background)
+                        .hover(move |s| s.bg(move || theme().accent))
+                        .accessibility_label(nsh_core::t!("command_palette.open"))
+                        .on_press(move || on_open_palette())
+                        .child(
+                            icons::icon(icons::Icon::Search).text_color(move || theme().foreground),
+                        )
+                        .child(when(
+                            move || !compact.get(),
+                            move || {
+                                text(nsh_core::t!("command_palette.topbar_label"))
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().muted_foreground)
+                            },
+                        ))
+                        .child(when(
+                            move || !compact.get(),
+                            move || {
+                                view()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(move || theme().muted.opacity(0.8))
+                                    .child(
+                                        text("Ctrl+K")
+                                            .text_size(px(10.0))
+                                            .text_color(move || theme().muted_foreground),
+                                    )
+                            },
+                        )),
+                )
+                .child(when(
+                    move || desktop.get(),
+                    move || {
+                        let label = nsh_core::t!("desktop_ui.mode_switch_desktop");
+                        button()
+                            .h(px(32.0))
+                            .px(px(8.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .hover(|s| s.bg(move || theme().accent))
+                            .accessibility_label(label.clone())
+                            .on_press(move || desk.switch_mode(true))
+                            .child(
+                                icons::icon(icons::Icon::System)
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(when(
+                                move || !compact.get(),
+                                move || {
+                                    text(label.clone())
+                                        .text_size(px(12.0))
+                                        .text_color(move || theme().foreground)
+                                },
+                            ))
+                            .child(
+                                text(nsh_core::t!("desktop_ui.experimental_badge"))
+                                    .text_size(px(10.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                    },
+                ))
+                .child(
+                    button()
+                        .h(px(32.0))
+                        .px(move || px(if compact.get() { 8.0 } else { 12.0 }))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().background)
+                        .hover(move |s| s.bg(move || theme().accent))
+                        .accessibility_label(nsh_core::t!("common.toggle_theme"))
+                        .on_press(on_cycle_theme)
+                        .child(theme_icon(theme_mode))
+                        .child(when(
+                            move || desktop.get() && !compact.get(),
+                            move || {
+                                text(move || theme_mode.get().label())
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground)
+                            },
+                        )),
+                )
+                .child(when(
+                    move || auth_username.get().is_some(),
+                    move || {
+                        text(move || {
+                            auth_username
+                                .get()
+                                .map(|name| name.to_string())
+                                .unwrap_or_default()
+                        })
+                        .max_w(px(110.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground)
+                    },
+                ))
+                .child(
+                    button()
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().background)
+                        .hover(move |s| s.bg(move || theme().accent))
+                        .active(|s| s.opacity(0.85))
+                        .disabled(move || logout_busy.get())
+                        .disabled_style(|s| s.opacity(0.6))
+                        .on_press(on_logout)
+                        .child(
+                            text(move || {
+                                if logout_busy.get() {
+                                    nsh_core::t!("auth.logout_busy")
+                                } else {
+                                    nsh_core::t!("auth.logout")
+                                }
+                            })
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().destructive),
+                        ),
+                ),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// 已登录主壳
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn authed_shell(
+    desktop: Memo<bool>,
+    wide: Memo<bool>,
+    nav: NavSignals,
+    collapsed: Signal<bool>,
+    theme_mode: Signal<ThemeMode>,
+    health: Signal<Option<HealthData>>,
+    sysinfo: Signal<Option<SystemInfoData>>,
+    load_error: Signal<Option<SharedString>>,
+    last_updated: Signal<u64>,
+    saving: Signal<bool>,
+    save_msg: Signal<SharedString>,
+    save_is_error: Signal<bool>,
+    auth_username: Signal<Option<SharedString>>,
+    logout_busy: Signal<bool>,
+    password_card: PasswordCardState,
+    sessions_card: SessionsCardState,
+    account_card: AccountCardState,
+    users_card: UsersCardState,
+    audit_state: AuditPageState,
+    monitor_state: MonitorState,
+    terminal: Rc<terminal_ui::TerminalState>,
+    ops_state: OpsState,
+    modules_state: ModulesState,
+    apps_state: AppsState,
+    docker_state: docker_ui::DockerState,
+    network_state: network_ui::NetState,
+    on_cycle_theme: impl Fn() + Copy + 'static,
+    refresh_all: impl Fn() + Copy + 'static,
+    refresh_sysinfo: impl Fn() + Copy + 'static,
+    save_theme: impl Fn(ThemeMode) + Copy + 'static,
+    on_logout: impl Fn() + Copy + 'static,
+    palette: command_ui::PaletteState,
+    toasts: command_ui::ToastState,
+    on_open_palette: Rc<dyn Fn()>,
+) -> View {
+    let NavSignals {
+        page: active,
+        mobile_open,
+        current_url,
+        desk,
+        container_request,
+    } = nav;
+    let files = files_ui::FilesState::new();
+    let files_request = signal(0_u64);
+    let workspace = workspace_ui::WorkspaceState::new(active.get_untracked());
+    workspace_ui::set_nav_state(Some(workspace));
+    workspace_ui::bind_shortcut(workspace);
+    let monitor_for_bar = monitor_state.clone();
+    let monitor_for_overview = monitor_for_bar.clone();
+    let monitor_enabled_for_overview = modules_state.clone();
+    let monitor_for_desktop = monitor_for_bar.clone();
+    let ops_for_overlays = ops_state.clone();
+    let sidebar_modules = modules_state.clone();
+
+    let keyboard = terminal.clone();
+    let terminal_active = computed(move || {
+        if desk.enabled.get() {
+            desk.active.get() == Some(AppId::Terminal)
+        } else {
+            active.get() == Page::Terminal
+                || workspace.is_bottom_terminal()
+                || workspace.is_split_terminal()
+        }
+    });
+    effect(move || keyboard.set_keyboard_enabled(terminal_active.get()));
+
+    // 两种布局共用同一个页面工厂。会话列表和审计日志按页面挂载加载，
+    // 而不是按经典布局的路由或桌面的焦点变化加载。
+    let files_for_shell = files.clone();
+    let terminal_for_shell = terminal.clone();
+    let files_for_otherwise = files.clone();
+    let terminal_for_otherwise = terminal.clone();
+    let content: RenderPage = Rc::new(move |page| {
+        let overview_monitor = monitor_enabled_for_overview.clone();
+        let wide = if desk.enabled.get_untracked()
+            && matches!(
+                page,
+                Page::Overview | Page::Monitor | Page::Settings | Page::Services | Page::Syslog
+            ) {
+            let app = AppId::from_page(page);
+            computed(move || {
+                desk.state
+                    .with(|st| st.find_by_app(app).is_some_and(|w| w.rect.w >= 840.0))
+            })
+        } else {
+            wide
+        };
+        if let Some(phase_key) = page.placeholder_phase_key() {
+            return placeholder_page(page.title(), page.subtitle(), nsh_core::t!(phase_key))
+                .into_element();
+        }
+        match page {
+            Page::Overview => overview_page(
+                health,
+                sysinfo,
+                load_error,
+                last_updated,
+                wide,
+                monitor_for_overview.clone(),
+                move || overview_monitor.is_page_enabled("monitor"),
+                refresh_all,
+            )
+            .into_element(),
+            Page::Apps => apps_page(apps_state.clone()).into_element(),
+            Page::Settings => {
+                untracked(|| {
+                    (sessions_card.on_refresh)();
+                    if account_card
+                        .role
+                        .get_untracked()
+                        .is_some_and(|r| r == "admin")
+                    {
+                        (users_card.on_load)();
+                    }
+                });
+                settings_page(
+                    theme_mode,
+                    saving,
+                    save_msg,
+                    save_is_error,
+                    sysinfo,
+                    wide,
+                    save_theme,
+                    refresh_sysinfo,
+                    password_card.clone(),
+                    sessions_card.clone(),
+                    account_card.clone(),
+                    users_card.clone(),
+                )
+                .into_element()
+            }
+            Page::Syslog => syslog_ui::syslog_page(wide).into_element(),
+            Page::Logs => {
+                untracked(|| (audit_state.on_load)(0, 1));
+                audit_logs_page(audit_state.clone()).into_element()
+            }
+            Page::Monitor => monitor_page(monitor_state.clone(), wide).into_element(),
+            Page::Processes => process_ui::process_page().into_element(),
+            Page::Files => {
+                let files = files_for_otherwise.clone();
+                let terminal = terminal_for_otherwise.clone();
+                // request_path 的待处理路径只在 files_page 入口消费。仅显式跨页
+                // 导航刷新文件视图，不订阅窗口位置、焦点、最小化或经典路由。
+                dynamic(move || {
+                    files_request.get();
+                    let target = terminal.clone();
+                    untracked(|| {
+                        files_ui::files_page(files.clone(), move |path| {
+                            if nav.open(Page::Terminal) {
+                                target.open_at(path);
+                            }
+                        })
+                    })
+                })
+            }
+            Page::Terminal => {
+                let target = files.clone();
+                let view = terminal_ui::terminal_page(terminal.clone(), move |path| {
+                    if nav.open(Page::Files) {
+                        target.request_path(path);
+                        files_request.update(|seq| *seq = seq.wrapping_add(1));
+                    }
+                });
+                if desk.enabled.get_untracked() {
+                    let terminal = terminal.clone();
+                    effect(move || {
+                        container_request.get();
+                        if let Some(container) = terminal_ui::take_pending_container() {
+                            terminal.open_container(container);
+                        }
+                    });
+                }
+                view.into_element()
+            }
+            Page::Services => services_page(ops_state.clone(), wide).into_element(),
+            Page::Cron => cron_page(ops_state.clone()).into_element(),
+            Page::Docker => {
+                let page = docker_ui::page_with_state(docker_state.clone());
+                let state = docker_state.clone();
+                desk.pause_on_minimize(AppId::Docker, move |paused| state.set_paused(paused));
+                page.into_element()
+            }
+            Page::Network => {
+                let page = network_ui::page_with_state(network_state.clone());
+                let state = network_state.clone();
+                desk.pause_on_minimize(AppId::Network, move |paused| state.set_paused(paused));
+                page.into_element()
+            }
+            Page::Website => website_ui::website_page().into_element(),
+            Page::Certificate => certificate_ui::certificate_page().into_element(),
+            Page::Database => database_ui::database_page().into_element(),
+            Page::Firewall => firewall_ui::firewall_page().into_element(),
+            Page::Ssh => ssh_ui::ssh_page().into_element(),
+            Page::Mail => mail_ui::mail_page().into_element(),
+        }
+    });
+    let render_page: RenderPage = Rc::new(move |page| {
+        if page.is_core() {
+            return crate::ui_layout::with_page_heading(page.title(), page.subtitle(), || {
+                content(page)
+            });
+        }
+        let check = modules_state.clone();
+        let disabled = modules_state.clone();
+        let enabled = content.clone();
+        when(
+            move || check.is_page_enabled(page.slug()),
+            move || {
+                crate::ui_layout::with_page_heading(page.title(), page.subtitle(), || enabled(page))
+            },
+        )
+        .otherwise(move || module_disabled_card(disabled.clone(), page.slug(), || {}))
+        .into_element()
+    });
+    let desktop_pages = render_page.clone();
+
+    view()
+        .relative()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .flex_col()
+        .bg(move || theme().background)
+        .text_color(move || theme().foreground)
+        .child(
+            when(desk.enabled, move || {
+                desktop_ui::desktop_page(
+                    desk,
+                    active,
+                    desktop_pages.clone(),
+                    monitor_for_desktop.clone(),
+                    theme_mode,
+                    auth_username,
+                    logout_busy,
+                    on_cycle_theme,
+                    on_logout,
+                )
+            })
+            .otherwise(move || {
+                let topbar_palette = on_open_palette.clone();
+                let files = files_for_shell.clone();
+                let terminal = terminal_for_shell.clone();
+                let desktop_modules = sidebar_modules.clone();
+                let mobile_modules = sidebar_modules.clone();
+                let classic_pages = render_page.clone();
+                view()
+                    .flex_1()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .flex_row()
+                    .on_mouse_move(move |e: &MouseEvent| workspace.on_mouse_move(e))
+                    .on_mouse_up(move |_: &MouseEvent| workspace.on_mouse_up())
+                    .child(when(
+                        move || desktop.get(),
+                        move || {
+                            sidebar_panel(
+                                collapsed,
+                                active,
+                                mobile_open,
+                                current_url,
+                                desktop_modules.clone(),
+                            )
+                        },
+                    ))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex_col()
+                            .child(dynamic(move || {
+                                workspace_ui::tabbar(workspace, move |target| {
+                                    navigate_to(target, active, mobile_open, current_url);
+                                })
+                            }))
+                            .child(topbar(
+                                desktop,
+                                desk,
+                                collapsed,
+                                theme_mode,
+                                health,
+                                monitor_for_bar.clone(),
+                                mobile_open,
+                                auth_username,
+                                logout_busy,
+                                on_cycle_theme,
+                                on_logout,
+                                topbar_palette,
+                            ))
+                            .child(workspace_ui::page_area(
+                                workspace,
+                                classic_pages,
+                                terminal.clone(),
+                                Rc::new(move |path| {
+                                    let target = files.clone();
+                                    if nav.open(Page::Files) {
+                                        target.request_path(path);
+                                        files_request.update(|seq| *seq = seq.wrapping_add(1));
+                                    }
+                                }),
+                            )),
+                    )
+                    .child(when(
+                        move || mobile_open.get() && !desktop.get(),
+                        move || {
+                            dialog().on_cancel(move || mobile_open.set(false)).child(
+                                view()
+                                    .flex_1()
+                                    .flex_row()
+                                    .bg(move || theme().foreground.opacity(0.45))
+                                    .child(sidebar_panel(
+                                        collapsed,
+                                        active,
+                                        mobile_open,
+                                        current_url,
+                                        mobile_modules.clone(),
+                                    ))
+                                    .child(
+                                        button()
+                                            .flex_1()
+                                            .h_full()
+                                            .on_press(move || mobile_open.set(false)),
+                                    ),
+                            )
+                        },
+                    ))
+            }),
+        )
+        .child(ops_overlays(ops_for_overlays))
+        .child(command_ui::overlay(
+            palette,
+            move |slug| {
+                navigate(slug);
+            },
+            on_cycle_theme,
+            move || {
+                refresh_all();
+                toasts.push(nsh_core::t!("command_palette.toast_refresh"), Tone::Info);
+            },
+            move || {
+                desk.switch_mode(true);
+                toasts.push(nsh_core::t!("command_palette.toast_desktop"), Tone::Info);
+            },
+        ))
+        .child(command_ui::stack(toasts))
+}
+
+// ---------------------------------------------------------------------------
+// App
+// ---------------------------------------------------------------------------
+
+/// Spawns a task owned by the App root, so leaving a page branch neither
+/// cancels an in-flight request nor leaves its busy signal stuck.
+fn spawn_root(owner: Owner, future: impl Future<Output = ()> + 'static) {
+    owner.run(move || {
+        spawn(future);
+    });
+}
+
+/// 面板根组件：鉴权门控、侧边栏布局、主题切换与路由。
+#[component]
+pub fn App() -> impl IntoElement {
+    // First version is Chinese-only; NSH reads `crates/zaook-web/locales/`.
+    set_locale(Locale::parse("zh-CN"));
+    let app_owner = Owner::current();
+
+    // ---- Auth session (shared with the API client) ----
+    let auth_state: Signal<AuthState> = signal(AuthState::Checking);
+    let auth_username: Signal<Option<SharedString>> = signal(None);
+    let auth_token: Signal<Option<SharedString>> = signal(None);
+    let csrf_token: Signal<Option<SharedString>> = signal(None);
+    let auth_role: Signal<Option<SharedString>> = signal(None);
+    let auth_totp_enabled = signal(false);
+    let auth = AuthSignals {
+        state: auth_state,
+        username: auth_username,
+        role: auth_role,
+        totp_enabled: auth_totp_enabled,
+        token: auth_token,
+        csrf: csrf_token,
+    };
+    set_auth_signals(auth);
+
+    // ---- Login form ----
+    let login_username: Signal<String> = signal(String::new());
+    let login_password: Signal<String> = signal(String::new());
+    let login_totp_code: Signal<String> = signal(String::new());
+    let login_totp_needed = signal(false);
+    let login_error = signal(SharedString::from(""));
+    let login_busy = signal(false);
+
+    // ---- Onboarding wizard ----
+    let ob_step: Signal<u8> = signal(1);
+    let ob_username: Signal<String> = signal(String::new());
+    let ob_password: Signal<String> = signal(String::new());
+    let ob_confirm: Signal<String> = signal(String::new());
+    let ob_theme: Signal<ThemeMode> = signal(ThemeMode::System);
+    let ob_error = signal(SharedString::from(""));
+    let ob_busy = signal(false);
+    let ob_health: Signal<Option<HealthData>> = signal(None);
+    let ob_health_error: Signal<Option<SharedString>> = signal(None);
+    let ob_checking = signal(false);
+
+    // ---- Shell ----
+    let active: Signal<Page> = signal(Page::Overview);
+    let current_url = signal(SharedString::from("#/overview"));
+    let collapsed = signal(false);
+    let mobile_open = signal(false);
+    let theme_mode: Signal<ThemeMode> = signal(ThemeMode::System);
+    let health: Signal<Option<HealthData>> = signal(None);
+    let sysinfo: Signal<Option<SystemInfoData>> = signal(None);
+    let load_error: Signal<Option<SharedString>> = signal(None);
+    let last_updated: Signal<u64> = signal(0);
+    let saving = signal(false);
+    let save_msg = signal(SharedString::from(""));
+    let save_is_error = signal(false);
+    let logout_busy = signal(false);
+
+    // ---- Settings: change password + active sessions ----
+    let pw_current: Signal<String> = signal(String::new());
+    let pw_new: Signal<String> = signal(String::new());
+    let pw_confirm: Signal<String> = signal(String::new());
+    let pw_msg = signal(SharedString::from(""));
+    let pw_is_error = signal(false);
+    let pw_busy = signal(false);
+    let sessions_items: Signal<Vec<SessionItem>> = signal(Vec::new());
+    let sessions_loading = signal(false);
+    let sessions_error: Signal<Option<SharedString>> = signal(None);
+    let sessions_msg = signal(SharedString::from(""));
+    let sessions_is_error = signal(false);
+    let revoking_others = signal(false);
+
+    // ---- Settings: account role, TOTP and user management ----
+    let acct_is_admin = signal(false);
+    let acct_setup: Signal<Option<TotpSetupData>> = signal(None);
+    let acct_code: Signal<String> = signal(String::new());
+    let acct_disable_pw: Signal<String> = signal(String::new());
+    let acct_msg = signal(SharedString::from(""));
+    let acct_is_error = signal(false);
+    let acct_busy = signal(false);
+    let users_items: Signal<Vec<crate::pages::UserItem>> = signal(Vec::new());
+    let users_loading = signal(false);
+    let users_error: Signal<Option<SharedString>> = signal(None);
+    let users_msg = signal(SharedString::from(""));
+    let users_is_error = signal(false);
+    let users_busy = signal(false);
+    let users_new_username: Signal<String> = signal(String::new());
+    let users_new_password: Signal<String> = signal(String::new());
+    let users_new_role: Signal<String> = signal("viewer".to_string());
+    let users_reset_target: Signal<Option<i64>> = signal(None);
+    let users_reset_password: Signal<String> = signal(String::new());
+
+    // ---- Audit logs ----
+    let audit_items: Signal<Vec<AuditLogItem>> = signal(Vec::new());
+    let audit_total: Signal<u64> = signal(0);
+    let audit_page: Signal<u64> = signal(1);
+    let audit_page_size: Signal<u64> = signal(AUDIT_PAGE_SIZE);
+    let audit_action: Signal<usize> = signal(0);
+    let audit_loading = signal(false);
+    let audit_error: Signal<Option<SharedString>> = signal(None);
+    let audit_seq: Signal<u64> = signal(0);
+
+    let palette = command_ui::PaletteState::new();
+    let toasts = command_ui::ToastState::new();
+    let desktop = computed(move || window().width.0 >= 760.0);
+    let desktop_mode = signal(desktop_ui::desktop_optin());
+    let desktop_wallpaper = signal(desktop_ui::load_wallpaper());
+    let desktop_state = signal(DesktopState::new());
+    let desk = Desktop::new(desktop, desktop_mode, desktop_state, desktop_wallpaper);
+    let nav = NavSignals {
+        page: active,
+        mobile_open,
+        current_url,
+        desk,
+        container_request: signal(0),
+    };
+    set_nav_signals(nav);
+    let wide = computed(move || {
+        let sidebar_w = if desktop.get() {
+            if collapsed.get() {
+                SIDEBAR_COLLAPSED_WIDTH
+            } else {
+                SIDEBAR_WIDTH
+            }
+        } else {
+            0.0
+        };
+        window().width.0 - sidebar_w >= 840.0
+    });
+
+    // Refresh health + system info (overview page).
+    let refresh_all = move || {
+        load_error.set(None);
+        spawn_root(app_owner, async move {
+            let mut errors: Vec<String> = Vec::new();
+            match api_get_authed::<HealthData>("/api/v1/health").await {
+                Ok(v) => health.set(Some(v)),
+                Err(e) => errors.push(e),
+            }
+            match api_get_authed::<SystemInfoData>("/api/v1/system/info").await {
+                Ok(v) => sysinfo.set(Some(v)),
+                Err(e) => errors.push(e),
+            }
+            if errors.is_empty() {
+                load_error.set(None);
+                last_updated.set(now_ms());
+            } else {
+                load_error.set(Some(SharedString::from(errors.join("; "))));
+            }
+        });
+    };
+
+    let refresh_sysinfo = move || {
+        spawn_root(app_owner, async move {
+            match api_get_authed::<SystemInfoData>("/api/v1/system/info").await {
+                Ok(v) => sysinfo.set(Some(v)),
+                Err(e) => load_error.set(Some(SharedString::from(e))),
+            }
+        });
+    };
+
+    // Persist a theme choice to the backend, then apply + notify.
+    let save_theme = move |mode: ThemeMode| {
+        if saving.get_untracked() {
+            return;
+        }
+        saving.set(true);
+        save_msg.set(SharedString::from(""));
+        save_is_error.set(false);
+        spawn_root(app_owner, async move {
+            match api_put_settings(&json!({ "ui.theme": mode.as_str() })).await {
+                Ok(settings) => {
+                    let applied = ThemeMode::parse(&settings.ui_theme);
+                    theme_mode.set(applied);
+                    applied.apply();
+                    save_is_error.set(false);
+                    save_msg.set(SharedString::from(nsh_core::t!("settings.saved")));
+                    toasts.push(
+                        nsh_core::t!("command_palette.toast_theme", mode = applied.label()),
+                        Tone::Success,
+                    );
+                }
+                Err(e) => {
+                    save_is_error.set(true);
+                    save_msg.set(SharedString::from(nsh_core::t!(
+                        "settings.save_failed",
+                        detail = e.clone()
+                    )));
+                    toasts.push(
+                        nsh_core::t!("settings.save_failed", detail = e),
+                        Tone::Danger,
+                    );
+                }
+            }
+            saving.set(false);
+        });
+    };
+    let cycle_theme = move || save_theme(theme_mode.get_untracked().next());
+
+    // Step 1 of onboarding: public health self-check.
+    let check_ob_health = move || {
+        if ob_checking.get_untracked() {
+            return;
+        }
+        ob_checking.set(true);
+        ob_health_error.set(None);
+        spawn_root(app_owner, async move {
+            match api_get::<HealthData>("/api/v1/health").await {
+                Ok(data) => {
+                    ob_health.set(Some(data));
+                    ob_health_error.set(None);
+                }
+                Err(err) => {
+                    ob_health.set(None);
+                    ob_health_error.set(Some(SharedString::from(err)));
+                }
+            }
+            ob_checking.set(false);
+        });
+    };
+
+    // Step 3 of onboarding: instant theme preview.
+    let preview_theme = move |mode: ThemeMode| {
+        ob_theme.set(mode);
+        mode.apply();
+    };
+
+    // POST /api/v1/auth/login（支持 TOTP 两步验证码）
+    let submit_login = move || {
+        if login_busy.get_untracked() {
+            return;
+        }
+        let username = login_username.get_untracked().trim().to_string();
+        let password = login_password.get_untracked();
+        let totp_needed = login_totp_needed.get_untracked();
+        let totp_code = login_totp_code.get_untracked().trim().to_string();
+        if username.is_empty() {
+            login_error.set(SharedString::from(nsh_core::t!(
+                "auth.login.username_required"
+            )));
+            return;
+        }
+        if password.is_empty() {
+            login_error.set(SharedString::from(nsh_core::t!(
+                "auth.login.password_required"
+            )));
+            return;
+        }
+        if totp_needed && totp_code.is_empty() {
+            login_error.set(SharedString::from(nsh_core::t!("auth.login.totp_required")));
+            return;
+        }
+        login_error.set(SharedString::from(""));
+        login_busy.set(true);
+        spawn_root(app_owner, async move {
+            let mut body = json!({ "username": username, "password": password });
+            if totp_needed {
+                body["totp_code"] = json!(totp_code);
+            }
+            match api_send("POST", "/api/v1/auth/login", Some(&body), None, None).await {
+                Ok((status, text)) => {
+                    if (200..300).contains(&status) {
+                        match serde_json::from_str::<ApiEnvelope<AuthSessionData>>(&text) {
+                            Ok(envelope) => {
+                                apply_session(auth, envelope.data);
+                                login_password.set(String::new());
+                                login_totp_code.set(String::new());
+                                login_totp_needed.set(false);
+                                login_error.set(SharedString::from(""));
+                                login_busy.set(false);
+                                navigate_to(Page::Overview, active, mobile_open, current_url);
+                            }
+                            Err(err) => {
+                                login_busy.set(false);
+                                login_error.set(SharedString::from(format!(
+                                    "response decode error: {err}"
+                                )));
+                            }
+                        }
+                    } else {
+                        let code = serde_json::from_str::<ApiErrorEnvelope>(&text)
+                            .map(|e| e.error.code)
+                            .unwrap_or_default();
+                        if code == "totp_required" {
+                            login_totp_needed.set(true);
+                        }
+                        login_busy.set(false);
+                        login_error.set(SharedString::from(decode_api_error(status, &text)));
+                    }
+                }
+                Err(err) => {
+                    login_busy.set(false);
+                    login_error.set(SharedString::from(err));
+                }
+            }
+        });
+    };
+
+    // POST /api/v1/onboarding/setup
+    let submit_onboarding = move || {
+        if ob_busy.get_untracked() {
+            return;
+        }
+        let username = ob_username.get_untracked().trim().to_string();
+        let password = ob_password.get_untracked();
+        let chosen_theme = ob_theme.get_untracked();
+        let name_len = username.chars().count();
+        if !(3..=32).contains(&name_len) {
+            ob_error.set(SharedString::from(nsh_core::t!(
+                "auth.onboarding.admin.error_username"
+            )));
+            ob_step.set(2);
+            return;
+        }
+        if password.chars().count() < 8 {
+            ob_error.set(SharedString::from(nsh_core::t!(
+                "auth.onboarding.admin.error_password"
+            )));
+            ob_step.set(2);
+            return;
+        }
+        if ob_confirm.get_untracked() != password {
+            ob_error.set(SharedString::from(nsh_core::t!(
+                "auth.onboarding.admin.error_password_mismatch"
+            )));
+            ob_step.set(2);
+            return;
+        }
+        ob_error.set(SharedString::from(""));
+        ob_busy.set(true);
+        spawn_root(app_owner, async move {
+            let body = json!({
+                "username": username,
+                "password": password,
+                "theme": chosen_theme.as_str(),
+            });
+            match api_request::<AuthSessionData>(
+                "POST",
+                "/api/v1/onboarding/setup",
+                Some(&body),
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(data) => {
+                    chosen_theme.apply();
+                    theme_mode.set(chosen_theme);
+                    apply_session(auth, data);
+                    ob_password.set(String::new());
+                    ob_confirm.set(String::new());
+                    ob_busy.set(false);
+                    ob_error.set(SharedString::from(""));
+                    navigate_to(Page::Overview, active, mobile_open, current_url);
+                }
+                Err(err) => {
+                    ob_busy.set(false);
+                    ob_error.set(SharedString::from(err));
+                }
+            }
+        });
+    };
+
+    // POST /api/v1/auth/password
+    let change_password = move || {
+        if pw_busy.get_untracked() {
+            return;
+        }
+        let current = pw_current.get_untracked();
+        let new_password = pw_new.get_untracked();
+        if current.is_empty() {
+            pw_is_error.set(true);
+            pw_msg.set(SharedString::from(nsh_core::t!(
+                "settings.password_error_current_required"
+            )));
+            return;
+        }
+        if new_password.chars().count() < 8 {
+            pw_is_error.set(true);
+            pw_msg.set(SharedString::from(nsh_core::t!(
+                "settings.password_error_new_length"
+            )));
+            return;
+        }
+        if new_password != pw_confirm.get_untracked() {
+            pw_is_error.set(true);
+            pw_msg.set(SharedString::from(nsh_core::t!(
+                "settings.password_error_mismatch"
+            )));
+            return;
+        }
+        pw_is_error.set(false);
+        pw_msg.set(SharedString::from(""));
+        pw_busy.set(true);
+        spawn_root(app_owner, async move {
+            let body = json!({
+                "current_password": current,
+                "new_password": new_password,
+            });
+            match api_post_ok_authed("/api/v1/auth/password", &body).await {
+                Ok(()) => {
+                    pw_current.set(String::new());
+                    pw_new.set(String::new());
+                    pw_confirm.set(String::new());
+                    pw_is_error.set(false);
+                    pw_msg.set(SharedString::from(nsh_core::t!(
+                        "settings.password_success"
+                    )));
+                }
+                Err(err) => {
+                    pw_is_error.set(true);
+                    pw_msg.set(SharedString::from(err));
+                }
+            }
+            pw_busy.set(false);
+        });
+    };
+
+    // POST /api/v1/auth/totp/setup
+    let totp_setup = move || {
+        if acct_busy.get_untracked() {
+            return;
+        }
+        acct_busy.set(true);
+        acct_msg.set(SharedString::from(""));
+        acct_is_error.set(false);
+        spawn_root(app_owner, async move {
+            match api_post_authed::<TotpSetupData>("/api/v1/auth/totp/setup", &json!({})).await {
+                Ok(data) => {
+                    acct_setup.set(Some(data));
+                    acct_msg.set(SharedString::from(nsh_core::t!("settings.totp_setup_ok")));
+                    acct_is_error.set(false);
+                }
+                Err(err) => {
+                    acct_msg.set(SharedString::from(err));
+                    acct_is_error.set(true);
+                }
+            }
+            acct_busy.set(false);
+        });
+    };
+
+    // POST /api/v1/auth/totp/enable
+    let totp_enable = move || {
+        if acct_busy.get_untracked() {
+            return;
+        }
+        let code = acct_code.get_untracked().trim().to_string();
+        if code.is_empty() {
+            acct_msg.set(SharedString::from(nsh_core::t!(
+                "settings.totp_code_required"
+            )));
+            acct_is_error.set(true);
+            return;
+        }
+        acct_busy.set(true);
+        acct_msg.set(SharedString::from(""));
+        acct_is_error.set(false);
+        spawn_root(app_owner, async move {
+            match api_post_ok_authed("/api/v1/auth/totp/enable", &json!({ "code": code })).await {
+                Ok(()) => {
+                    auth.totp_enabled.set(true);
+                    acct_setup.set(None);
+                    acct_code.set(String::new());
+                    acct_is_error.set(false);
+                    acct_msg.set(SharedString::from(nsh_core::t!("settings.totp_enabled_ok")));
+                }
+                Err(err) => {
+                    acct_msg.set(SharedString::from(err));
+                    acct_is_error.set(true);
+                }
+            }
+            acct_busy.set(false);
+        });
+    };
+
+    // POST /api/v1/auth/totp/disable
+    let totp_disable = move || {
+        if acct_busy.get_untracked() {
+            return;
+        }
+        let password = acct_disable_pw.get_untracked();
+        if password.is_empty() {
+            acct_msg.set(SharedString::from(nsh_core::t!(
+                "settings.totp_password_required"
+            )));
+            acct_is_error.set(true);
+            return;
+        }
+        acct_busy.set(true);
+        acct_msg.set(SharedString::from(""));
+        acct_is_error.set(false);
+        spawn_root(app_owner, async move {
+            match api_post_ok_authed(
+                "/api/v1/auth/totp/disable",
+                &json!({ "password": password }),
+            )
+            .await
+            {
+                Ok(()) => {
+                    auth.totp_enabled.set(false);
+                    acct_disable_pw.set(String::new());
+                    acct_is_error.set(false);
+                    acct_msg.set(SharedString::from(nsh_core::t!(
+                        "settings.totp_disabled_ok"
+                    )));
+                }
+                Err(err) => {
+                    acct_msg.set(SharedString::from(err));
+                    acct_is_error.set(true);
+                }
+            }
+            acct_busy.set(false);
+        });
+    };
+
+    // GET /api/v1/users
+    let load_users = move || {
+        if users_loading.get_untracked() {
+            return;
+        }
+        users_loading.set(true);
+        users_error.set(None);
+        spawn_root(app_owner, async move {
+            match api_get_authed::<UserListData>("/api/v1/users").await {
+                Ok(data) => {
+                    users_items.set(data.items);
+                    users_error.set(None);
+                }
+                Err(err) => {
+                    users_error.set(Some(SharedString::from(err)));
+                }
+            }
+            users_loading.set(false);
+        });
+    };
+
+    // POST /api/v1/users
+    let create_user = move || {
+        if users_busy.get_untracked() {
+            return;
+        }
+        let username = users_new_username.get_untracked().trim().to_string();
+        let password = users_new_password.get_untracked();
+        let role = users_new_role.get_untracked();
+        if !(3..=32).contains(&username.chars().count())
+            || !username
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            users_is_error.set(true);
+            users_msg.set(SharedString::from(nsh_core::t!(
+                "settings.users_error_username"
+            )));
+            return;
+        }
+        if password.chars().count() < 8 {
+            users_is_error.set(true);
+            users_msg.set(SharedString::from(nsh_core::t!(
+                "settings.users_error_password"
+            )));
+            return;
+        }
+        users_busy.set(true);
+        users_msg.set(SharedString::from(""));
+        users_is_error.set(false);
+        spawn_root(app_owner, async move {
+            match api_post_ok_authed(
+                "/api/v1/users",
+                &json!({ "username": username, "password": password, "role": role }),
+            )
+            .await
+            {
+                Ok(()) => {
+                    users_new_username.set(String::new());
+                    users_new_password.set(String::new());
+                    users_is_error.set(false);
+                    users_msg.set(SharedString::from(nsh_core::t!("settings.users_created")));
+                    if let Ok(data) = api_get_authed::<UserListData>("/api/v1/users").await {
+                        users_items.set(data.items);
+                    }
+                }
+                Err(err) => {
+                    users_is_error.set(true);
+                    users_msg.set(SharedString::from(err));
+                }
+            }
+            users_busy.set(false);
+        });
+    };
+
+    // PUT /api/v1/users/{id}
+    let set_user_role = move |id: i64, role: String| {
+        if users_busy.get_untracked() {
+            return;
+        }
+        users_busy.set(true);
+        users_msg.set(SharedString::from(""));
+        users_is_error.set(false);
+        spawn_root(app_owner, async move {
+            let path = format!("/api/v1/users/{id}");
+            match api_put_authed::<serde_json::Value>(&path, &json!({ "role": role })).await {
+                Ok(_) => {
+                    users_is_error.set(false);
+                    users_msg.set(SharedString::from(nsh_core::t!(
+                        "settings.users_role_changed"
+                    )));
+                    if let Ok(data) = api_get_authed::<UserListData>("/api/v1/users").await {
+                        users_items.set(data.items);
+                    }
+                }
+                Err(err) => {
+                    users_is_error.set(true);
+                    users_msg.set(SharedString::from(err));
+                }
+            }
+            users_busy.set(false);
+        });
+    };
+
+    // DELETE /api/v1/users/{id}
+    let delete_user = move |id: i64| {
+        if users_busy.get_untracked() {
+            return;
+        }
+        users_busy.set(true);
+        users_msg.set(SharedString::from(""));
+        users_is_error.set(false);
+        spawn_root(app_owner, async move {
+            let path = format!("/api/v1/users/{id}");
+            match api_delete_ok_authed(&path).await {
+                Ok(()) => {
+                    users_is_error.set(false);
+                    users_msg.set(SharedString::from(nsh_core::t!("settings.users_deleted")));
+                    if let Ok(data) = api_get_authed::<UserListData>("/api/v1/users").await {
+                        users_items.set(data.items);
+                    }
+                }
+                Err(err) => {
+                    users_is_error.set(true);
+                    users_msg.set(SharedString::from(err));
+                }
+            }
+            users_busy.set(false);
+        });
+    };
+
+    let begin_reset = move |id: i64| {
+        users_reset_target.set(Some(id));
+        users_reset_password.set(String::new());
+        users_msg.set(SharedString::from(""));
+        users_is_error.set(false);
+    };
+
+    let cancel_reset = move || {
+        users_reset_target.set(None);
+        users_reset_password.set(String::new());
+    };
+
+    // POST /api/v1/users/{id}/password
+    let reset_password_cb = move |id: i64| {
+        if users_busy.get_untracked() {
+            return;
+        }
+        let password = users_reset_password.get_untracked();
+        if password.chars().count() < 8 {
+            users_is_error.set(true);
+            users_msg.set(SharedString::from(nsh_core::t!(
+                "settings.users_error_password"
+            )));
+            return;
+        }
+        users_busy.set(true);
+        users_msg.set(SharedString::from(""));
+        users_is_error.set(false);
+        spawn_root(app_owner, async move {
+            let path = format!("/api/v1/users/{id}/password");
+            match api_post_ok_authed(&path, &json!({ "new_password": password })).await {
+                Ok(()) => {
+                    users_reset_target.set(None);
+                    users_reset_password.set(String::new());
+                    users_is_error.set(false);
+                    users_msg.set(SharedString::from(nsh_core::t!(
+                        "settings.users_reset_done"
+                    )));
+                }
+                Err(err) => {
+                    users_is_error.set(true);
+                    users_msg.set(SharedString::from(err));
+                }
+            }
+            users_busy.set(false);
+        });
+    };
+
+    // GET /api/v1/auth/sessions
+    let load_sessions = move || {
+        if sessions_loading.get_untracked() {
+            return;
+        }
+        sessions_loading.set(true);
+        sessions_error.set(None);
+        spawn_root(app_owner, async move {
+            match fetch_sessions().await {
+                Ok(items) => {
+                    sessions_items.set(items);
+                    sessions_error.set(None);
+                }
+                Err(err) => {
+                    sessions_error.set(Some(SharedString::from(err)));
+                }
+            }
+            sessions_loading.set(false);
+        });
+    };
+
+    // DELETE /api/v1/auth/sessions/{id}
+    let revoke_session = move |id: String| {
+        sessions_msg.set(SharedString::from(""));
+        sessions_is_error.set(false);
+        spawn_root(app_owner, async move {
+            let path = format!("/api/v1/auth/sessions/{id}");
+            match api_delete_ok_authed(&path).await {
+                Ok(()) => {
+                    sessions_is_error.set(false);
+                    sessions_msg.set(SharedString::from(nsh_core::t!("settings.sessions_kicked")));
+                    match fetch_sessions().await {
+                        Ok(items) => {
+                            sessions_items.set(items);
+                            sessions_error.set(None);
+                        }
+                        Err(err) => sessions_error.set(Some(SharedString::from(err))),
+                    }
+                }
+                Err(err) => {
+                    sessions_is_error.set(true);
+                    sessions_msg.set(SharedString::from(nsh_core::t!(
+                        "settings.sessions_action_error",
+                        detail = err
+                    )));
+                }
+            }
+        });
+    };
+
+    // POST /api/v1/auth/sessions/revoke-others
+    let revoke_others = move || {
+        if revoking_others.get_untracked() {
+            return;
+        }
+        revoking_others.set(true);
+        sessions_msg.set(SharedString::from(""));
+        sessions_is_error.set(false);
+        spawn_root(app_owner, async move {
+            match api_post_ok_authed("/api/v1/auth/sessions/revoke-others", &json!({})).await {
+                Ok(()) => {
+                    sessions_is_error.set(false);
+                    sessions_msg.set(SharedString::from(nsh_core::t!(
+                        "settings.sessions_kicked_others"
+                    )));
+                    match fetch_sessions().await {
+                        Ok(items) => {
+                            sessions_items.set(items);
+                            sessions_error.set(None);
+                        }
+                        Err(err) => sessions_error.set(Some(SharedString::from(err))),
+                    }
+                }
+                Err(err) => {
+                    sessions_is_error.set(true);
+                    sessions_msg.set(SharedString::from(nsh_core::t!(
+                        "settings.sessions_action_error",
+                        detail = err
+                    )));
+                }
+            }
+            revoking_others.set(false);
+        });
+    };
+
+    // GET /api/v1/audit/logs?page=&page_size=&action=
+    let fetch_audit = move |action_index: usize, page: u64| {
+        let index = action_index.min(AUDIT_ACTIONS.len() - 1);
+        let page = page.max(1);
+        let seq = audit_seq.get_untracked() + 1;
+        audit_seq.set(seq);
+        audit_action.set(index);
+        audit_page.set(page);
+        audit_error.set(None);
+        audit_loading.set(true);
+        spawn_root(app_owner, async move {
+            let action = AUDIT_ACTIONS[index].0;
+            let mut path = format!("/api/v1/audit/logs?page={page}&page_size={AUDIT_PAGE_SIZE}");
+            if !action.is_empty() {
+                path.push_str("&action=");
+                path.push_str(action);
+            }
+            match api_get_authed::<AuditLogsData>(&path).await {
+                Ok(data) => {
+                    if audit_seq.get_untracked() != seq {
+                        return;
+                    }
+                    let size = if data.page_size > 0 {
+                        data.page_size
+                    } else {
+                        AUDIT_PAGE_SIZE
+                    };
+                    let effective_page = if data.page > 0 { data.page } else { page };
+                    audit_items.set(data.items);
+                    audit_total.set(data.total);
+                    audit_page_size.set(size);
+                    audit_page.set(effective_page);
+                    audit_error.set(None);
+                    audit_loading.set(false);
+                }
+                Err(err) => {
+                    if audit_seq.get_untracked() != seq {
+                        return;
+                    }
+                    audit_error.set(Some(SharedString::from(err)));
+                    audit_loading.set(false);
+                }
+            }
+        });
+    };
+
+    // Topbar logout: POST /api/v1/auth/logout, then clear all local state.
+    let logout = move || {
+        if logout_busy.get_untracked() {
+            return;
+        }
+        logout_busy.set(true);
+        spawn_root(app_owner, async move {
+            let token = session_token();
+            let csrf = session_csrf();
+            let _ = api_request_ok(
+                "POST",
+                "/api/v1/auth/logout",
+                Some(&json!({})),
+                token.as_deref(),
+                csrf.as_deref(),
+            )
+            .await;
+            let seq = audit_seq.get_untracked() + 1;
+            audit_seq.set(seq);
+            auth.token.set(None);
+            auth.csrf.set(None);
+            auth.username.set(None);
+            logout_busy.set(false);
+            health.set(None);
+            sysinfo.set(None);
+            load_error.set(None);
+            last_updated.set(0);
+            saving.set(false);
+            save_msg.set(SharedString::from(""));
+            save_is_error.set(false);
+            login_username.set(String::new());
+            login_password.set(String::new());
+            login_totp_code.set(String::new());
+            login_totp_needed.set(false);
+            login_error.set(SharedString::from(""));
+            login_busy.set(false);
+            auth.role.set(None);
+            auth.totp_enabled.set(false);
+            acct_setup.set(None);
+            acct_code.set(String::new());
+            acct_disable_pw.set(String::new());
+            acct_msg.set(SharedString::from(""));
+            acct_is_error.set(false);
+            acct_busy.set(false);
+            acct_is_admin.set(false);
+            users_items.set(Vec::new());
+            users_loading.set(false);
+            users_error.set(None);
+            users_msg.set(SharedString::from(""));
+            users_is_error.set(false);
+            users_busy.set(false);
+            users_new_username.set(String::new());
+            users_new_password.set(String::new());
+            users_new_role.set("viewer".to_string());
+            users_reset_target.set(None);
+            users_reset_password.set(String::new());
+            ob_step.set(1);
+            ob_username.set(String::new());
+            ob_password.set(String::new());
+            ob_confirm.set(String::new());
+            ob_theme.set(ThemeMode::System);
+            ob_error.set(SharedString::from(""));
+            ob_busy.set(false);
+            pw_current.set(String::new());
+            pw_new.set(String::new());
+            pw_confirm.set(String::new());
+            pw_msg.set(SharedString::from(""));
+            pw_is_error.set(false);
+            pw_busy.set(false);
+            sessions_items.set(Vec::new());
+            sessions_loading.set(false);
+            sessions_error.set(None);
+            sessions_msg.set(SharedString::from(""));
+            sessions_is_error.set(false);
+            revoking_others.set(false);
+            audit_items.set(Vec::new());
+            audit_total.set(0);
+            audit_page.set(1);
+            audit_page_size.set(AUDIT_PAGE_SIZE);
+            audit_action.set(0);
+            audit_loading.set(false);
+            audit_error.set(None);
+            theme_mode.set(ThemeMode::System);
+            ThemeMode::System.apply();
+            active.set(Page::Overview);
+            current_url.set(SharedString::from("#/overview"));
+            mobile_open.set(false);
+            auth.state.set(AuthState::Unauthenticated);
+            let _ = set_app_url_with("#/login", HistoryBehavior::Replace);
+        });
+    };
+
+    let login_ctx = LoginContext {
+        username: login_username,
+        password: login_password,
+        totp_code: login_totp_code,
+        totp_needed: login_totp_needed,
+        error: login_error,
+        busy: login_busy,
+    };
+    let onboarding_ctx = OnboardingContext {
+        step: ob_step,
+        username: ob_username,
+        password: ob_password,
+        confirm: ob_confirm,
+        theme: ob_theme,
+        error: ob_error,
+        busy: ob_busy,
+        health: ob_health,
+        health_error: ob_health_error,
+        checking: ob_checking,
+    };
+    let password_card = PasswordCardState {
+        current: pw_current,
+        new_password: pw_new,
+        confirm: pw_confirm,
+        message: pw_msg,
+        is_error: pw_is_error,
+        busy: pw_busy,
+        on_submit: Rc::new(change_password),
+    };
+    let sessions_card = SessionsCardState {
+        items: sessions_items,
+        loading: sessions_loading,
+        error: sessions_error,
+        message: sessions_msg,
+        is_error: sessions_is_error,
+        revoking_others,
+        on_refresh: Rc::new(load_sessions),
+        on_revoke: Rc::new(revoke_session),
+        on_revoke_others: Rc::new(revoke_others),
+    };
+    let account_card = AccountCardState {
+        role: auth_role,
+        totp_enabled: auth_totp_enabled,
+        setup: acct_setup,
+        code: acct_code,
+        disable_password: acct_disable_pw,
+        message: acct_msg,
+        is_error: acct_is_error,
+        busy: acct_busy,
+        on_setup: Rc::new(totp_setup),
+        on_enable: Rc::new(totp_enable),
+        on_disable: Rc::new(totp_disable),
+    };
+    let users_card = UsersCardState {
+        is_admin: acct_is_admin,
+        items: users_items,
+        loading: users_loading,
+        error: users_error,
+        message: users_msg,
+        is_error: users_is_error,
+        busy: users_busy,
+        new_username: users_new_username,
+        new_password: users_new_password,
+        new_role: users_new_role,
+        reset_target: users_reset_target,
+        reset_password: users_reset_password,
+        on_load: Rc::new(load_users),
+        on_create: Rc::new(create_user),
+        on_set_role: Rc::new(set_user_role),
+        on_delete: Rc::new(delete_user),
+        on_begin_reset: Rc::new(begin_reset),
+        on_cancel_reset: Rc::new(cancel_reset),
+        on_reset_password: Rc::new(reset_password_cb),
+    };
+    let audit_state = AuditPageState {
+        items: audit_items,
+        total: audit_total,
+        page: audit_page,
+        page_size: audit_page_size,
+        action: audit_action,
+        loading: audit_loading,
+        error: audit_error,
+        on_load: Rc::new(fetch_audit),
+    };
+
+    // Load settings/theme, health and system info whenever a session becomes
+    // active (initial startup, login and onboarding all end here).
+    effect(move || {
+        if auth_state.get() == AuthState::Authenticated {
+            spawn_root(app_owner, async move {
+                load_after_auth(theme_mode, health, sysinfo, load_error, last_updated).await;
+            });
+        }
+    });
+
+    // Initial auth bootstrap, URL routing and browser history tracking.
+    spawn_root(app_owner, async move {
+        if let Some(u) = app_url().await {
+            active.set(Page::from_url(&u));
+            current_url.set(SharedString::from(hash_of(&u)));
+        }
+
+        match api_request::<AuthStatusData>("GET", "/api/v1/auth/status", None, None, None).await {
+            Ok(status) => {
+                crate::auth_pages::set_dev_mode(status.dev);
+                if !status.initialized {
+                    auth.token.set(None);
+                    auth.csrf.set(None);
+                    auth.username.set(None);
+                    auth.role.set(None);
+                    auth.totp_enabled.set(false);
+                    acct_is_admin.set(false);
+                    auth.state.set(AuthState::NeedsOnboarding);
+                    let _ = set_app_url_with("#/onboarding", HistoryBehavior::Replace);
+                    check_ob_health();
+                } else if !status.authenticated {
+                    auth.token.set(None);
+                    auth.csrf.set(None);
+                    auth.username.set(None);
+                    auth.role.set(None);
+                    auth.totp_enabled.set(false);
+                    acct_is_admin.set(false);
+                    auth.state.set(AuthState::Unauthenticated);
+                    let _ = set_app_url_with("#/login", HistoryBehavior::Replace);
+                } else {
+                    auth.username.set(status.username.map(SharedString::from));
+                    acct_is_admin.set(status.role.as_deref().is_some_and(|r| r == "admin"));
+                    auth.role.set(status.role.map(SharedString::from));
+                    auth.totp_enabled.set(status.totp_enabled);
+                    auth.csrf.set(status.csrf_token.map(SharedString::from));
+                    auth.token.set(None);
+                    let target = match app_url().await {
+                        Some(u) => Page::from_url(&u),
+                        None => Page::Overview,
+                    };
+                    let hash = format!("#/{}", target.slug());
+                    active.set(target);
+                    current_url.set(SharedString::from(hash.clone()));
+                    let _ = set_app_url_with(hash, HistoryBehavior::Replace);
+                    auth.state.set(AuthState::Authenticated);
+                }
+            }
+            Err(err) => {
+                auth.token.set(None);
+                auth.csrf.set(None);
+                auth.username.set(None);
+                auth.role.set(None);
+                auth.totp_enabled.set(false);
+                acct_is_admin.set(false);
+                auth.state.set(AuthState::Unauthenticated);
+                login_error.set(SharedString::from(nsh_core::t!(
+                    "auth.login.status_failed",
+                    detail = err
+                )));
+                let _ = set_app_url_with("#/login", HistoryBehavior::Replace);
+            }
+        }
+
+        loop {
+            let change = next_app_url_change().await;
+            if auth.state.get_untracked() == AuthState::Authenticated {
+                let page = Page::from_url(&change.url);
+                workspace_ui::sync_page(page);
+                active.set(page);
+                current_url.set(SharedString::from(hash_of(&change.url)));
+            }
+        }
+    });
+
+    let monitor_state = MonitorState::new();
+    let terminal_state = terminal_ui::TerminalState::new();
+    let modules_state = ModulesState::new();
+    let apps_state = AppsState::new(modules_state.clone());
+    // 全局命令面板快捷键：Ctrl/Cmd+K（仅登录态）。
+    {
+        let palette_key = palette;
+        let auth_for_key = auth_state;
+        let modules_for_key = modules_state.clone();
+        let theme_for_key = theme_mode;
+        effect(move || {
+            let modules_for_key = modules_for_key.clone();
+            on_key_with(
+                "mod+k",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    over_focused: nsh_core::keymap::OverFocused::Always,
+                    ..Default::default()
+                },
+                move |_| {
+                    if auth_for_key.get_untracked() != AuthState::Authenticated {
+                        return;
+                    }
+                    let modules = modules_for_key.clone();
+                    let label = theme_for_key.get_untracked().next().label();
+                    let items =
+                        command_ui::build_items(move |slug| modules.is_page_enabled(slug), label);
+                    palette_key.toggle(items);
+                },
+            );
+        });
+    }
+
+    // 由 App 持有，每次登录共享一份；不随页面或布局的 Owner 重建。
+    let session_pages = nsh_core::element::stored(None);
+    let page_states = move || {
+        session_pages.with(|slot| {
+            let (_, states) = slot.get_or_insert_with(|| {
+                app_owner.run(|| {
+                    nsh_core::element::create_root(|| {
+                        let docker_state = docker_ui::DockerState::new();
+                        let network_state = network_ui::NetState::new();
+                        (docker_state, network_state)
+                    })
+                })
+            });
+            states.clone()
+        })
+    };
+    let reset_pages = move || {
+        session_pages
+            .replace(None)
+            .map(|(owner, (docker_state, network_state))| {
+                docker_state.reset();
+                network_state.reset();
+                owner
+            })
+    };
+    cleanup(move || {
+        if let Some(owner) = reset_pages() {
+            owner.dispose();
+        }
+    });
+    let sessions = terminal_state.clone();
+    let modules_for_auth = modules_state.clone();
+    let apps_for_auth = apps_state.clone();
+    effect(move || {
+        if auth_state.get() == AuthState::Authenticated {
+            let modules = modules_for_auth.clone();
+            untracked(move || modules.load());
+        } else {
+            workspace_ui::set_nav_state(None);
+            sessions.sign_out();
+            desk.reset();
+            terminal_ui::take_pending_container();
+            if let Some(owner) = reset_pages() {
+                // 401 可能由本次请求触发，等当前回调返回、视图卸载后再释放所有信号。
+                app_owner
+                    .run(move || set_timeout(std::time::Duration::ZERO, move || owner.dispose()));
+            }
+            let modules = modules_for_auth.clone();
+            let apps = apps_for_auth.clone();
+            untracked(move || {
+                modules.reset();
+                apps.reset();
+            });
+        }
+    });
+    let ops_state = OpsState::new();
+
+    let content = move || {
+        let shell_password = password_card.clone();
+        let shell_sessions = sessions_card.clone();
+        let shell_account = account_card.clone();
+        let shell_users = users_card.clone();
+        let shell_audit = audit_state.clone();
+        let shell_monitor = monitor_state.clone();
+        let shell_terminal = terminal_state.clone();
+        let shell_ops = ops_state.clone();
+        let shell_modules = modules_state.clone();
+        let shell_apps = apps_state.clone();
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_1()
+            .flex_col()
+            .overflow_hidden()
+            .bg(move || theme().background)
+            .text_color(move || theme().foreground)
+            .child(when(
+                move || auth_state.get() == AuthState::Checking,
+                auth_loading_view,
+            ))
+            .child(when(
+                move || auth_state.get() == AuthState::NeedsOnboarding,
+                move || {
+                    onboarding_page(
+                        onboarding_ctx,
+                        check_ob_health,
+                        preview_theme,
+                        submit_onboarding,
+                    )
+                },
+            ))
+            .child(when(
+                move || auth_state.get() == AuthState::Unauthenticated,
+                move || login_page(login_ctx, submit_login),
+            ))
+            .child(when(
+                move || auth_state.get() == AuthState::Authenticated,
+                move || {
+                    let password = shell_password.clone();
+                    let sessions = shell_sessions.clone();
+                    let account = shell_account.clone();
+                    let users = shell_users.clone();
+                    let audit = shell_audit.clone();
+                    let monitor = shell_monitor.clone();
+                    let ops = shell_ops.clone();
+                    let modules = shell_modules.clone();
+                    let apps = shell_apps.clone();
+                    let (docker_state, network_state) = page_states();
+                    authed_shell(
+                        desktop,
+                        wide,
+                        nav,
+                        collapsed,
+                        theme_mode,
+                        health,
+                        sysinfo,
+                        load_error,
+                        last_updated,
+                        saving,
+                        save_msg,
+                        save_is_error,
+                        auth_username,
+                        logout_busy,
+                        password,
+                        sessions,
+                        account,
+                        users,
+                        audit,
+                        monitor,
+                        shell_terminal.clone(),
+                        ops,
+                        modules,
+                        apps,
+                        docker_state,
+                        network_state,
+                        cycle_theme,
+                        refresh_all,
+                        refresh_sysinfo,
+                        save_theme,
+                        logout,
+                        palette,
+                        toasts,
+                        {
+                            let shell_modules = shell_modules.clone();
+                            Rc::new(move || {
+                                let auth_for_palette = auth_state;
+                                let modules_for_palette = shell_modules.clone();
+                                let theme_for_palette = theme_mode;
+                                if auth_for_palette.get_untracked() != AuthState::Authenticated {
+                                    return;
+                                }
+                                let modules = modules_for_palette.clone();
+                                let label = theme_for_palette.get_untracked().next().label();
+                                let items = command_ui::build_items(
+                                    move |slug| modules.is_page_enabled(slug),
+                                    label,
+                                );
+                                palette.toggle(items);
+                            })
+                        },
+                    )
+                },
+            ))
+    };
+
+    app_window().id("main").content(content)
+}
+
+/// 在真实的 NSH 运行时创建信号与任务，但不驱动网络请求。
+#[cfg(test)]
+fn with_page_owner(test: fn()) {
+    let mut core = nsh_core::Core::new(
+        nsh_core::ApproxTextEngine,
+        nsh_core::geometry::Size::new(
+            nsh_core::geometry::Points(1280.0),
+            nsh_core::geometry::Points(800.0),
+        ),
+    );
+    core.mount_root(&nsh_core::element::Root::new::<App>(move || {
+        let (owner, ()) = nsh_core::element::create_root(test);
+        owner.dispose();
+    }));
+}

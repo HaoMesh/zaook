@@ -1,0 +1,337 @@
+//! 全局命令面板（nsh-base `Command`）与轻量通知（nsh-base `Toast`）。
+//! 纯 Rust 实现，与官方 gallery 使用同一套底层组件。
+
+use std::time::Duration;
+
+use nsh_base::{CommandItem, ToastTransitionStatus, button, command, dialog, theme, toast};
+use nsh_core::PointerEvents;
+use nsh_core::prelude::*;
+
+use crate::ui::{Tone, tone_fg};
+
+#[derive(Clone, Copy)]
+pub(super) struct PaletteState {
+    pub open: Signal<bool>,
+    pub items: Signal<Vec<CommandItem>>,
+}
+
+impl PaletteState {
+    pub(super) fn new() -> Self {
+        Self {
+            open: signal(false),
+            items: signal(Vec::new()),
+        }
+    }
+
+    pub(super) fn toggle(self, items: Vec<CommandItem>) {
+        if self.open.get_untracked() {
+            self.open.set(false);
+        } else {
+            self.items.set(items);
+            self.open.set(true);
+        }
+    }
+
+    pub(super) fn close(self) {
+        self.open.set(false);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ToastState {
+    entries: Signal<Vec<(u64, SharedString, Tone)>>,
+    seq: Signal<u64>,
+}
+
+impl ToastState {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: signal(Vec::new()),
+            seq: signal(0),
+        }
+    }
+
+    pub(super) fn push(self, message: impl Into<SharedString>, tone: Tone) {
+        let id = self.seq.get_untracked().wrapping_add(1);
+        self.seq.set(id);
+        self.entries.update(|list| {
+            list.push((id, message.into(), tone));
+            while list.len() > 4 {
+                list.remove(0);
+            }
+        });
+        set_timeout(Duration::from_millis(3200), move || {
+            self.entries
+                .update(|list| list.retain(|(item, _, _)| *item != id));
+        });
+    }
+
+    fn dismiss(self, id: u64) {
+        self.entries
+            .update(|list| list.retain(|(item, _, _)| *item != id));
+    }
+}
+
+/// 构建命令列表：所有已启用页面 + 常用全局动作。
+pub(super) fn build_items(enabled: impl Fn(&str) -> bool, theme_label: String) -> Vec<CommandItem> {
+    let mut items = Vec::new();
+    for (_, pages) in crate::NAV_GROUPS.iter() {
+        for page in pages.iter() {
+            let slug = page.slug();
+            if !enabled(slug) {
+                continue;
+            }
+            items.push(
+                CommandItem::new(
+                    SharedString::from(format!("page:{slug}")),
+                    SharedString::from(page.title()),
+                )
+                .keywords([slug.to_string(), nsh_core::t!(page.nav_key()).to_string()])
+                .group(nsh_core::t!("command_palette.group_pages")),
+            );
+        }
+    }
+    items.push(
+        CommandItem::new("action:theme", SharedString::from(theme_label))
+            .keywords(["theme", "dark", "light", "外观", "主题"])
+            .shortcut("mod+shift+t")
+            .group(nsh_core::t!("command_palette.group_actions")),
+    );
+    items.push(
+        CommandItem::new(
+            "action:refresh",
+            SharedString::from(nsh_core::t!("command_palette.refresh")),
+        )
+        .keywords(["refresh", "reload", "刷新", "重载"])
+        .group(nsh_core::t!("command_palette.group_actions")),
+    );
+    items.push(
+        CommandItem::new(
+            "action:desktop",
+            SharedString::from(nsh_core::t!("desktop_ui.mode_switch_desktop")),
+        )
+        .keywords(["desktop", "webos", "桌面", "实验"])
+        .group(nsh_core::t!("command_palette.group_actions")),
+    );
+    items
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn overlay(
+    state: PaletteState,
+    on_page: impl Fn(&str) + Copy + 'static,
+    on_theme: impl Fn() + Copy + 'static,
+    on_refresh: impl Fn() + Copy + 'static,
+    on_desktop: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    when(
+        move || state.open.get(),
+        move || {
+            let close_click = state;
+            let close_cancel = state;
+            let close_select = state;
+            let items = state.items.get_untracked();
+            dialog().on_cancel(move || close_cancel.close()).child(
+            view()
+                .w_full()
+                .h_full()
+                .relative()
+                .bg(move || theme().foreground.opacity(0.42))
+                .child(
+                    view()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .w_full()
+                        .h_full()
+                        .on_press(move || close_click.close()),
+                )
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(96.0))
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .flex_col()
+                        .items_center()
+                        .child(
+                            view()
+                                .w(px(600.0))
+                                .max_w(px(760.0))
+                                .rounded(px(14.0))
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .shadow_lg()
+                                .overflow_hidden()
+                                .child(
+                                    command()
+                                        .items(items)
+                                        .placeholder(Some(SharedString::from(nsh_core::t!(
+                                            "command_palette.placeholder"
+                                        ))))
+                                        .auto_focus(true)
+                                        .search_bar_class(Some(SharedString::from(
+                                            "flex-row items-center gap-2 border-b border-border px-3",
+                                        )))
+                                        .search_class(Some(SharedString::from(
+                                            "flex-1 h-11 text-sm text-foreground placeholder:text-muted-foreground",
+                                        )))
+                                        .list_class(Some(SharedString::from(
+                                            "p-1.5 max-h-80 overflow-y-auto",
+                                        )))
+                                        .group_class(Some(SharedString::from(
+                                            "px-2 pt-2.5 pb-1 text-xs font-medium text-muted-foreground",
+                                        )))
+                                        .separator_class(Some(SharedString::from(
+                                            "-mx-1.5 my-1 h-px bg-border",
+                                        )))
+                                        .item_class(Some(SharedString::from(
+                                            "group rounded-md border border-transparent px-2 py-1.5 transition-colors duration-100 hover:bg-muted focus:bg-accent active:opacity-70 disabled:opacity-50",
+                                        )))
+                                        .on_select(move |id: &SharedString| {
+                                            let raw = id.to_string();
+                                            close_select.close();
+                                            if let Some(slug) = raw.strip_prefix("page:") {
+                                                on_page(slug);
+                                            } else {
+                                                match raw.as_str() {
+                                                    "action:theme" => on_theme(),
+                                                    "action:refresh" => on_refresh(),
+                                                    "action:desktop" => on_desktop(),
+                                                    _ => {}
+                                                }
+                                            }
+                                        })
+                                        .on_cancel(move || close_cancel.close()),
+                                ),
+                        ),
+                ),
+        )
+        },
+    )
+}
+
+pub(super) fn stack(state: ToastState) -> impl IntoElement {
+    when(
+        move || !state.entries.with(|list| list.is_empty()),
+        move || {
+            let entries = state.entries.get();
+            let mut column = view().flex_col().gap(px(8.0)).w(px(320.0)).max_w(px(380.0));
+            for (id, message, tone) in entries {
+                let dismiss = state;
+                column = column.child(
+                    toast()
+                        .transition_status(ToastTransitionStatus::Present)
+                        .on_dismiss_request(move || dismiss.dismiss(id))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .rounded(px(10.0))
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .shadow_md()
+                                .child(
+                                    view()
+                                        .flex_none()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded(px(999.0))
+                                        .bg(move || tone_fg(tone)),
+                                )
+                                .child(
+                                    text(message)
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(12.0))
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(
+                                    button()
+                                        .flex_none()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(6.0))
+                                        .on_press(move || dismiss.dismiss(id))
+                                        .child(
+                                            text("×")
+                                                .text_size(px(14.0))
+                                                .text_color(move || theme().muted_foreground),
+                                        ),
+                                ),
+                        ),
+                );
+            }
+            dialog().child(
+                view()
+                    .w_full()
+                    .h_full()
+                    .relative()
+                    .pointer_events(PointerEvents::BoxNone)
+                    .child(
+                        view()
+                            .absolute()
+                            .right(px(20.0))
+                            .bottom(px(20.0))
+                            .child(column),
+                    ),
+            )
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_items_respects_disabled_modules_and_includes_actions() {
+        crate::with_page_owner(|| {
+            let items = build_items(|slug| slug == "overview", "深色".to_string());
+            let ids: Vec<String> = items.iter().map(|item| item.id.to_string()).collect();
+            assert_eq!(ids.len(), 4);
+            assert_eq!(ids[0], "page:overview");
+            assert!(ids.contains(&"action:theme".to_string()));
+            assert!(ids.contains(&"action:refresh".to_string()));
+            assert!(ids.contains(&"action:desktop".to_string()));
+            assert!(items[0].keywords.iter().any(|k| k.as_ref() == "overview"));
+            assert!(!ids.iter().any(|id| id == "page:database"));
+            let data = build_items(|slug| slug == "database", "深色".to_string());
+            assert!(data.iter().any(|item| item.id.as_ref() == "page:database"));
+            assert!(!ids.iter().any(|id| id == "page:firewall"));
+            let firewall = build_items(|slug| slug == "firewall", "深色".to_string());
+            assert!(
+                firewall
+                    .iter()
+                    .any(|item| item.id.as_ref() == "page:firewall")
+            );
+            assert!(!ids.iter().any(|id| id == "page:ssh"));
+            let ops = build_items(|slug| slug == "ssh", "深色".to_string());
+            assert!(ops.iter().any(|item| item.id.as_ref() == "page:ssh"));
+            assert!(!ids.iter().any(|id| id == "page:syslogs"));
+            let logs = build_items(|slug| slug == "syslogs", "深色".to_string());
+            assert!(logs.iter().any(|item| item.id.as_ref() == "page:syslogs"));
+        });
+    }
+
+    #[test]
+    fn palette_toggle_and_close() {
+        crate::with_page_owner(|| {
+            let state = PaletteState::new();
+            assert!(!state.open.get_untracked());
+            state.toggle(vec![CommandItem::new("a", "A")]);
+            assert!(state.open.get_untracked());
+            assert_eq!(state.items.get_untracked().len(), 1);
+            state.close();
+            assert!(!state.open.get_untracked());
+        });
+    }
+}

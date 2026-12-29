@@ -1,0 +1,45 @@
+# 发布版默认配置，安装到 /etc/zaook/config.toml。
+# 使用 --data-dir <目录> 时，数据库和日志改放到该目录的 zaook.db 和 logs/，
+# 未显式指定 --config 时也从该目录读取 config.toml。
+
+[server]
+# 监听所有 IPv4 接口会将面板暴露到网络。建议用防火墙限制来源，
+# 或改为 127.0.0.1 并通过 HTTPS 反向代理访问。
+host = "0.0.0.0"
+# 面板 HTTP 监听端口。
+port = 8080
+
+[storage]
+# SQLite 数据文件。默认数据目录为 /var/lib/zaook。
+# 使用 zaook-server backup --output <空目录> 备份数据库和配置，例如
+# /var/backups/zaook/2026-12-27；备份含敏感数据，请妥善保管。
+db_path = "/var/lib/zaook/zaook.db"
+
+[logging]
+# 日志目录，每天生成 zaook.log.YYYY-MM-DD。
+dir = "/var/log/zaook"
+# 日志级别：trace、debug、info、warn 或 error。
+level = "info"
+# 最多保留的日志文件数，0 表示不限制。
+max_files = 30
+
+[security]
+# 允许携带凭据的跨域来源（含协议和端口），空数组表示不开放跨域访问。
+cors_origins = []
+# 登录会话最长有效期（小时）。
+session_ttl_hours = 168
+# 会话空闲超时时间（分钟）。
+session_idle_minutes = 120
+# 仅通过 HTTPS 发送会话 Cookie。使用 HTTPS 反向代理时请设为 true。
+secure_cookie = false
+# 触发临时锁定的登录失败次数。
+login_max_attempts = 5
+# 登录锁定时间（分钟）。
+login_lockout_minutes = 15
+
+[terminal]
+# 启动和停止录制时清理数据库同级 recordings/ 中已结束的 .cast 文件。
+# 按修改时间保留最新的录制，0 表示不限制数量。
+recordings_max_files = 100
+# 删除修改时间超过指定天数的录制，0 表示不按时间清理。
+recordings_max_age_days = 30
