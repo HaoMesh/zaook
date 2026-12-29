@@ -499,7 +499,6 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                 let open = on_select;
                 let layout_state = state;
                 let press_state = state;
-                let up_state = state;
                 let hover_state = state;
                 let unhover_state = state;
                 view()
@@ -574,9 +573,6 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                             event.page_position.x.0,
                             event.position.x.0,
                         );
-                    })
-                    .on_press_up(move |_: &PressEvent| {
-                        up_state.end_tab_drag();
                     })
                     .on_press(move || {
                         if sel.take_tab_suppress() {
@@ -1507,15 +1503,36 @@ mod tests {
             );
         }
 
-        // 模拟指针在窗口外释放：仅收到 PressUp 也能正常结束拖拽，后续 MouseMove 不再重排。
+        // NSH Web 在指针移动超过 10px 时会派发 PressUp（onPressOut），不得中断进行中的拖拽。
         core.component_event(
             tab_nodes[2],
             EventKind::PressUp,
             &EventPayload::Press(PressEvent::default()),
         );
         let _ = commit_items(&mut core);
+        let mut move_after_press_up = MouseEvent::default();
+        move_after_press_up.page_position = point(px(offset), px(10.0));
+        core.component_event(
+            surface,
+            EventKind::MouseMove,
+            &EventPayload::Mouse(move_after_press_up),
+        );
+        assert!(
+            commit_items(&mut core)
+                .iter()
+                .any(|item| matches!(item, MountItem::LayoutAnimation(_))),
+            "PressUp (onPressOut) during drag must not cancel reordering"
+        );
+
+        // 释放鼠标（MouseUp）后结束拖拽，后续 MouseMove 不再重排。
+        core.component_event(
+            surface,
+            EventKind::MouseUp,
+            &EventPayload::Mouse(MouseEvent::default()),
+        );
+        let _ = commit_items(&mut core);
         let mut move_after_up = MouseEvent::default();
-        move_after_up.page_position = point(px(offset), px(10.0));
+        move_after_up.page_position = point(px(offset + 800.0), px(10.0));
         core.component_event(
             surface,
             EventKind::MouseMove,
@@ -1525,7 +1542,7 @@ mod tests {
             !commit_items(&mut core)
                 .iter()
                 .any(|item| matches!(item, MountItem::LayoutAnimation(_))),
-            "mouse move after PressUp must not reorder tabs"
+            "mouse move after MouseUp must not reorder tabs"
         );
         set_nav_state(None);
     }
