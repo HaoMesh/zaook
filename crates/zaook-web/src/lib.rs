@@ -1665,19 +1665,17 @@ fn authed_shell(
                                                     .overflow_hidden()
                                                     .flex_row()
                                                     .items_center()
-                                                    .child(dynamic(move || {
-                                                        workspace_ui::tabbar(
-                                                            workspace,
-                                                            move |target| {
-                                                                navigate_to(
-                                                                    target,
-                                                                    active,
-                                                                    mobile_open,
-                                                                    current_url,
-                                                                );
-                                                            },
-                                                        )
-                                                    })),
+                                                    .child(workspace_ui::tabbar(
+                                                        workspace,
+                                                        move |target| {
+                                                            navigate_to(
+                                                                target,
+                                                                active,
+                                                                mobile_open,
+                                                                current_url,
+                                                            );
+                                                        },
+                                                    )),
                                             )
                                             .child(workspace_ui::split_toggle(workspace)),
                                     )

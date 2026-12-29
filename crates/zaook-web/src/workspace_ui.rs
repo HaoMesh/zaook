@@ -4,7 +4,40 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use nsh_base::{button, theme};
-use nsh_core::prelude::*;
+use nsh_core::element::ImageSrc;
+use nsh_core::{LayoutAnimation, LayoutCurve, LayoutTransition, prelude::*};
+
+const TAB_REORDER_ANIM_DURATION_MS: f32 = 200.0;
+const TAB_REORDER_ANIM_BEZIER: [f32; 4] = [0.2, 0.0, 0.0, 1.0];
+
+fn tab_reorder_animation() -> LayoutAnimation {
+    LayoutAnimation {
+        create: None,
+        update: Some(LayoutTransition::new(
+            LayoutCurve::Bezier(TAB_REORDER_ANIM_BEZIER),
+            TAB_REORDER_ANIM_DURATION_MS,
+        )),
+        delete: None,
+    }
+}
+
+fn tab_reorder_target(tabs: &[Tab], rects: &[TabRect], drag_id: u64, x: f32) -> Option<usize> {
+    let from = tabs.iter().position(|tab| tab.id == drag_id)?;
+    let total = tabs.len();
+    let mut target = 0_usize;
+    for tab in tabs {
+        if tab.id == drag_id {
+            continue;
+        }
+        if let Some(rect) = rects.iter().find(|rect| rect.id == tab.id)
+            && (rect.left + rect.right) / 2.0 < x
+        {
+            target += 1;
+        }
+    }
+    target = target.min(total - 1);
+    (target != from).then_some(target)
+}
 
 use crate::{
     Page,
@@ -254,55 +287,33 @@ impl WorkspaceState {
     }
 
     /// 拖动标签时按指针水平位置计算目标槽位并即时重排。
-    fn drag_tab_to(self, x: f32) {
+    fn drag_tab_to(self, x: f32) -> bool {
         let Some(mut drag) = self.tab_drag.get_untracked() else {
-            return;
+            return false;
         };
         if !drag.moved {
             if (x - drag.start_x).abs() < TAB_DRAG_THRESHOLD {
-                return;
+                return false;
             }
             drag.moved = true;
             self.tab_drag.set(Some(drag));
         }
         let rects = self.tab_rects.get_untracked();
-        let Some(from) = self
+        let target = self
             .tabs
-            .with_untracked(|list| list.iter().position(|t| t.id == drag.id))
-        else {
-            return;
+            .with_untracked(|list| tab_reorder_target(list, &rects, drag.id, x));
+        let Some(target) = target else {
+            return false;
         };
-        let mut target = 0_usize;
-        let mut total = 0_usize;
-        self.tabs.with_untracked(|list| {
-            total = list.len();
-            for tab in list.iter() {
-                if tab.id == drag.id {
-                    continue;
-                }
-                if let Some(rect) = rects.iter().find(|r| r.id == tab.id)
-                    && (rect.left + rect.right) / 2.0 < x
-                {
-                    target += 1;
-                }
-            }
-        });
-        if total == 0 {
-            return;
-        }
-        if target >= total {
-            target = total - 1;
-        }
-        if target == from {
-            return;
-        }
+        animate_layout(tab_reorder_animation());
         self.tabs.update(|list| {
-            if let Some(pos) = list.iter().position(|t| t.id == drag.id) {
+            if let Some(pos) = list.iter().position(|tab| tab.id == drag.id) {
                 let tab = list.remove(pos);
                 let insert = target.min(list.len());
                 list.insert(insert, tab);
             }
         });
+        true
     }
 
     fn start_drag(self, kind: DragKind) {
@@ -376,114 +387,135 @@ const SECONDARY_CHOICES: [Page; 6] = [
 
 /// 工作区顶部标签栏：标签切换、拖动排序与新建标签（外框由合并顶栏提供）。
 pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 'static) -> View {
-    let tabs = state.tabs.get();
-    let active = state.active.get();
-    let dragging = state.tab_drag.get().map(|d| d.id);
-    let mut row = view().flex_none().flex_row().items_center().gap(px(4.0));
-    for tab in tabs {
-        let is_active = tab.id == active;
-        let is_dragging = dragging == Some(tab.id);
-        let sel = state;
-        let close = state;
-        let open = on_select;
-        let layout_state = state;
-        let press_state = state;
-        row = row.child(
-            view()
-                .h(px(28.0))
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .rounded(px(7.0))
-                .bg(move || {
-                    if is_dragging {
-                        theme().primary.opacity(0.2)
-                    } else if is_active {
-                        theme().card
-                    } else {
-                        theme().muted.opacity(0.0)
-                    }
-                })
-                .border_1()
-                .border_color(move || {
-                    if is_dragging {
-                        theme().primary.opacity(0.8)
-                    } else if is_active {
-                        theme().primary.opacity(0.45)
-                    } else {
-                        theme().border.opacity(0.0)
-                    }
-                })
-                .on_layout(move |bounds: &Bounds<Points>| {
-                    let left = bounds.origin.x.0;
-                    layout_state.record_tab_rect(tab.id, left, left + bounds.size.width.0);
-                })
-                .on_press_down(move |event: &PressEvent| {
-                    press_state.begin_tab_drag(tab.id, event.page_position.x.0);
-                })
-                .on_press(move || {
-                    if sel.take_tab_suppress() {
-                        return;
-                    }
-                    if let Some(page) = sel.select(tab.id) {
-                        open(page);
-                    }
-                })
-                .child(
-                    icon(tab.page.icon())
-                        .w(px(13.0))
-                        .h(px(13.0))
-                        .text_color(move || {
-                            if is_active {
-                                theme().primary
-                            } else {
-                                theme().muted_foreground
-                            }
-                        }),
-                )
-                .child(
-                    text(tab.page.title())
-                        .text_size(px(12.0))
-                        .font_weight(if is_active {
-                            FontWeight::SEMIBOLD
+    let row = view()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(each(
+            move || state.tabs.get(),
+            |tab| tab.id,
+            move |tab_sig, _index| {
+                let tab_id = tab_sig.get().id;
+                let sel = state;
+                let close = state;
+                let open = on_select;
+                let layout_state = state;
+                let press_state = state;
+                view()
+                    .h(px(28.0))
+                    .flex_none()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .z_index(move || {
+                        if state
+                            .tab_drag
+                            .with(|drag| drag.as_ref().is_some_and(|d| d.id == tab_id))
+                        {
+                            10
                         } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(move || {
-                            if is_active {
-                                theme().foreground
-                            } else {
-                                theme().muted_foreground
-                            }
-                        }),
-                )
-                .child(when(
-                    move || close.tabs.with(|list| list.len()) > 1,
-                    move || {
-                        let close_id = tab.id;
-                        button()
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.0))
-                            .on_press(move || {
-                                if let Some(page) = close.close(close_id) {
-                                    open(page);
+                            0
+                        }
+                    })
+                    .bg(move || {
+                        let is_dragging = state
+                            .tab_drag
+                            .with(|drag| drag.as_ref().is_some_and(|d| d.id == tab_id));
+                        let is_active = state.active.get() == tab_id;
+                        if is_dragging {
+                            theme().primary.opacity(0.2)
+                        } else if is_active {
+                            theme().card
+                        } else {
+                            theme().muted.opacity(0.0)
+                        }
+                    })
+                    .border_1()
+                    .border_color(move || {
+                        let is_dragging = state
+                            .tab_drag
+                            .with(|drag| drag.as_ref().is_some_and(|d| d.id == tab_id));
+                        let is_active = state.active.get() == tab_id;
+                        if is_dragging {
+                            theme().primary.opacity(0.8)
+                        } else if is_active {
+                            theme().primary.opacity(0.45)
+                        } else {
+                            theme().border.opacity(0.0)
+                        }
+                    })
+                    .on_layout(move |bounds: &Bounds<Points>| {
+                        let left = bounds.origin.x.0;
+                        layout_state.record_tab_rect(tab_id, left, left + bounds.size.width.0);
+                    })
+                    .on_press_down(move |event: &PressEvent| {
+                        press_state.begin_tab_drag(tab_id, event.page_position.x.0);
+                    })
+                    .on_press(move || {
+                        if sel.take_tab_suppress() {
+                            return;
+                        }
+                        if let Some(page) = sel.select(tab_id) {
+                            open(page);
+                        }
+                    })
+                    .child(
+                        svg(move || ImageSrc::svg_markup(tab_sig.get().page.icon().markup()))
+                            .w(px(13.0))
+                            .h(px(13.0))
+                            .text_color(move || {
+                                if state.active.get() == tab_id {
+                                    theme().primary
+                                } else {
+                                    theme().muted_foreground
                                 }
-                            })
-                            .child(
-                                text("×")
+                            }),
+                    )
+                    .child(
+                        when(
+                            move || state.active.get() == tab_id,
+                            move || {
+                                text(move || SharedString::from(tab_sig.get().page.title()))
                                     .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                    },
-                )),
-        );
-    }
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().foreground)
+                            },
+                        )
+                        .otherwise(move || {
+                            text(move || SharedString::from(tab_sig.get().page.title()))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().muted_foreground)
+                        }),
+                    )
+                    .child(when(
+                        move || close.tabs.with(|list| list.len()) > 1,
+                        move || {
+                            let close_id = tab_id;
+                            button()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.0))
+                                .on_press(move || {
+                                    if let Some(page) = close.close(close_id) {
+                                        open(page);
+                                    }
+                                })
+                                .child(
+                                    text("×")
+                                        .text_size(px(12.0))
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                        },
+                    ))
+            },
+        ));
     let new_tab = state;
     row.child(
         button()
@@ -775,20 +807,21 @@ mod tests {
             st.record_tab_rect(3, 128.0, 200.0);
             // 轻微移动不触发排序拖动。
             st.begin_tab_drag(3, 140.0);
-            st.drag_tab_to(142.0);
+            assert!(!st.drag_tab_to(142.0));
             assert!(!st.tab_drag.get_untracked().unwrap().moved);
             st.on_mouse_up();
             assert!(!st.take_tab_suppress());
             // 向右拖过第二个标签中点：顺序不变。
             st.begin_tab_drag(3, 140.0);
-            st.drag_tab_to(160.0);
+            assert!(!st.drag_tab_to(160.0));
+            assert!(st.tab_drag.get_untracked().unwrap().moved);
             assert_eq!(
                 st.tabs
                     .with_untracked(|l| l.iter().map(|t| t.page).collect::<Vec<_>>()),
                 vec![Page::Overview, Page::Monitor, Page::Processes]
             );
             // 继续拖到第一个标签之前：第三个标签排到最前。
-            st.drag_tab_to(20.0);
+            assert!(st.drag_tab_to(20.0));
             assert_eq!(
                 st.tabs
                     .with_untracked(|l| l.iter().map(|t| t.page).collect::<Vec<_>>()),
@@ -801,5 +834,241 @@ mod tests {
             assert!(!st.take_tab_suppress());
             set_nav_state(None);
         });
+    }
+
+    #[test]
+    fn tab_reorder_animation_is_update_only() {
+        let animation = tab_reorder_animation();
+        assert!(animation.create.is_none());
+        assert!(animation.update.is_some());
+        assert!(animation.delete.is_none());
+        assert_eq!(
+            TAB_REORDER_ANIM_DURATION_MS.total_cmp(&200.0),
+            std::cmp::Ordering::Equal
+        );
+        assert!(
+            TAB_REORDER_ANIM_BEZIER
+                .iter()
+                .copied()
+                .zip([0.2_f32, 0.0, 0.0, 1.0])
+                .all(|(actual, expected)| actual.total_cmp(&expected) == std::cmp::Ordering::Equal)
+        );
+    }
+
+    #[test]
+    fn tab_reorder_target_requires_crossing_slot() {
+        crate::with_page_owner(|| {
+            let st = WorkspaceState::new(Page::Overview);
+            set_nav_state(Some(st));
+            sync_page(Page::Monitor);
+            sync_page(Page::Processes);
+            st.record_tab_rect(1, 0.0, 60.0);
+            st.record_tab_rect(2, 64.0, 124.0);
+            st.record_tab_rect(3, 128.0, 200.0);
+            let rects = st.tab_rects.get_untracked();
+            let targets = st.tabs.with_untracked(|tabs| {
+                (
+                    tab_reorder_target(&[], &[], 1, 0.0),
+                    tab_reorder_target(tabs, &rects, 99, 20.0),
+                    tab_reorder_target(tabs, &rects, 3, 160.0),
+                    tab_reorder_target(tabs, &rects, 3, 20.0),
+                    tab_reorder_target(tabs, &rects, 1, 200.0),
+                )
+            });
+            assert_eq!(targets, (None, None, None, Some(0), Some(2)));
+            set_nav_state(None);
+        });
+    }
+
+    #[test]
+    fn tabbar_builds_without_panic() {
+        crate::with_page_owner(|| {
+            let st = WorkspaceState::new(Page::Overview);
+            set_nav_state(Some(st));
+            sync_page(Page::Monitor);
+            let _view = tabbar(st, |_| {});
+            set_nav_state(None);
+        });
+    }
+
+    #[component]
+    fn TabbarSurface() -> impl IntoElement {
+        let st = WorkspaceState::new(Page::Overview);
+        set_nav_state(Some(st));
+        sync_page(Page::Monitor);
+        sync_page(Page::Processes);
+        view()
+            .on_mouse_move(move |e: &MouseEvent| st.on_mouse_move(e))
+            .on_mouse_up(move |_: &MouseEvent| st.on_mouse_up())
+            .child(tabbar(st, |_| {}))
+    }
+
+    #[test]
+    fn tab_reorder_commit_animates_existing_tab_nodes_only() {
+        use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root};
+
+        fn assert_no_layout_animation(items: &[MountItem]) {
+            assert!(
+                !items
+                    .iter()
+                    .any(|item| matches!(item, MountItem::LayoutAnimation(_)))
+            );
+        }
+
+        fn commit_items(core: &mut Core<ApproxTextEngine>) -> Vec<MountItem> {
+            core.commit().map(|batch| batch.items).unwrap_or_default()
+        }
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(1280.0), Points(80.0)));
+        core.mount_root(&Root::new::<TabbarSurface>(|| ()));
+
+        let initial = commit_items(&mut core);
+        assert_no_layout_animation(&initial);
+
+        let surface = initial
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Create { id, .. } if core.listens(*id, EventKind::MouseMove) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("surface should listen to mouse move");
+
+        let tab_nodes: Vec<_> = initial
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Create { id, .. }
+                    if core.listens(*id, EventKind::PressDown)
+                        && core.listens(*id, EventKind::Layout) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tab_nodes.len(), 3);
+
+        // 将初始布局结果回传给各标签的 on_layout，并记录初始横坐标。
+        let mut initial_x = Vec::new();
+        for &node in &tab_nodes {
+            let frame = initial
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Frame { id, frame } if *id == node => Some(*frame),
+                    _ => None,
+                })
+                .expect("tab node should have initial frame");
+            initial_x.push(frame.origin.x.0);
+            core.component_event(node, EventKind::Layout, &EventPayload::Layout(frame));
+        }
+        assert_no_layout_animation(&commit_items(&mut core));
+
+        // 按下第 3 个标签并拖到第 1 个标签左侧，触发跨槽位重排与布局动画。
+        let mut press = PressEvent::default();
+        press.page_position = point(px(initial_x[2] + 10.0), px(10.0));
+        core.component_event(
+            tab_nodes[2],
+            EventKind::PressDown,
+            &EventPayload::Press(press),
+        );
+        assert_no_layout_animation(&commit_items(&mut core));
+
+        let mut move_ev = MouseEvent::default();
+        move_ev.page_position = point(px(0.0), px(10.0));
+        core.component_event(surface, EventKind::MouseMove, &EventPayload::Mouse(move_ev));
+        let drag_items = commit_items(&mut core);
+
+        let animation_index = drag_items
+            .iter()
+            .position(|item| matches!(item, MountItem::LayoutAnimation(_)))
+            .expect("tab reorder should emit layout animation");
+        match &drag_items[animation_index] {
+            MountItem::LayoutAnimation(anim) => assert_eq!(*anim, tab_reorder_animation()),
+            _ => unreachable!(),
+        }
+        assert!(
+            !drag_items
+                .iter()
+                .any(|item| matches!(item, MountItem::Create { .. })),
+            "reordering tabs must reuse existing tab nodes"
+        );
+        for &node in &tab_nodes {
+            assert!(
+                drag_items[animation_index + 1..]
+                    .iter()
+                    .any(|item| matches!(item, MountItem::Frame { id, .. } if *id == node)),
+                "every reordered tab node should receive a frame update under layout animation"
+            );
+        }
+
+        // 释放鼠标、点击选中、新建标签、关闭标签均不触发布局动画。
+        core.component_event(
+            surface,
+            EventKind::MouseUp,
+            &EventPayload::Mouse(MouseEvent::default()),
+        );
+        assert_no_layout_animation(&commit_items(&mut core));
+
+        // 第一次点击被拖动抑制，第二次点击触发选中。
+        core.component_event(tab_nodes[0], EventKind::Press, &EventPayload::None);
+        assert_no_layout_animation(&commit_items(&mut core));
+        core.component_event(tab_nodes[0], EventKind::Press, &EventPayload::None);
+        assert_no_layout_animation(&commit_items(&mut core));
+
+        let new_tab_btn = initial
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == "+" => Some(*id),
+                _ => None,
+            })
+            .map(|mut node| {
+                while !core.listens(node, EventKind::Press) {
+                    node = initial
+                        .iter()
+                        .rev()
+                        .find_map(|item| match item {
+                            MountItem::Insert { parent, child, .. } if *child == node => {
+                                Some(*parent)
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                }
+                node
+            })
+            .expect("new tab button should exist");
+        core.component_event(new_tab_btn, EventKind::Press, &EventPayload::None);
+        assert_no_layout_animation(&commit_items(&mut core));
+
+        let close_btn = initial
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == "×" => Some(*id),
+                _ => None,
+            })
+            .map(|mut node| {
+                while !core.listens(node, EventKind::Press) {
+                    node = initial
+                        .iter()
+                        .rev()
+                        .find_map(|item| match item {
+                            MountItem::Insert { parent, child, .. } if *child == node => {
+                                Some(*parent)
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                }
+                node
+            })
+            .expect("close tab button should exist");
+        core.component_event(close_btn, EventKind::Press, &EventPayload::None);
+        assert_no_layout_animation(&commit_items(&mut core));
+
+        set_nav_state(None);
     }
 }
