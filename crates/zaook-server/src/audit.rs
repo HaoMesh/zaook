@@ -10,8 +10,11 @@ fn is_sensitive_key(key: &str) -> bool {
         || k.contains("authorization")
         || k.contains("cookie")
         || k == "key"
+        || k == "pass"
         || k.ends_with("_key")
         || k.ends_with("-key")
+        || k.ends_with("_pass")
+        || k.ends_with("-pass")
 }
 
 /// Recursively replace sensitive fields with `***` before audit persistence.

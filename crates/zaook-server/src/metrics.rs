@@ -17,6 +17,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 
+use crate::alert::{AlertRule, ProcessSnapshotRow, RuleEngine, RuleEvent};
 use crate::db::Db;
 use crate::notify::{AlertEvent, NotifyConfig};
 use alerts::{ActiveAlert, AlertState, Cooldowns};
@@ -682,6 +683,7 @@ pub enum MetricsEvent {
 struct HubState {
     samples: VecDeque<Sample>,
     alerts: AlertState,
+    rules: RuleEngine,
     system: SystemStatic,
     last_error: Option<String>,
 }
@@ -700,6 +702,7 @@ impl MetricsHub {
             state: Arc::new(Mutex::new(HubState {
                 samples: VecDeque::with_capacity(HISTORY_CAPACITY),
                 alerts: AlertState::default(),
+                rules: RuleEngine::default(),
                 system: SystemStatic::detect(),
                 last_error: None,
             })),
@@ -720,6 +723,7 @@ impl MetricsHub {
             }
             st.last_error = None;
             st.alerts.observe(&sample);
+            st.rules.observe(&sample);
             st.samples.push_back(sample.clone());
             while st.samples.len() > HISTORY_CAPACITY {
                 st.samples.pop_front();
@@ -753,7 +757,9 @@ impl MetricsHub {
             let latest = st.samples.back()?;
             (latest.timestamp_secs(), MetricPoint::from_sample(latest))
         };
+        let silence = i64::from(st.alerts.notify_config().repeat_secs);
         let events = st.alerts.take_events(ts);
+        let rule_events = st.rules.take_events(ts, silence);
         let notify = st.alerts.notify_config().clone();
         Some(PendingRecord {
             ts,
@@ -762,7 +768,26 @@ impl MetricsHub {
             events,
             notify,
             top_procs: Vec::new(),
+            snapshots: Vec::new(),
+            rule_events,
         })
+    }
+
+    pub fn set_alert_rules(&self, rules: Vec<AlertRule>) {
+        let mut st = self.lock();
+        st.rules.set_rules(rules);
+        let latest = st.samples.back().cloned();
+        if let Some(sample) = latest {
+            st.rules.observe(&sample);
+        }
+    }
+
+    pub fn set_process_cpu(&self, ts: i64, cpu: Option<f64>) {
+        self.lock().rules.set_process_cpu(ts, cpu);
+    }
+
+    pub fn latest_ts(&self) -> Option<i64> {
+        self.lock().samples.back().map(Sample::timestamp_secs)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<MetricsEvent> {
@@ -783,25 +808,28 @@ struct PendingRecord {
     events: Vec<AlertEvent>,
     notify: NotifyConfig,
     top_procs: Vec<TopProc>,
+    snapshots: Vec<ProcessSnapshotRow>,
+    rule_events: Vec<RuleEvent>,
 }
 
-fn top_processes() -> Vec<TopProc> {
+fn top_process_snapshots(ts: i64) -> Vec<ProcessSnapshotRow> {
     let mut items = crate::ops::collect_processes();
-    items.retain(|proc_info| proc_info.cpu_pct > 0.0);
     items.sort_by(|a, b| {
         b.cpu_pct
             .partial_cmp(&a.cpu_pct)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.pid.cmp(&b.pid))
     });
-    items.truncate(3);
+    items.truncate(5);
     items
         .into_iter()
-        .map(|proc_info| TopProc {
-            pid: proc_info.pid,
+        .map(|proc_info| ProcessSnapshotRow {
+            ts,
+            pid: i64::from(proc_info.pid),
             name: proc_info.name,
-            cpu_pct: proc_info.cpu_pct,
-            mem_pct: proc_info.mem_pct,
+            cpu: round1(proc_info.cpu_pct),
+            mem: round1(proc_info.mem_pct),
+            cmd: proc_info.cmdline,
         })
         .collect()
 }
@@ -821,8 +849,16 @@ impl PendingRecord {
                 "skipping metric without CPU baseline or with oversized counters"
             );
         }
+        if !self.snapshots.is_empty()
+            && let Err(e) = db.insert_process_snapshots(self.ts, &self.snapshots).await
+        {
+            tracing::warn!(error = %e, "failed to persist process snapshots");
+        }
         cooldowns.notify(db, self.ts, self.active).await;
         crate::notify::spawn_dispatch(db.clone(), self.notify, self.events);
+        if !self.rule_events.is_empty() {
+            crate::alert::spawn_rule_dispatch(db.clone(), self.rule_events);
+        }
     }
 }
 
@@ -858,8 +894,26 @@ pub fn spawn_collector_managed(
                             hub.push_sample(s);
                             if tick >= next_write {
                                 next_write = tick + PERSIST_INTERVAL;
+                                let ts = hub.latest_ts().unwrap_or_else(|| (now_ms() / 1000) as i64);
+                                let snapshots = top_process_snapshots(ts);
+                                let max_cpu = snapshots
+                                    .iter()
+                                    .map(|p| p.cpu)
+                                    .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))));
+                                hub.set_process_cpu(ts, max_cpu);
                                 if let Some(mut record) = hub.pending_record() {
-                                    record.top_procs = top_processes();
+                                    record.top_procs = snapshots
+                                        .iter()
+                                        .filter(|p| p.cpu > 0.0)
+                                        .take(3)
+                                        .map(|p| TopProc {
+                                            pid: p.pid as u32,
+                                            name: p.name.clone(),
+                                            cpu_pct: p.cpu,
+                                            mem_pct: p.mem,
+                                        })
+                                        .collect();
+                                    record.snapshots = snapshots;
                                     if let Err(e) = tx.try_send(record) {
                                         tracing::warn!(error = %e, "skipping metric persistence");
                                     }
@@ -1218,6 +1272,66 @@ mod tests {
         let record = hub.pending_record().unwrap();
         assert_eq!(record.events.len(), 1);
         assert_eq!(record.events[0].event, "firing");
+    }
+
+    #[tokio::test]
+    async fn rule_engine_events_persist_and_resolve_via_monitor_loop() {
+        use crate::alert::RuleInput;
+
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let input = RuleInput::parse(&json!({
+            "name": "cpu high",
+            "metric": "cpu",
+            "operator": "gt",
+            "threshold": 90,
+            "duration_sec": 0,
+            "level": "warning",
+            "enabled": true,
+            "channels": []
+        }))
+        .unwrap();
+        let rule = db.insert_alert_rule(&input).await.unwrap();
+        let hub = MetricsHub::new();
+        hub.load_alerts(&db).await;
+
+        hub.push_sample(sample(100, Some(95.0)));
+        let record = hub.pending_record().unwrap();
+        assert_eq!(record.rule_events.len(), 1);
+        assert_eq!(record.rule_events[0].event, "firing");
+        crate::alert::dispatch_rule_events(&db, record.rule_events.clone()).await;
+        let open = db
+            .list_alert_events_filtered(
+                Some("open"),
+                Some("warning"),
+                Some("cpu"),
+                Some(rule.id),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].value, 95.0);
+        assert_eq!(open[0].rule_name, "cpu high");
+        assert_eq!(open[0].status, "open");
+
+        hub.push_sample(sample(110, Some(10.0)));
+        let record = hub.pending_record().unwrap();
+        assert_eq!(record.rule_events.len(), 1);
+        assert_eq!(record.rule_events[0].event, "resolved");
+        crate::alert::dispatch_rule_events(&db, record.rule_events.clone()).await;
+        let resolved = db
+            .list_alert_events_filtered(
+                Some("resolved"),
+                Some("warning"),
+                Some("cpu"),
+                Some(rule.id),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].resolved_at, Some(110));
+        assert!(db.latest_open_rule_event(rule.id).await.unwrap().is_none());
     }
 
     #[tokio::test]

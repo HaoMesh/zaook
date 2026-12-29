@@ -190,6 +190,8 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "backups.read",
             "backups.manage",
             "tasks.manage",
+            "monitor.read",
+            "monitor.manage",
         ],
         ROLE_VIEWER => &[
             "system.read",
@@ -211,6 +213,7 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "mail.read",
             "ftp.read",
             "backups.read",
+            "monitor.read",
         ],
         _ => &[],
     }
@@ -269,6 +272,13 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
     }
     if path.starts_with("/system/metrics") {
         return Permission("metrics.read");
+    }
+    if path == "/alerts" || path.starts_with("/alerts/") {
+        return if read {
+            Permission("monitor.read")
+        } else {
+            Permission("monitor.manage")
+        };
     }
     if path.starts_with("/system") {
         return Permission("system.read");
@@ -988,6 +998,10 @@ mod tests {
         assert!(has_permission("viewer", "files.read"));
         assert!(!has_permission("viewer", "files.write"));
         assert!(!has_permission("viewer", "terminal.execute"));
+        assert!(has_permission("operator", "monitor.read"));
+        assert!(has_permission("operator", "monitor.manage"));
+        assert!(has_permission("viewer", "monitor.read"));
+        assert!(!has_permission("viewer", "monitor.manage"));
         assert!(!has_permission("unknown", "system.read"));
     }
 
@@ -1063,6 +1077,26 @@ mod tests {
         assert_eq!(
             route_access("/system/metrics/alerts/notify", &get),
             Permission("settings.manage")
+        );
+        assert_eq!(
+            route_access("/alerts/rules", &get),
+            Permission("monitor.read")
+        );
+        assert_eq!(
+            route_access("/alerts/rules/1", &Method::PUT),
+            Permission("monitor.manage")
+        );
+        assert_eq!(
+            route_access("/alerts/channels/1/test", &post),
+            Permission("monitor.manage")
+        );
+        assert_eq!(
+            route_access("/alerts/events/1/ack", &post),
+            Permission("monitor.manage")
+        );
+        assert_eq!(
+            route_access("/alerts/snapshots", &get),
+            Permission("monitor.read")
         );
         assert_eq!(route_access("/files/list", &get), Permission("files.read"));
         assert_eq!(
