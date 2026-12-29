@@ -1,23 +1,28 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
 
 use crate::auth::{now_unix, random_hex};
 use crate::config::TerminalConfig;
 use crate::error::AppError;
 
 pub const MAX_SESSIONS: usize = 8;
-const OUTPUT_CHANNEL_CAPACITY: usize = 2048;
 const READ_BUF_SIZE: usize = 8192;
+const OUTPUT_CHANNEL_CAPACITY: usize = 256; // At most 2 MiB of output queued per session.
+const INPUT_QUEUE_CAPACITY: usize = 32;
+const MAX_INPUT_BYTES: usize = 64 * 1024;
+const CHILD_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const DEFAULT_COLS: u16 = 80;
 const DEFAULT_ROWS: u16 = 24;
 const MIN_COLS: u16 = 20;
@@ -104,6 +109,7 @@ struct AsciicastRecorder {
     started_at: Instant,
     bytes_written: u64,
     utf8_pending: Vec<u8>,
+    event_line: Vec<u8>,
 }
 
 impl AsciicastRecorder {
@@ -143,6 +149,7 @@ impl AsciicastRecorder {
             started_at: Instant::now(),
             bytes_written: line.len() as u64,
             utf8_pending: Vec::new(),
+            event_line: Vec::new(),
         })
     }
 
@@ -151,7 +158,6 @@ impl AsciicastRecorder {
             return Ok(());
         }
 
-        let mut text = String::new();
         if self.utf8_pending.is_empty()
             && let Ok(s) = std::str::from_utf8(chunk)
         {
@@ -159,33 +165,26 @@ impl AsciicastRecorder {
         }
 
         self.utf8_pending.extend_from_slice(chunk);
-        loop {
-            match std::str::from_utf8(&self.utf8_pending) {
+        let mut text = String::new();
+        let mut bytes = self.utf8_pending.as_slice();
+        let pending = loop {
+            match std::str::from_utf8(bytes) {
                 Ok(s) => {
                     text.push_str(s);
-                    self.utf8_pending.clear();
-                    break;
+                    break 0;
                 }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0
-                        && let Ok(valid) = std::str::from_utf8(&self.utf8_pending[..valid_up_to])
-                    {
-                        text.push_str(valid);
-                    }
-                    match err.error_len() {
-                        Some(invalid_len) => {
-                            text.push('\u{FFFD}');
-                            self.utf8_pending.drain(..valid_up_to + invalid_len);
-                        }
-                        None => {
-                            self.utf8_pending.drain(..valid_up_to);
-                            break;
-                        }
-                    }
+                Err(error) => {
+                    let (valid, invalid) = bytes.split_at(error.valid_up_to());
+                    text.push_str(std::str::from_utf8(valid).expect("validated UTF-8 prefix"));
+                    let Some(len) = error.error_len() else {
+                        break invalid.len();
+                    };
+                    text.push('\u{FFFD}');
+                    bytes = &invalid[len..];
                 }
             }
-        }
+        };
+        self.utf8_pending.drain(..self.utf8_pending.len() - pending);
 
         if !text.is_empty() {
             self.write_event(&text)?;
@@ -195,31 +194,84 @@ impl AsciicastRecorder {
 
     fn write_event(&mut self, text: &str) -> std::io::Result<()> {
         let elapsed = (self.started_at.elapsed().as_secs_f64() * 1_000_000.0).round() / 1_000_000.0;
-        let mut line =
-            serde_json::to_string(&(elapsed, "o", text)).map_err(std::io::Error::other)?;
-        line.push('\n');
-        self.writer.write_all(line.as_bytes())?;
+        self.event_line.clear();
+        serde_json::to_writer(&mut self.event_line, &(elapsed, "o", text))
+            .map_err(io::Error::other)?;
+        self.event_line.push(b'\n');
+        self.writer.write_all(&self.event_line)?;
         self.writer.flush()?;
-        self.bytes_written += line.len() as u64;
+        self.bytes_written += self.event_line.len() as u64;
         Ok(())
     }
 
     fn finish(mut self) -> std::io::Result<(String, u64)> {
-        if !self.utf8_pending.is_empty() {
-            let pending = std::mem::take(&mut self.utf8_pending);
-            let lossy = String::from_utf8_lossy(&pending);
-            if !lossy.is_empty() {
-                let _ = self.write_event(&lossy);
-            }
-        }
+        let last_event = if self.utf8_pending.is_empty() {
+            Ok(())
+        } else {
+            // The pending bytes are the incomplete prefix of one UTF-8 character.
+            self.write_event("\u{FFFD}")
+        };
         let flushed = self.writer.flush();
         drop(self.writer);
         let mut active = self.store.active.lock().unwrap_or_else(|e| e.into_inner());
         active.remove(&self.file_name);
         prune_old_recordings(&self.store.dir, self.store.config, &active);
-        flushed?;
+        last_event.and(flushed)?;
         Ok((self.file_name, self.bytes_written))
     }
+}
+
+type PtyInputReceiver = mpsc::Receiver<Box<[u8]>>;
+
+struct PtyInput {
+    queue: mpsc::SyncSender<Box<[u8]>>,
+    wake: UnixStream,
+}
+
+impl PtyInput {
+    fn open() -> io::Result<(Self, PtyInputReceiver, UnixStream)> {
+        let (queue, receiver) = mpsc::sync_channel(INPUT_QUEUE_CAPACITY);
+        let (wake, signal) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        signal.set_nonblocking(true)?;
+        Ok((Self { queue, wake }, receiver, signal))
+    }
+
+    fn send(&self, data: Vec<u8>) -> Result<(), AppError> {
+        if data.len() > MAX_INPUT_BYTES {
+            return Err(terminal_io(format_args!(
+                "terminal input exceeds {MAX_INPUT_BYTES} bytes"
+            )));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.queue
+            .try_send(data.into_boxed_slice())
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => terminal_io("terminal input queue is full"),
+                mpsc::TrySendError::Disconnected(_) => terminal_not_running(),
+            })?;
+        // A full wake socket already has a pending readable notification.
+        loop {
+            match (&self.wake).write(b"\0") {
+                Ok(_) => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(terminal_not_running()),
+            }
+        }
+    }
+}
+
+struct PtyControl {
+    master: Box<dyn MasterPty + Send>,
+    input: PtyInput,
+}
+
+struct PtyState {
+    size: (u16, u16),
+    control: Option<PtyControl>,
 }
 
 pub struct TerminalSession {
@@ -228,15 +280,11 @@ pub struct TerminalSession {
     shell: String,
     cwd: String,
     created_at: i64,
-    size: Mutex<(u16, u16)>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
-    writer_tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    pty: Mutex<PtyState>,
     output_tx: broadcast::Sender<Vec<u8>>,
     exit_tx: watch::Sender<Option<i32>>,
-    alive: Arc<AtomicBool>,
     ws_attached: AtomicBool,
-    recorder: Arc<Mutex<Option<AsciicastRecorder>>>,
+    recorder: Mutex<Option<AsciicastRecorder>>,
 }
 
 impl TerminalSession {
@@ -245,38 +293,22 @@ impl TerminalSession {
     }
 
     pub fn write_input(&self, data: Vec<u8>) -> Result<(), AppError> {
-        let guard = self.writer_tx.lock().map_err(terminal_io)?;
-        let Some(tx) = guard.as_ref() else {
-            return Err(AppError::api(
-                StatusCode::CONFLICT,
-                "terminal_not_running",
-                rust_i18n::t!("terminal.terminal_not_running").to_string(),
-            ));
-        };
-        tx.send(data).map_err(|_| {
-            AppError::api(
-                StatusCode::CONFLICT,
-                "terminal_not_running",
-                rust_i18n::t!("terminal.terminal_not_running").to_string(),
-            )
-        })
+        let pty = self.pty.lock().map_err(terminal_io)?;
+        let control = pty.control.as_ref().ok_or_else(terminal_not_running)?;
+        control.input.send(data)
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(u16, u16), AppError> {
         let (cols, rows) = normalize_size(Some(cols), Some(rows))?;
-        let master = self.master.lock().map_err(terminal_io)?;
-        master
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(terminal_io)?;
-        drop(master);
-
-        let mut size = self.size.lock().map_err(terminal_io)?;
-        *size = (cols, rows);
+        let mut pty = self.pty.lock().map_err(terminal_io)?;
+        let control = pty.control.as_ref().ok_or_else(terminal_not_running)?;
+        if pty.size != (cols, rows) {
+            control
+                .master
+                .resize(pty_size(cols, rows))
+                .map_err(terminal_io)?;
+            pty.size = (cols, rows);
+        }
         Ok((cols, rows))
     }
 
@@ -289,7 +321,7 @@ impl TerminalSession {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        self.exit_tx.borrow().is_none()
     }
 
     pub fn try_attach_ws(&self) -> Result<(), AppError> {
@@ -309,9 +341,9 @@ impl TerminalSession {
     }
 
     pub fn size(&self) -> (u16, u16) {
-        self.size
+        self.pty
             .lock()
-            .map(|g| *g)
+            .map(|g| g.size)
             .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS))
     }
 
@@ -348,21 +380,20 @@ impl TerminalSession {
     }
 
     fn start_recording(&self, store: &Arc<RecordingStore>) -> Result<RecordStartData, AppError> {
-        if !self.is_alive() {
-            return Err(AppError::api(
-                StatusCode::CONFLICT,
-                "terminal_not_running",
-                rust_i18n::t!("terminal.terminal_not_running").to_string(),
-            ));
-        }
         let mut guard = self.recorder.lock().map_err(recording_failed)?;
+        let (cols, rows) = {
+            let pty = self.pty.lock().map_err(terminal_io)?;
+            if pty.control.is_none() {
+                return Err(terminal_not_running());
+            }
+            pty.size
+        };
         if let Some(existing) = guard.as_ref() {
             return Ok(RecordStartData {
                 recording: true,
                 file: existing.file_name.clone(),
             });
         }
-        let (cols, rows) = self.size();
         let rec = AsciicastRecorder::create(store, &self.session_id, cols, rows)?;
         let file = rec.file_name.clone();
         *guard = Some(rec);
@@ -389,34 +420,204 @@ impl TerminalSession {
         })
     }
 
-    fn terminate(&self) {
-        if let Ok(mut tx) = self.writer_tx.lock() {
-            tx.take();
-        }
-        if let Ok(mut killer) = self.killer.lock() {
-            let _ = killer.kill();
-        }
+    fn publish_output(&self, chunk: &[u8]) {
         if let Ok(mut guard) = self.recorder.lock()
-            && let Some(rec) = guard.take()
+            && let Some(rec) = guard.as_mut()
         {
-            let _ = rec.finish();
+            let _ = rec.write_output(chunk);
+        }
+        if self.output_tx.receiver_count() != 0 {
+            let _ = self.output_tx.send(chunk.to_vec());
         }
     }
+
+    fn terminate(&self) {
+        // Dropping the signal sender wakes the worker even if the PTY is idle.
+        let control = self
+            .pty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .control
+            .take();
+        drop(control);
+    }
+}
+
+fn pty_size(cols: u16, rows: u16) -> PtySize {
+    PtySize {
+        cols,
+        rows,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+fn nonblocking_pty(master: &dyn MasterPty) -> io::Result<File> {
+    let fd = master
+        .as_raw_fd()
+        .ok_or_else(|| io::Error::other("native PTY has no descriptor"))?;
+    // SAFETY: the master owns this descriptor throughout the borrow.
+    let io_fd = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+    let fd = io_fd.as_raw_fd();
+    // SAFETY: io_fd is open. The status flag affects the master, not the slave.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(File::from(io_fd))
+}
+
+fn forward_output(pty: &mut File, session: &TerminalSession, buf: &mut [u8]) -> io::Result<usize> {
+    match pty.read(buf) {
+        Ok(0) => Ok(0),
+        Ok(n) => {
+            session.publish_output(&buf[..n]);
+            Ok(n)
+        }
+        // A Linux PTY reports EIO when the slave closes.
+        Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
+fn pump_pty(
+    pty: &mut File,
+    signal: &mut UnixStream,
+    input: &PtyInputReceiver,
+    session: &TerminalSession,
+    child: &mut dyn Child,
+) -> io::Result<Option<i32>> {
+    let mut fds = [
+        libc::pollfd {
+            fd: signal.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: pty.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        },
+    ];
+    let mut buf = [0u8; READ_BUF_SIZE];
+    let mut pending = None;
+    let mut next_child_check = Instant::now() + CHILD_CHECK_INTERVAL;
+
+    loop {
+        let now = Instant::now();
+        if now >= next_child_check {
+            // A descendant can hold the slave open after the direct child exits.
+            if let Some(status) = child.try_wait()? {
+                if fds[1].fd >= 0 {
+                    // Drain the tail, but don't wait for (or endlessly read from) descendants.
+                    for _ in 0..OUTPUT_CHANNEL_CAPACITY {
+                        if !matches!(forward_output(pty, session, &mut buf), Ok(n) if n != 0) {
+                            break;
+                        }
+                    }
+                }
+                return Ok(Some(status.exit_code() as i32));
+            }
+            next_child_check = now + CHILD_CHECK_INTERVAL;
+        }
+
+        if pending.is_none() {
+            match input.try_recv() {
+                Ok(data) => pending = Some((data, 0)),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+            }
+        }
+        fds[1].events = libc::POLLIN | if pending.is_some() { libc::POLLOUT } else { 0 };
+        let wait_ms = next_child_check
+            .saturating_duration_since(now)
+            .as_millis()
+            .max(1) as i32;
+        // SAFETY: both descriptors remain owned by this worker and fds is writable.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+
+        let signal_events = fds[0].revents;
+        if signal_events & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Ok(None);
+        }
+        if signal_events & libc::POLLIN != 0 {
+            match signal.read(&mut buf) {
+                Ok(0) => return Ok(None),
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        let pty_events = fds[1].revents;
+        if pty_events & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            match forward_output(pty, session, &mut buf) {
+                Ok(0) => {
+                    fds[1].fd = -1;
+                    next_child_check = Instant::now();
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if pty_events & libc::POLLOUT != 0
+            && let Some((data, offset)) = &mut pending
+        {
+            match pty.write(&data[*offset..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    *offset += n;
+                    if *offset == data.len() {
+                        pending = None;
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+fn stop_child(child: &mut dyn Child) -> i32 {
+    if let Ok(Some(status)) = child.try_wait() {
+        return status.exit_code() as i32;
+    }
+    // Unlike a cloned Unix ChildKiller (SIGHUP only), the owning child can escalate.
+    let _ = child.kill();
+    child.wait().map_or(-1, |status| status.exit_code() as i32)
 }
 
 struct TerminalManagerInner {
     recordings: Arc<RecordingStore>,
     max_sessions: usize,
+    slots: Arc<Semaphore>,
     sessions: Mutex<HashMap<String, Arc<TerminalSession>>>,
 }
 
 impl TerminalManagerInner {
     fn close_all_inner(&self) {
-        let drained: Vec<Arc<TerminalSession>> = match self.sessions.lock() {
-            Ok(mut map) => map.drain().map(|(_, s)| s).collect(),
-            Err(poisoned) => poisoned.into_inner().drain().map(|(_, s)| s).collect(),
-        };
-        for session in drained {
+        let drained = std::mem::take(&mut *self.sessions.lock().unwrap_or_else(|e| e.into_inner()));
+        for session in drained.into_values() {
             session.terminate();
         }
     }
@@ -449,6 +650,7 @@ impl TerminalManager {
                     active: Mutex::new(active),
                 }),
                 max_sessions,
+                slots: Arc::new(Semaphore::new(max_sessions)),
                 sessions: Mutex::new(HashMap::new()),
             }),
         }
@@ -458,29 +660,15 @@ impl TerminalManager {
         let canonical_cwd = validate_and_canonicalize_cwd(body.cwd.as_deref())?;
         let (cols, rows) = normalize_size(body.cols, body.rows)?;
         let record = body.record.unwrap_or(false);
-
-        {
-            let mut map = self.inner.sessions.lock().map_err(terminal_io)?;
-            if map.len() >= self.inner.max_sessions {
-                let dead_ids: Vec<String> = map
-                    .iter()
-                    .filter(|(_, s)| !s.is_alive())
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for id in dead_ids {
-                    if let Some(s) = map.remove(&id) {
-                        s.terminate();
-                    }
-                }
-            }
-            if map.len() >= self.inner.max_sessions {
-                return Err(AppError::api(
+        let slot = Arc::clone(&self.inner.slots)
+            .try_acquire_owned()
+            .map_err(|_| {
+                AppError::api(
                     StatusCode::TOO_MANY_REQUESTS,
                     "terminal_limit",
                     rust_i18n::t!("terminal.terminal_limit").to_string(),
-                ));
-            }
-        }
+                )
+            })?;
 
         let (shell, mut cmd) = if let Some(id) = body.container.as_deref() {
             let mut cmd = CommandBuilder::new(crate::docker::binary());
@@ -509,130 +697,87 @@ impl TerminalManager {
         cmd.env("USER", "root");
         cmd.env("SHELL", shell);
 
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
+        let pair = native_pty_system()
+            .openpty(pty_size(cols, rows))
             .map_err(terminal_io)?;
-
-        let mut child = pair.slave.spawn_command(cmd).map_err(terminal_io)?;
-        drop(pair.slave);
-
-        let killer = child.clone_killer();
-        let mut reader = pair.master.try_clone_reader().map_err(terminal_io)?;
-        let mut writer = pair.master.take_writer().map_err(terminal_io)?;
-
+        let mut io = nonblocking_pty(pair.master.as_ref()).map_err(terminal_io)?;
+        let (input, input_rx, mut signal) = PtyInput::open().map_err(terminal_io)?;
+        let (output_tx, _) = broadcast::channel(OUTPUT_CHANNEL_CAPACITY);
+        let (exit_tx, _) = watch::channel(None);
         let session_id = random_hex(16);
-        let created_at = now_unix();
-        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (output_tx, _) = broadcast::channel::<Vec<u8>>(OUTPUT_CHANNEL_CAPACITY);
-        let (exit_tx, _) = watch::channel::<Option<i32>>(None);
-        let alive = Arc::new(AtomicBool::new(true));
-        let recorder = Arc::new(Mutex::new(None::<AsciicastRecorder>));
-
         let session = Arc::new(TerminalSession {
             container: body.container,
             session_id: session_id.clone(),
             shell: shell.to_string(),
             cwd: canonical_cwd.to_string_lossy().into_owned(),
-            created_at,
-            size: Mutex::new((cols, rows)),
-            master: Mutex::new(pair.master),
-            killer: Mutex::new(killer),
-            writer_tx: Mutex::new(Some(writer_tx)),
-            output_tx: output_tx.clone(),
-            exit_tx: exit_tx.clone(),
-            alive: Arc::clone(&alive),
+            created_at: now_unix(),
+            pty: Mutex::new(PtyState {
+                size: (cols, rows),
+                control: Some(PtyControl {
+                    master: pair.master,
+                    input,
+                }),
+            }),
+            output_tx,
+            exit_tx,
             ws_attached: AtomicBool::new(false),
-            recorder: Arc::clone(&recorder),
+            recorder: Mutex::new(None),
         });
 
-        // Writer thread
+        let (ready, started) = mpsc::sync_channel(1);
+        let worker_session = Arc::clone(&session);
         std::thread::Builder::new()
-            .name(format!("zaook-pty-w-{}", &session_id[..8]))
+            .name(format!("zaook-pty-{}", &session_id[..8]))
             .spawn(move || {
-                while let Some(data) = writer_rx.blocking_recv() {
-                    if writer.write_all(&data).is_err() || writer.flush().is_err() {
-                        break;
+                let spawned = pair.slave.spawn_command(cmd);
+                drop(pair.slave);
+                let mut child = match spawned {
+                    Ok(child) => child,
+                    Err(error) => {
+                        worker_session.terminate();
+                        drop(io);
+                        drop(slot);
+                        let _ = ready.send(Err(terminal_io(error)));
+                        return;
                     }
-                }
-            })
-            .map_err(|e| {
-                session.terminate();
-                terminal_io(e)
-            })?;
-
-        // Reader thread (owns `child` exclusively for `wait()`)
-        let reader_output_tx = output_tx;
-        let reader_exit_tx = exit_tx;
-        let reader_alive = alive;
-        let reader_recorder = recorder;
-        std::thread::Builder::new()
-            .name(format!("zaook-pty-r-{}", &session_id[..8]))
-            .spawn(move || {
-                let mut buf = [0u8; READ_BUF_SIZE];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let chunk = buf[..n].to_vec();
-                            if let Ok(mut guard) = reader_recorder.lock()
-                                && let Some(rec) = guard.as_mut()
-                            {
-                                let _ = rec.write_output(&chunk);
-                            }
-                            let _ = reader_output_tx.send(chunk);
-                        }
-                    }
-                }
-
-                let exit_code = match child.wait() {
-                    Ok(status) => status.exit_code() as i32,
-                    Err(_) => -1,
                 };
-
-                if let Ok(mut guard) = reader_recorder.lock()
-                    && let Some(rec) = guard.take()
-                {
-                    let _ = rec.finish();
-                }
-
-                reader_alive.store(false, Ordering::SeqCst);
-                let _ = reader_exit_tx.send(Some(exit_code));
+                let _ = ready.send(Ok(()));
+                let result = pump_pty(
+                    &mut io,
+                    &mut signal,
+                    &input_rx,
+                    &worker_session,
+                    child.as_mut(),
+                );
+                worker_session.terminate();
+                drop(io);
+                drop(input_rx);
+                drop(signal);
+                let exit_code = match result {
+                    Ok(Some(code)) => code,
+                    Ok(None) => stop_child(child.as_mut()),
+                    Err(error) => {
+                        tracing::warn!(%error, "terminal PTY I/O failed");
+                        stop_child(child.as_mut())
+                    }
+                };
+                let _ = worker_session.stop_recording();
+                // Publish after cleanup, even if nobody was watching at exit.
+                worker_session.exit_tx.send_modify(|exit| {
+                    *exit = Some(exit_code);
+                    drop(slot);
+                });
             })
-            .map_err(|e| {
-                session.terminate();
-                terminal_io(e)
-            })?;
+            .map_err(terminal_io)?;
 
+        started.recv().map_err(terminal_io)??;
         {
             let mut map = self.inner.sessions.lock().map_err(|e| {
                 session.terminate();
                 terminal_io(e)
             })?;
             if map.len() >= self.inner.max_sessions {
-                let dead_ids: Vec<String> = map
-                    .iter()
-                    .filter(|(_, s)| !s.is_alive())
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for id in dead_ids {
-                    if let Some(s) = map.remove(&id) {
-                        s.terminate();
-                    }
-                }
-            }
-            if map.len() >= self.inner.max_sessions {
-                session.terminate();
-                return Err(AppError::api(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "terminal_limit",
-                    rust_i18n::t!("terminal.terminal_limit").to_string(),
-                ));
+                map.retain(|_, session| session.is_alive());
             }
             map.insert(session_id.clone(), Arc::clone(&session));
         }
@@ -657,14 +802,15 @@ impl TerminalManager {
     }
 
     pub fn list(&self) -> SessionListData {
-        let mut items: Vec<SessionListItem> = match self.inner.sessions.lock() {
-            Ok(map) => map.values().map(|s| s.list_item()).collect(),
-            Err(poisoned) => poisoned
-                .into_inner()
-                .values()
-                .map(|s| s.list_item())
-                .collect(),
-        };
+        let sessions: Vec<_> = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut items: Vec<_> = sessions.into_iter().map(|s| s.list_item()).collect();
         items.sort_by(|a, b| {
             b.created_at
                 .cmp(&a.created_at)
@@ -973,6 +1119,14 @@ fn format_utc_timestamp(unix_secs: i64) -> String {
     format!("{year:04}{m:02}{d:02}-{hour:02}{minute:02}{second:02}")
 }
 
+fn terminal_not_running() -> AppError {
+    AppError::api(
+        StatusCode::CONFLICT,
+        "terminal_not_running",
+        rust_i18n::t!("terminal.terminal_not_running").to_string(),
+    )
+}
+
 fn terminal_io(err: impl std::fmt::Display) -> AppError {
     AppError::api(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1153,6 +1307,33 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.contains("terminal_invalid_size"), "body={body}");
 
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let barrier_ref = &barrier;
+            let session_ref = &session;
+            scope.spawn(move || {
+                barrier_ref.wait();
+                for cols in 100..150 {
+                    session_ref.resize(cols, 30).unwrap();
+                }
+            });
+            barrier.wait();
+            for cols in 150..200 {
+                session.resize(cols, 40).unwrap();
+            }
+        });
+        let (cols, rows) = session.size();
+        let mut output = session.subscribe();
+        session
+            .write_input(b"printf 'ZAOOK_%s:%s\\n' SIZE \"$(stty size)\"\n".to_vec())
+            .unwrap();
+        wait_for_output(
+            &mut output,
+            &format!("ZAOOK_SIZE:{rows} {cols}\r\n"),
+            Duration::from_secs(5),
+        )
+        .await;
+
         manager.close(&info.session_id);
     }
 
@@ -1193,7 +1374,10 @@ mod tests {
             .expect("stop recording");
         assert!(!stopped.recording);
         assert_eq!(stopped.file, first_file);
-        assert!(stopped.bytes > 0);
+        assert_eq!(
+            stopped.bytes,
+            fs::metadata(tmp.path.join(&first_file)).unwrap().len()
+        );
 
         let content = manager.read_recording(&first_file).expect("read recording");
         let mut lines = content.lines();
@@ -1330,56 +1514,207 @@ mod tests {
         }
     }
 
+    async fn wait_for_exit(rx: &mut watch::Receiver<Option<i32>>) -> i32 {
+        tokio::time::timeout(Duration::from_secs(2), rx.wait_for(Option::is_some))
+            .await
+            .expect("timed out waiting for PTY exit")
+            .unwrap()
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn test_exit_notification_and_kill() {
-        let tmp = TempDirGuard::new("zaook-term-exit");
+    async fn close_reaps_a_child_that_ignores_hup_and_releases_its_slot() {
+        let tmp = TempDirGuard::new("zaook-term-kill");
+        let manager = TerminalManager::with_limit(tmp.path.clone(), TerminalConfig::default(), 1);
+        let info = manager
+            .create(CreateSessionBody {
+                record: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let session = manager.get(&info.session_id).unwrap();
+        let mut output = session.subscribe();
+        let mut exit = session.subscribe_exit();
+        session
+            .write_input(
+                b"trap '' HUP; printf 'PID=%s:IGNORING_%s\\n' \"$$\" HUP; exec sleep 30\n".to_vec(),
+            )
+            .unwrap();
+        let started =
+            wait_for_output(&mut output, ":IGNORING_HUP\r\n", Duration::from_secs(5)).await;
+        let pid: u32 = started
+            .lines()
+            .find_map(|line| {
+                line.split_once("PID=")?
+                    .1
+                    .split_once(":IGNORING_HUP")?
+                    .0
+                    .parse()
+                    .ok()
+            })
+            .unwrap();
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+
+        assert!(manager.close(&info.session_id));
+        assert_eq!(
+            session.resize(100, 30).unwrap_err().code(),
+            "terminal_not_running"
+        );
+        assert_eq!(
+            session
+                .write_input(b"echo late\n".to_vec())
+                .unwrap_err()
+                .code(),
+            "terminal_not_running"
+        );
+        assert_ne!(wait_for_exit(&mut exit).await, 0);
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "child was not reaped"
+        );
+        assert!(!session.is_alive());
+        assert!(!session.info().recording);
+        assert!(manager.inner.recordings.active.lock().unwrap().is_empty());
+        let next = manager.create(CreateSessionBody::default()).unwrap();
+        assert!(manager.close(&next.session_id));
+    }
+
+    #[tokio::test]
+    async fn exit_does_not_wait_for_a_descendant_holding_the_slave() {
+        let tmp = TempDirGuard::new("zaook-term-slave");
         let manager = TerminalManager::new(tmp.path.clone(), TerminalConfig::default());
+        let info = manager.create(CreateSessionBody::default()).unwrap();
+        let session = manager.get(&info.session_id).unwrap();
+        let mut output = session.subscribe();
+        let mut exit = session.subscribe_exit();
+        session
+            .write_input(
+                b"sh -c 'trap \"\" HUP; printf \"ZAOOK_%s\\n\" DESCENDANT; exec sleep 4' &\n"
+                    .to_vec(),
+            )
+            .unwrap();
+        wait_for_output(&mut output, "ZAOOK_DESCENDANT\r\n", Duration::from_secs(5)).await;
+        session.write_input(b"exit 9\n".to_vec()).unwrap();
+        assert_eq!(wait_for_exit(&mut exit).await, 9);
+    }
 
-        // Case 1: explicit exit 7
-        let info1 = manager
-            .create(CreateSessionBody {
-                cwd: Some("/tmp".to_string()),
-                ..Default::default()
-            })
-            .expect("create s1");
-        let s1 = manager.get(&info1.session_id).expect("get s1");
-        let mut exit_rx1 = s1.subscribe_exit();
+    #[tokio::test]
+    async fn slow_output_subscriber_is_bounded_and_late_watch_sees_exit() {
+        let tmp = TempDirGuard::new("zaook-term-output");
+        let manager = TerminalManager::new(tmp.path.clone(), TerminalConfig::default());
+        let info = manager.create(CreateSessionBody::default()).unwrap();
+        let session = manager.get(&info.session_id).unwrap();
+        let mut output = session.subscribe();
+        session.write_input(format!(
+            "dd if=/dev/zero bs={READ_BUF_SIZE} count={} 2>/dev/null; printf 'ZAOOK_%s\\n' LAST; exit 7\n",
+            OUTPUT_CHANNEL_CAPACITY * 2,
+        ).into_bytes()).unwrap();
 
-        s1.write_input(b"exit 7\n".to_vec()).expect("write exit 7");
-        let code1 = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(code) = *exit_rx1.borrow() {
-                    return code;
-                }
-                exit_rx1.changed().await.expect("exit watch changed");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.is_alive() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("timed out waiting for exit 7");
-        assert_eq!(code1, 7);
-        manager.close(&info1.session_id);
+        .expect("PTY did not exit");
+        assert_eq!(*session.subscribe_exit().borrow(), Some(7));
 
-        // Case 2: kill via close
-        let info2 = manager
-            .create(CreateSessionBody {
-                cwd: Some("/tmp".to_string()),
-                ..Default::default()
+        assert!(matches!(
+            output.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        let mut tail = Vec::new();
+        let mut count = 0;
+        while let Ok(chunk) = output.try_recv() {
+            assert!(chunk.len() <= READ_BUF_SIZE);
+            count += 1;
+            tail.extend(chunk);
+        }
+        assert_eq!(count, OUTPUT_CHANNEL_CAPACITY);
+        assert!(
+            tail.windows(b"ZAOOK_LAST\r\n".len())
+                .any(|bytes| bytes == b"ZAOOK_LAST\r\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn max_input_frame_is_fully_written_to_the_pty() {
+        let tmp = TempDirGuard::new("zaook-term-input");
+        let manager = TerminalManager::new(tmp.path.clone(), TerminalConfig::default());
+        let info = manager.create(CreateSessionBody::default()).unwrap();
+        let session = manager.get(&info.session_id).unwrap();
+        let mut output = session.subscribe();
+        let mut exit = session.subscribe_exit();
+        session
+            .write_input(format!(
+                "stty raw -echo; printf 'ZAOOK_%s\\r\\n' READY; count=$(head -c {MAX_INPUT_BYTES} | wc -c); printf 'ZAOOK_%s:%s\\r\\n' INPUT_BYTES \"$count\"; exit\n"
+            ).into_bytes())
+            .unwrap();
+        wait_for_output(&mut output, "ZAOOK_READY\r\n", Duration::from_secs(5)).await;
+        session.write_input(vec![b'x'; MAX_INPUT_BYTES]).unwrap();
+        wait_for_output(
+            &mut output,
+            &format!("ZAOOK_INPUT_BYTES:{MAX_INPUT_BYTES}\r\n"),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(wait_for_exit(&mut exit).await, 0);
+    }
+
+    #[test]
+    fn input_queue_accepts_exact_limit_and_rejects_overflow_without_losing_queued_data() {
+        let (input, receiver, _signal) = PtyInput::open().unwrap();
+        assert!(
+            input
+                .send(vec![0; MAX_INPUT_BYTES + 1])
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds")
+        );
+        input.send(vec![b'a'; MAX_INPUT_BYTES]).unwrap();
+        for n in 1..INPUT_QUEUE_CAPACITY {
+            input.send(vec![n as u8]).unwrap();
+        }
+        assert!(
+            input
+                .send(vec![b'x'])
+                .unwrap_err()
+                .to_string()
+                .contains("queue is full")
+        );
+        assert_eq!(&*receiver.try_recv().unwrap(), vec![b'a'; MAX_INPUT_BYTES]);
+        input.send(vec![b'z']).unwrap();
+        for n in 1..INPUT_QUEUE_CAPACITY {
+            assert_eq!(&*receiver.try_recv().unwrap(), &[n as u8]);
+        }
+        assert_eq!(&*receiver.try_recv().unwrap(), b"z");
+    }
+
+    #[test]
+    fn recording_preserves_split_and_invalid_utf8_across_chunks() {
+        let tmp = TempDirGuard::new("zaook-term-utf8");
+        let manager = TerminalManager::new(tmp.path.clone(), TerminalConfig::default());
+        let mut recorder =
+            AsciicastRecorder::create(&manager.inner.recordings, "one", 80, 24).unwrap();
+        recorder.write_output(b"prefix \xf0\x9f").unwrap();
+        recorder.write_output(b"\x98\x80 \xf0\x9f").unwrap();
+        recorder.write_output(&[0xff; READ_BUF_SIZE]).unwrap();
+        recorder.write_output(b"\xe2\x82").unwrap();
+        let (file, bytes) = recorder.finish().unwrap();
+        let cast = manager.read_recording(&file).unwrap();
+        assert_eq!(cast.len() as u64, bytes);
+        let text: String = cast
+            .lines()
+            .skip(1)
+            .map(|line| {
+                serde_json::from_str::<(f64, String, String)>(line)
+                    .unwrap()
+                    .2
             })
-            .expect("create s2");
-        let s2 = manager.get(&info2.session_id).expect("get s2");
-        let mut exit_rx2 = s2.subscribe_exit();
-
-        assert!(manager.close(&info2.session_id));
-        let code2 = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(code) = *exit_rx2.borrow() {
-                    return code;
-                }
-                exit_rx2.changed().await.expect("exit watch changed");
-            }
-        })
-        .await
-        .expect("timed out waiting for killed exit");
-        let _ = code2;
+            .collect();
+        assert_eq!(
+            text,
+            format!("prefix \u{1f600} {}", "\u{fffd}".repeat(READ_BUF_SIZE + 2))
+        );
     }
 }
