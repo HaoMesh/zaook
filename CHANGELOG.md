@@ -2,6 +2,11 @@
 
 版本号规则：当前处于 `0.1.x` 开发阶段，版本号从 `0.1.0` 起步；之后每个任务/迭代只递增第三位（`0.1.1`、`0.1.2`……），不主动升到 `0.2.0` 及以上。
 
+## 0.1.2 — 仓库整理与版本统一
+
+- **版本统一**：`Cargo.toml` / `Cargo.lock` / `crates/zaook-web/nsh.json` / `README.md` / `docs/` 全部对齐到 `0.1.2`；修正 `nsh.json` 版本仍停留在 `0.1.0` 的偏差。
+- **仓库整理**：清理文档中残留的旧版本号（`0.0.7` / `0.0.24` / `0.5.2` / `1.0.6` / `0.0.54`）；README 数据库迁移版本由 9 更正为 12，并补全 `architecture.md` 与 `ui-spec.md` 文档索引；`crates/zaook-web/README.md` 由 NSH 模板改为项目说明；原生入口窗口标题与 `app_id` 对齐为 `zaook` / `com.zaook.panel`。
+
 ## 0.1.1 — 全新安装默认启用全部内置应用
 
 - **默认启用**：全新安装（模块状态为空）时默认启用核心模块与全部内置应用（`monitor` / `ops` / `files` / `terminal` / `network` / `docker` / `website` / `certificate` / `database` / `mail` / `ssh` / `firewall` / `syslog`），仅示例模块 `sample` 保持默认停用；各内置应用的 `default_enabled` 统一为 `true`，`ModuleRegistry::new` 全新安装分支改为按 `descriptor.core || descriptor.default_enabled` 初始化。

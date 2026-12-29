@@ -15,9 +15,9 @@ fn main() -> impl std::process::Termination {
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<nsh_app_zaook_web::App>()),
         platform::AppOptions {
-            title: "zaook-web".to_owned(),
+            title: "zaook".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            app_id: "com.example.zaookweb".to_owned(),
+            app_id: "com.zaook.panel".to_owned(),
             size: (480, 640),
             ..Default::default()
         },

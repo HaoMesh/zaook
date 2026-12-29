@@ -86,7 +86,7 @@ monitor ← sample（示例模块，演示依赖：monitor 停用时 sample 不�
 3. **领域逻辑按模块独立**：文件、Docker、终端的操作和状态不互相复用内部函数；需要共享的数据类型（如 Docker Compose 校验复用的 `files::Directory`）仅共享纯数据结构。
 4. **请求层保持单一出口**：所有前端请求经 `api_send`（自动带 Cookie/Bearer/CSRF、处理 401），模块只在错误码映射上有自己的包装。
 
-0.0.24 的整理：
+已有整理：
 
 - `icon_button` / `icon_button_danger` / `label_button` / `modal` 从 `files_ui` 下沉到 `ui.rs`，文件页改为引用共享实现，后续新模块可直接使用。
 - `ops_ui.rs` 中重复的 `fmt_bytes` 删除，统一使用 `monitor::fmt_bytes`。

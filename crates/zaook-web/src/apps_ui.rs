@@ -3040,7 +3040,7 @@ mod tests {
     fn app_summary_deserializes_backend_flattened_payload() {
         let raw = r#"{
             "id":"panel.monitor","module_id":"monitor","name":"系统监控","description":"x",
-            "category":"monitor","version":"0.0.54","core":false,"risk":"low",
+            "category":"monitor","version":"0.1.2","core":false,"risk":"low",
             "tags":["builtin"],"page_slugs":["monitor"],"route_prefixes":["/system/metrics"],
             "variants":[{"id":"builtin","driver":"builtin","requirements":[],"permissions":["metrics.read"]}],
             "availability":"supported","desired_state":"absent","observed_state":"disabled",

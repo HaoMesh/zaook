@@ -4,7 +4,7 @@
 
 ## 项目状态
 
-当前版本 **`0.1.1`**（见 `Cargo.toml`）。支持 Debian 12/13 与 Ubuntu 24.04，目标环境为 1C1G 低配 VPS；后端 Rust（tokio + axum + rusqlite），前端 NSH 0.11.1 纯 Rust WASM，前端资源经 `rust-embed` 内嵌为单二进制交付。常驻内存基线见 [性能与稳定性基线](docs/performance.md)。
+当前版本 **`0.1.2`**（见 `Cargo.toml`）。支持 Debian 12/13 与 Ubuntu 24.04，目标环境为 1C1G 低配 VPS；后端 Rust（tokio + axum + rusqlite），前端 NSH 0.11.1 纯 Rust WASM，前端资源经 `rust-embed` 内嵌为单二进制交付。常驻内存基线见 [性能与稳定性基线](docs/performance.md)。
 
 ## 功能一览
 
@@ -81,7 +81,7 @@
 **后端**
 
 - Rust `1.101.0`（Edition 2024）+ `tokio` + `axum`
-- `rusqlite`（bundled SQLite，WAL 模式，迁移版本 9）
+- `rusqlite`（bundled SQLite，WAL 模式，迁移版本 12）
 - `tracing` / `rust-i18n` / `portable-pty` / `argon2` / `ureq` / `libc`
 
 **前端**
@@ -110,8 +110,10 @@ docs/
   usage.md               面板使用指南与常见问题
   deployment.md          生产安装、配置、备份恢复与运维指南
   app-center-design.md   应用中心架构与产品设计
+  architecture.md        架构与模块化说明
   plugin-spec.md         第三方插件规范
   external-module-spec.md 外部进程模块规范（v2）
+  ui-spec.md             前端 UI 规范
   performance.md         性能与稳定性基线
   security-audit.md      安全自查报告
 packaging/               systemd 单元文件与示例配置（zaook.service、config.example.toml）
@@ -189,6 +191,7 @@ bash scripts/build-release.sh
 - [应用中心设计](docs/app-center-design.md)
 - [插件规范](docs/plugin-spec.md)
 - [架构与模块化说明](docs/architecture.md)
+- [前端 UI 规范](docs/ui-spec.md)
 - [外部进程模块规范（v2）](docs/external-module-spec.md)
 - [性能与稳定性基线](docs/performance.md)
 - [安全自查报告](docs/security-audit.md)

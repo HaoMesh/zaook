@@ -1,6 +1,6 @@
 # zaook 统一应用中心架构与产品设计方案
 
-> 适用基线：zaook 0.1.0+（Rust 1.101 / Edition 2024，Axum + SQLite + NSH 0.11.1 纯 Rust WASM 单二进制）
+> 适用基线：zaook 0.1.2+（Rust 1.101 / Edition 2024，Axum + SQLite + NSH 0.11.1 纯 Rust WASM 单二进制）
 > 目标环境：Debian 12/13、Ubuntu 24.04，1C1G 低配 VPS，面板常驻内存目标 RSS < 100 MB。
 
 ---
