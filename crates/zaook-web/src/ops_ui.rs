@@ -8,7 +8,6 @@ use std::rc::Rc;
 use nsh_base::{button, dialog, editor, theme};
 use nsh_core::prelude::*;
 use serde::Deserialize;
-use serde_json::json;
 
 use crate::monitor::fmt_bytes;
 use crate::ui::{
@@ -90,6 +89,11 @@ pub struct UnitData {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct OkResult {
+    pub ok: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct UnitSaveResult {
     pub content: String,
     pub sha256: String,
@@ -97,28 +101,6 @@ pub struct UnitSaveResult {
     pub backup_path: Option<String>,
     pub verified: bool,
     pub backups: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct CronJobData {
-    pub line_no: usize,
-    pub enabled: bool,
-    pub schedule: String,
-    pub command: String,
-    pub raw: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct CronData {
-    pub available: bool,
-    pub raw: String,
-    pub jobs: Vec<CronJobData>,
-    pub note: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct OkResult {
-    pub ok: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -152,7 +134,6 @@ pub enum ConfirmAction {
         unit: String,
         backup: String,
     },
-    CronSave,
 }
 
 impl ConfirmAction {
@@ -162,7 +143,6 @@ impl ConfirmAction {
             Self::ServiceAction { action, .. } => format!("服务操作：{action}"),
             Self::UnitSave { unit, .. } => format!("保存单元文件：{unit}"),
             Self::UnitRollback { unit, .. } => format!("回滚单元文件：{unit}"),
-            Self::CronSave => "保存计划任务".to_string(),
         }
     }
     fn detail(&self) -> String {
@@ -179,7 +159,6 @@ impl ConfirmAction {
             Self::UnitRollback { unit, backup } => {
                 format!("确认用备份回滚 {unit}？\n备份：{backup}")
             }
-            Self::CronSave => "确认写入 Crontab？旧内容会先备份到数据目录。".to_string(),
         }
     }
 }
@@ -216,19 +195,6 @@ pub struct OpsInner {
     pub unit_draft: Signal<String>,
     pub unit_preview_diff: Signal<bool>,
     pub unit_error: Signal<Option<SharedString>>,
-    // 计划任务
-    pub cron_available: Signal<bool>,
-    pub cron_raw: Signal<String>,
-    pub cron_draft: Signal<String>,
-    pub cron_jobs: Signal<Vec<CronJobData>>,
-    pub cron_note: Signal<Option<SharedString>>,
-    pub cron_error: Signal<Option<SharedString>>,
-    pub cron_loaded: Signal<bool>,
-    pub cron_busy: Signal<bool>,
-    pub cron_raw_view: Signal<bool>,
-    pub cron_add_sched: Signal<String>,
-    pub cron_add_cmd: Signal<String>,
-    pub cron_validation: Signal<Option<SharedString>>,
     // 通用
     pub confirm: Signal<Option<ConfirmAction>>,
     pub busy: Signal<bool>,
@@ -277,18 +243,6 @@ impl OpsState {
                 unit_draft: signal(String::new()),
                 unit_preview_diff: signal(false),
                 unit_error: signal(None),
-                cron_available: signal(true),
-                cron_raw: signal(String::new()),
-                cron_draft: signal(String::new()),
-                cron_jobs: signal(Vec::<CronJobData>::new()),
-                cron_note: signal(None),
-                cron_error: signal(None),
-                cron_loaded: signal(false),
-                cron_busy: signal(false),
-                cron_raw_view: signal(false),
-                cron_add_sched: signal(String::new()),
-                cron_add_cmd: signal(String::new()),
-                cron_validation: signal(None),
                 confirm: signal(None),
                 busy: signal(false),
                 toast: signal(None),
@@ -549,67 +503,6 @@ fn toggle_journal_follow(st: OpsState) {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct CronValidateError {
-    #[serde(default)]
-    line: u32,
-    #[serde(default)]
-    message: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct CronValidateData {
-    #[serde(default)]
-    valid: bool,
-    #[serde(default)]
-    errors: Vec<CronValidateError>,
-}
-
-fn cron_validation_message(data: &CronValidateData) -> Option<SharedString> {
-    if data.valid {
-        None
-    } else {
-        Some(SharedString::from(
-            data.errors
-                .iter()
-                .map(|e| format!("第 {} 行：{}", e.line, e.message))
-                .collect::<Vec<_>>()
-                .join("；"),
-        ))
-    }
-}
-
-async fn validate_cron(st: OpsState, content: String) {
-    match crate::api_post_authed::<CronValidateData>(
-        "/api/v1/cron/validate",
-        &json!({"content": content}),
-    )
-    .await
-    {
-        Ok(data) => st.cron_validation.set(cron_validation_message(&data)),
-        Err(e) => st.cron_error.set(Some(SharedString::from(e))),
-    }
-}
-
-async fn validate_and_save_cron(state: OpsState) {
-    let content = state.cron_draft.get_untracked();
-    match crate::api_post_authed::<CronValidateData>(
-        "/api/v1/cron/validate",
-        &json!({"content": content}),
-    )
-    .await
-    {
-        Ok(data) => match cron_validation_message(&data) {
-            Some(message) => state.cron_validation.set(Some(message)),
-            None => {
-                state.cron_validation.set(None);
-                state.confirm.set(Some(ConfirmAction::CronSave));
-            }
-        },
-        Err(e) => state.cron_error.set(Some(SharedString::from(e))),
-    }
-}
-
 async fn load_journal(st: OpsState, unit: String) {
     let path = format!("/api/v1/services/{}/journal?lines=200", url_encode(&unit));
     match crate::api_get_authed::<JournalData>(&path).await {
@@ -636,22 +529,6 @@ async fn open_unit_editor(st: OpsState, unit: String) {
         Err(e) => {
             st.toast.set(Some(SharedString::from(e)));
         }
-    }
-}
-
-async fn load_cron(st: OpsState) {
-    match crate::api_get_authed::<CronData>("/api/v1/cron").await {
-        Ok(data) => {
-            st.cron_available.set(data.available);
-            st.cron_raw.set(data.raw.clone());
-            st.cron_draft.set(data.raw);
-            st.cron_jobs.set(data.jobs);
-            st.cron_note.set(data.note.map(SharedString::from));
-            st.cron_error.set(None);
-            st.cron_validation.set(None);
-            st.cron_loaded.set(true);
-        }
-        Err(e) => st.cron_error.set(Some(SharedString::from(e))),
     }
 }
 
@@ -752,13 +629,6 @@ async fn run_confirm(st: OpsState, action: ConfirmAction) {
                 format!("{unit} 已回滚到所选备份")
             })
         }
-        ConfirmAction::CronSave => {
-            let content = st.cron_draft.get_untracked();
-            let body = serde_json::json!({ "content": content, "confirm": true });
-            crate::api_put_authed::<serde_json::Value>("/api/v1/cron", &body)
-                .await
-                .map(|_| "计划任务已保存".to_string())
-        }
     };
     st.busy.set(false);
     st.confirm.set(None);
@@ -779,9 +649,6 @@ async fn run_confirm(st: OpsState, action: ConfirmAction) {
                             spawn(load_services(st.clone()));
                         }
                     }
-                }
-                ConfirmAction::CronSave => {
-                    spawn(load_cron(st.clone()));
                 }
                 _ => {}
             }
@@ -1702,441 +1569,6 @@ pub fn services_page(state: OpsState, wide: Memo<bool>) -> impl IntoElement {
             .child(when(
                 move || tab.get() == OpsTab::Services,
                 move || services_panel(st_w_svc.clone()),
-            )),
-    )
-}
-
-// ---------------------------------------------------------------------------
-// 页面：计划任务（Crontab）
-// ---------------------------------------------------------------------------
-
-fn cron_jobs_rows(st_rows: OpsState) -> AnyElement {
-    let jobs = st_rows.cron_jobs;
-    each(
-        jobs,
-        |j: &CronJobData| j.line_no,
-        move |item: ReadSignal<CronJobData>, _idx: ReadSignal<usize>| {
-            let st_toggle = st_rows.clone();
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .border_b_1()
-                .border_color(move || theme().border)
-                .child(
-                    view()
-                        .w(px(64.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(view().w(px(7.0)).h(px(7.0)).rounded(px(999.0)).bg(move || {
-                            if item.get().enabled {
-                                tone_fg(Tone::Success)
-                            } else {
-                                tone_fg(Tone::Muted)
-                            }
-                        }))
-                        .child(
-                            text(move || {
-                                if item.get().enabled {
-                                    nsh_core::t!("ops.cron_on")
-                                } else {
-                                    nsh_core::t!("ops.cron_off")
-                                }
-                            })
-                            .text_size(px(11.0))
-                            .text_color(move || {
-                                if item.get().enabled {
-                                    tone_fg(Tone::Success)
-                                } else {
-                                    theme().muted_foreground
-                                }
-                            }),
-                        ),
-                )
-                .child(
-                    text(move || item.get().schedule)
-                        .w(px(150.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground)
-                        .overflow_hidden()
-                        .truncate(),
-                )
-                .child(
-                    text(move || item.get().command)
-                        .flex_1()
-                        .min_w(px(200.0))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground)
-                        .overflow_hidden()
-                        .truncate(),
-                )
-                .child(
-                    text(move || format!("L{}", item.get().line_no + 1))
-                        .w(px(44.0))
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(small_button(nsh_core::t!("ops.cron_toggle"), move || {
-                    let line_no = item.get().line_no;
-                    let st = st_toggle.clone();
-                    spawn(async move {
-                        let body = serde_json::json!({ "line_no": line_no });
-                        match crate::api_post_authed::<serde_json::Value>(
-                            "/api/v1/cron/toggle",
-                            &body,
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                st.toast.set(Some(SharedString::from(nsh_core::t!(
-                                    "ops.cron_toggled"
-                                ))));
-                                load_cron(st.clone()).await;
-                            }
-                            Err(e) => {
-                                st.toast.set(Some(SharedString::from(format!(
-                                    "{}: {e}",
-                                    nsh_core::t!("ops.failed")
-                                ))));
-                            }
-                        }
-                    });
-                }))
-        },
-    )
-}
-
-pub fn cron_page(state: OpsState) -> impl IntoElement {
-    if !state.cron_loaded.get_untracked() {
-        spawn(load_cron(state.clone()));
-    }
-    let st_refresh = state.clone();
-    let st_header_add = state.clone();
-
-    let available = state.cron_available;
-    let note = state.cron_note;
-    let error = state.cron_error;
-    let jobs = state.cron_jobs;
-    let draft = state.cron_draft;
-    let raw_orig = state.cron_raw;
-    let loaded = state.cron_loaded;
-    let busy = state.cron_busy;
-    let preview = state.unit_preview_diff;
-    let validation = state.cron_validation;
-    let toast = state.toast;
-
-    crate::ui_layout::page_shell(
-        view()
-            .w_full()
-            .min_w(px(0.0))
-            .flex_col()
-            .gap(px(12.0))
-            .child(page_header(
-                "pages.cron.title",
-                "pages.cron.subtitle",
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(small_button(nsh_core::t!("ops.cron_add_form"), move || {
-                        let cur = st_header_add.cron_raw_view.get_untracked();
-                        st_header_add.cron_raw_view.set(!cur);
-                    }))
-                    .child(small_button(nsh_core::t!("common.refresh"), move || {
-                        let s = st_refresh.clone();
-                        spawn(load_cron(s));
-                    })),
-            ))
-            .child(when(
-                move || !available.get(),
-                move || {
-                    card().child(inline_alert(
-                        move || {
-                            note.get()
-                                .map(|n| n.to_string())
-                                .unwrap_or_else(|| nsh_core::t!("ops.crontab_unavailable"))
-                        },
-                        || Tone::Warning,
-                    ))
-                },
-            ))
-            .child(when(
-                move || available.get(),
-                move || {
-                    let jobs_rows = cron_jobs_rows(state.clone());
-                    let s_diff = state.clone();
-                    let s_reset = state.clone();
-                    let s_sched = state.clone();
-                    let s_cmd = state.clone();
-                    let s_add = state.clone();
-                    let s_save = state.clone();
-                    let s_check = state.clone();
-                    let s_edit_clear = state.clone();
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .child(when(
-                            move || error.get().is_some(),
-                            move || {
-                                inline_alert(
-                                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
-                                    || Tone::Danger,
-                                )
-                            },
-                        ))
-                        .child(when(
-                            move || note.get().is_some(),
-                            move || {
-                                inline_alert(
-                                    move || note.get().map(|e| e.to_string()).unwrap_or_default(),
-                                    || Tone::Warning,
-                                )
-                            },
-                        ))
-                        .child(
-                            card()
-                                .child(
-                                    text(nsh_core::t!("ops.cron_jobs_title"))
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().card_foreground),
-                                )
-                                .child(
-                                    scroll().horizontal().w_full().min_w(px(0.0)).child(
-                                        view()
-                                            .w_full()
-                                            .min_w(px(620.0))
-                                            .flex_col()
-                                            .child(
-                                                view()
-                                                    .w_full()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(10.0))
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .child(th(nsh_core::t!("ops.th_state"), 64.0))
-                                                    .child(th(
-                                                        nsh_core::t!("ops.th_schedule"),
-                                                        150.0,
-                                                    ))
-                                                    .child(th(
-                                                        nsh_core::t!("ops.th_command"),
-                                                        240.0,
-                                                    )),
-                                            )
-                                            .child(scroll().w_full().h(px(200.0)).child(
-                                                view().w_full().flex_col().child(jobs_rows),
-                                            )),
-                                    ),
-                                )
-                                .child(when(
-                                    move || loaded.get() && jobs.get().is_empty(),
-                                    move || {
-                                        text(nsh_core::t!("ops.cron_empty"))
-                                            .text_size(px(12.0))
-                                            .text_color(move || theme().muted_foreground)
-                                    },
-                                ))
-                                .child(
-                                    text(move || {
-                                        if draft.get() != raw_orig.get() {
-                                            nsh_core::t!("ops.cron_unsaved")
-                                        } else {
-                                            String::new()
-                                        }
-                                    })
-                                    .text_size(px(11.0))
-                                    .text_color(move || tone_fg(Tone::Warning)),
-                                ),
-                        )
-                        .child(
-                            card()
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .child(
-                                            text(nsh_core::t!("ops.cron_editor_title"))
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || theme().card_foreground),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(small_button(
-                                                    nsh_core::t!("ops.cron_validate"),
-                                                    move || {
-                                                        let content =
-                                                            s_check.cron_draft.get_untracked();
-                                                        spawn(validate_cron(
-                                                            s_check.clone(),
-                                                            content,
-                                                        ));
-                                                    },
-                                                ))
-                                                .child(small_button(
-                                                    nsh_core::t!("ops.preview_diff"),
-                                                    move || {
-                                                        let cur = s_diff
-                                                            .unit_preview_diff
-                                                            .get_untracked();
-                                                        s_diff.unit_preview_diff.set(!cur);
-                                                    },
-                                                ))
-                                                .child(small_button(
-                                                    nsh_core::t!("ops.cron_reset"),
-                                                    move || {
-                                                        let orig = s_reset.cron_raw.get_untracked();
-                                                        s_reset.cron_draft.set(orig);
-                                                    },
-                                                )),
-                                        ),
-                                )
-                                .child(when(
-                                    move || preview.get(),
-                                    move || {
-                                        let lines = line_diff(&raw_orig.get(), &draft.get());
-                                        scroll().horizontal().w_full().max_h(px(200.0)).child(
-                                            text(move || lines.join("\n"))
-                                                .w_full()
-                                                .text_size(px(11.0))
-                                                .line_height(px(17.0))
-                                                .text_color(move || theme().muted_foreground),
-                                        )
-                                    },
-                                ))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .h(px(260.0))
-                                        .rounded(px(8.0))
-                                        .border_1()
-                                        .border_color(move || theme().border)
-                                        .overflow_hidden()
-                                        .child(
-                                            editor()
-                                                .w_full()
-                                                .h(px(260.0))
-                                                .language("plaintext")
-                                                .line_numbers(true)
-                                                .soft_wrap(true)
-                                                .value(move || SharedString::from(draft.get()))
-                                                .on_change(move |value: &SharedString| {
-                                                    draft.set(value.to_string());
-                                                    s_edit_clear.cron_validation.set(None);
-                                                }),
-                                        ),
-                                )
-                                .child(when(
-                                    move || validation.get().is_some(),
-                                    move || {
-                                        inline_alert(
-                                            move || {
-                                                validation
-                                                    .get()
-                                                    .map(|e| e.to_string())
-                                                    .unwrap_or_default()
-                                            },
-                                            || Tone::Warning,
-                                        )
-                                    },
-                                ))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(view().flex_1().min_w(px(180.0)).child(text_field(
-                                            nsh_core::t!("ops.cron_add_sched_placeholder"),
-                                            state.cron_add_sched,
-                                            move |value| s_sched.cron_add_sched.set(value),
-                                        )))
-                                        .child(view().flex_1().min_w(px(180.0)).child(text_field(
-                                            nsh_core::t!("ops.cron_add_cmd_placeholder"),
-                                            state.cron_add_cmd,
-                                            move |value| s_cmd.cron_add_cmd.set(value),
-                                        )))
-                                        .child(small_button(
-                                            nsh_core::t!("ops.cron_add_line"),
-                                            move || {
-                                                let sched = s_add
-                                                    .cron_add_sched
-                                                    .get_untracked()
-                                                    .trim()
-                                                    .to_string();
-                                                let cmd = s_add
-                                                    .cron_add_cmd
-                                                    .get_untracked()
-                                                    .trim()
-                                                    .to_string();
-                                                if sched.is_empty() || cmd.is_empty() {
-                                                    s_add.toast.set(Some(SharedString::from(
-                                                        nsh_core::t!("ops.cron_add_need_both"),
-                                                    )));
-                                                    return;
-                                                }
-                                                let mut cur = s_add.cron_draft.get_untracked();
-                                                if !cur.is_empty() && !cur.ends_with('\n') {
-                                                    cur.push('\n');
-                                                }
-                                                cur.push_str(&format!("{sched} {cmd}\n"));
-                                                s_add.cron_draft.set(cur);
-                                                s_add.cron_add_sched.set(String::new());
-                                                s_add.cron_add_cmd.set(String::new());
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(button_primary(
-                                            nsh_core::t!("ops.cron_save"),
-                                            move || {
-                                                let st = s_save.clone();
-                                                spawn(validate_and_save_cron(st));
-                                            },
-                                        ))
-                                        .child(when(
-                                            move || busy.get(),
-                                            move || {
-                                                text(nsh_core::t!("ops.saving"))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground)
-                                            },
-                                        )),
-                                ),
-                        )
-                },
-            ))
-            .child(when(
-                move || toast.get().is_some(),
-                move || {
-                    inline_alert(
-                        move || toast.get().map(|t| t.to_string()).unwrap_or_default(),
-                        || Tone::Success,
-                    )
-                },
             )),
     )
 }

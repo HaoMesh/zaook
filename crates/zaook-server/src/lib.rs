@@ -14,6 +14,7 @@ pub mod backup;
 pub mod backup_center;
 pub mod certificate;
 pub mod config;
+pub mod cron;
 pub mod database;
 pub mod db;
 pub mod diskscan;
@@ -104,6 +105,7 @@ pub fn api_router(state: api::AppState) -> Router {
         .route("/cron", get(api::get_cron).put(api::save_cron))
         .route("/cron/validate", post(api::validate_cron))
         .route("/cron/toggle", post(api::toggle_cron))
+        .merge(cron::routes())
         .route("/files/list", get(api::list_files))
         .route("/files/find", get(api::find_files))
         .route("/files/stat", get(api::stat_file))

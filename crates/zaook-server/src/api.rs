@@ -2119,7 +2119,7 @@ pub async fn get_cron(
     headers: HeaderMap,
 ) -> Result<Json<ApiResponse<crate::ops::CronData>>, AppError> {
     let _auth = authenticate(&state, &headers, &Method::GET).await?;
-    let data = crate::ops::get_cron().await?;
+    let data = crate::ops::get_cron(&state).await?;
     Ok(Json(ApiResponse { data }))
 }
 

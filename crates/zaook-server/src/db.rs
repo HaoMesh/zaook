@@ -306,6 +306,39 @@ CREATE INDEX IF NOT EXISTS idx_backup_jobs_created_at ON backup_jobs(created_at 
 CREATE INDEX IF NOT EXISTS idx_backup_jobs_kind ON backup_jobs(kind);
 "#,
     ),
+    (
+        15,
+        r#"
+CREATE TABLE IF NOT EXISTS cron_jobs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind          TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    schedule      TEXT NOT NULL,
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    params_json   TEXT NOT NULL DEFAULT '{}',
+    timeout_secs  INTEGER NOT NULL DEFAULT 300,
+    last_status   TEXT,
+    last_run_at   INTEGER,
+    last_run_id   INTEGER,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cron_jobs_enabled ON cron_jobs(enabled);
+CREATE TABLE IF NOT EXISTS cron_run_logs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id       INTEGER NOT NULL REFERENCES cron_jobs(id) ON DELETE CASCADE,
+    started_at   INTEGER NOT NULL,
+    finished_at  INTEGER,
+    status       TEXT NOT NULL,
+    exit_code    INTEGER,
+    stdout       TEXT NOT NULL DEFAULT '',
+    stderr       TEXT NOT NULL DEFAULT '',
+    triggered_by TEXT NOT NULL DEFAULT '',
+    duration_ms  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_cron_run_logs_job_id ON cron_run_logs(job_id, id DESC);
+"#,
+    ),
 ];
 
 fn now_unix() -> i64 {

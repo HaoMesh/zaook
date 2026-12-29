@@ -900,6 +900,32 @@ fn view_for(state: &AppState, job: BackupJob) -> Result<BackupJobView, AppError>
     })
 }
 
+/// 供计划任务调用：按给定类型与目标创建备份并持久化备份记录。
+pub(crate) fn create_for_cron(
+    state: &AppState,
+    kind: &str,
+    target_id: &str,
+    name: &str,
+) -> Result<BackupJobView, AppError> {
+    let target_id = normalize_target(kind, &Value::String(target_id.to_string()))?;
+    build_backup(state, kind, &target_id, name, "计划任务", None)
+}
+
+/// 供计划任务保存前校验目标是否存在。
+pub(crate) fn validate_target_for_cron(
+    state: &AppState,
+    kind: &str,
+    target_id: &str,
+) -> Result<(), AppError> {
+    if !KINDS.contains(&kind) {
+        return Err(invalid("backup_invalid_kind", "不支持的备份类型"));
+    }
+    let target_id = normalize_target(kind, &Value::String(target_id.to_string()))?;
+    let conn = open_conn(state)?;
+    load_target(&conn, kind, &target_id)?;
+    Ok(())
+}
+
 fn build_backup(
     state: &AppState,
     kind: &str,

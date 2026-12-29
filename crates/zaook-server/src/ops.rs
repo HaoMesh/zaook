@@ -2224,12 +2224,35 @@ fn validate_cron_field(
     Ok(())
 }
 
-fn validate_cron_line(body: &str) -> Result<(), String> {
+/// 校验 5 个时间字段（或 `@` 宏），不含命令部分。
+pub(crate) fn validate_cron_fields(body: &str) -> Result<(), String> {
     const MONTHS: &[&str] = &[
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     ];
     const WEEKDAYS: &[&str] = &["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 
+    let mut tokens = body.split_whitespace();
+    if body.starts_with('@') {
+        return match tokens.next() {
+            Some(
+                "@reboot" | "@daily" | "@hourly" | "@weekly" | "@monthly" | "@yearly" | "@annually",
+            ) if tokens.next().is_none() => Ok(()),
+            _ => Err("不支持的 @ 指令".into()),
+        };
+    }
+    let [minute, hour, day, month, weekday] =
+        std::array::from_fn(|_| tokens.next().unwrap_or_default());
+    if tokens.next().is_some() {
+        return Err("时间表达式必须恰好包含 5 个字段".into());
+    }
+    validate_cron_field(minute, "分钟", 0, 59, &[])?;
+    validate_cron_field(hour, "小时", 0, 23, &[])?;
+    validate_cron_field(day, "日期", 1, 31, &[])?;
+    validate_cron_field(month, "月份", 1, 12, MONTHS)?;
+    validate_cron_field(weekday, "星期", 0, 7, WEEKDAYS)
+}
+
+pub(crate) fn validate_cron_line(body: &str) -> Result<(), String> {
     if body.is_empty() || body.starts_with('#') || is_env_line(body) {
         return Ok(());
     }
@@ -2242,16 +2265,15 @@ fn validate_cron_line(body: &str) -> Result<(), String> {
             _ => Err("不支持的 @ 指令".into()),
         };
     }
-    let [minute, hour, day, month, weekday] =
-        std::array::from_fn(|_| tokens.next().unwrap_or_default());
-    if tokens.next().is_none() {
+    let schedule = body
+        .split_whitespace()
+        .take(5)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if body.split_whitespace().count() <= 5 {
         return Err("缺少命令或字段不足（需要 5 个时间字段加命令）".into());
     }
-    validate_cron_field(minute, "分钟", 0, 59, &[])?;
-    validate_cron_field(hour, "小时", 0, 23, &[])?;
-    validate_cron_field(day, "日期", 1, 31, &[])?;
-    validate_cron_field(month, "月份", 1, 12, MONTHS)?;
-    validate_cron_field(weekday, "星期", 0, 7, WEEKDAYS)
+    validate_cron_fields(&schedule)
 }
 
 #[derive(Debug, Serialize)]
@@ -2291,6 +2313,8 @@ pub struct CronData {
     pub raw: String,
     pub jobs: Vec<CronJob>,
     pub note: Option<String>,
+    /// 结构化计划任务（shell / backup / ssl_renew），由面板调度器执行并记录日志。
+    pub managed_jobs: Vec<crate::cron::ManagedJob>,
 }
 
 async fn read_crontab_raw() -> Result<(bool, String, Option<String>), AppError> {
@@ -2312,14 +2336,16 @@ async fn read_crontab_raw() -> Result<(bool, String, Option<String>), AppError> 
     }
 }
 
-pub async fn get_cron() -> Result<CronData, AppError> {
+pub async fn get_cron(state: &AppState) -> Result<CronData, AppError> {
     let (available, raw, note) = read_crontab_raw().await?;
     let jobs = parse_cron(&raw);
+    let managed_jobs = crate::cron::list_jobs(state).await?;
     Ok(CronData {
         available,
         raw,
         jobs,
         note,
+        managed_jobs,
     })
 }
 

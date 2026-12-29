@@ -536,6 +536,174 @@ pub fn issue_self_signed(
     })
 }
 
+/// 单次 SSL 续签的结果，供计划任务记录 stdout/stderr/退出码。
+#[derive(Debug, Clone, Serialize)]
+pub struct RenewOutput {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+fn tool_available(program: &str) -> bool {
+    Command::new(program)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+async fn run_renew_tool(program: &str, args: &[&str], timeout_secs: u64) -> RenewOutput {
+    let mut cmd = tokio::process::Command::new(program);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd.as_std_mut(), 0);
+    cmd.args(args)
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return RenewOutput {
+                ok: false,
+                exit_code: 127,
+                stdout: String::new(),
+                stderr: format!("无法启动 {program}：{e}"),
+            };
+        }
+    };
+    let pid = child.id();
+    let wait = tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        child.wait_with_output(),
+    )
+    .await;
+    match wait {
+        Ok(Ok(out)) => RenewOutput {
+            ok: out.status.success(),
+            exit_code: out.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&out.stdout)
+                .chars()
+                .take(131_072)
+                .collect(),
+            stderr: String::from_utf8_lossy(&out.stderr)
+                .chars()
+                .take(32_768)
+                .collect(),
+        },
+        Ok(Err(e)) => RenewOutput {
+            ok: false,
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("等待 {program} 结束失败：{e}"),
+        },
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = pid {
+                unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+            }
+            RenewOutput {
+                ok: false,
+                exit_code: 124,
+                stdout: String::new(),
+                stderr: format!("续签命令超时（{timeout_secs} 秒）"),
+            }
+        }
+    }
+}
+
+/// 续签 SSL 证书：优先面板自签证书重新签发，其次 certbot / acme.sh；
+/// 没有可用客户端时返回 `ssl_renew_unavailable` 与明确原因。
+pub async fn renew_certificate(paths: &CertPaths, target: &str) -> Result<RenewOutput, AppError> {
+    let target = target.trim();
+    if target.len() > 253
+        || !target
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '*'))
+        || target.contains("..")
+    {
+        return Err(invalid(
+            "certificate_invalid_target",
+            "续签目标仅支持字母、数字、点、连字符或通配符",
+        ));
+    }
+    if !target.is_empty() && valid_name(target) {
+        let managed = scan_certs(paths, now_unix())
+            .into_iter()
+            .find(|info| info.managed && info.name == target);
+        if let Some(info) = managed {
+            let p = paths.clone();
+            let name = info.name.clone();
+            let domains = info.domains.clone();
+            let issued =
+                tokio::task::spawn_blocking(move || issue_self_signed(&p, &name, &domains, 365))
+                    .await
+                    .map_err(|e| AppError::Internal(format!("certificate renew: {e}")))?;
+            return match issued {
+                Ok(issued) => Ok(RenewOutput {
+                    ok: true,
+                    exit_code: 0,
+                    stdout: format!(
+                        "已重新签发面板自签证书 {}（域名：{}，到期 Unix 时间：{}）",
+                        issued.name,
+                        issued.domains.join(", "),
+                        issued.not_after
+                    ),
+                    stderr: String::new(),
+                }),
+                Err(e) => Ok(RenewOutput {
+                    ok: false,
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: e.public_message(),
+                }),
+            };
+        }
+    }
+    if tool_available("certbot") {
+        let mut args: Vec<&str> = vec!["renew", "--non-interactive"];
+        if !target.is_empty() {
+            if !valid_name(target) {
+                return Err(invalid(
+                    "certificate_invalid_target",
+                    "certbot 仅支持按证书名称续签，请填写证书名称或留空续签全部",
+                ));
+            }
+            args.push("--cert-name");
+            args.push(target);
+        }
+        return Ok(run_renew_tool("certbot", &args, 180).await);
+    }
+    let acme = std::env::var("ZAOOK_ACME_SH")
+        .ok()
+        .filter(|raw| Path::new(raw).is_file())
+        .or_else(|| tool_available("acme.sh").then(|| "acme.sh".to_string()));
+    if let Some(program) = acme {
+        let args: Vec<&str> = if target.is_empty() {
+            vec!["--renew-all"]
+        } else if valid_domain(target) {
+            vec!["--renew", "-d", target]
+        } else {
+            return Err(invalid(
+                "certificate_invalid_target",
+                "acme.sh 续签需填写合法域名或留空续签全部",
+            ));
+        };
+        return Ok(run_renew_tool(&program, &args, 180).await);
+    }
+    Err(AppError::api(
+        StatusCode::PRECONDITION_FAILED,
+        "ssl_renew_unavailable",
+        "未检测到 certbot / acme.sh，且目标不是面板自签证书；当前无法自动续签 SSL 证书。请先安装 ACME 客户端，或填写已由面板签发的自签证书名称。",
+    ))
+}
+
 /// 删除面板签发的证书（仅限 issue_dir 内）。
 pub fn delete_managed(paths: &CertPaths, name: &str) -> Result<bool, AppError> {
     if !valid_name(name) {

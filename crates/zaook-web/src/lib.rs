@@ -8,6 +8,7 @@ mod auth_pages;
 mod backup_ui;
 mod certificate_ui;
 mod command_ui;
+mod cron_ui;
 mod database_ui;
 mod desktop_ui;
 mod docker_ui;
@@ -47,10 +48,11 @@ use crate::apps_ui::{AppsState, apps_page};
 use crate::auth_pages::{
     LoginContext, OnboardingContext, auth_loading_view, login_page, onboarding_page,
 };
+use crate::cron_ui::{CronState, cron_overlays, cron_page};
 use crate::desktop_ui::{AppId, Desktop, DesktopState, RenderPage};
 use crate::modules_ui::{ModulesState, module_disabled_card};
 use crate::monitor::{MonitorState, monitor_page};
-use crate::ops_ui::{OpsState, cron_page, ops_overlays, services_page};
+use crate::ops_ui::{OpsState, ops_overlays, services_page};
 use crate::pages::{
     AccountCardState, AuditPageState, PasswordCardState, SessionsCardState, TotpSetupData,
     UserListData, UsersCardState, audit_logs_page, overview_page, placeholder_page, settings_page,
@@ -1461,6 +1463,7 @@ fn authed_shell(
     monitor_state: MonitorState,
     terminal: Rc<terminal_ui::TerminalState>,
     ops_state: OpsState,
+    cron_state: CronState,
     modules_state: ModulesState,
     apps_state: AppsState,
     docker_state: docker_ui::DockerState,
@@ -1491,6 +1494,7 @@ fn authed_shell(
     let monitor_enabled_for_overview = modules_state.clone();
     let monitor_for_desktop = monitor_for_bar.clone();
     let ops_for_overlays = ops_state.clone();
+    let cron_for_overlays = cron_state.clone();
 
     let keyboard = terminal.clone();
     let terminal_active = computed(move || {
@@ -1613,7 +1617,7 @@ fn authed_shell(
                 view.into_element()
             }
             Page::Services => services_page(ops_state.clone(), wide).into_element(),
-            Page::Cron => cron_page(ops_state.clone()).into_element(),
+            Page::Cron => cron_page(cron_state.clone()).into_element(),
             Page::Docker => {
                 let page = docker_ui::page_with_state(docker_state.clone());
                 let state = docker_state.clone();
@@ -1766,6 +1770,7 @@ fn authed_shell(
             }),
         )
         .child(ops_overlays(ops_for_overlays))
+        .child(cron_overlays(cron_for_overlays))
         .child(command_ui::overlay(
             palette,
             move |slug| {
@@ -2973,6 +2978,7 @@ pub fn App() -> impl IntoElement {
         }
     });
     let ops_state = OpsState::new();
+    let cron_state = CronState::new();
 
     let content = move || {
         let shell_password = password_card.clone();
@@ -2983,6 +2989,7 @@ pub fn App() -> impl IntoElement {
         let shell_monitor = monitor_state.clone();
         let shell_terminal = terminal_state.clone();
         let shell_ops = ops_state.clone();
+        let shell_cron = cron_state.clone();
         let shell_modules = modules_state.clone();
         let shell_apps = apps_state.clone();
         view()
@@ -3048,6 +3055,7 @@ pub fn App() -> impl IntoElement {
                         monitor,
                         shell_terminal.clone(),
                         ops,
+                        shell_cron.clone(),
                         modules,
                         apps,
                         docker_state,

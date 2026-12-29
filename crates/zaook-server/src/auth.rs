@@ -166,6 +166,7 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "ports.read",
             "services.manage",
             "cron.manage",
+            "cron.run",
             "apps.read",
             "apps.manage",
             "websites.read",
@@ -291,6 +292,9 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
         };
     }
     if path.starts_with("/cron") {
+        if !read && path.ends_with("/run") {
+            return Permission("cron.run");
+        }
         return if read {
             Permission("ops.read")
         } else {

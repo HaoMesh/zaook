@@ -185,6 +185,7 @@ static MODULES: &[&dyn PanelModule] = &[
             "ports.read",
             "services.manage",
             "cron.manage",
+            "cron.run",
         ],
         route_prefixes: &["/processes", "/ports", "/services", "/ws/services", "/cron"],
         page_slugs: &["services", "cron", "processes"],
@@ -1989,7 +1990,7 @@ esac"#,
         // 全新安装：核心模块与全部内置应用默认启用（示例模块除外）。
         let app = App::new_fresh().await;
         let db = &app.state.db;
-        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 14);
+        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 15);
         assert_eq!(db.list_module_states().await.unwrap().len(), MODULES.len());
         let list = app.get("/modules", 200).await;
         let items = list["data"]["items"].as_array().unwrap();
