@@ -1143,6 +1143,7 @@ fn install_app_id(slug: &str) -> Option<&'static str> {
         "ssh" => Some("panel.ssh"),
         "syslogs" => Some("panel.syslog"),
         "mail" => Some("panel.mail"),
+        "ftp" => Some("panel.ftp"),
         _ => None,
     }
 }

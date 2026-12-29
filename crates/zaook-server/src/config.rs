@@ -205,7 +205,7 @@ pub(crate) fn parent_dir(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-pub(crate) fn ensure_dir(path: &Path, mode: u32) -> io::Result<()> {
+pub fn ensure_dir(path: &Path, mode: u32) -> io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(mode)
@@ -288,7 +288,7 @@ impl Config {
     }
 
     /// Maintenance commands use the same paths, without writing a missing config.
-    pub(crate) fn load_readonly(
+    pub fn load_readonly(
         explicit_config: Option<&Path>,
         data_dir: Option<&Path>,
     ) -> Result<ResolvedConfig, AppError> {

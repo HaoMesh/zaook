@@ -12,6 +12,7 @@ mod desktop_ui;
 mod docker_ui;
 mod files_ui;
 mod firewall_ui;
+mod ftp_ui;
 mod icons;
 mod mail_ui;
 mod modules_ui;
@@ -682,6 +683,7 @@ pub enum Page {
     Firewall,
     Ssh,
     Mail,
+    Ftp,
     Apps,
     Settings,
 }
@@ -706,6 +708,7 @@ impl Page {
             Self::Firewall => "firewall",
             Self::Ssh => "ssh",
             Self::Mail => "mail",
+            Self::Ftp => "ftp",
             Self::Apps => "apps",
             Self::Settings => "settings",
         }
@@ -737,6 +740,7 @@ impl Page {
             "firewall" => Self::Firewall,
             "ssh" => Self::Ssh,
             "mail" => Self::Mail,
+            "ftp" => Self::Ftp,
             "apps" | "modules" => Self::Apps,
             "settings" => Self::Settings,
             _ => Self::Overview,
@@ -770,6 +774,7 @@ impl Page {
             Self::Firewall => "pages.firewall.title",
             Self::Ssh => "pages.ssh.title",
             Self::Mail => "pages.mail.title",
+            Self::Ftp => "pages.ftp.title",
             Self::Apps => "pages.apps.title",
             Self::Settings => "pages.settings.title",
         }
@@ -794,6 +799,7 @@ impl Page {
             Self::Firewall => "pages.firewall.subtitle",
             Self::Ssh => "pages.ssh.subtitle",
             Self::Mail => "pages.mail.subtitle",
+            Self::Ftp => "pages.ftp.subtitle",
             Self::Apps => "pages.apps.subtitle",
             Self::Settings => "pages.settings.subtitle",
         }
@@ -818,6 +824,7 @@ impl Page {
             Self::Firewall => "nav.firewall",
             Self::Ssh => "nav.ssh",
             Self::Mail => "nav.mail",
+            Self::Ftp => "nav.ftp",
             Self::Apps => "nav.apps",
             Self::Settings => "nav.settings",
         }
@@ -843,6 +850,7 @@ impl Page {
             Self::Firewall => Icon::Firewall,
             Self::Ssh => Icon::Ssh,
             Self::Mail => Icon::Mail,
+            Self::Ftp => Icon::Folder,
             Self::Apps => Icon::Modules,
             Self::Settings => Icon::Settings,
         }
@@ -917,7 +925,7 @@ pub(crate) const NAV_GROUPS: [(&str, &[Page]); 6] = [
     ),
     ("nav.section_container", &[Page::Docker]),
     ("nav.section_web", &[Page::Website, Page::Certificate]),
-    ("nav.section_data", &[Page::Database, Page::Mail]),
+    ("nav.section_data", &[Page::Database, Page::Mail, Page::Ftp]),
     (
         "nav.section_system",
         &[Page::Apps, Page::Logs, Page::Settings],
@@ -1616,6 +1624,7 @@ fn authed_shell(
             Page::Firewall => firewall_ui::firewall_page().into_element(),
             Page::Ssh => ssh_ui::ssh_page().into_element(),
             Page::Mail => mail_ui::mail_page().into_element(),
+            Page::Ftp => ftp_ui::ftp_page().into_element(),
         }
     });
     let render_page: RenderPage = Rc::new(move |page| {

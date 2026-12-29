@@ -71,7 +71,7 @@ fn open_source(path: &Path) -> Result<Connection, AppError> {
     )?)
 }
 
-pub(crate) fn backup(resolved: &ResolvedConfig, output: &Path) -> Result<u64, AppError> {
+pub fn backup(resolved: &ResolvedConfig, output: &Path) -> Result<u64, AppError> {
     let cfg = &resolved.config;
     let source = &cfg.storage.db_path;
     ensure_dir(parent_dir(&resolved.config_path), 0o750)?;
@@ -137,7 +137,7 @@ fn backup_root(db_path: &Path) -> io::Result<PathBuf> {
 }
 
 #[derive(Serialize)]
-pub(crate) struct CreatedBackup {
+pub struct CreatedBackup {
     pub name: String,
     pub created_at: i64,
     pub db_size: u64,
@@ -227,7 +227,7 @@ fn read_manifest(from: &Path) -> Result<Manifest, AppError> {
 }
 
 #[derive(Serialize)]
-pub(crate) struct BackupList {
+pub struct BackupList {
     items: Vec<BackupItem>,
 }
 
@@ -459,14 +459,14 @@ fn retire_sidecars(path: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-pub(crate) struct RestoreSummary {
+pub struct RestoreSummary {
     pub panel_version: String,
     pub pre_restore_backup: Option<PathBuf>,
     pub pre_restore_config: Option<PathBuf>,
     pub config_restored: bool,
 }
 
-pub(crate) async fn restore(
+pub async fn restore(
     resolved: &ResolvedConfig,
     from: &Path,
     restore_config: bool,
@@ -625,7 +625,7 @@ pub(crate) async fn check_items(
     Ok(items)
 }
 
-pub(crate) async fn check(resolved: &ResolvedConfig) -> Result<(), AppError> {
+pub async fn check(resolved: &ResolvedConfig) -> Result<(), AppError> {
     let items = check_items(&resolved.config, &resolved.config_path).await?;
     for item in &items {
         println!("[{}] {}", item.level, item.message);

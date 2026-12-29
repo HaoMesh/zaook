@@ -111,6 +111,18 @@ const RECIPES: &[Recipe] = &[
         min_memory_mb: 256,
         min_disk_mb: 600,
     },
+    Recipe {
+        id: "vsftpd",
+        name: "vsftpd",
+        description: "轻量 FTP 服务器（系统安装 vsftpd，systemd 服务 vsftpd）",
+        category: "network",
+        package: "vsftpd",
+        service: Some("vsftpd"),
+        ports: &[21],
+        risk: RiskLevel::High,
+        min_memory_mb: 32,
+        min_disk_mb: 20,
+    },
 ];
 
 pub fn recipes() -> &'static [Recipe] {

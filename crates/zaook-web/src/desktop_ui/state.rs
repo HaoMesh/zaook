@@ -30,12 +30,13 @@ pub enum AppId {
     Firewall,
     Ssh,
     Mail,
+    Ftp,
     Modules,
     Settings,
 }
 
 impl AppId {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Overview,
         Self::Monitor,
         Self::Files,
@@ -52,6 +53,7 @@ impl AppId {
         Self::Firewall,
         Self::Ssh,
         Self::Mail,
+        Self::Ftp,
         Self::Modules,
         Self::Settings,
     ];
@@ -85,6 +87,7 @@ impl AppId {
             Page::Firewall => Self::Firewall,
             Page::Ssh => Self::Ssh,
             Page::Mail => Self::Mail,
+            Page::Ftp => Self::Ftp,
             Page::Apps => Self::Modules,
             Page::Settings => Self::Settings,
         }
@@ -108,6 +111,7 @@ impl AppId {
             Self::Firewall => Page::Firewall,
             Self::Ssh => Page::Ssh,
             Self::Mail => Page::Mail,
+            Self::Ftp => Page::Ftp,
             Self::Modules => Page::Apps,
             Self::Settings => Page::Settings,
         }
@@ -148,6 +152,7 @@ impl AppId {
             Self::Firewall => "firewall",
             Self::Ssh => "ssh",
             Self::Mail => "mail",
+            Self::Ftp => "ftp",
             Self::Modules => "modules",
             Self::Settings => "settings",
         }
@@ -171,6 +176,7 @@ impl AppId {
             "firewall" => Self::Firewall,
             "ssh" => Self::Ssh,
             "mail" => Self::Mail,
+            "ftp" => Self::Ftp,
             "modules" => Self::Modules,
             "settings" => Self::Settings,
             _ => return None,

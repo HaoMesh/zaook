@@ -270,6 +270,23 @@ CREATE TABLE IF NOT EXISTS mail_mailboxes (
 CREATE INDEX IF NOT EXISTS idx_mail_mailboxes_domain_id ON mail_mailboxes(domain_id);
 "#,
     ),
+    (
+        13,
+        r#"
+CREATE TABLE IF NOT EXISTS ftp_accounts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    home_dir      TEXT NOT NULL,
+    permissions   TEXT NOT NULL DEFAULT 'read',
+    allowed_ips   TEXT NOT NULL DEFAULT '',
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ftp_accounts_username ON ftp_accounts(username);
+"#,
+    ),
 ];
 
 fn now_unix() -> i64 {

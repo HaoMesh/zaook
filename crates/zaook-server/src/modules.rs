@@ -210,6 +210,7 @@ static MODULES: &[&dyn PanelModule] = &[
     &Certificate,
     &Database,
     &Mail,
+    &Ftp,
     &Ssh,
     &Firewall,
     &Syslog,
@@ -674,6 +675,47 @@ impl PanelModule for Mail {
             "Dovecot 未检测到".to_string()
         });
         ModuleHealth::new("healthy", parts.join(" · "))
+    }
+}
+
+struct Ftp;
+
+impl PanelModule for Ftp {
+    fn descriptor(&self) -> ModuleDescriptor {
+        ModuleDescriptor {
+            id: "ftp",
+            name: "FTP / SFTP 管理",
+            description: "管理 FTP/SFTP 账号、主目录权限与服务状态",
+            category: "data",
+            version: VERSION,
+            core: false,
+            default_enabled: true,
+            dependencies: &["auth", "audit"],
+            supported_os: SUPPORTED_OS,
+            permissions: &["ftp.read", "ftp.manage"],
+            route_prefixes: &["/ftp"],
+            page_slugs: &["ftp"],
+        }
+    }
+
+    fn health_check(&self, _state: &AppState) -> ModuleHealth {
+        let paths = crate::ftp::FtpPaths::from_env();
+        let status = crate::ftp::ftp_status(&paths, 0, 0);
+        if status.vsftpd.installed {
+            ModuleHealth::new(
+                "healthy",
+                if status.vsftpd.active {
+                    "vsftpd 已安装且服务运行中".to_string()
+                } else {
+                    "vsftpd 已安装，服务未运行".to_string()
+                },
+            )
+        } else {
+            ModuleHealth::new(
+                "unavailable",
+                "未检测到 vsftpd，可通过应用中心安装 vsftpd 系统软件后使用 FTP 服务",
+            )
+        }
     }
 }
 
@@ -1627,6 +1669,190 @@ esac"#,
     }
 
     #[tokio::test]
+    async fn ftp_is_optional_and_manages_accounts_status_and_audit() {
+        let dir = env::temp_dir().join(format!("zaook-ftp-{}", crate::auth::random_hex(8)));
+        let root = dir.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let keys = [
+            ("ZAOOK_FTP_ROOT", root.clone()),
+            ("ZAOOK_FTP_VSFTPD_BIN", dir.join("missing-vsftpd")),
+        ];
+        for (key, value) in &keys {
+            unsafe { env::set_var(key, value) };
+        }
+
+        let app = App::new_fresh().await;
+        let d = app.state.modules.entry("ftp").unwrap().descriptor;
+        assert!(!d.core && d.default_enabled && app.state.modules.is_enabled(d.id));
+        assert_eq!(d.category, "data");
+        assert_eq!(d.dependencies, ["auth", "audit"]);
+        assert_eq!(d.permissions, ["ftp.read", "ftp.manage"]);
+        assert_eq!(d.route_prefixes, ["/ftp"]);
+        assert_eq!(d.page_slugs, ["ftp"]);
+        app.post("/modules/ftp/disable", 200).await;
+        assert_eq!(
+            app.get("/ftp/accounts", 403).await["error"]["code"],
+            "module_disabled"
+        );
+        assert_eq!(
+            app.get("/ftp/status", 403).await["error"]["code"],
+            "module_disabled"
+        );
+        app.post("/modules/ftp/enable", 200).await;
+        add_user_session(&app, "ftp_op", "operator", "opsess").await;
+        add_user_session(&app, "ftp_viewer", "viewer", "viewsess").await;
+
+        let status = app.get("/ftp/status", 200).await;
+        assert_eq!(status["data"]["vsftpd"]["installed"], false);
+        assert_eq!(status["data"]["install_plan"]["app_id"], "sys.vsftpd");
+        assert_eq!(status["data"]["install_plan"]["action"], "install");
+        assert!(
+            status["data"]["install_plan"]["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str().unwrap().contains("vsftpd"))
+        );
+        assert_eq!(
+            status["data"]["allowed_root"],
+            root.to_string_lossy().as_ref()
+        );
+
+        app.request("POST", "/ftp/accounts", VIEW_SESSION, "{}", 403)
+            .await;
+        let traversal = app
+            .request(
+                "POST",
+                "/ftp/accounts",
+                OP_SESSION,
+                &json!({"username": "alice", "password": "secret-pass",
+                        "home_dir": "/etc", "permissions": "read"})
+                .to_string(),
+                400,
+            )
+            .await;
+        assert_eq!(traversal["error"]["code"], "ftp_home_outside_root");
+        let created = app
+            .request(
+                "POST",
+                "/ftp/accounts",
+                OP_SESSION,
+                &json!({"username": "Alice", "password": "secret-pass",
+                        "home_dir": format!("{}/alice", root.display()),
+                        "permissions": "write", "allowed_ips": ["10.0.0.0/8"], "enabled": true})
+                .to_string(),
+                200,
+            )
+            .await;
+        assert_eq!(created["data"]["username"], "alice");
+        assert_eq!(created["data"]["allowed_ips"], json!(["10.0.0.0/8"]));
+        assert!(created["data"].get("password_hash").is_none());
+        let id = created["data"]["id"].as_i64().unwrap();
+        assert!(root.join("alice").is_dir());
+
+        let dup = app
+            .request(
+                "POST",
+                "/ftp/accounts",
+                OP_SESSION,
+                &json!({"username": "alice", "password": "secret-pass",
+                        "home_dir": format!("{}/alice2", root.display()), "permissions": "read"})
+                .to_string(),
+                400,
+            )
+            .await;
+        assert_eq!(dup["error"]["code"], "ftp_account_exists");
+
+        let updated = app
+            .request(
+                "PUT",
+                &format!("/ftp/accounts/{id}"),
+                OP_SESSION,
+                &json!({"username": "alice", "password": "",
+                        "home_dir": format!("{}/alice", root.display()),
+                        "permissions": "read", "allowed_ips": [], "enabled": true})
+                .to_string(),
+                200,
+            )
+            .await;
+        assert_eq!(updated["data"]["permissions"], "read");
+        assert!(
+            updated["data"]["allowed_ips"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let disabled = app
+            .request(
+                "POST",
+                &format!("/ftp/accounts/{id}/disable"),
+                OP_SESSION,
+                "",
+                200,
+            )
+            .await;
+        assert_eq!(disabled["data"]["enabled"], false);
+        let enabled = app
+            .request(
+                "POST",
+                &format!("/ftp/accounts/{id}/enable"),
+                OP_SESSION,
+                "",
+                200,
+            )
+            .await;
+        assert_eq!(enabled["data"]["enabled"], true);
+
+        let list = app
+            .request("GET", "/ftp/accounts", VIEW_SESSION, "", 200)
+            .await;
+        assert_eq!(list["data"]["items"].as_array().unwrap().len(), 1);
+        assert!(!list.to_string().contains("secret-pass"));
+        let status = app.get("/ftp/status", 200).await;
+        assert_eq!(status["data"]["accounts_total"], 1);
+        assert_eq!(status["data"]["accounts_enabled"], 1);
+
+        app.request(
+            "DELETE",
+            &format!("/ftp/accounts/{id}"),
+            VIEW_SESSION,
+            "",
+            403,
+        )
+        .await;
+        app.request(
+            "DELETE",
+            &format!("/ftp/accounts/{id}"),
+            OP_SESSION,
+            "",
+            200,
+        )
+        .await;
+        assert!(
+            app.get("/ftp/accounts", 200).await["data"]["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let (rows, count) = app
+            .state
+            .db
+            .list_audit(1, 20, Some("ftp.".into()))
+            .await
+            .unwrap();
+        assert_eq!(count, 7);
+        assert_eq!(rows.iter().filter(|r| r.result == "success").count(), 5);
+        assert!(rows.iter().all(|r| !r.detail.contains("secret-pass")));
+
+        for (key, _) in &keys {
+            unsafe { env::remove_var(key) };
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn database_is_optional_and_gates_nested_routes() {
         let app = App::new_fresh().await;
         let registry = &app.state.modules;
@@ -1711,7 +1937,7 @@ esac"#,
         // 全新安装：核心模块与全部内置应用默认启用（示例模块除外）。
         let app = App::new_fresh().await;
         let db = &app.state.db;
-        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 12);
+        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 13);
         assert_eq!(db.list_module_states().await.unwrap().len(), MODULES.len());
         let list = app.get("/modules", 200).await;
         let items = list["data"]["items"].as_array().unwrap();

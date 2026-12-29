@@ -182,6 +182,8 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "syslog.manage",
             "mail.read",
             "mail.manage",
+            "ftp.read",
+            "ftp.manage",
             "tasks.manage",
         ],
         ROLE_VIEWER => &[
@@ -201,6 +203,7 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "ssh.read",
             "syslog.read",
             "mail.read",
+            "ftp.read",
         ],
         _ => &[],
     }
@@ -369,6 +372,13 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
             Permission("mail.read")
         } else {
             Permission("mail.manage")
+        };
+    }
+    if path == "/ftp" || path.starts_with("/ftp/") {
+        return if read {
+            Permission("ftp.read")
+        } else {
+            Permission("ftp.manage")
         };
     }
     if path.starts_with("/websites") {
