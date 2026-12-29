@@ -73,6 +73,7 @@ nav:
   section_web: "网站服务"
   section_data: "数据服务"
   section_system: "系统"
+  section_agent: "Agent"
   overview: "概览"
   monitor: "监控"
   processes: "进程与端口"
@@ -95,6 +96,7 @@ nav:
   toolbox: "工具箱"
   modules: "模块"
   apps: "应用中心"
+  agents: "多 Agent 协作"
   settings: "设置"
   collapse: "收起侧边栏"
   expand: "展开侧边栏"
@@ -184,6 +186,9 @@ pages:
   apps:
     title: "应用中心"
     subtitle: "统一管理内置面板应用、系统软件与容器应用"
+  agents:
+    title: "多 Agent 协作"
+    subtitle: "以 worktree 为房间组织多供应商 Agent 会话、接力协作与合并队列"
   modules:
     title: "模块"
     subtitle: "管理系统功能模块的启停、健康检查与配置"

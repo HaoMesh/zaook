@@ -3,6 +3,7 @@
 //! 阶段 2：账号、安全与引导 —— 首次启动引导、登录/登出、修改密码、
 //! 活跃会话与审计日志；鉴权态经 `/api/v1/auth/status` 恢复。
 
+mod agents_ui;
 mod app_icons;
 mod apps_ui;
 mod auth_pages;
@@ -710,6 +711,7 @@ pub enum Page {
     Backups,
     Toolbox,
     Apps,
+    Agents,
     Settings,
 }
 
@@ -737,6 +739,7 @@ impl Page {
             Self::Backups => "backups",
             Self::Toolbox => "toolbox",
             Self::Apps => "apps",
+            Self::Agents => "agents",
             Self::Settings => "settings",
         }
     }
@@ -771,6 +774,7 @@ impl Page {
             "backups" => Self::Backups,
             "toolbox" => Self::Toolbox,
             "apps" | "modules" => Self::Apps,
+            "agents" => Self::Agents,
             "settings" => Self::Settings,
             _ => Self::Overview,
         }
@@ -807,6 +811,7 @@ impl Page {
             Self::Backups => "pages.backups.title",
             Self::Toolbox => "pages.toolbox.title",
             Self::Apps => "pages.apps.title",
+            Self::Agents => "pages.agents.title",
             Self::Settings => "pages.settings.title",
         }
     }
@@ -834,6 +839,7 @@ impl Page {
             Self::Backups => "pages.backups.subtitle",
             Self::Toolbox => "pages.toolbox.subtitle",
             Self::Apps => "pages.apps.subtitle",
+            Self::Agents => "pages.agents.subtitle",
             Self::Settings => "pages.settings.subtitle",
         }
     }
@@ -861,6 +867,7 @@ impl Page {
             Self::Backups => "nav.backups",
             Self::Toolbox => "nav.toolbox",
             Self::Apps => "nav.apps",
+            Self::Agents => "nav.agents",
             Self::Settings => "nav.settings",
         }
     }
@@ -889,6 +896,7 @@ impl Page {
             Self::Backups => Icon::FileArchive,
             Self::Toolbox => Icon::PackageOpen,
             Self::Apps => Icon::Modules,
+            Self::Agents => Icon::Modules,
             Self::Settings => Icon::Settings,
         }
     }
@@ -942,7 +950,7 @@ pub(crate) fn navigate(slug: &str) {
     }
 }
 
-pub(crate) const NAV_GROUPS: [(&str, &[Page]); 7] = [
+pub(crate) const NAV_GROUPS: [(&str, &[Page]); 8] = [
     (
         "nav.section_core",
         &[Page::Overview, Page::Monitor, Page::Processes],
@@ -972,6 +980,7 @@ pub(crate) const NAV_GROUPS: [(&str, &[Page]); 7] = [
     ("nav.section_web", &[Page::Website, Page::Certificate]),
     ("nav.section_data", &[Page::Database, Page::Mail, Page::Ftp]),
     ("nav.section_system", &[Page::Apps, Page::Settings]),
+    ("nav.section_agent", &[Page::Agents]),
 ];
 
 fn hash_of(url: &str) -> String {
@@ -1450,6 +1459,7 @@ fn authed_shell(
             )
             .into_element(),
             Page::Apps => apps_page(apps_state.clone()).into_element(),
+            Page::Agents => agents_ui::agents_page().into_element(),
             Page::Settings => {
                 let rbac = rbac_for_pages.clone();
                 let rbac_for_load = rbac.clone();
@@ -3603,11 +3613,19 @@ mod nav_tests {
         ] {
             assert!(security.contains(&page), "missing {}", page.slug());
         }
+        let (_, agent) = NAV_GROUPS
+            .iter()
+            .find(|(key, _)| *key == "nav.section_agent")
+            .expect("agent nav section");
+        assert!(
+            agent.contains(&Page::Agents),
+            "Agent group holds Page::Agents"
+        );
         let all: Vec<Page> = NAV_GROUPS
             .iter()
             .flat_map(|(_, pages)| pages.iter().copied())
             .collect();
-        assert_eq!(all.len(), 22, "every page appears exactly once");
+        assert_eq!(all.len(), 23, "every page appears exactly once");
     }
 }
 

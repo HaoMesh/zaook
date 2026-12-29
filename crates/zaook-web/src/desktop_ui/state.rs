@@ -94,7 +94,7 @@ impl AppId {
             Page::Ftp => Self::Ftp,
             Page::Backups => Self::Backups,
             Page::Toolbox => Self::Toolbox,
-            Page::Apps => Self::Modules,
+            Page::Apps | Page::Agents => Self::Modules,
             Page::Settings => Self::Settings,
         }
     }

@@ -31,6 +31,7 @@ pub mod network;
 pub mod notify;
 pub mod ops;
 pub mod rbac;
+pub mod secret;
 pub mod security;
 pub mod ssh;
 pub mod syslog;
