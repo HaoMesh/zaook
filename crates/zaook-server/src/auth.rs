@@ -644,7 +644,9 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
         if !read && (path.ends_with("/send") || path.contains("/outbox/")) {
             return Permission("mail.send");
         }
-        if !read && (path.contains("/drafts") || path.contains("/flags") || path.contains("/messages/")) {
+        if !read
+            && (path.contains("/drafts") || path.contains("/flags") || path.contains("/messages/"))
+        {
             return Permission("mail.write");
         }
         return if read {
@@ -654,10 +656,14 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
         };
     }
     if path == "/agents" || path.starts_with("/agents/") {
-        if !read && (path.contains("/merge") || path.ends_with("/approve") || path.ends_with("/reject")) {
+        if !read
+            && (path.contains("/merge") || path.ends_with("/approve") || path.ends_with("/reject"))
+        {
             return Permission("agents.merge");
         }
-        if !read && (path.contains("/messages") || path.contains("/members") || path.ends_with("/sync")) {
+        if !read
+            && (path.contains("/messages") || path.contains("/members") || path.ends_with("/sync"))
+        {
             return Permission("agents.run");
         }
         return if read {
@@ -1569,10 +1575,7 @@ mod tests {
             Permission("databases.manage")
         );
         assert_eq!(route_access("/mail", &get), Permission("mail.read"));
-        assert_eq!(
-            route_access("/mail/send", &post),
-            Permission("mail.send")
-        );
+        assert_eq!(route_access("/mail/send", &post), Permission("mail.send"));
         assert_eq!(
             route_access("/mail/drafts/1", &put),
             Permission("mail.write")
