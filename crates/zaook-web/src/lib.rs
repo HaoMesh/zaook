@@ -39,7 +39,7 @@ mod workspace_ui;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use nsh_base::{button, dialog, theme};
+use nsh_base::{button, dialog, menu, menu_item, menu_separator, theme};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::platform::{Appearance, Locale};
 use nsh_core::prelude::*;
@@ -1267,50 +1267,15 @@ fn topbar(
                 .text_color(move || theme().foreground)
                 .into_element(),
         ))
-        .child(when(
-            move || desktop.get(),
-            move || {
-                topbar_action(
-                    nsh_core::t!("desktop_ui.mode_switch_desktop"),
-                    move || desk.switch_mode(true),
-                    icons::icon(icons::Icon::System)
-                        .w(px(15.0))
-                        .h(px(15.0))
-                        .text_color(move || theme().foreground)
-                        .into_element(),
-                )
-            },
-        ))
-        .child(topbar_action(
-            nsh_core::t!("common.toggle_theme"),
+        .child(topbar_account_menu(
+            compact,
+            desktop,
+            desk,
+            theme_mode,
+            auth_username,
+            logout_busy,
             on_cycle_theme,
-            theme_icon(theme_mode),
-        ))
-        .child(when(
-            move || auth_username.get().is_some(),
-            move || {
-                text(move || {
-                    auth_username
-                        .get()
-                        .map(|name| name.to_string())
-                        .unwrap_or_default()
-                })
-                .max_w(px(110.0))
-                .truncate()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().foreground)
-            },
-        ))
-        .child(topbar_action_with(
-            nsh_core::t!("auth.logout"),
             on_logout,
-            icons::icon(icons::Icon::LogOut)
-                .w(px(15.0))
-                .h(px(15.0))
-                .text_color(move || theme().destructive)
-                .into_element(),
-            move || logout_busy.get(),
         ))
 }
 
@@ -1319,15 +1284,6 @@ fn topbar_action(
     label: String,
     on_press: impl Fn() + 'static,
     glyph: AnyElement,
-) -> impl IntoElement {
-    topbar_action_with(label, on_press, glyph, || false)
-}
-
-fn topbar_action_with(
-    label: String,
-    on_press: impl Fn() + 'static,
-    glyph: AnyElement,
-    disabled: impl Fn() -> bool + 'static,
 ) -> impl IntoElement {
     button()
         .h(px(30.0))
@@ -1342,11 +1298,167 @@ fn topbar_action_with(
         .bg(move || theme().background)
         .hover(move |s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.85))
-        .disabled(disabled)
-        .disabled_style(|s| s.opacity(0.6))
         .accessibility_label(label)
         .on_press(on_press)
         .child(glyph)
+}
+
+const TOPBAR_MENU_ITEM_CLASS: &str = "flex-row items-center gap-2 rounded-md px-2 py-1.5 text-xs text-popover-foreground hover:bg-accent focus:bg-accent";
+
+/// 顶部账户菜单：主题、桌面实验模式与退出登录统一收进 NSH Menu，减少顶栏按钮。
+#[allow(clippy::too_many_arguments)]
+fn topbar_account_menu(
+    compact: Memo<bool>,
+    desktop: Memo<bool>,
+    desk: Desktop,
+    theme_mode: Signal<ThemeMode>,
+    auth_username: Signal<Option<SharedString>>,
+    logout_busy: Signal<bool>,
+    on_cycle_theme: impl Fn() + 'static,
+    on_logout: impl Fn() + 'static,
+) -> impl IntoElement {
+    let initial = move || {
+        auth_username
+            .get()
+            .and_then(|name| name.chars().find(|c| !c.is_whitespace()))
+            .map(|c| c.to_uppercase().collect::<String>())
+            .unwrap_or_else(|| "?".to_string())
+    };
+    let trigger = button()
+        .h(px(30.0))
+        .px(px(6.0))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(move |s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.85))
+        .accessibility_label(nsh_core::t!("nav.account_menu"))
+        .child(
+            view()
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex_none()
+                .rounded(px(999.0))
+                .bg(move || theme().primary.opacity(0.14))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .child(
+                    text(move || SharedString::from(initial()))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().primary),
+                ),
+        )
+        .child(when(
+            move || !compact.get() && auth_username.get().is_some(),
+            move || {
+                text(move || {
+                    auth_username
+                        .get()
+                        .map(|name| name.to_string())
+                        .unwrap_or_default()
+                })
+                .max_w(px(96.0))
+                .truncate()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground)
+            },
+        ))
+        .child(
+            icons::icon(icons::Icon::ChevronDown)
+                .w(px(13.0))
+                .h(px(13.0))
+                .text_color(move || theme().muted_foreground),
+        );
+
+    let menu_item_class = TOPBAR_MENU_ITEM_CLASS;
+    menu()
+        .popup_class("min-w-48 rounded-lg border border-border bg-popover p-1 shadow-lg")
+        .trigger(trigger)
+        .child(
+            menu_item()
+                .app_class(menu_item_class)
+                .on_select(on_cycle_theme)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(theme_icon(theme_mode))
+                        .child(
+                            text(SharedString::from(nsh_core::t!("common.toggle_theme")))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                        ),
+                ),
+        )
+        .child(when(
+            move || desktop.get(),
+            move || {
+                menu_item()
+                    .app_class(menu_item_class)
+                    .on_select(move || desk.switch_mode(true))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                icons::icon(icons::Icon::System)
+                                    .w(px(15.0))
+                                    .h(px(15.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(SharedString::from(nsh_core::t!(
+                                    "desktop_ui.mode_switch_desktop"
+                                )))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                            ),
+                    )
+            },
+        ))
+        .child(menu_separator().app_class("my-1 h-px bg-border"))
+        .child(
+            menu_item()
+                .destructive(true)
+                .disabled(move || logout_busy.get())
+                .app_class(format!(
+                    "{menu_item_class} data-destructive:text-destructive data-destructive:hover:bg-destructive/10"
+                ))
+                .on_select(on_logout)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            icons::icon(icons::Icon::LogOut)
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .text_color(move || theme().destructive),
+                        )
+                        .child(
+                            text(move || {
+                                SharedString::from(if logout_busy.get() {
+                                    nsh_core::t!("auth.logout_busy")
+                                } else {
+                                    nsh_core::t!("auth.logout")
+                                })
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || theme().destructive),
+                        ),
+                ),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -3591,6 +3703,106 @@ pub fn App() -> impl IntoElement {
     };
 
     app_window().id("main").content(content)
+}
+
+#[cfg(test)]
+mod topbar_menu_tests {
+    use super::*;
+    use nsh_core::{ApproxTextEngine, Core, MountItem, NodeId, element::Root, platform::Os};
+
+    thread_local! {
+        static THEME_CYCLES: Cell<u32> = const { Cell::new(0) };
+        static LOGOUTS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    #[component]
+    fn TopbarMenuSurface() -> impl IntoElement {
+        let desktop = computed(|| true);
+        let desk = Desktop::new(
+            desktop,
+            signal(false),
+            signal(DesktopState::new()),
+            signal(0_u8),
+        );
+        topbar_account_menu(
+            computed(|| false),
+            desktop,
+            desk,
+            signal(ThemeMode::System),
+            signal(Some(SharedString::from("admin"))),
+            signal(false),
+            || THEME_CYCLES.with(|count| count.set(count.get() + 1)),
+            || LOGOUTS.with(|count| count.set(count.get() + 1)),
+        )
+    }
+
+    fn has_text(items: &[MountItem], needle: &str) -> bool {
+        items
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { text, .. } if text.text.contains(needle)))
+    }
+
+    fn press_target(core: &Core<ApproxTextEngine>, items: &[MountItem], needle: &str) -> NodeId {
+        let mut node = items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text.contains(needle) => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("text {needle:?} should be rendered"));
+        while !core.listens(node, EventKind::Press) {
+            node = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                    _ => None,
+                })
+                .expect("text should have a pressable ancestor");
+        }
+        node
+    }
+
+    fn open_menu() -> (Core<ApproxTextEngine>, NodeId, Vec<MountItem>) {
+        let size = Size::new(Points(1280.0), Points(800.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<TopbarMenuSurface>(|| ()));
+        let mounted = core.commit().unwrap().items;
+        assert!(has_text(&mounted, "admin"));
+        let trigger = press_target(&core, &mounted, "admin");
+        core.component_event(trigger, EventKind::Press, &EventPayload::None);
+        let opened = core.commit().unwrap().items;
+        assert!(has_text(&opened, "common.toggle_theme"));
+        assert!(has_text(&opened, "desktop_ui.mode_switch_desktop"));
+        assert!(has_text(&opened, "auth.logout"));
+        (core, trigger, opened)
+    }
+
+    #[test]
+    fn account_menu_theme_item_fires() {
+        THEME_CYCLES.with(|count| count.set(0));
+        let (mut core, _trigger, opened) = open_menu();
+        let theme_item = press_target(&core, &opened, "common.toggle_theme");
+        core.component_event(theme_item, EventKind::Press, &EventPayload::None);
+        let _ = core.commit().unwrap();
+        assert_eq!(THEME_CYCLES.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn account_menu_logout_item_fires() {
+        LOGOUTS.with(|count| count.set(0));
+        let (mut core, _trigger, opened) = open_menu();
+        let logout_item = press_target(&core, &opened, "auth.logout");
+        core.component_event(logout_item, EventKind::Press, &EventPayload::None);
+        let _ = core.commit().unwrap();
+        assert_eq!(LOGOUTS.with(Cell::get), 1);
+    }
 }
 
 #[cfg(test)]

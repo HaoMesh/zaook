@@ -101,6 +101,7 @@ nav:
   collapse: "收起侧边栏"
   expand: "展开侧边栏"
   menu: "打开导航"
+  account_menu: "账户菜单"
   footer: "v%{version}"
 common:
   search: "搜索"
