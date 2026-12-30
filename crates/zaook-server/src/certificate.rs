@@ -1,4 +1,6 @@
 //! 证书库存、站点部署和续签。扫描不授予签发所有权，私钥不进入 SQLite 或响应。
+mod acme;
+mod acme_store;
 mod material;
 mod store;
 #[cfg(test)]
@@ -26,6 +28,7 @@ use crate::{
     audit::sanitize_text,
     db::Db,
     error::AppError,
+    secret::SecretStore,
     website::{self, Website, WebsitePaths},
 };
 pub(crate) use material::PRIVATE_DIR;
@@ -41,6 +44,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/certificates/{id}/auto-renew", put(auto_renew))
         .route("/certificates/{id}/bind", post(bind))
         .route("/certificates/{id}", axum::routing::delete(remove))
+        .merge(acme::routes())
 }
 
 type Reply<T = Value> = Result<Json<ApiResponse<T>>, AppError>;
@@ -372,7 +376,9 @@ async fn install(
             .optional()?;
         let replace = match (existing, renewal) {
             (None, None) => false,
-            (Some((id, source)), Some(expected)) if id == expected && source == "selfsigned" => {
+            (Some((id, source)), Some(expected))
+                if id == expected && matches!(source.as_str(), "selfsigned" | "acme") =>
+            {
                 true
             }
             (Some((_, source)), None) if source == "upload" && c.source == "upload" => true,
@@ -461,14 +467,15 @@ async fn delete_managed(db: &Db, paths: CertPaths, id: i64) -> Result<(), AppErr
         let tx = conn.unchecked_transaction()?;
         let c = store::get(&tx, id)?;
         let dest = material::destination(&paths, &c.name);
-        if !c.managed
+        let managed = !c.discovered && matches!(c.source.as_str(), "selfsigned" | "acme");
+        if !managed
             || !valid_name(&c.name)
             || Path::new(&c.path) != dest.join("cert.pem")
             || Path::new(&c.key_path) != dest.join("key.pem")
         {
             return Err(AppError::forbidden(
                 "certificate_not_managed",
-                "仅允许删除面板签发的自签证书".into(),
+                "仅允许删除面板签发的证书".into(),
             ));
         }
         let bound: bool = tx.query_row(
@@ -684,6 +691,17 @@ async fn renew_one(
     id: i64,
     automatic: bool,
 ) -> Result<CertInfo, AppError> {
+    renew_one_with_secrets(db, paths, nginx, id, automatic, None).await
+}
+
+async fn renew_one_with_secrets(
+    db: &Db,
+    paths: CertPaths,
+    nginx: WebsitePaths,
+    id: i64,
+    automatic: bool,
+    secrets: Option<&SecretStore>,
+) -> Result<CertInfo, AppError> {
     let _guard = RENEWALS.lock().await;
     let c = store::load(db, id).await?;
     if automatic && !c.due(now_unix()) {
@@ -700,6 +718,12 @@ async fn renew_one(
             ..IssueInput::default()
         };
         return sign(db, paths, nginx, input, Some(id)).await;
+    }
+    if c.source == "acme"
+        && let Some(order) = acme_store::latest_order_for_certificate(db, id).await?
+        && let Some(secrets) = secrets
+    {
+        return acme::renew_builtin(db, paths, nginx, id, order, secrets).await;
     }
     let output = external_renew(&c.name, !automatic).await?;
     if !output.ok {
@@ -744,7 +768,16 @@ pub async fn renew_certificate(
             })
             .await?;
         if let Some(id) = id {
-            let c = renew_one(db, paths.clone(), WebsitePaths::from_env(), id, false).await?;
+            let secrets = SecretStore::open(&crate::secret::default_data_dir()).ok();
+            let c = renew_one_with_secrets(
+                db,
+                paths.clone(),
+                WebsitePaths::from_env(),
+                id,
+                false,
+                secrets.as_ref(),
+            )
+            .await?;
             return Ok(RenewOutput {
                 ok: true,
                 exit_code: 0,
@@ -762,6 +795,7 @@ pub fn start_scheduler(state: AppState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let access = FileAccess {
             state,
+            user_id: 0,
             actor: "system".into(),
             role: "admin".into(),
             ip: "".into(),
@@ -782,10 +816,27 @@ pub fn start_scheduler(state: AppState) {
                 continue;
             };
             let now = now_unix();
+            let secrets = access
+                .state
+                .config
+                .storage
+                .db_path
+                .parent()
+                .map(SecretStore::open)
+                .transpose()
+                .ok()
+                .flatten();
             for c in list.items.into_iter().filter(|c| c.due(now)) {
                 let started = Instant::now();
-                let result =
-                    renew_one(db, paths.clone(), WebsitePaths::from_env(), c.id, true).await;
+                let result = renew_one_with_secrets(
+                    db,
+                    paths.clone(),
+                    WebsitePaths::from_env(),
+                    c.id,
+                    true,
+                    secrets.as_ref(),
+                )
+                .await;
                 if let Err(err) = access
                     .audited(
                         "certificate.renew",
@@ -878,12 +929,23 @@ async fn created(
 
 async fn renew(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<CertInfo> {
     let started = Instant::now();
-    let result = renew_one(
+    let secrets = access
+        .state
+        .config
+        .storage
+        .db_path
+        .parent()
+        .map(SecretStore::open)
+        .transpose()
+        .ok()
+        .flatten();
+    let result = renew_one_with_secrets(
         &access.state.db,
         CertPaths::from_env(),
         WebsitePaths::from_env(),
         id,
         false,
+        secrets.as_ref(),
     )
     .await;
     let data = access

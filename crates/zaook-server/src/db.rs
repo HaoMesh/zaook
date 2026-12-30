@@ -754,6 +754,57 @@ UPDATE roles SET permissions_json = '["system.read","audit.read","files.read","f
 UPDATE roles SET permissions_json = '["system.read","files.read","metrics.read","terminal.read","network.read","docker.read","ops.read","ports.read","apps.read","websites.read","website.read","certificates.read","databases.read","firewalls.read","ssh.read","syslog.read","mail.read","agents.read","ftp.read","backups.read","monitor.read","toolbox.read"]', updated_at = CAST(strftime('%s', 'now') AS INTEGER) WHERE name = 'viewer' AND builtin = 1;
 "#,
     ),
+    (
+        25,
+        r#"
+CREATE TABLE IF NOT EXISTS ssl_acme_accounts (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT NOT NULL UNIQUE,
+  directory_url TEXT NOT NULL,
+  email       TEXT NOT NULL DEFAULT '',
+  account_url TEXT NOT NULL DEFAULT '',
+  key_pem     TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ssl_dns_accounts (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT NOT NULL UNIQUE,
+  provider    TEXT NOT NULL,
+  credentials TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ssl_acme_orders (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  certificate_id INTEGER,
+  account_id    INTEGER NOT NULL,
+  dns_account_id INTEGER,
+  name          TEXT NOT NULL,
+  domains       TEXT NOT NULL,
+  challenge     TEXT NOT NULL CHECK(challenge IN ('http-01','dns-01')),
+  status        TEXT NOT NULL,
+  detail        TEXT NOT NULL DEFAULT '',
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL
+);
+"#,
+    ),
+    (
+        26,
+        r#"
+CREATE TABLE IF NOT EXISTS user_resource_scopes (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  resource_type TEXT NOT NULL,
+  resource_id   TEXT NOT NULL,
+  actions_json  TEXT NOT NULL DEFAULT '["read"]',
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  UNIQUE(user_id, resource_type, resource_id)
+);
+"#,
+    ),
 ];
 
 fn now_unix() -> i64 {
@@ -966,6 +1017,7 @@ pub struct AuditRow {
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    data_dir: Arc<std::sync::RwLock<PathBuf>>,
 }
 
 impl Db {
@@ -979,9 +1031,26 @@ impl Db {
              PRAGMA busy_timeout = 5000;",
         )?;
         run_migrations(&mut conn)?;
+        let data_dir = parent_dir(path).to_path_buf();
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            data_dir: Arc::new(std::sync::RwLock::new(data_dir)),
         })
+    }
+
+    pub(crate) fn set_data_dir(&self, dir: &Path) {
+        if let Ok(mut slot) = self.data_dir.write() {
+            *slot = dir.to_path_buf();
+        }
+    }
+
+    pub(crate) fn secret_store(&self) -> Result<crate::secret::SecretStore, AppError> {
+        let dir = self
+            .data_dir
+            .read()
+            .map_err(|_| AppError::Internal("database data dir lock poisoned".into()))?
+            .clone();
+        crate::secret::SecretStore::open(&dir)
     }
 
     pub async fn open_async(path: PathBuf) -> Result<Self, AppError> {
@@ -1112,6 +1181,15 @@ impl Db {
     }
 
     pub async fn record_metric(&self, point: MetricPoint) -> Result<(), AppError> {
+        self.record_metric_with_retention(point, 86_400).await
+    }
+
+    pub async fn record_metric_with_retention(
+        &self,
+        point: MetricPoint,
+        retention_secs: i64,
+    ) -> Result<(), AppError> {
+        let retention_secs = retention_secs.max(3600);
         self.with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             let top_procs = serde_json::to_string(&point.top_procs).unwrap_or_else(|_| "[]".into());
@@ -1135,7 +1213,7 @@ impl Db {
             )?;
             tx.execute(
                 "DELETE FROM metric_samples WHERE ts < ?1",
-                [point.ts - 86_400],
+                [point.ts - retention_secs],
             )?;
             tx.commit()?;
             Ok(())
@@ -1241,6 +1319,18 @@ impl Db {
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    pub async fn count_alert_notifications_since(&self, since_ts: i64) -> Result<u32, AppError> {
+        self.with_conn(move |c| {
+            let count: i64 = c.query_row(
+                "SELECT COUNT(*) FROM alert_events WHERE ts >= ?1 AND sent > 0",
+                [since_ts],
+                |row| row.get(0),
+            )?;
+            Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
         })
         .await
     }
@@ -1648,7 +1738,18 @@ impl Db {
         ts: i64,
         rows: &[ProcessSnapshotRow],
     ) -> Result<(), AppError> {
+        self.insert_process_snapshots_with_retention(ts, rows, 86_400)
+            .await
+    }
+
+    pub async fn insert_process_snapshots_with_retention(
+        &self,
+        ts: i64,
+        rows: &[ProcessSnapshotRow],
+        retention_secs: i64,
+    ) -> Result<(), AppError> {
         let rows = rows.to_vec();
+        let retention_secs = retention_secs.max(3600);
         self.with_conn(move |c| {
             let tx = c.unchecked_transaction()?;
             for row in &rows {
@@ -1658,7 +1759,10 @@ impl Db {
                     params![ts, row.pid, row.name, row.cpu, row.mem, row.cmd],
                 )?;
             }
-            tx.execute("DELETE FROM process_snapshots WHERE ts < ?1", [ts - 86_400])?;
+            tx.execute(
+                "DELETE FROM process_snapshots WHERE ts < ?1",
+                [ts - retention_secs],
+            )?;
             tx.commit()?;
             Ok(())
         })

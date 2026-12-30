@@ -28,7 +28,54 @@ use crate::{
     db::Db,
     error::AppError,
     files::Directory,
+    secret::SecretStore,
 };
+
+fn secret_store(state: &AppState) -> Result<SecretStore, AppError> {
+    let dir = state
+        .config
+        .storage
+        .db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    SecretStore::open(dir)
+}
+
+fn decrypt_password(secrets: &SecretStore, stored: &str) -> Result<String, AppError> {
+    if stored.is_empty() {
+        Ok(String::new())
+    } else if stored.starts_with("v1:") {
+        secrets.decrypt(stored)
+    } else {
+        Ok(stored.to_string())
+    }
+}
+
+/// 启动时把旧版本明文数据库密码加密，保证静态存储不再出现明文。
+pub(crate) async fn encrypt_legacy_passwords(
+    db: &Db,
+    secrets: &SecretStore,
+) -> Result<(), AppError> {
+    let secrets = secrets.clone();
+    db.with_conn(move |conn| {
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, password FROM database_instances WHERE password <> '' AND password NOT LIKE 'v1:%'",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (id, plain) in rows {
+            let encrypted = secrets.encrypt(&plain)?;
+            conn.execute(
+                "UPDATE database_instances SET password = ?1 WHERE id = ?2",
+                params![encrypted, id],
+            )?;
+        }
+        Ok(())
+    })
+    .await
+}
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -130,7 +177,7 @@ struct DatabaseInput {
 }
 
 #[derive(Serialize)]
-struct DatabaseInstance {
+pub(crate) struct DatabaseInstance {
     id: i64,
     name: String,
     driver: String,
@@ -143,6 +190,12 @@ struct DatabaseInstance {
     database_path: String,
     created_at: i64,
     updated_at: i64,
+}
+
+impl DatabaseInstance {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -597,25 +650,53 @@ async fn list_instances(db: &Db) -> Result<Vec<DatabaseInstance>, AppError> {
     .await
 }
 
-async fn get_instance(db: &Db, id: i64) -> Result<DatabaseInstance, AppError> {
+pub(crate) async fn instance_name(db: &Db, id: i64) -> Result<Option<String>, AppError> {
     db.with_conn(move |conn| {
-        conn.query_row(
-            "SELECT * FROM database_instances WHERE id = ?1",
-            [id],
-            row_to_instance,
-        )
-        .optional()?
-        .ok_or_else(not_found)
+        Ok(conn
+            .query_row(
+                "SELECT name FROM database_instances WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?)
     })
     .await
+}
+
+pub(crate) async fn get_instance(
+    db: &Db,
+    id: i64,
+    secrets: &SecretStore,
+) -> Result<DatabaseInstance, AppError> {
+    let mut instance = db
+        .with_conn(move |conn| {
+            conn.query_row(
+                "SELECT * FROM database_instances WHERE id = ?1",
+                [id],
+                row_to_instance,
+            )
+            .optional()?
+            .ok_or_else(not_found)
+        })
+        .await?;
+    instance.password = decrypt_password(secrets, &instance.password)?;
+    Ok(instance)
 }
 
 async fn save_instance(
     db: &Db,
     id: Option<i64>,
     instance: DatabaseInstance,
+    secrets: &SecretStore,
 ) -> Result<DatabaseInstance, AppError> {
-    db.with_conn(move |conn| {
+    let plain = instance.password.clone();
+    let stored = if plain.is_empty() {
+        String::new()
+    } else {
+        secrets.encrypt(&plain)?
+    };
+    let mut saved = db
+        .with_conn(move |conn| {
         // 用同一条语句保留原密码、创建时间并取得最终记录，避免先读再写覆盖并发更新。
         let sql = if id.is_some() {
             "UPDATE database_instances SET name = ?2, driver = ?3, host = ?4, port = ?5,
@@ -636,7 +717,7 @@ async fn save_instance(
                 instance.host,
                 instance.port,
                 instance.username,
-                instance.password,
+                stored,
                 instance.database_path,
                 instance.updated_at,
             ],
@@ -653,7 +734,9 @@ async fn save_instance(
             invalid("database_name_exists", "实例名称已存在")
         }
         _ => err,
-    })
+    })?;
+    saved.password = decrypt_password(secrets, &saved.password)?;
+    Ok(saved)
 }
 
 async fn delete_instance(db: &Db, id: i64) -> Result<String, AppError> {
@@ -674,7 +757,25 @@ async fn delete_instance(db: &Db, id: i64) -> Result<String, AppError> {
 // ---------------------------------------------------------------------------
 
 async fn list(access: FileAccess) -> Reply<DatabaseList> {
-    let items = list_instances(&access.state.db).await?;
+    let mut items = list_instances(&access.state.db).await?;
+    if access.role != "admin" {
+        let mut kept = Vec::with_capacity(items.len());
+        for instance in items {
+            if crate::resource_scope::is_resource_allowed(
+                &access.state.db,
+                access.user_id,
+                &access.role,
+                "database",
+                &instance.name,
+                "read",
+            )
+            .await?
+            {
+                kept.push(instance);
+            }
+        }
+        items = kept;
+    }
     let drivers = tokio::task::spawn_blocking(|| drivers_status(&DatabasePaths::from_env()))
         .await
         .map_err(|e| AppError::Internal(format!("database.probe: {e}")))?;
@@ -714,9 +815,45 @@ async fn save(
     let result = async {
         let Json(input) = payload.map_err(bad_request)?;
         let instance = validate_input(input, &DatabasePaths::from_env())?;
+        let secrets = secret_store(&access.state)?;
+        if let Some(existing_id) = id {
+            let old = get_instance(&access.state.db, existing_id, &secrets).await?;
+            if !crate::resource_scope::is_resource_allowed(
+                &access.state.db,
+                access.user_id,
+                &access.role,
+                "database",
+                &old.name,
+                "manage",
+            )
+            .await?
+            {
+                return Err(AppError::api(
+                    StatusCode::FORBIDDEN,
+                    "resource_scope_denied",
+                    "resource scope denied",
+                ));
+            }
+        }
+        if !crate::resource_scope::is_resource_allowed(
+            &access.state.db,
+            access.user_id,
+            &access.role,
+            "database",
+            &instance.name,
+            "manage",
+        )
+        .await?
+        {
+            return Err(AppError::api(
+                StatusCode::FORBIDDEN,
+                "resource_scope_denied",
+                "resource scope denied",
+            ));
+        }
         target = sanitize_text(&instance.name);
         detail["driver"] = json!(sanitize_text(&instance.driver));
-        save_instance(&access.state.db, id, instance).await
+        save_instance(&access.state.db, id, instance, &secrets).await
     }
     .await;
     let data = access
@@ -747,7 +884,7 @@ async fn remove(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply {
 }
 
 async fn execute(state: &AppState, id: i64, op: Operation) -> Result<Vec<DatabaseEntry>, AppError> {
-    let instance = get_instance(&state.db, id).await?;
+    let instance = get_instance(&state.db, id, &secret_store(state)?).await?;
     if instance.driver == "sqlite" {
         let config = state.config.clone();
         return tokio::task::spawn_blocking(move || {
@@ -1194,10 +1331,13 @@ mod tests {
     #[tokio::test]
     async fn metadata_preserves_password_and_rejects_duplicate_names() {
         let db = Db::open(Path::new(":memory:")).unwrap();
+        let secrets = SecretStore::from_hex(&hex::encode([5u8; 32])).unwrap();
         let instance = || validate_input(input("mysql"), &paths()).unwrap();
-        let saved = save_instance(&db, None, instance()).await.unwrap();
+        let saved = save_instance(&db, None, instance(), &secrets)
+            .await
+            .unwrap();
         assert_eq!(
-            save_instance(&db, None, instance())
+            save_instance(&db, None, instance(), &secrets)
                 .await
                 .err()
                 .unwrap()
@@ -1211,6 +1351,7 @@ mod tests {
             &db,
             Some(saved.id),
             validate_input(change, &paths()).unwrap(),
+            &secrets,
         )
         .await
         .unwrap();
@@ -1220,13 +1361,54 @@ mod tests {
         assert_eq!(list[0]["name"], "new_name");
         assert!(list[0].get("password").is_none());
         assert_eq!(list[0]["has_password"], true);
+        // 静态存储中只能是密文，且旧明文会在启动迁移时加密。
+        let stored: String = db
+            .with_conn(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT password FROM database_instances WHERE id = ?1",
+                    [saved.id],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(stored.starts_with("v1:") && !stored.contains("private$'value"));
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE database_instances SET password = 'legacy-plain' WHERE id = ?1",
+                [saved.id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        encrypt_legacy_passwords(&db, &secrets).await.unwrap();
+        let migrated: String = db
+            .with_conn(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT password FROM database_instances WHERE id = ?1",
+                    [saved.id],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(migrated.starts_with("v1:") && !migrated.contains("legacy-plain"));
+        assert_eq!(
+            decrypt_password(&secrets, &migrated).unwrap(),
+            "legacy-plain"
+        );
         delete_instance(&db, saved.id).await.unwrap();
         assert_eq!(
-            get_instance(&db, saved.id).await.err().unwrap().code(),
+            get_instance(&db, saved.id, &secrets)
+                .await
+                .err()
+                .unwrap()
+                .code(),
             "not_found"
         );
         assert_eq!(
-            save_instance(&db, Some(saved.id), instance())
+            save_instance(&db, Some(saved.id), instance(), &secrets)
                 .await
                 .err()
                 .unwrap()

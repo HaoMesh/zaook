@@ -3,6 +3,8 @@
 //! port:80/tcp、service:http 或 rich:<完整规则>，作为单个 URL 路径段编码，
 //! 删除时与当前默认区域逐字比对，不能将请求中的任意文本直接作为命令参数。
 
+mod nft;
+
 use std::{
     env,
     path::{Path, PathBuf},
@@ -54,6 +56,7 @@ pub(crate) struct Rule {
 pub(crate) enum Backend {
     Ufw,
     Firewalld,
+    Nftables,
     #[default]
     None,
 }
@@ -63,6 +66,7 @@ impl Backend {
         match self {
             Backend::Ufw => "ufw",
             Backend::Firewalld => "firewalld",
+            Backend::Nftables => "nftables",
             Backend::None => "none",
         }
     }
@@ -275,6 +279,7 @@ struct Bins {
     ufw: PathBuf,
     firewalld: PathBuf,
     systemctl: PathBuf,
+    nft: PathBuf,
 }
 
 impl Bins {
@@ -288,6 +293,7 @@ impl Bins {
             ufw: bin("ZAOOK_UFW_BIN", "ufw"),
             firewalld: bin("ZAOOK_FIREWALLD_BIN", "firewall-cmd"),
             systemctl: bin("ZAOOK_SYSTEMCTL_BIN", "systemctl"),
+            nft: bin("ZAOOK_NFT_BIN", "nft"),
         }
     }
 
@@ -304,13 +310,15 @@ impl Bins {
                 Err(_) => break,
             }
         }
-        match run(&self.firewalld, &["--list-all"]).await {
-            Ok(output) => return firewalld_status(&output).unwrap_or_default(),
-            Err(e) if e.code() == "firewall_command_failed" => {}
-            Err(_) => return Status::default(),
+        let result = run(&self.firewalld, &["--list-all"]).await;
+        if let Ok(output) = &result
+            && let Some(status) = firewalld_status(output)
+        {
+            return status;
         }
         // firewalld 停止时 --list-all 失败，--state 常以非零退出并写 stderr。
-        if let Ok(state) = command(&self.firewalld, &["--state"], TIMEOUT).await
+        if result.is_err_and(|e| e.code() == "firewall_command_failed")
+            && let Ok(state) = command(&self.firewalld, &["--state"], TIMEOUT, None).await
             && [state.stdout.as_slice(), state.stderr.as_slice()]
                 .iter()
                 .any(|s| s.trim_ascii() == b"not running")
@@ -321,7 +329,7 @@ impl Bins {
                 ..Status::default()
             };
         }
-        Status::default()
+        nft::status(&self.nft).await.unwrap_or_default()
     }
 
     async fn permanent(&self, arg: &str) -> Result<(), AppError> {
@@ -359,6 +367,9 @@ impl Bins {
                     "firewall_unavailable",
                     "无法读取防火墙，请检查安装与权限",
                 ));
+            }
+            (Backend::Nftables, change) => {
+                return nft::apply(&self.nft, current.active, change).await;
             }
             (Backend::Ufw, change) => {
                 let args = match change {
@@ -410,30 +421,54 @@ impl Bins {
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-async fn command(bin: &Path, args: &[&str], limit: Duration) -> Result<Output, AppError> {
+async fn command(
+    bin: &Path,
+    args: &[&str],
+    limit: Duration,
+    input: Option<&[u8]>,
+) -> Result<Output, AppError> {
+    use tokio::io::AsyncWriteExt;
+
     let mut cmd = Command::new(bin);
-    cmd.args(args).env("LC_ALL", "C").stdin(Stdio::null());
-    let mut cmd = tokio::process::Command::from(cmd);
-    tokio::time::timeout(limit, cmd.kill_on_drop(true).output())
-        .await
-        .map_err(|_| {
-            AppError::api(
-                StatusCode::GATEWAY_TIMEOUT,
-                "firewall_timeout",
-                "防火墙命令执行超时",
-            )
-        })?
-        .map_err(|_| {
-            AppError::api(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "firewall_unavailable",
-                "无法执行防火墙命令",
-            )
+    cmd.args(args)
+        .env("LC_ALL", "C")
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
         })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut cmd = tokio::process::Command::from(cmd);
+    tokio::time::timeout(limit, async {
+        let mut child = cmd.kill_on_drop(true).spawn()?;
+        if let Some(input) = input {
+            child.stdin.take().unwrap().write_all(input).await?;
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| {
+        AppError::api(
+            StatusCode::GATEWAY_TIMEOUT,
+            "firewall_timeout",
+            "防火墙命令执行超时",
+        )
+    })?
+    .map_err(|_| {
+        AppError::api(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "firewall_unavailable",
+            "无法执行防火墙命令",
+        )
+    })
 }
 
 async fn run(bin: &Path, args: &[&str]) -> Result<String, AppError> {
-    let output = command(bin, args, TIMEOUT).await?;
+    checked_output(command(bin, args, TIMEOUT, None).await?)
+}
+
+fn checked_output(output: Output) -> Result<String, AppError> {
     if !output.status.success() {
         return Err(AppError::api(
             StatusCode::BAD_GATEWAY,
@@ -457,6 +492,7 @@ pub(crate) fn health_summary() -> Option<String> {
             let name = match status.backend {
                 Backend::Ufw => "UFW",
                 Backend::Firewalld => "firewalld",
+                Backend::Nftables => "nftables · zaook_filter",
                 Backend::None => return None,
             };
             let state = if status.active {
@@ -767,7 +803,7 @@ mod tests {
         fs::write(&bin, "#!/bin/sh\nif [ \"$1\" = slow ]; then exec sleep 2; fi\necho secret=value >&2; exit 1\n").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
-            command(&bin, &["slow"], Duration::from_millis(40))
+            command(&bin, &["slow"], Duration::from_millis(40), None)
                 .await
                 .unwrap_err()
                 .code(),
@@ -780,6 +816,7 @@ mod tests {
             ufw: bin,
             firewalld: dir.join("missing"),
             systemctl: dir.join("missing"),
+            nft: dir.join("missing"),
         };
         let status = bins.status().await;
         assert!(!status.available && !status.active && status.rules.is_empty());

@@ -4,7 +4,7 @@
 
 ## 项目状态
 
-当前版本 **`0.1.2`**（见 `Cargo.toml`）。支持 Debian 12/13 与 Ubuntu 24.04，目标环境为 1C1G 低配 VPS；后端 Rust（tokio + axum + rusqlite），前端 NSH 0.11.1 纯 Rust WASM，前端资源经 `rust-embed` 内嵌为单二进制交付。常驻内存基线见 [性能与稳定性基线](docs/performance.md)。
+当前版本 **`0.1.3`**（见 `Cargo.toml`）。支持 Debian 12/13 与 Ubuntu 24.04，目标环境为 1C1G 低配 VPS；后端 Rust（tokio + axum + rusqlite），前端 NSH 0.11.1 纯 Rust WASM，前端资源经 `rust-embed` 内嵌为单二进制交付。常驻内存基线见 [性能与稳定性基线](docs/performance.md)。
 
 ## 功能一览
 
@@ -55,6 +55,8 @@
 - 接口、路由表、连接列表与实时流量
 - firewalld 区域切换、服务管理、端口 / 富规则 / 服务规则增删与区域作用域
 - UFW 状态查看与规则管理
+- 原生 nftables 自管入站规则、Docker 映射端口卫士（按宿主机端口与来源网段限制 Docker 网桥 DNAT 转发，均为运行时规则）
+- Fail2ban Jail 状态查看、封禁/解封/重载（受防误锁保护）；基于独立 `inet zaook_geoip` 表的 GeoIP 地区访问控制与网段库导入
 
 ### Docker 管理
 
@@ -68,6 +70,10 @@
 - TOTP 两步验证（RFC 6238，6 位 / 30 秒），登录二次校验、设置页开启与关闭
 - 用户管理（创建、角色调整、重置密码、删除），防自降级 / 自删除 / 删除最后管理员
 - Argon2 密码哈希、登录限流、CSRF 校验、会话管理与会话踢出
+- 面板安全入口和 IPv4 / IPv6 白名单，保存时校验当前来源；反代部署请先设置 [可信代理](docs/deployment.md#45-security)，误锁可用 `reset-access` 恢复
+- 非管理员用户资源作用域（网站/容器/数据库/服务/文件路径，按类型限制 `read` / `manage`）
+- 数据库实例密码与 TOTP 密钥加密存储；Agent 子进程清洗面板环境并施加 CPU/内存/文件大小/句柄上限，超时与中断终止整个进程组
+- 外部认证：OIDC（PKCE + 一次性 state）与 LDAP（纯 Rust LDAPv3，含连接测试），密钥加密存储且不回显
 - 审计日志覆盖登录、用户、设置、应用、进程、服务、计划任务、模块、Docker、通知等操作并脱敏
 
 ### 运维体验
@@ -79,21 +85,25 @@
 
 ### 网站、数据与安全服务模块
 
-- **网站与证书**：Nginx 站点管理、TLS 证书扫描与自签管理（侧栏「网站服务」分组）。
-- **数据服务**：数据库（MySQL / PostgreSQL / SQLite）、FTP 与邮局管理（当前邮局模块为 Postfix / Dovecot 虚拟域名管理，侧栏「数据服务」分组）。
+- **网站与证书**：Nginx 站点管理、TLS 证书扫描、自签管理与内置 ACME 自动申请（HTTP-01 / DNS-01，支持 Cloudflare 与 Webhook DNS 凭据，侧栏「网站服务」分组）。
+- **数据服务**：数据库（MySQL / PostgreSQL / SQLite）、FTP 与邮局管理；邮局页提供「聚合邮箱」与「本机邮局」双 Tab（Postfix / Dovecot 虚拟域名管理保留在本机邮局，侧栏「数据服务」分组）。
+- **聚合邮箱**：多账号 IMAP / SMTP 接入、常用邮箱供应商预设、文件夹与邮件列表、全文搜索、已读/星标/删除、纯文本读信、附件下载与发送、草稿自动保存、10 秒撤销发送与发件队列重试；调试构建可通过 `ZAOOK_MAIL_FIXTURES=1` 启用确定性虚拟数据。
 - **安全与运维聚合**：侧栏「安全」分组统一聚合网络、防火墙、终端、SSH（`sshd_config` 校验回滚与授权公钥）、系统日志（`journald` / `/var/log`）与审计日志；「运维」分组聚合文件、服务、计划任务、工具箱与备份中心。
 
-### 规划中能力（未完成）
+### 多 Agent 协作工作台
 
-- **多 Agent 协作工作台**：当前 `main` 分支仅预留侧栏「Agent」分组占位页面（`crates/zaook-web/src/agents_ui.rs`）、RBAC 权限位与后端 `secret.rs` 凭据加密共享底座，核心工作台功能仍在规划与分支开发中，尚未完成。
-- **聚合邮箱 / 邮局改造**：当前邮局模块仅提供 Postfix / Dovecot 虚拟域名管理；面向多账号聚合邮箱的改造处于规划与分支开发中，尚未完成。
+- **入口与开关**：侧栏「Agent」分组 →「多 Agent 协作」；`agents.enabled` 默认关闭，需在页面显式开启后才允许执行 Agent 任务。
+- **房间与隔离**：每个 Room 对应独立 Git worktree 与分支，支持仓库白名单、Room 成员与模型配置、文件所有权声明、工作树状态/差异查看与清理。
+- **协作机制**：消息流（WebSocket）、`@mention` 接力、`#` 并行委派、`@!` 插话、`[[NO_REPLY]]` 静默、共享记忆与交接上下文打包。
+- **供应商适配**：内置 Antigravity（`agy`）与 OMP（`omp`）适配器，按固定参数启动并解析流式输出。
+- **合并门禁**：按目标分支串行合并队列，运行仓库门禁命令（默认 `bash scripts/check.sh`）；通过后自动 `--no-ff` 合并，失败自动回滚并通知，可切换人工审批、驳回或重试。
 
 ## 技术栈
 
 **后端**
 
 - Rust `1.101.0`（Edition 2024）+ `tokio` + `axum`
-- `rusqlite`（bundled SQLite，WAL 模式，迁移版本 20）
+- `rusqlite`（bundled SQLite，WAL 模式，迁移版本 25）
 - `tracing` / `rust-i18n` / `portable-pty` / `argon2` / `ureq` / `libc`
 
 **前端**
@@ -114,7 +124,10 @@ crates/
     src/rbac.rs          多用户角色与权限矩阵
     src/secret.rs        AES-256-GCM 凭据加密共享底座
     src/database.rs      数据库管理模块
-    src/mail.rs          邮局管理（当前为 Postfix/Dovecot 虚拟域名）
+    src/mail.rs          本机邮局管理（Postfix/Dovecot 虚拟域名）
+    src/mailagg/         聚合邮箱领域服务（IMAP/SMTP、同步、发件队列、虚拟后端）
+    src/agents/          多 Agent 工作台（适配器、worktree、合并队列、编排）
+    src/alert.rs         告警规则引擎与通知渠道
     src/ftp.rs           FTP 管理模块
     src/firewall.rs      防火墙管理模块
     src/ssh.rs           SSH 配置与公钥管理模块
@@ -127,7 +140,8 @@ crates/
     src/apps_ui.rs       应用中心界面
     src/app_icons.rs     应用中心内置品牌图标
     src/ui_layout.rs     统一页面骨架与布局原语
-    src/agents_ui.rs     多 Agent 协作页面（占位，规划中）
+    src/agents_ui.rs     多 Agent 协作页面（房间、成员、消息流、审批与交接）
+    src/mail_ui/         邮局与聚合邮箱界面（mail_ui/aggregator.rs）
     src/desktop_ui/      WebOS 桌面模式界面（实验性）
     src/docker_ui/       Docker 管理界面
     src/files_ui/        文件管理与磁盘分析界面

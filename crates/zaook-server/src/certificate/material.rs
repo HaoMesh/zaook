@@ -184,7 +184,10 @@ fn algorithm(text: &str) -> String {
     }
 }
 
-fn run_openssl(paths: &CertPaths, args: &[&str]) -> Result<(i32, String, String), AppError> {
+pub(super) fn run_openssl(
+    paths: &CertPaths,
+    args: &[&str],
+) -> Result<(i32, String, String), AppError> {
     let mut attempt = 0;
     let output = loop {
         match Command::new(&paths.openssl_bin).args(args).output() {
@@ -230,7 +233,11 @@ pub fn openssl_status(paths: &CertPaths) -> OpenSslStatus {
     }
 }
 
-fn openssl(paths: &CertPaths, args: &[&str], message: &'static str) -> Result<String, AppError> {
+pub(super) fn openssl(
+    paths: &CertPaths,
+    args: &[&str],
+    message: &'static str,
+) -> Result<String, AppError> {
     let (code, out, _) = run_openssl(paths, args)?;
     if code != 0 {
         return Err(invalid("certificate_openssl_error", message));
@@ -514,7 +521,12 @@ pub(super) struct Prepared {
     pub dest: PathBuf,
 }
 
-fn finish(paths: &CertPaths, stage: Stage, name: &str, source: &str) -> Result<Prepared, AppError> {
+pub(super) fn finish(
+    paths: &CertPaths,
+    stage: Stage,
+    name: &str,
+    source: &str,
+) -> Result<Prepared, AppError> {
     let cert = stage.0.join("cert.pem");
     let key = stage.0.join("key.pem");
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;

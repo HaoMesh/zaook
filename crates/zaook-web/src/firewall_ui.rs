@@ -1,5 +1,9 @@
 //! 独立防火墙页面。刷新只读取系统状态，重载与启停都需要明确确认。
-//! 页内子 Tab 承载端口规则、IP 封禁（含防误锁 dry-run）、端口转发与安全体检报告。
+//! 页内子 Tab 承载端口规则、IP 封禁、端口转发、Docker 映射端口卫士与安全体检报告。
+mod guard;
+use guard::{GuardEditor, GuardStatus, guard_view};
+mod fail2ban;
+mod geoip;
 use std::{net::IpAddr, rc::Rc};
 
 use nsh_base::{SelectEntry, SelectItem, checkbox, select, theme};
@@ -206,15 +210,18 @@ fn now_secs() -> i64 {
     (nsh_core::time::unix_ms() / 1000.0) as i64
 }
 
+fn port_number(s: &str) -> Option<u16> {
+    s.parse::<u16>()
+        .ok()
+        .filter(|&n| n > 0 && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn valid_port(value: &str) -> bool {
-    let number = |s: &str| {
-        s.parse::<u16>()
-            .ok()
-            .filter(|&n| n > 0 && s.bytes().all(|b| b.is_ascii_digit()))
-    };
     match value.split_once(':') {
-        Some((start, end)) => matches!((number(start), number(end)), (Some(a), Some(b)) if a <= b),
-        None => number(value).is_some(),
+        Some((start, end)) => {
+            matches!((port_number(start), port_number(end)), (Some(a), Some(b)) if a <= b)
+        }
+        None => port_number(value).is_some(),
     }
 }
 
@@ -238,6 +245,7 @@ fn valid_source(value: &str) -> bool {
 
 #[derive(Clone, Copy, PartialEq)]
 struct Editor {
+    nftables: bool,
     action: Signal<SharedString>,
     protocol: Signal<SharedString>,
     port: Signal<String>,
@@ -246,8 +254,9 @@ struct Editor {
 }
 
 impl Editor {
-    fn new() -> Self {
+    fn new(nftables: bool) -> Self {
         Self {
+            nftables,
             action: signal("allow".into()),
             protocol: signal("tcp".into()),
             port: signal(String::new()),
@@ -268,6 +277,9 @@ impl Editor {
         }
         if comment.contains(char::is_control) || comment.trim().chars().count() > 64 {
             return Err(t!("firewall.invalid_comment"));
+        }
+        if self.nftables && comment.trim().len() > 121 {
+            return Err(t!("firewall.nft_comment"));
         }
         Ok(json!({
             "action": self.action.get_untracked().as_ref(),
@@ -371,6 +383,9 @@ enum Tab {
     Rules,
     Bans,
     Forwards,
+    Guard,
+    Fail2ban,
+    GeoIp,
     Security,
 }
 
@@ -385,6 +400,8 @@ enum Dialog {
     BanDelete { id: i64, ip: String },
     ForwardAdd(ForwardEditor),
     ForwardDelete { id: i64, description: String },
+    GuardApply(GuardEditor),
+    GuardDisable,
 }
 
 #[derive(Clone, Copy)]
@@ -393,6 +410,7 @@ struct State {
     status: Signal<Option<Rc<Status>>>,
     bans: Signal<Option<Rc<BansData>>>,
     forwards: Signal<Option<Rc<ForwardsData>>>,
+    guard: Signal<Option<Result<Rc<GuardStatus>, SharedString>>>,
     scans: Signal<Option<Rc<ScansData>>>,
     selected_scan: Signal<Option<i64>>,
     loading: Signal<bool>,
@@ -416,6 +434,7 @@ impl State {
             status: signal(None),
             bans: signal(None),
             forwards: signal(None),
+            guard: signal(None),
             scans: signal(None),
             selected_scan: signal(None),
             loading: signal(false),
@@ -435,6 +454,11 @@ impl State {
             || self
                 .status
                 .with(|s| s.as_ref().is_none_or(|s| !s.available))
+    }
+
+    fn nftables(self) -> bool {
+        self.status
+            .with(|s| s.as_ref().is_some_and(|s| s.backend == "nftables"))
     }
 
     fn write_disabled(self) -> bool {
@@ -458,6 +482,7 @@ impl State {
         });
         self.load_bans();
         self.load_forwards();
+        self.load_guard();
         self.load_scans();
     }
 
@@ -536,13 +561,13 @@ impl State {
                     t!("firewall.deleted"),
                 )
             }
-            Dialog::Toggle(enabled) => (
+            Dialog::Toggle(enabled) if !self.nftables() => (
                 "POST",
                 format!("{API}/toggle"),
                 Some(json!({"enabled":enabled})),
                 t!("firewall.toggled"),
             ),
-            Dialog::Reload => (
+            Dialog::Reload if !self.nftables() => (
                 "POST",
                 format!("{API}/reload"),
                 None,
@@ -731,6 +756,8 @@ pub fn firewall_page() -> impl IntoElement {
 
 fn page_view(state: State) -> View {
     let tabs = chip_group()
+        .w_full()
+        .min_w(px(0.0))
         .child(filter_chip(
             t!("firewall.tab_rules"),
             move || state.tab.get() == Tab::Rules,
@@ -745,6 +772,21 @@ fn page_view(state: State) -> View {
             t!("firewall.tab_forwards"),
             move || state.tab.get() == Tab::Forwards,
             move || state.tab.set(Tab::Forwards),
+        ))
+        .child(filter_chip(
+            t!("firewall.tab_guard"),
+            move || state.tab.get() == Tab::Guard,
+            move || state.tab.set(Tab::Guard),
+        ))
+        .child(filter_chip(
+            t!("firewall.tab_fail2ban"),
+            move || state.tab.get() == Tab::Fail2ban,
+            move || state.tab.set(Tab::Fail2ban),
+        ))
+        .child(filter_chip(
+            t!("firewall.tab_geoip"),
+            move || state.tab.get() == Tab::GeoIp,
+            move || state.tab.set(Tab::GeoIp),
         ))
         .child(filter_chip(
             t!("firewall.tab_security"),
@@ -762,11 +804,22 @@ fn page_view(state: State) -> View {
                 Icon::Refresh,
                 t!("common.refresh"),
                 || false,
-                move || state.busy.get() || state.loading.get() || state.scan_busy.get(),
+                move || {
+                    state.busy.get()
+                        || state.loading.get()
+                        || state.scan_busy.get()
+                        || state.guard.with(Option::is_none)
+                },
                 move || state.load(),
             )),
         ))
-        .child(dynamic(move || state.error.get().map(error_state)))
+        .child(dynamic(move || {
+            if matches!(state.tab.get(), Tab::Guard | Tab::Fail2ban | Tab::GeoIp) {
+                None
+            } else {
+                state.error.get().map(error_state)
+            }
+        }))
         .child(dynamic(move || {
             state
                 .notice
@@ -777,6 +830,9 @@ fn page_view(state: State) -> View {
             Tab::Rules => rules_view(state),
             Tab::Bans => bans_view(state),
             Tab::Forwards => forwards_view(state),
+            Tab::Guard => guard_view(state),
+            Tab::Fail2ban => fail2ban::fail2ban_tab(|| !read_only()),
+            Tab::GeoIp => geoip::geoip_tab(|| !read_only()),
             Tab::Security => security_view(state),
         }));
     view()
@@ -800,10 +856,17 @@ fn badges(status: &Status) -> View {
     let name = match status.backend.as_str() {
         "ufw" => t!("firewall.ufw"),
         "firewalld" => t!("firewall.firewalld"),
+        "nftables" => t!("firewall.nftables"),
         _ => t!("firewall.none"),
     };
     let (label, tone) = if !status.available {
         (t!("firewall.unavailable"), Tone::Warning)
+    } else if status.backend == "nftables" {
+        if status.active {
+            (t!("firewall.nft_active"), Tone::Success)
+        } else {
+            (t!("firewall.nft_inactive"), Tone::Muted)
+        }
     } else if status.active {
         (t!("firewall.active"), Tone::Success)
     } else {
@@ -831,21 +894,27 @@ fn rules_view(state: State) -> View {
             dynamic(move || state.status.get().map(|status| badges(&status))),
             action_group()
                 .max_w_full()
-                .child(button_secondary_state(
-                    t!("firewall.reload"),
-                    move || state.disabled() || !active(state),
-                    move || state.open(Dialog::Reload),
-                ))
-                .child(button_secondary_state(
+                .child(when(
+                    move || !state.nftables(),
                     move || {
-                        if active(state) {
-                            t!("firewall.disable")
-                        } else {
-                            t!("firewall.enable")
-                        }
+                        action_group()
+                            .child(button_secondary_state(
+                                t!("firewall.reload"),
+                                move || state.disabled() || !active(state),
+                                move || state.open(Dialog::Reload),
+                            ))
+                            .child(button_secondary_state(
+                                move || {
+                                    if active(state) {
+                                        t!("firewall.disable")
+                                    } else {
+                                        t!("firewall.enable")
+                                    }
+                                },
+                                move || state.disabled(),
+                                move || state.open(Dialog::Toggle(!active(state))),
+                            ))
                     },
-                    move || state.disabled(),
-                    move || state.open(Dialog::Toggle(!active(state))),
                 ))
                 .child(button_primary_state(
                     t!("firewall.add"),
@@ -856,8 +925,12 @@ fn rules_view(state: State) -> View {
                                     .is_some_and(|s| s.backend == "firewalld" && !s.active)
                             })
                     },
-                    move || state.open(Dialog::Add(Editor::new())),
+                    move || state.open(Dialog::Add(Editor::new(state.nftables()))),
                 )),
+        ))
+        .child(when(
+            move || state.nftables(),
+            || inline_alert(t!("firewall.nft_hint"), || Tone::Info),
         ))
         .child(
             table_panel()
@@ -886,7 +959,7 @@ fn rule_rows(state: State) -> View {
     if !status.available {
         return empty_state(t!("firewall.none"), Some(t!("firewall.no_backend")), None);
     }
-    if !status.active {
+    if !status.active && status.backend != "nftables" {
         let hint = if status.backend == "ufw" {
             t!("firewall.ufw_inactive")
         } else {
@@ -1410,6 +1483,8 @@ fn editor(state: State, ed: Editor) -> View {
         .with(|s| s.as_ref().is_some_and(|s| s.backend == "firewalld"))
     {
         t!("firewall.audit_only")
+    } else if ed.nftables {
+        t!("firewall.nft_comment")
     } else {
         t!("firewall.comment_hint")
     };
@@ -1620,6 +1695,26 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 true,
             )
         }
+        Dialog::GuardApply(ed) => {
+            body = body.child(guard::editor(state, ed));
+            (
+                t!("firewall.guard_title"),
+                t!("firewall.guard_confirm"),
+                600.0,
+                true,
+            )
+        }
+        Dialog::GuardDisable => {
+            body = body.child(inline_alert(t!("firewall.guard_disable_warning"), || {
+                Tone::Warning
+            }));
+            (
+                t!("firewall.guard_disable"),
+                t!("firewall.guard_confirm_disable"),
+                480.0,
+                true,
+            )
+        }
         Dialog::ForwardAdd(ed) => {
             body = body.child(forward_editor(state, ed));
             (
@@ -1656,6 +1751,8 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
         Some(Dialog::BanAdd(ed)) => state.submit_ban(ed),
         Some(Dialog::BanConfirm { id, .. }) => state.confirm_ban(id),
         Some(Dialog::BanDelete { id, .. }) => state.delete_ban(id),
+        Some(Dialog::GuardApply(ed)) => state.submit_guard(Some(ed)),
+        Some(Dialog::GuardDisable) => state.submit_guard(None),
         Some(Dialog::ForwardAdd(ed)) => state.submit_forward(ed),
         Some(Dialog::ForwardDelete { id, .. }) => state.delete_forward(id),
         _ => state.submit(),
@@ -1685,7 +1782,7 @@ mod tests {
     #[test]
     fn editor_validates_and_trims_payload_before_submit() {
         crate::with_page_owner(|| {
-            let ed = Editor::new();
+            let ed = Editor::new(false);
             for port in [
                 "", "0", "+1", "65536", "1:0", "2:1", "1:65536", "1:2:3", "22,80",
             ] {
@@ -1719,6 +1816,15 @@ mod tests {
             );
             ed.comment.set("界".repeat(64));
             assert!(ed.payload().is_ok());
+            let nft = Editor {
+                nftables: true,
+                ..ed
+            };
+            assert!(nft.payload().is_err());
+            nft.comment.set(format!("{}a", "界".repeat(40)));
+            assert!(nft.payload().is_ok());
+            nft.comment.set(format!("{}ab", "界".repeat(40)));
+            assert!(nft.payload().is_err());
             ed.comment.set("界".repeat(65));
             assert!(ed.payload().is_err());
             ed.comment.set("test\n".into());
@@ -1753,6 +1859,46 @@ mod tests {
             fwd.target_host.set("host.local".into());
             assert!(fwd.payload().is_err());
         });
+    }
+
+    #[component]
+    fn NftSurface() -> impl IntoElement {
+        let state = State::new();
+        state.status.set(Some(Rc::new(Status {
+            backend: "nftables".into(),
+            available: true,
+            active: false,
+            rules: vec![],
+        })));
+        assert!(!state.disabled());
+        page_view(state)
+    }
+
+    #[test]
+    fn nft_missing_table_offers_rules_not_service_controls() {
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(1280.0), Points(800.0)));
+        core.mount_root(&Root::new::<NftSurface>(|| ()));
+        let mounted = core.commit().unwrap().items;
+        let has = |key: &str| {
+            mounted.iter().any(
+                |item| matches!(item, MountItem::Text { text, .. } if text.text.ends_with(key)),
+            )
+        };
+        for key in [
+            "firewall.nftables",
+            "firewall.nft_hint",
+            "firewall.add",
+            "firewall.empty",
+        ] {
+            assert!(has(key), "missing {key}");
+        }
+        for key in [
+            "firewall.enable",
+            "firewall.reload",
+            "firewall.firewalld_inactive",
+        ] {
+            assert!(!has(key), "unexpected {key}");
+        }
     }
 
     #[component]
@@ -1818,6 +1964,14 @@ mod tests {
                 }],
             }],
         })));
+        state.guard.set(Some(Ok(Rc::new(
+            serde_json::from_value(json!({
+                "available": true, "active": true,
+                "ports": [{"port":8443,"protocol":"tcp"}],
+                "allowlist": ["2001:db8::/64"], "detail": "Guard online"
+            }))
+            .unwrap(),
+        ))));
         state.selected_scan.set(Some(9));
         page_view(state)
     }
@@ -1938,6 +2092,18 @@ mod tests {
             for text in ["18080", "10.0.0.8", "firewall.fwd_planned"] {
                 assert!(has(&mounted, text), "missing {text}");
             }
+            click(&mut core, &mut mounted, "firewall.tab_guard", 0);
+            for label in [
+                "8443/tcp",
+                "2001:db8::/64",
+                "Guard online",
+                "firewall.guard_edit",
+            ] {
+                assert!(has(&mounted, label), "missing {label}");
+            }
+            click(&mut core, &mut mounted, "firewall.guard_disable", 0);
+            assert!(has(&mounted, "firewall.guard_disable_warning"));
+            click(&mut core, &mut mounted, "common.cancel", 0);
             click(&mut core, &mut mounted, "firewall.tab_security", 0);
             for text in [
                 "firewall.scan_score",

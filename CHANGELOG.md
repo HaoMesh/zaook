@@ -2,6 +2,14 @@
 
 版本号规则：当前处于 `0.1.x` 开发阶段，版本号从 `0.1.0` 起步；之后每个任务/迭代只递增第三位（`0.1.1`、`0.1.2`……），不主动升到 `0.2.0` 及以上。
 
+## 0.1.3 — 2026-12-30
+
+- **P4 证书与告警**：内置 ACME（HTTP-01 / DNS-01、Cloudflare / Webhook、自动续签与账户密钥加密）；告警静默时段、每日发送上限、历史采样导出（CSV/JSON）与采样周期/保留天数配置。
+- **P4 防火墙与访问**：Docker 映射端口卫士（独立 `inet zaook_docker_guard` 表）、原生 nftables 自管规则（`inet zaook_filter`）、Fail2ban 可视化管理、GeoIP 地区访问控制（`inet zaook_geoip`）；面板安全入口、IPv4/IPv6 白名单、可信代理与 `reset-access` 恢复命令。
+- **P4 权限与认证**：用户资源作用域（网站/容器/数据库/服务/文件路径，`read`/`manage`）并在路由与列表强制执行；OIDC（PKCE）与 LDAP 外部认证，密钥经 `SecretStore` 加密。
+- **P5 安全与稳定性**：数据库实例密码、TOTP 密钥与通知渠道 SMTP 密码 AES-256-GCM 加密存储并自动迁移旧明文；审计脱敏覆盖凭据、口令短语、签名与 Bearer；Agent 子进程隔离（环境清洗、RLIMIT 资源上限、独立进程组终止）；WebSocket 自定义角色/API Key 权限修复；数据库迁移事务、备份恢复与回滚快照回归；1 核 60 秒长稳压测常驻内存约 51 MB。
+- **P5/P6 兼容性与交付**：提供在 Debian 12 基线环境构建的可移植发布二进制，验证 Debian 12/13、Ubuntu 24.04 运行；统一页面布局、主题/窄屏适配、四步首次引导、在线/离线安装升级脚本与使用/部署文档同步。
+
 ## 0.1.2 — 仓库整理与版本统一
 
 - **版本统一**：`Cargo.toml` / `Cargo.lock` / `crates/zaook-web/nsh.json` / `README.md` / `docs/` 全部对齐到 `0.1.2`；修正 `nsh.json` 版本仍停留在 `0.1.0` 的偏差。

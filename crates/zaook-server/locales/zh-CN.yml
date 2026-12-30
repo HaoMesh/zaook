@@ -54,10 +54,12 @@ errors:
   cannot_change_own_role: "不能修改当前登录账号自身的角色"
   cannot_delete_self: "不能删除当前登录的账号"
 metrics:
-  invalid_range: "不支持的时间范围，可选 1h / 6h / 24h"
+  invalid_range: "不支持的时间范围，可选 1h / 6h / 24h / 7d / 30d"
+  invalid_export: "不支持的导出参数，时间范围可选 1h / 6h / 24h / 7d / 30d，格式可选 csv / json"
+  invalid_config: "历史采样配置无效：采样周期须为 5–300 秒，保留天数须为 1–30 天"
   invalid_alerts_config: "告警配置无效，enabled 必须为布尔值，CPU、内存和磁盘阈值均须为 1 到 100 之间的数字"
 notify:
-  invalid_config: "通知配置无效：请检查渠道类型、回调地址、令牌、接收目标以及持续时间 / 重复间隔的取值范围"
+  invalid_config: "通知配置无效：请检查渠道类型、回调地址、令牌、接收目标以及持续时间、重复间隔、静默时段与每日限次的取值范围"
   kind_cpu: "CPU 使用率"
   kind_memory: "内存使用率"
   kind_disk: "磁盘使用率"

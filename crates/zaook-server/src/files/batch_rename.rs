@@ -2,15 +2,15 @@ use super::*;
 
 #[derive(Deserialize)]
 pub struct BatchRenameBody {
-    items: Vec<RenameItem>,
+    pub(crate) items: Vec<RenameItem>,
     #[serde(default)]
     confirm: Value,
 }
 
 #[derive(Deserialize)]
-struct RenameItem {
-    path: String,
-    name: String,
+pub(crate) struct RenameItem {
+    pub(crate) path: String,
+    pub(crate) name: String,
 }
 
 #[derive(Serialize)]

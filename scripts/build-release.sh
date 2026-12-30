@@ -6,6 +6,7 @@ set -euo pipefail
 readonly LOG_PREFIX="[zaook-build]"
 
 SKIP_FRONTEND=0
+PORTABLE=0
 
 log()  { printf '%s %s\n' "$LOG_PREFIX" "$*"; }
 warn() { printf '%s [警告] %s\n' "$LOG_PREFIX" "$*" >&2; }
@@ -20,6 +21,7 @@ usage() {
 
 选项:
   --skip-frontend   跳过前端构建，直接使用已有的 crates/zaook-server/dist/index.html
+  --portable        使用 Docker 镜像 zaook-builder:debian12 在 Debian 12 基线环境编译后端（glibc ≥ 2.36 可运行）
   -h, --help        显示本帮助信息并退出
 
 依赖工具:
@@ -39,6 +41,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-frontend)
       SKIP_FRONTEND=1
+      ;;
+    --portable)
+      PORTABLE=1
       ;;
     -h|--help)
       usage
@@ -154,9 +159,26 @@ else
   log "已指定 --skip-frontend，跳过前端构建"
 fi
 
-log "开始编译后端: cargo build --release -p zaook-server"
-if ! cargo build --release -p zaook-server; then
-  die "后端编译失败（cargo build --release -p zaook-server）"
+if (( PORTABLE == 1 )); then
+  require_tool "docker" "请安装 Docker 以使用 --portable 构建模式"
+  PORTABLE_IMAGE="${ZAOOK_BUILD_IMAGE:-zaook-builder:debian12}"
+  if ! docker image inspect "$PORTABLE_IMAGE" >/dev/null 2>&1; then
+    die "缺少可移植构建镜像 ${PORTABLE_IMAGE}（基于 debian:12 安装 gcc/libc6-dev/binutils 后 docker commit）"
+  fi
+  log "开始在 ${PORTABLE_IMAGE} 中编译后端（Debian 12 基线）"
+  if ! docker run --rm -e CARGO_FORK_AUTO_UPDATE=0 \
+    -v "$ROOT_DIR":/src \
+    -v "${CARGO_HOME:-$HOME/.cargo}":/root/.cargo \
+    -v "${RUSTUP_HOME:-$HOME/.rustup}":/root/.rustup \
+    -w /src "$PORTABLE_IMAGE" \
+    bash -lc 'export PATH=/root/.cargo/bin:$PATH; cargo build --release -p zaook-server'; then
+    die "后端编译失败（可移植模式）"
+  fi
+else
+  log "开始编译后端: cargo build --release -p zaook-server"
+  if ! cargo build --release -p zaook-server; then
+    die "后端编译失败（cargo build --release -p zaook-server）"
+  fi
 fi
 log "后端编译完成"
 

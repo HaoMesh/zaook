@@ -26,8 +26,8 @@ use crate::{
     audit::write_audit,
     auth::{
         LoginLimiter, authenticate, clear_session_cookie, client_ip, generate_totp_secret,
-        has_permission, hash_password_async, now_unix, peek_session, random_hex,
-        resolve_role_permissions, session_cookie, sha256_hex, totp_uri, user_agent,
+        hash_password_async, now_unix, peek_session, random_hex, resolve_role_permissions,
+        scoped_permission, session_cookie, sha256_hex, totp_uri, user_agent,
         validate_assignable_role, validate_password, validate_username, verify_password_async,
         verify_totp,
     },
@@ -39,7 +39,7 @@ use crate::{
     metrics::{
         MetricsEvent, MetricsHub, MetricsSnapshot,
         alerts::{self, Alerts, AlertsConfig},
-        history::{History, HistoryRange},
+        history::{self, History, HistoryConfig, HistoryExportFormat, HistoryRange},
     },
     modules::{Change, ModuleHealth, ModuleRegistry, ModuleView},
     notify::{self, AlertEventRow, Channel, NotifyConfig},
@@ -61,6 +61,7 @@ pub struct AppState {
     pub modules: Arc<ModuleRegistry>,
     pub started_at: Instant,
     pub login_limiter: LoginLimiter,
+    pub(crate) panel_access: Arc<crate::panel_access::PanelAccess>,
     pub metrics: MetricsHub,
     pub diskscan: crate::diskscan::ScanManager,
     pub terminal: crate::terminal::TerminalManager,
@@ -76,7 +77,19 @@ impl AppState {
         db: Db,
         metrics: MetricsHub,
     ) -> Result<Self, AppError> {
+        let data_dir = config
+            .storage
+            .db_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        db.set_data_dir(data_dir);
+        let secrets = crate::secret::SecretStore::open(data_dir)?;
+        crate::database::encrypt_legacy_passwords(&db, &secrets).await?;
+        encrypt_legacy_totp(&db, &secrets).await?;
+        crate::alert::encrypt_legacy_channel_passwords(&db, &secrets).await?;
         let modules = Arc::new(ModuleRegistry::new(&db).await?);
+        let panel_access =
+            Arc::new(crate::panel_access::PanelAccess::load(&db, &config.security).await?);
         metrics.load_alerts(&db).await;
         let recordings_dir = config
             .storage
@@ -92,6 +105,7 @@ impl AppState {
             modules,
             started_at: Instant::now(),
             login_limiter: LoginLimiter::new(),
+            panel_access,
             metrics,
             diskscan: crate::diskscan::ScanManager::new(),
             terminal,
@@ -100,6 +114,51 @@ impl AppState {
             apps: crate::apps::service::AppService::new(),
         })
     }
+}
+
+fn secret_store_for(state: &AppState) -> Result<crate::secret::SecretStore, AppError> {
+    let dir = state
+        .config
+        .storage
+        .db_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    crate::secret::SecretStore::open(dir)
+}
+
+fn decrypt_totp(state: &AppState, stored: &str) -> Result<String, AppError> {
+    if stored.is_empty() {
+        Ok(String::new())
+    } else if stored.starts_with("v1:") {
+        secret_store_for(state)?.decrypt(stored)
+    } else {
+        Ok(stored.to_string())
+    }
+}
+
+async fn encrypt_legacy_totp(
+    db: &Db,
+    secrets: &crate::secret::SecretStore,
+) -> Result<(), AppError> {
+    let secrets = secrets.clone();
+    db.with_conn(move |conn| {
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, totp_secret FROM users WHERE totp_secret <> '' AND totp_secret NOT LIKE 'v1:%'",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (id, plain) in rows {
+            let encrypted = secrets.encrypt(&plain)?;
+            conn.execute(
+                "UPDATE users SET totp_secret = ?1 WHERE id = ?2",
+                rusqlite::params![encrypted, id],
+            )?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -798,7 +857,8 @@ pub async fn login(
                 rust_i18n::t!("errors.totp_required").to_string(),
             ));
         }
-        if !verify_totp(&user.totp_secret, code, now) {
+        let totp_secret = decrypt_totp(&state, &user.totp_secret)?;
+        if !verify_totp(&totp_secret, code, now) {
             let max = state.config.security.login_max_attempts;
             let lockout_secs = (state.config.security.login_lockout_minutes * 60) as i64;
             let lock = state
@@ -1073,10 +1133,8 @@ pub async fn totp_setup(
         ));
     }
     let secret = generate_totp_secret();
-    state
-        .db
-        .set_totp(auth.user_id, secret.clone(), false)
-        .await?;
+    let stored = secret_store_for(&state)?.encrypt(&secret)?;
+    state.db.set_totp(auth.user_id, stored, false).await?;
     let _ = write_audit(
         &state.db,
         &auth.username,
@@ -1122,7 +1180,8 @@ pub async fn totp_enable(
             rust_i18n::t!("errors.totp_not_setup").to_string(),
         ));
     }
-    if !verify_totp(&user.totp_secret, &body.code, now_unix()) {
+    let totp_secret = decrypt_totp(&state, &user.totp_secret)?;
+    if !verify_totp(&totp_secret, &body.code, now_unix()) {
         let _ = write_audit(
             &state.db,
             &auth.username,
@@ -1142,7 +1201,7 @@ pub async fn totp_enable(
     }
     state
         .db
-        .set_totp(auth.user_id, user.totp_secret, true)
+        .set_totp(auth.user_id, user.totp_secret.clone(), true)
         .await?;
     let _ = write_audit(
         &state.db,
@@ -1534,6 +1593,85 @@ pub async fn metrics_history(
     Ok(Json(ApiResponse { data }))
 }
 
+#[derive(Deserialize)]
+pub struct HistoryExportQuery {
+    #[serde(default)]
+    range: HistoryRange,
+    #[serde(default)]
+    format: HistoryExportFormat,
+}
+
+pub async fn metrics_history_export(
+    access: FileAccess,
+    query: Result<Query<HistoryExportQuery>, QueryRejection>,
+) -> Result<Response, AppError> {
+    let Query(query) = query.map_err(|_| {
+        AppError::api(
+            StatusCode::BAD_REQUEST,
+            "invalid_export",
+            rust_i18n::t!("metrics.invalid_export").to_string(),
+        )
+    })?;
+    let to_ts = now_unix();
+    let export = query.range.export(&access.state.db, to_ts).await?;
+    let body = match query.format {
+        HistoryExportFormat::Csv => export.to_csv().into_bytes(),
+        HistoryExportFormat::Json => export.to_json()?,
+    };
+    let filename = format!(
+        "zaook-metrics-{}-{to_ts}.{}",
+        query.range.as_str(),
+        query.format.as_str()
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(query.format.content_type()),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+            .map_err(|e| AppError::Internal(format!("metrics export filename: {e}")))?,
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok((headers, body).into_response())
+}
+
+pub async fn get_metrics_config(
+    access: FileAccess,
+) -> Result<Json<ApiResponse<HistoryConfig>>, AppError> {
+    Ok(Json(ApiResponse {
+        data: access.state.metrics.history_config(),
+    }))
+}
+
+pub async fn put_metrics_config(
+    access: FileAccess,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<ApiResponse<HistoryConfig>>, AppError> {
+    let Json(value) = payload.map_err(|_| history::invalid_config())?;
+    let config = HistoryConfig::parse(&value)?;
+    let hub = access.state.metrics.clone();
+    let db = access.state.db.clone();
+    let hub = access
+        .run(
+            "settings.metrics",
+            history::CONFIG_KEY.into(),
+            json!(config),
+            move || {
+                hub.save_history_config(&db, config)?;
+                Ok(hub)
+            },
+        )
+        .await?;
+    Ok(Json(ApiResponse {
+        data: hub.history_config(),
+    }))
+}
+
 pub async fn get_alerts(access: FileAccess) -> Result<Json<ApiResponse<Alerts>>, AppError> {
     let state = access.state;
     let data = state.metrics.alerts(&state.db).await?;
@@ -1591,6 +1729,10 @@ pub async fn put_alert_notify(
         "recovery": config.recovery,
         "repeat_secs": config.repeat_secs,
         "duration_secs": config.duration_secs,
+        "quiet_enabled": config.quiet_enabled,
+        "quiet_start": config.quiet_start,
+        "quiet_end": config.quiet_end,
+        "daily_limit": config.daily_limit,
         "channels": config
             .channels
             .iter()
@@ -1668,7 +1810,15 @@ pub(crate) async fn authenticate_ws(
         headers.insert(header::AUTHORIZATION, value);
     }
     let auth = authenticate(state, &headers, &Method::GET).await?;
-    if !has_permission(&auth.role, permission) {
+    let role_perms = resolve_role_permissions(&state.db, &auth.role)
+        .await?
+        .unwrap_or_default();
+    let allowed = if auth.api_key_id.is_some() {
+        scoped_permission(&role_perms, &auth.scopes, permission)
+    } else {
+        role_perms.iter().any(|p| p == "*" || p == permission)
+    };
+    if !allowed {
         return Err(AppError::api(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -2043,8 +2193,26 @@ pub async fn list_services(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<ApiResponse<crate::ops::ServiceList>>, AppError> {
-    let _auth = authenticate(&state, &headers, &Method::GET).await?;
-    let list = crate::ops::list_services().await?;
+    let auth = authenticate(&state, &headers, &Method::GET).await?;
+    let mut list = crate::ops::list_services().await?;
+    if auth.role != "admin" {
+        let mut kept = Vec::with_capacity(list.items.len());
+        for item in list.items {
+            if crate::resource_scope::is_resource_allowed(
+                &state.db,
+                auth.user_id,
+                &auth.role,
+                "service",
+                &item.unit,
+                "read",
+            )
+            .await?
+            {
+                kept.push(item);
+            }
+        }
+        list.items = kept;
+    }
     Ok(Json(ApiResponse { data: list }))
 }
 
@@ -2250,6 +2418,7 @@ pub async fn toggle_cron(
 /// 先按真实请求方法鉴权（包括 Cookie 的 CSRF 校验），再提取查询参数或 JSON。
 pub struct FileAccess {
     pub(crate) state: AppState,
+    pub(crate) user_id: i64,
     pub(crate) actor: String,
     pub(crate) role: String,
     pub(crate) ip: String,
@@ -2262,6 +2431,7 @@ impl FromRequestParts<AppState> for FileAccess {
         let auth = authenticate(state, &parts.headers, &parts.method).await?;
         Ok(Self {
             state: state.clone(),
+            user_id: auth.user_id,
             actor: auth.username,
             role: auth.role,
             ip: client_ip(&parts.headers),
@@ -2270,6 +2440,29 @@ impl FromRequestParts<AppState> for FileAccess {
 }
 
 impl FileAccess {
+    pub(crate) async fn check_files_scope(
+        &self,
+        paths: &[String],
+        manage: bool,
+    ) -> Result<(), AppError> {
+        let action = if manage { "manage" } else { "read" };
+        for path in paths {
+            if path.is_empty() {
+                continue;
+            }
+            crate::resource_scope::check_resource_access(
+                &self.state.db,
+                self.user_id,
+                &self.role,
+                "files",
+                path,
+                action,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn run<T: Send + 'static>(
         self,
         action: &'static str,
@@ -2277,6 +2470,31 @@ impl FileAccess {
         detail: Value,
         job: impl FnOnce() -> Result<T, AppError> + Send + 'static,
     ) -> Result<T, AppError> {
+        if action.starts_with("files.") && !target.is_empty() {
+            let action_kind = if matches!(
+                action,
+                "files.list"
+                    | "files.stat"
+                    | "files.read"
+                    | "files.preview"
+                    | "files.download"
+                    | "files.delete_plan"
+                    | "files.scan_start"
+            ) {
+                "read"
+            } else {
+                "manage"
+            };
+            crate::resource_scope::check_resource_access(
+                &self.state.db,
+                self.user_id,
+                &self.role,
+                "files",
+                &target,
+                action_kind,
+            )
+            .await?;
+        }
         let started = Instant::now();
         let result = tokio::task::spawn_blocking(job)
             .await
@@ -2350,10 +2568,13 @@ pub async fn list_files(
 }
 
 pub async fn find_files(
-    _access: FileAccess,
+    access: FileAccess,
     query: Result<Query<files::FindQuery>, QueryRejection>,
 ) -> FileResponse<files::FindResult> {
     let query = file_query(query)?;
+    access
+        .check_files_scope(&[query.root().to_string()], false)
+        .await?;
     let data = tokio::task::spawn_blocking(move || files::find(query))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))??;
@@ -2418,6 +2639,9 @@ pub async fn upload_file(
         )
     })?;
     let started = Instant::now();
+    access
+        .check_files_scope(std::slice::from_ref(&query.path), true)
+        .await?;
     let tasks = access.state.tasks.clone();
     let task = tasks.start(
         "file_upload",
@@ -2475,6 +2699,9 @@ pub async fn rename_file(
 ) -> FileResponse {
     let body = json_body(payload)?;
     access
+        .check_files_scope(&[body.from.clone(), body.to.clone()], true)
+        .await?;
+    access
         .run(
             "files.rename",
             body.from.clone(),
@@ -2490,6 +2717,18 @@ pub async fn batch_rename_files(
     payload: Result<Json<files::BatchRenameBody>, JsonRejection>,
 ) -> FileResponse<files::BatchRenamed> {
     let body = json_body(payload)?;
+    let paths: Vec<String> = body
+        .items
+        .iter()
+        .flat_map(|i| {
+            let target = std::path::Path::new(&i.path)
+                .parent()
+                .map(|p| p.join(&i.name).to_string_lossy().into_owned())
+                .unwrap_or_default();
+            [i.path.clone(), target]
+        })
+        .collect();
+    access.check_files_scope(&paths, true).await?;
     let started = Instant::now();
     let result = tokio::task::spawn_blocking(move || files::batch_rename(body))
         .await
@@ -2525,6 +2764,7 @@ pub async fn plan_delete_files(
     payload: Result<Json<files::PathsBody>, JsonRejection>,
 ) -> FileResponse<files::DeletePlan> {
     let paths = json_body(payload)?.paths;
+    access.check_files_scope(&paths, false).await?;
     let target = paths.first().cloned().unwrap_or_default();
     let data = access
         .run(
@@ -2542,6 +2782,8 @@ pub async fn delete_files(
     payload: Result<Json<files::DeleteBody>, JsonRejection>,
 ) -> FileResponse {
     let body = json_body(payload)?;
+    let all_paths: Vec<String> = body.items.iter().map(|i| i.path.clone()).collect();
+    access.check_files_scope(&all_paths, true).await?;
     let target = body
         .items
         .first()
@@ -2559,6 +2801,9 @@ pub async fn copy_files(
     payload: Result<Json<files::TransferBody>, JsonRejection>,
 ) -> FileResponse {
     let body = json_body(payload)?;
+    let mut paths = body.sources.clone();
+    paths.push(body.dest_dir.clone());
+    access.check_files_scope(&paths, true).await?;
     access
         .run(
             "files.copy",
@@ -2575,6 +2820,9 @@ pub async fn move_files(
     payload: Result<Json<files::TransferBody>, JsonRejection>,
 ) -> FileResponse {
     let body = json_body(payload)?;
+    let mut paths = body.sources.clone();
+    paths.push(body.dest_dir.clone());
+    access.check_files_scope(&paths, true).await?;
     access
         .run(
             "files.move",
@@ -2704,6 +2952,7 @@ pub async fn archive_files(
     payload: Result<Json<files::PathsBody>, JsonRejection>,
 ) -> Result<Response, AppError> {
     let paths = json_body(payload)?.paths;
+    access.check_files_scope(&paths, true).await?;
     let target = paths.first().cloned().unwrap_or_default();
     let detail = json!({"count": paths.len()});
     let tasks = access.state.tasks.clone();
@@ -2760,6 +3009,9 @@ pub async fn extract_files(
 ) -> FileResponse<files::Extracted> {
     let body = json_body(payload)?;
     let target = body.path.clone();
+    access
+        .check_files_scope(std::slice::from_ref(&target), true)
+        .await?;
     let started = Instant::now();
     let tasks = access.state.tasks.clone();
     let task = tasks.start(

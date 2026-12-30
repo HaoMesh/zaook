@@ -90,6 +90,8 @@ enum Commands {
     },
     /// 检查配置、数据库完整性、目录权限及监听端口
     Check,
+    /// 清除面板安全入口和 IP 白名单，重启服务生效
+    ResetAccess,
     /// 重置指定用户密码并清除其全部登录会话
     ResetPassword {
         /// 要重置的用户名
@@ -272,6 +274,12 @@ async fn run(cli: Cli) -> Result<(), AppError> {
             return Ok(());
         }
         Some(Commands::Check) => return backup::check(&resolved).await,
+        Some(Commands::ResetAccess) => {
+            let db = Db::open_async(cfg.storage.db_path.clone()).await?;
+            zaook_server::panel_access::reset(&db).await?;
+            println!("已清除安全入口和 IP 白名单，请重启面板服务");
+            return Ok(());
+        }
         Some(Commands::ResetPassword { username, password }) => {
             let db = Db::open_async(cfg.storage.db_path.clone()).await?;
             return reset_password_command(&db, &username, &password).await;
@@ -336,11 +344,13 @@ async fn run(cli: Cli) -> Result<(), AppError> {
     );
     zaook_server::cron::start_scheduler(state.clone());
     zaook_server::certificate::start_scheduler(state.clone());
-    let app = api_router(state)
+    let app = api_router(state.clone())
         .fallback(static_handler)
         .layer(CompressionLayer::new())
         .layer(cors)
         .layer(TraceLayer::new_for_http());
+    // 放在 TraceLayer 外，避免将入口路径写入访问日志。
+    let app = zaook_server::panel_access::protect(app, &state);
 
     let listener = tokio::net::TcpListener::bind((bind_host.as_str(), bind_port))
         .await
@@ -348,7 +358,11 @@ async fn run(cli: Cli) -> Result<(), AppError> {
     let local_addr: SocketAddr = listener.local_addr()?;
 
     info!("{}", t!("server.starting", addr = local_addr.to_string()));
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 

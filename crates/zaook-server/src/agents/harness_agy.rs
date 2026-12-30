@@ -86,6 +86,7 @@ async fn run_probe_argv(argv: &[&str]) -> Result<String, String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    crate::agents::sandbox::apply(&mut cmd, 10);
     let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
         .await
         .map_err(|_| "probe timed out".to_string())?

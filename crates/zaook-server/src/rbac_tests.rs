@@ -717,3 +717,172 @@ async fn auth_status_exposes_effective_permissions_for_custom_roles() {
     let (status, _) = app.get("/roles", token).await;
     assert_eq!(status, 403);
 }
+
+#[tokio::test]
+async fn operator_viewer_custom_roles_and_resource_scopes_regression() {
+    let app = App::new().await;
+
+    // 运维可读系统信息但不可管理用户/访问策略；只读不可写入。
+    assert_eq!(app.create_user("ops", "operator").await, 200);
+    let (status, body) = app.login("ops", "password123").await;
+    assert_eq!(status, 200, "{body}");
+    let op = body["data"]["token"].as_str().unwrap().to_string();
+    assert_eq!(app.get("/system/info", &op).await.0, 200);
+    assert_eq!(app.get("/users", &op).await.0, 403);
+    assert_eq!(app.get("/settings/access", &op).await.0, 403);
+    assert_eq!(app.get("/roles", "viewer-session").await.0, 403);
+    assert_eq!(
+        app.post(
+            "/files/mkdir",
+            "viewer-session",
+            json!({"path": "/tmp/zaook-rbac-viewer-denied"})
+        )
+        .await
+        .0,
+        403
+    );
+
+    // 资源作用域：按用户限制文件/网站/数据库/服务/容器。
+    let users = app.get("/users", "admin-session").await.1;
+    let ops_id = users["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "ops")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let scopes = json!({"items": [
+        {"resource_type": "files", "resource_id": "/srv", "actions": ["read"]},
+        {"resource_type": "website", "resource_id": "a.com", "actions": ["read"]},
+        {"resource_type": "database", "resource_id": "db1", "actions": ["manage"]},
+        {"resource_type": "service", "resource_id": "nginx.service", "actions": ["read"]},
+        {"resource_type": "docker", "resource_id": "c1", "actions": ["read"]}
+    ]});
+    assert_eq!(
+        app.put(&format!("/users/{ops_id}/scopes"), "admin-session", scopes)
+            .await
+            .0,
+        200
+    );
+
+    assert_eq!(app.get("/files/list?path=/etc", &op).await.0, 403);
+    assert_ne!(app.get("/files/list?path=/srv", &op).await.0, 403);
+    assert_eq!(app.get("/services/other.service/journal", &op).await.0, 403);
+    assert_ne!(app.get("/services/nginx.service/journal", &op).await.0, 403);
+    assert_eq!(app.get("/docker/containers/c2/logs", &op).await.0, 403);
+    assert_ne!(app.get("/docker/containers/c1/logs", &op).await.0, 403);
+
+    for (name, body) in [
+        (
+            "db1",
+            json!({"name": "db1", "driver": "sqlite", "database_path": "/tmp"}),
+        ),
+        (
+            "db2",
+            json!({"name": "db2", "driver": "sqlite", "database_path": "/tmp"}),
+        ),
+    ] {
+        let (status, resp) = app.post("/databases", "admin-session", body).await;
+        assert_eq!(status, 200, "{name}: {resp}");
+    }
+    let dbs = app.get("/databases", "admin-session").await.1;
+    let db_id = |name: &str| {
+        dbs["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == name)
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(
+        app.get(&format!("/databases/{}/databases", db_id("db2")), &op)
+            .await
+            .0,
+        403
+    );
+    assert_ne!(
+        app.get(&format!("/databases/{}/databases", db_id("db1")), &op)
+            .await
+            .0,
+        403
+    );
+
+    let now = now_unix();
+    let site_id = app
+        .state
+        .db
+        .with_conn(move |conn| {
+            crate::website::upsert_website(
+                conn,
+                &crate::website::Website {
+                    id: 0,
+                    name: "site-a".into(),
+                    domains: vec!["a.com".into()],
+                    kind: "static".into(),
+                    root_dir: "/var/www/a".into(),
+                    upstream: String::new(),
+                    listen_port: 80,
+                    ssl_cert: String::new(),
+                    ssl_key: String::new(),
+                    enabled: false,
+                    settings: Default::default(),
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+        })
+        .await
+        .unwrap();
+    let other_id = app
+        .state
+        .db
+        .with_conn(move |conn| {
+            crate::website::upsert_website(
+                conn,
+                &crate::website::Website {
+                    id: 0,
+                    name: "site-b".into(),
+                    domains: vec!["b.com".into()],
+                    kind: "static".into(),
+                    root_dir: "/var/www/b".into(),
+                    upstream: String::new(),
+                    listen_port: 80,
+                    ssl_cert: String::new(),
+                    ssl_key: String::new(),
+                    enabled: false,
+                    settings: Default::default(),
+                    created_at: now,
+                    updated_at: now,
+                },
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        app.get(&format!("/website/{site_id}/config"), &op).await.0,
+        200
+    );
+    assert_eq!(
+        app.get(&format!("/website/{other_id}/config"), &op).await.0,
+        403
+    );
+
+    // 自定义角色不能授予超出自身的权限，且可被管理员限制。
+    let mgr_role = app.create_role("user-mgr", &["users.manage"]).await;
+    assert!(mgr_role > 0);
+    assert_eq!(app.create_user("mgr", "user-mgr").await, 200);
+    let (_, body) = app.login("mgr", "password123").await;
+    let mgr = body["data"]["token"].as_str().unwrap();
+    let (status, body) = app
+        .post(
+            "/users",
+            mgr,
+            json!({"username": "root2", "password": "password123", "role": "admin"}),
+        )
+        .await;
+    assert_eq!(status, 403);
+    assert_eq!(body["error"]["code"], "permission_escalation");
+}

@@ -21,11 +21,10 @@ use crate::alert::{AlertRule, ProcessSnapshotRow, RuleEngine, RuleEvent};
 use crate::db::Db;
 use crate::notify::{AlertEvent, NotifyConfig};
 use alerts::{ActiveAlert, AlertState, Cooldowns};
-use history::{MetricPoint, TopProc};
+use history::{HistoryConfig, MetricPoint, TopProc};
 
 pub const SAMPLE_INTERVAL_MS: u64 = 1000;
 pub const HISTORY_CAPACITY: usize = 300;
-const PERSIST_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 静态系统信息，随快照一起下发，前端不需要再单独拼接。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -684,6 +683,7 @@ struct HubState {
     samples: VecDeque<Sample>,
     alerts: AlertState,
     rules: RuleEngine,
+    history_config: HistoryConfig,
     system: SystemStatic,
     last_error: Option<String>,
 }
@@ -703,6 +703,7 @@ impl MetricsHub {
                 samples: VecDeque::with_capacity(HISTORY_CAPACITY),
                 alerts: AlertState::default(),
                 rules: RuleEngine::default(),
+                history_config: HistoryConfig::default(),
                 system: SystemStatic::detect(),
                 last_error: None,
             })),
@@ -761,6 +762,7 @@ impl MetricsHub {
         let events = st.alerts.take_events(ts);
         let rule_events = st.rules.take_events(ts, silence);
         let notify = st.alerts.notify_config().clone();
+        let retention_secs = st.history_config.retention_secs();
         Some(PendingRecord {
             ts,
             point,
@@ -770,7 +772,26 @@ impl MetricsHub {
             top_procs: Vec::new(),
             snapshots: Vec::new(),
             rule_events,
+            retention_secs,
         })
+    }
+
+    pub fn history_config(&self) -> HistoryConfig {
+        self.lock().history_config
+    }
+
+    pub fn save_history_config(
+        &self,
+        db: &Db,
+        config: HistoryConfig,
+    ) -> Result<(), crate::error::AppError> {
+        let _writer = self.config_write.lock().unwrap_or_else(|e| e.into_inner());
+        let encoded = serde_json::to_string(&config).map_err(|e| {
+            crate::error::AppError::Internal(format!("serialize metrics.history.config: {e}"))
+        })?;
+        db.set_setting_blocking(history::CONFIG_KEY, &encoded)?;
+        self.lock().history_config = config;
+        Ok(())
     }
 
     pub fn set_alert_rules(&self, rules: Vec<AlertRule>) {
@@ -810,6 +831,7 @@ struct PendingRecord {
     top_procs: Vec<TopProc>,
     snapshots: Vec<ProcessSnapshotRow>,
     rule_events: Vec<RuleEvent>,
+    retention_secs: i64,
 }
 
 fn top_process_snapshots(ts: i64) -> Vec<ProcessSnapshotRow> {
@@ -840,7 +862,10 @@ impl PendingRecord {
             if point.top_procs.is_empty() {
                 point.top_procs = self.top_procs;
             }
-            if let Err(e) = db.record_metric(point).await {
+            if let Err(e) = db
+                .record_metric_with_retention(point, self.retention_secs)
+                .await
+            {
                 tracing::warn!(error = %e, "failed to persist metric sample");
             }
         } else {
@@ -850,7 +875,13 @@ impl PendingRecord {
             );
         }
         if !self.snapshots.is_empty()
-            && let Err(e) = db.insert_process_snapshots(self.ts, &self.snapshots).await
+            && let Err(e) = db
+                .insert_process_snapshots_with_retention(
+                    self.ts,
+                    &self.snapshots,
+                    self.retention_secs,
+                )
+                .await
         {
             tracing::warn!(error = %e, "failed to persist process snapshots");
         }
@@ -878,7 +909,7 @@ pub fn spawn_collector_managed(
     });
     tokio::spawn(async move {
         let mut collector = Collector::new();
-        let mut next_write = tokio::time::Instant::now() + PERSIST_INTERVAL;
+        let mut last_write = tokio::time::Instant::now();
         let mut ticker = tokio::time::interval(Duration::from_millis(SAMPLE_INTERVAL_MS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -892,8 +923,9 @@ pub fn spawn_collector_managed(
                     match collector.collect(now_ms()) {
                         Ok(s) => {
                             hub.push_sample(s);
-                            if tick >= next_write {
-                                next_write = tick + PERSIST_INTERVAL;
+                            let interval = hub.history_config().persist_interval();
+                            if tick.saturating_duration_since(last_write) >= interval {
+                                last_write = tick;
                                 let ts = hub.latest_ts().unwrap_or_else(|| (now_ms() / 1000) as i64);
                                 let snapshots = top_process_snapshots(ts);
                                 let max_cpu = snapshots

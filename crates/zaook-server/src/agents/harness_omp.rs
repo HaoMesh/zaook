@@ -185,15 +185,13 @@ fn append_text(turn: &mut AgentTurn, kind: &str, text: &str) {
 }
 
 async fn probe_version() -> Result<String, String> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(15),
-        tokio::process::Command::new(OMP_BIN)
-            .arg("--version")
-            .output(),
-    )
-    .await
-    .map_err(|_| "omp version probe timed out".to_string())?
-    .map_err(|e| e.to_string())?;
+    let mut cmd = tokio::process::Command::new(OMP_BIN);
+    cmd.arg("--version").stdin(std::process::Stdio::null());
+    crate::agents::sandbox::apply(&mut cmd, 15);
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| "omp version probe timed out".to_string())?
+        .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }

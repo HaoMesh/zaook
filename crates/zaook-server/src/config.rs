@@ -57,6 +57,9 @@ pub struct SecurityConfig {
     pub session_idle_minutes: u64,
     #[serde(default)]
     pub secure_cookie: bool,
+    /// 仅这些直连反代可通过单个 X-Real-IP 声明客户端地址。
+    #[serde(default)]
+    pub trusted_proxies: Vec<std::net::IpAddr>,
     #[serde(default = "default_login_max_attempts")]
     pub login_max_attempts: u32,
     #[serde(default = "default_login_lockout_minutes")]
@@ -176,6 +179,7 @@ impl Default for SecurityConfig {
             session_ttl_hours: default_session_ttl_hours(),
             session_idle_minutes: default_session_idle_minutes(),
             secure_cookie: false,
+            trusted_proxies: Vec::new(),
             login_max_attempts: default_login_max_attempts(),
             login_lockout_minutes: default_login_lockout_minutes(),
         }

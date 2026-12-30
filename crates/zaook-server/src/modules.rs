@@ -568,7 +568,7 @@ impl PanelModule for Firewall {
         ModuleDescriptor {
             id: "firewall",
             name: "防火墙管理",
-            description: "管理 UFW / firewalld 规则、IP 封禁联动、端口转发与安全体检",
+            description: "管理 UFW / firewalld / nftables 规则、Docker 端口卫士、IP 封禁、端口转发与安全体检",
             category: "network",
             version: VERSION,
             core: false,
@@ -584,7 +584,10 @@ impl PanelModule for Firewall {
     fn health_check(&self, _state: &AppState) -> ModuleHealth {
         match crate::firewall::health_summary() {
             Some(summary) => ModuleHealth::new("healthy", summary),
-            None => ModuleHealth::new("unavailable", "无法读取 UFW 或 firewalld，请检查安装与权限"),
+            None => ModuleHealth::new(
+                "unavailable",
+                "无法读取 UFW、firewalld 或 nftables，请检查安装与权限",
+            ),
         }
     }
 }
@@ -1059,6 +1062,10 @@ mod tests {
         }
 
         async fn new_fresh() -> Self {
+            Self::with_proxies(Vec::new()).await
+        }
+
+        async fn with_proxies(proxies: Vec<std::net::IpAddr>) -> Self {
             let db = Db::open(Path::new(":memory:")).unwrap();
             let now = now_unix();
             let uid = db
@@ -1078,6 +1085,7 @@ mod tests {
             .unwrap();
             // 启动会清理录制，不要让测试访问开发环境的 recordings 目录。
             let mut cfg = Config::default();
+            cfg.security.trusted_proxies = proxies;
             cfg.storage.db_path = env::temp_dir()
                 .join(format!("zaook-modules-{}", crate::auth::random_hex(8)))
                 .join("zaook.db");
@@ -1086,8 +1094,15 @@ mod tests {
                 .unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let router = crate::api_router(state.clone());
-            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let router = crate::panel_access::protect(crate::api_router(state.clone()), &state);
+            tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap()
+            });
             Self { state, addr }
         }
 
@@ -1099,9 +1114,23 @@ mod tests {
             body: &str,
             expected: u16,
         ) -> Value {
+            let (_, data) = self
+                .exchange(method, &format!("/api/v1{path}"), headers, body, expected)
+                .await;
+            serde_json::from_str(&data).unwrap()
+        }
+
+        async fn exchange(
+            &self,
+            method: &str,
+            path: &str,
+            headers: &str,
+            body: &str,
+            expected: u16,
+        ) -> (String, String) {
             let mut stream = TcpStream::connect(self.addr).await.unwrap();
             let req = format!(
-                "{method} /api/v1{path} HTTP/1.1\r\nHost: localhost\r\n{headers}\
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}\
                  Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
@@ -1113,7 +1142,7 @@ mod tests {
                 head.starts_with(&format!("HTTP/1.1 {expected} ")),
                 "{method} {path}: {response}"
             );
-            serde_json::from_str(data).unwrap()
+            (head.to_owned(), data.to_owned())
         }
 
         async fn journal_upgrade(
@@ -1140,6 +1169,13 @@ mod tests {
 
         async fn get(&self, path: &str, expected: u16) -> Value {
             self.request("GET", path, SESSION, "", expected).await
+        }
+
+        async fn raw_get(&self, path: &str, expected: u16) -> (String, String) {
+            let (head, data) = self
+                .exchange("GET", &format!("/api/v1{path}"), SESSION, "", expected)
+                .await;
+            (head.to_ascii_lowercase(), data)
         }
 
         async fn post(&self, path: &str, expected: u16) -> Value {
@@ -1256,6 +1292,7 @@ esac"#,
                 .env("ZAOOK_TEST_FIREWALL_DIR", &dir)
                 .env("ZAOOK_UFW_BIN", ufw)
                 .env("ZAOOK_FIREWALLD_BIN", firewalld)
+                .env("ZAOOK_NFT_BIN", dir.join("no-nft"))
                 .env("ZAOOK_SYSTEMCTL_BIN", systemctl)
                 .status()
                 .unwrap();
@@ -1273,12 +1310,23 @@ esac"#,
         assert_eq!(d.permissions, ["firewalls.read", "firewalls.manage"]);
         assert_eq!(d.route_prefixes, ["/firewalls", "/firewall", "/security"]);
         assert_eq!(d.page_slugs, ["firewall"]);
-        for path in ["/firewalls", "/firewalls/rules/7"] {
+        for path in ["/firewalls", "/firewalls/rules/7", "/firewall/docker-guard"] {
             assert_eq!(app.get(path, 403).await["error"]["code"], "module_disabled");
         }
         app.post("/modules/firewall/enable", 200).await;
         add_user_session(&app, "fw_op", "operator", "opsess").await;
         add_user_session(&app, "fw_view", "viewer", "viewsess").await;
+        let guard = "/firewall/docker-guard";
+        assert_eq!(
+            app.request("GET", guard, VIEW_SESSION, "", 200).await["data"]["available"],
+            false
+        );
+        let disabled = r#"{"enabled":false,"ports":[],"allowlist":[],"confirm":false}"#;
+        app.request("PUT", guard, VIEW_SESSION, disabled, 403).await;
+        assert_eq!(
+            app.request("PUT", guard, OP_SESSION, disabled, 400).await["error"]["code"],
+            "confirmation_required"
+        );
         let list = app
             .request("GET", "/firewalls", VIEW_SESSION, "", 200)
             .await;
@@ -1311,7 +1359,7 @@ esac"#,
             .list_audit(1, 20, Some("firewall.".into()))
             .await
             .unwrap();
-        assert_eq!(count, 6);
+        assert_eq!(count, 7);
         assert_eq!(
             rows.iter().map(|r| r.action.as_str()).collect::<Vec<_>>(),
             [
@@ -1320,9 +1368,11 @@ esac"#,
                 "firewall.toggle",
                 "firewall.rule.delete",
                 "firewall.rule.delete",
-                "firewall.rule.add"
+                "firewall.rule.add",
+                "firewall.docker_guard.update"
             ]
         );
+        assert_eq!(rows[6].result, "failure");
         assert_eq!(rows[4].result, "failure");
         assert_eq!(rows[5].target, "allow 22/tcp from 192.0.2.0/24");
         assert!(!rows[5].detail.contains("private") && rows[5].detail.contains("***"));
@@ -1437,6 +1487,7 @@ esac"#,
                 .env("ZAOOK_TEST_SECURITY_DIR", &dir)
                 .env("ZAOOK_UFW_BIN", ufw)
                 .env("ZAOOK_FIREWALLD_BIN", firewalld)
+                .env("ZAOOK_NFT_BIN", dir.join("no-nft"))
                 .env("ZAOOK_JOURNALCTL_BIN", journalctl)
                 .env("ZAOOK_IPTABLES_BIN", iptables)
                 .env("ZAOOK_AUTH_LOG", auth_log)
@@ -1618,15 +1669,23 @@ esac"#,
 
     #[tokio::test]
     async fn login_failures_reaching_threshold_create_pending_ban_plan() {
-        let app = App::new().await;
-        let headers = "X-Forwarded-For: 198.51.100.9\r\n";
+        let app = App::with_proxies(vec!["127.0.0.1".parse().unwrap()]).await;
+        let headers = "X-Real-IP: 198.51.100.9\r\nX-Forwarded-For: 203.0.113.77\r\n";
         let body = r#"{"username":"nobody","password":"wrong-password"}"#;
         for attempt in 0..5 {
             let expected = if attempt == 4 { 429 } else { 401 };
             app.request("POST", "/auth/login", headers, body, expected)
                 .await;
         }
-        let bans = app.get("/firewall/ip-bans", 200).await;
+        let bans = app
+            .request(
+                "GET",
+                "/firewall/ip-bans",
+                &format!("{SESSION}{headers}"),
+                "",
+                200,
+            )
+            .await;
         let plan = bans["data"]["items"]
             .as_array()
             .unwrap()
@@ -2341,6 +2400,24 @@ esac"#,
             ("POST", "/certificates/1/bind", r#"{"website_id":3}"#, 404),
             ("POST", "/certificates/1/renew", "", 404),
             ("DELETE", "/certificates/1", "", 404),
+            (
+                "POST",
+                "/certificates/acme/accounts",
+                r#"{"name":"x"}"#,
+                400,
+            ),
+            (
+                "POST",
+                "/certificates/acme/dns-accounts",
+                r#"{"name":"cf","provider":"unknown","credentials":{}}"#,
+                400,
+            ),
+            (
+                "POST",
+                "/certificates/acme/issue",
+                r#"{"name":"demo","domains":["bad domain"],"account_id":1,"challenge":"http-01"}"#,
+                400,
+            ),
         ] {
             let denied = app.request(method, path, VIEW_SESSION, body, 403).await;
             assert_eq!(denied["error"]["code"], "forbidden");
@@ -2353,7 +2430,7 @@ esac"#,
             .list_audit(1, 20, Some("certificate.".into()))
             .await
             .unwrap();
-        assert_eq!(count, 6);
+        assert_eq!(count, 9);
         for row in rows {
             assert_eq!(row.result, "failure");
             assert_eq!(row.actor, "cert-op");
@@ -2367,7 +2444,7 @@ esac"#,
         // 全新安装：核心模块与全部内置应用默认启用（示例模块除外）。
         let app = App::new_fresh().await;
         let db = &app.state.db;
-        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 24);
+        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 26);
         assert_eq!(db.list_module_states().await.unwrap().len(), MODULES.len());
         let list = app.get("/modules", 200).await;
         let items = list["data"]["items"].as_array().unwrap();
@@ -2531,6 +2608,36 @@ esac"#,
     }
 
     #[tokio::test]
+    async fn metrics_history_export_returns_csv_and_json_downloads() {
+        let app = App::new().await;
+        let (head, body) = app
+            .raw_get("/system/metrics/history/export?range=6h&format=csv", 200)
+            .await;
+        assert!(head.contains("content-type: text/csv; charset=utf-8"));
+        assert!(head.contains("content-disposition: attachment; filename=\"zaook-metrics-6h-"));
+        assert!(body.starts_with("ts,cpu_percent,mem_used_bytes,mem_total_bytes,load1,"));
+        assert_eq!(body.lines().count(), 1);
+
+        let (head, body) = app
+            .raw_get("/system/metrics/history/export?format=json", 200)
+            .await;
+        assert!(head.contains("content-type: application/json; charset=utf-8"));
+        assert!(head.contains("content-disposition: attachment; filename=\"zaook-metrics-1h-"));
+        let data: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(data["range"], "1h");
+        assert_eq!(data["points"], json!([]));
+
+        let err = app
+            .get("/system/metrics/history/export?range=2h", 400)
+            .await;
+        assert_eq!(err["error"]["code"], "invalid_export");
+        let err = app
+            .get("/system/metrics/history/export?format=xml", 400)
+            .await;
+        assert_eq!(err["error"]["code"], "invalid_export");
+    }
+
+    #[tokio::test]
     async fn metrics_history_accepts_only_supported_ranges() {
         let app = App::new().await;
         for (suffix, range, seconds) in [
@@ -2538,6 +2645,8 @@ esac"#,
             ("?range=1h", "1h", 3600),
             ("?range=6h", "6h", 21_600),
             ("?range=24h", "24h", 86_400),
+            ("?range=7d", "7d", 7 * 86_400),
+            ("?range=30d", "30d", 30 * 86_400),
         ] {
             let body = app
                 .get(&format!("/system/metrics/history{suffix}"), 200)
@@ -2554,7 +2663,54 @@ esac"#,
         assert_eq!(body["error"]["code"], "invalid_range");
         assert_eq!(
             body["error"]["message"],
-            "不支持的时间范围，可选 1h / 6h / 24h"
+            "不支持的时间范围，可选 1h / 6h / 24h / 7d / 30d"
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_config_validates_persists_and_audits() {
+        let app = App::new().await;
+        let path = "/system/metrics/config";
+        let defaults = json!({ "persist_interval_secs": 5, "retention_days": 1 });
+        assert_eq!(app.get(path, 200).await["data"], defaults);
+
+        for bad in [
+            json!({ "persist_interval_secs": 4, "retention_days": 1 }),
+            json!({ "persist_interval_secs": 301, "retention_days": 1 }),
+            json!({ "persist_interval_secs": 10, "retention_days": 0 }),
+            json!({ "persist_interval_secs": 10, "retention_days": 31 }),
+            json!({ "extra": true }),
+        ] {
+            let resp = app
+                .request("PUT", path, SESSION, &bad.to_string(), 400)
+                .await;
+            assert_eq!(resp["error"]["code"], "invalid_metrics_config");
+        }
+
+        let updated = json!({ "persist_interval_secs": 15, "retention_days": 7 });
+        let resp = app
+            .request("PUT", path, SESSION, &updated.to_string(), 200)
+            .await;
+        assert_eq!(resp["data"], updated);
+        assert_eq!(app.get(path, 200).await["data"], updated);
+
+        let restored = MetricsHub::new();
+        restored.load_alerts(&app.state.db).await;
+        assert_eq!(json!(restored.history_config()), updated);
+
+        let (logs, total) = app
+            .state
+            .db
+            .list_audit(1, 20, Some("settings.metrics".into()))
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(logs[0].target, "metrics.history.config");
+        assert_eq!(logs[0].actor, "admin");
+        assert_eq!(logs[0].result, "success");
+        assert_eq!(
+            serde_json::from_str::<Value>(&logs[0].detail).unwrap(),
+            updated
         );
     }
 
@@ -2628,7 +2784,14 @@ esac"#,
         let app = App::new().await;
         let path = "/system/metrics/alerts/notify";
         let defaults = json!({
-            "recovery": true, "repeat_secs": 1800, "duration_secs": 60, "channels": []
+            "recovery": true,
+            "repeat_secs": 1800,
+            "duration_secs": 60,
+            "quiet_enabled": false,
+            "quiet_start": "",
+            "quiet_end": "",
+            "daily_limit": 0,
+            "channels": []
         });
         let initial = app.get(path, 200).await;
         assert_eq!(initial["data"]["config"], defaults);
@@ -2638,6 +2801,8 @@ esac"#,
             json!({ "calculation": 1 }),
             json!({ "repeat_secs": 90000 }),
             json!({ "duration_secs": 3601 }),
+            json!({ "daily_limit": 10_001 }),
+            json!({ "quiet_enabled": true, "quiet_start": "23:00", "quiet_end": "23:00" }),
             json!({ "channels": [{ "id": "c1", "name": "x", "kind": "telegram", "token": "t" }] }),
             json!({ "channels": [{ "id": "c1", "name": "x", "kind": "webhook", "url": "ftp://x" }] }),
             json!({ "channels": [
@@ -2657,6 +2822,10 @@ esac"#,
             "recovery": false,
             "repeat_secs": 300,
             "duration_secs": 30,
+            "quiet_enabled": true,
+            "quiet_start": "23:00",
+            "quiet_end": "07:00",
+            "daily_limit": 50,
             "channels": [
                 {
                     "id": "tg1", "name": "运维群", "kind": "telegram", "enabled": true,
@@ -4050,6 +4219,128 @@ esac"#,
             .await
             .unwrap();
         uid
+    }
+
+    #[tokio::test]
+    async fn panel_access_guards_login_assets_ws_and_rotates_tickets() {
+        let app = App::new_fresh().await;
+        let path = "/settings/access";
+        add_user_session(&app, "view1", "viewer", "viewsess").await;
+        for method in ["GET", "PUT"] {
+            app.request(method, path, VIEW_SESSION, "{}", 403).await;
+        }
+        app.request("PUT", path, "Cookie: zaook_session=session\r\n", "{}", 403)
+            .await;
+        let spoofed = format!("{SESSION}X-Real-IP: 192.0.2.1\r\nX-Forwarded-For: 192.0.2.1\r\n");
+        let view = app.request("GET", path, &spoofed, "", 200).await;
+        assert_eq!(view["data"]["client_ip"], "127.0.0.1");
+        assert_eq!(view["data"]["entry_enabled"], false);
+        let locked = r#"{"entry":"/first-123","allowlist":["192.0.2.0/24"],"confirm":true}"#;
+        assert_eq!(
+            app.request("PUT", path, &spoofed, locked, 400).await["error"]["code"],
+            "lockout_guard"
+        );
+        for body in [
+            r#"{"entry":"/api/v1/login","allowlist":[],"confirm":true}"#,
+            r#"{"entry":"/first-123","allowlist":[],"confirm":false}"#,
+            r#"{"allowlist":["127.0.0.1/24"],"confirm":true}"#,
+            r#"{"allowlist":["::/0","127.0.0.1"],"confirm":true}"#,
+        ] {
+            app.request("PUT", path, SESSION, body, 400).await;
+        }
+        let body =
+            r#"{"entry":"/first-123","allowlist":["127.0.0.0/8","2001:db8::/64"],"confirm":true}"#;
+        let view = app.request("PUT", path, SESSION, body, 200).await;
+        assert_eq!(view["data"]["entry_enabled"], true);
+        assert!(!view.to_string().contains("first-123"));
+        app.get("/health", 200).await;
+        for path in [
+            "/",
+            "/index.html",
+            "/first-123/",
+            "/api/v1/auth/status",
+            "/api/v1/ws/terminal",
+        ] {
+            let (head, _) = app.exchange("GET", path, SESSION, "", 404).await;
+            assert!(head.contains("cache-control: no-store"));
+        }
+        app.exchange("POST", "/api/v1/auth/login", "", "{}", 404)
+            .await;
+        let (head, _) = app.exchange("GET", "/first-123", "", "", 303).await;
+        assert!(
+            head.contains("location: /")
+                && head.contains("HttpOnly")
+                && head.contains("SameSite=Lax")
+        );
+        let ticket = head
+            .lines()
+            .find_map(|s| s.strip_prefix("set-cookie: "))
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        app.request("GET", path, &format!("Cookie: {ticket}\r\n"), "", 401)
+            .await;
+        let headers = format!("{SESSION}Cookie: {ticket}\r\n");
+        app.request(
+            "PUT",
+            path,
+            &headers,
+            r#"{"allowlist":[],"confirm":true}"#,
+            200,
+        )
+        .await;
+        app.request(
+            "PUT",
+            path,
+            &headers,
+            r#"{"entry":"/second-456","allowlist":[],"confirm":true}"#,
+            200,
+        )
+        .await;
+        app.exchange("GET", "/api/v1/auth/status", &headers, "", 404)
+            .await;
+        app.exchange("GET", "/first-123", "", "", 404).await;
+        app.exchange("GET", "/second-456", "", "", 303).await;
+        let (rows, _) = app
+            .state
+            .db
+            .list_audit(1, 20, Some("settings.access".into()))
+            .await
+            .unwrap();
+        assert!(rows.iter().any(|row| row.result == "failure"));
+        assert!(rows.iter().any(|row| row.result == "success"));
+        assert!(
+            rows.iter()
+                .all(|row| !row.detail.contains("first-123") && !row.detail.contains("second-456"))
+        );
+    }
+
+    #[tokio::test]
+    async fn panel_access_requires_one_trusted_ip_and_checks_it_before_entry() {
+        let app = App::with_proxies(vec!["127.0.0.1".parse().unwrap()]).await;
+        let headers = format!("{SESSION}X-Real-IP: 2001:db8::1\r\n");
+        let body = r#"{"entry":"/safe-entry","allowlist":["2001:db8::/64"],"confirm":true}"#;
+        app.request("PUT", "/settings/access", &headers, body, 200)
+            .await;
+        for headers in [
+            "",
+            "X-Real-IP: 2001:db8::1\r\nX-Real-IP: ::1\r\n",
+            "X-Real-IP: 2001:db8::1, ::1\r\n",
+            "X-Real-IP: 2001:db8:0:1::1\r\nX-Forwarded-For: 2001:db8::1\r\n",
+        ] {
+            for target in ["/safe-entry", "/api/v1/health", "/api/v1/ws/terminal"] {
+                app.exchange("GET", target, headers, "", 403).await;
+            }
+        }
+        app.exchange(
+            "GET",
+            "/safe-entry",
+            "X-Real-IP: 2001:db8::ffff\r\n",
+            "",
+            303,
+        )
+        .await;
     }
 
     #[tokio::test]

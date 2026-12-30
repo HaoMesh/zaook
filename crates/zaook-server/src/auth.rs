@@ -460,7 +460,14 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
     use RouteAccess::*;
     let read = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     match path {
-        "/health" | "/auth/status" | "/auth/login" | "/onboarding/setup" => return Public,
+        "/health"
+        | "/auth/status"
+        | "/auth/login"
+        | "/onboarding/setup"
+        | "/auth/external/providers"
+        | "/auth/oidc/start"
+        | "/auth/oidc/callback"
+        | "/auth/ldap/login" => return Public,
         _ => {}
     }
     if path.starts_with("/ws/") {
@@ -470,6 +477,7 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
         || path == "/auth/password"
         || path.starts_with("/auth/totp/")
         || path.starts_with("/auth/sessions")
+        || path == "/auth/scopes"
     {
         return Authenticated;
     }
@@ -485,6 +493,12 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
     if path == "/auth/login-logs" {
         return Permission("sessions.manage");
     }
+    if path == "/settings/access" {
+        return Permission("settings.manage");
+    }
+    if path == "/settings/ext-auth" || path.starts_with("/settings/ext-auth/") {
+        return Permission("settings.manage");
+    }
     if path == "/settings" {
         // 仅保存界面主题，任意已登录角色都可调整。
         return Authenticated;
@@ -495,7 +509,7 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
     if path.starts_with("/system/backups") || path.starts_with("/system/metrics/alerts/notify") {
         return Permission("settings.manage");
     }
-    if path == "/system/metrics/alerts" {
+    if path == "/system/metrics/alerts" || path == "/system/metrics/config" {
         return if read {
             Permission("metrics.read")
         } else {
@@ -738,6 +752,7 @@ pub async fn rbac_guard(
         }
         RouteAccess::Permission(permission) => {
             let auth = authenticate(&state, request.headers(), &method).await?;
+            crate::resource_scope::guard_request(&state, &auth, &path, &method).await?;
             let allowed = if auth.api_key_id.is_some() {
                 let role_perms = resolve_role_permissions(&state.db, &auth.role)
                     .await?
@@ -1397,6 +1412,12 @@ mod tests {
         );
         assert_eq!(route_access("/settings", &get), Authenticated);
         assert_eq!(route_access("/settings", &put), Authenticated);
+        for method in [&get, &put] {
+            assert_eq!(
+                route_access("/settings/access", method),
+                Permission("settings.manage")
+            );
+        }
         assert_eq!(route_access("/audit/logs", &get), Permission("audit.read"));
         assert_eq!(
             route_access("/system/info", &get),
@@ -1417,6 +1438,11 @@ mod tests {
             ("/certificates/1/auto-renew", &put),
             ("/certificates/1/bind", &post),
             ("/certificates/1", &Method::DELETE),
+            ("/certificates/acme/accounts", &post),
+            ("/certificates/acme/accounts/1", &put),
+            ("/certificates/acme/accounts/1", &Method::DELETE),
+            ("/certificates/acme/dns-accounts", &post),
+            ("/certificates/acme/issue", &post),
         ] {
             assert_eq!(
                 route_access(path, method),
@@ -1463,6 +1489,18 @@ mod tests {
         );
         assert_eq!(
             route_access("/system/metrics/alerts/notify", &get),
+            Permission("settings.manage")
+        );
+        assert_eq!(
+            route_access("/system/metrics/history/export", &get),
+            Permission("metrics.read")
+        );
+        assert_eq!(
+            route_access("/system/metrics/config", &get),
+            Permission("metrics.read")
+        );
+        assert_eq!(
+            route_access("/system/metrics/config", &put),
             Permission("settings.manage")
         );
         assert_eq!(

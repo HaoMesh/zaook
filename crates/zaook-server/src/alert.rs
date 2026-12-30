@@ -234,6 +234,71 @@ pub struct ChannelView {
     pub updated_at: i64,
 }
 
+fn encrypt_channel_pass(db: &Db, config: &ChannelConfig) -> Result<ChannelConfig, AppError> {
+    let mut stored = config.clone();
+    if !stored.pass.is_empty() && !stored.pass.starts_with("v1:") {
+        stored.pass = db.secret_store()?.encrypt(&stored.pass)?;
+    }
+    Ok(stored)
+}
+
+fn decrypt_channel_pass(db: &Db, channel: &mut NotifyChannel) -> Result<(), AppError> {
+    if channel.config.pass.starts_with("v1:") {
+        channel.config.pass = db.secret_store()?.decrypt(&channel.config.pass)?;
+    }
+    Ok(())
+}
+
+async fn load_channels_decrypted(db: &Db) -> Result<Vec<NotifyChannel>, AppError> {
+    let mut channels = db.list_notify_channels().await?;
+    for channel in &mut channels {
+        decrypt_channel_pass(db, channel)?;
+    }
+    Ok(channels)
+}
+
+/// 启动时将历史明文 SMTP 密码原地迁移为加密格式；幂等。
+pub(crate) async fn encrypt_legacy_channel_passwords(
+    db: &Db,
+    secrets: &crate::secret::SecretStore,
+) -> Result<(), AppError> {
+    let rows: Vec<(i64, String)> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT id, config_json FROM notify_channels")?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await?;
+    let mut updates = Vec::new();
+    for (id, raw) in rows {
+        let Ok(mut config) = serde_json::from_str::<ChannelConfig>(&raw) else {
+            continue;
+        };
+        if config.pass.is_empty() || config.pass.starts_with("v1:") {
+            continue;
+        }
+        config.pass = secrets.encrypt(&config.pass)?;
+        let encoded = serde_json::to_string(&config)
+            .map_err(|e| AppError::Internal(format!("serialize channel config: {e}")))?;
+        updates.push((id, encoded));
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    db.with_conn(move |conn| {
+        for (id, encoded) in updates {
+            conn.execute(
+                "UPDATE notify_channels SET config_json = ?2 WHERE id = ?1",
+                rusqlite::params![id, encoded],
+            )?;
+        }
+        Ok(())
+    })
+    .await
+}
+
 fn masked_config(kind: &str, config: &ChannelConfig) -> Value {
     match kind {
         "smtp" => json!({
@@ -1005,8 +1070,9 @@ pub fn spawn_rule_dispatch(db: Db, events: Vec<RuleEvent>) {
 }
 
 pub async fn dispatch_rule_events(db: &Db, events: Vec<RuleEvent>) {
+    let notify_config = crate::notify::NotifyConfig::load(db).await;
     for event in events {
-        if let Err(error) = dispatch_rule_event(db, event).await {
+        if let Err(error) = dispatch_rule_event(db, &notify_config, event).await {
             tracing::warn!(error = %error, "failed to dispatch alert rule event");
         }
     }
@@ -1023,7 +1089,11 @@ fn merge_resolution_detail(base: &str, delivery: &Value) -> String {
     root.to_string()
 }
 
-async fn dispatch_rule_event(db: &Db, event: RuleEvent) -> Result<(), AppError> {
+async fn dispatch_rule_event(
+    db: &Db,
+    notify_config: &crate::notify::NotifyConfig,
+    event: RuleEvent,
+) -> Result<(), AppError> {
     let rule = event.rule;
     let event_kind = event.event;
     let message = render_rule_message(&rule, event_kind, event.value);
@@ -1071,42 +1141,45 @@ async fn dispatch_rule_event(db: &Db, event: RuleEvent) -> Result<(), AppError> 
         }
     };
 
-    let channels = db.list_notify_channels().await?;
-    let targets: Vec<NotifyChannel> = rule
-        .channels
-        .iter()
-        .filter_map(|id| {
-            channels
-                .iter()
-                .find(|channel| channel.id == *id && channel.enabled)
-                .cloned()
-        })
-        .collect();
-
-    let jobs = targets.into_iter().map(|channel| {
-        let message = message.clone();
-        let extra = extra.clone();
-        async move {
-            let name = channel.name.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
-                deliver_channel(&channel, event_kind, &message, Some(&extra))
-            })
-            .await;
-            let error = match outcome {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(error),
-                Err(error) => Some(format!("worker: {error}")),
-            };
-            (name, error)
-        }
-    });
-
+    let suppressed = crate::notify::suppression_reason(db, notify_config, event.ts).await;
     let mut sent = 0i64;
     let mut errors = Vec::new();
-    for (name, error) in join_all(jobs).await {
-        match error {
-            None => sent += 1,
-            Some(error) => errors.push(json!({ "channel": name, "error": error })),
+    if suppressed.is_none() {
+        let channels = load_channels_decrypted(db).await?;
+        let targets: Vec<NotifyChannel> = rule
+            .channels
+            .iter()
+            .filter_map(|id| {
+                channels
+                    .iter()
+                    .find(|channel| channel.id == *id && channel.enabled)
+                    .cloned()
+            })
+            .collect();
+
+        let jobs = targets.into_iter().map(|channel| {
+            let message = message.clone();
+            let extra = extra.clone();
+            async move {
+                let name = channel.name.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    deliver_channel(&channel, event_kind, &message, Some(&extra))
+                })
+                .await;
+                let error = match outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error),
+                    Err(error) => Some(format!("worker: {error}")),
+                };
+                (name, error)
+            }
+        });
+
+        for (name, error) in join_all(jobs).await {
+            match error {
+                None => sent += 1,
+                Some(error) => errors.push(json!({ "channel": name, "error": error })),
+            }
         }
     }
     let failed = errors.len() as i64;
@@ -1118,7 +1191,12 @@ async fn dispatch_rule_event(db: &Db, event: RuleEvent) -> Result<(), AppError> 
             "alert rule notification failed"
         );
     }
-    let delivery = json!({ "sent": sent, "failed": failed, "errors": errors });
+    let mut delivery = json!({ "sent": sent, "failed": failed, "errors": errors });
+    if let Some(reason) = suppressed
+        && let Some(map) = delivery.as_object_mut()
+    {
+        map.insert("suppressed".to_string(), json!(reason));
+    }
     if event_kind == "firing" {
         db.update_rule_event_delivery(
             event_id,
@@ -1345,7 +1423,7 @@ async fn create_channel(
     let result = async {
         let Json(value) = payload.map_err(bad_request)?;
         let input = ChannelInput::parse(&value)?;
-        let config = input.normalized_config();
+        let config = encrypt_channel_pass(&access.state.db, &input.normalized_config())?;
         target = input.name.clone();
         detail = input.audit_detail(&config);
         let channel = access
@@ -1372,19 +1450,20 @@ async fn update_channel(
     let mut detail = json!({ "id": id });
     let result = async {
         let Json(value) = payload.map_err(bad_request)?;
-        let mut input = ChannelInput::parse(&value)?;
+        let input = ChannelInput::parse(&value)?;
         let db = &access.state.db;
         let existing = db
             .get_notify_channel(id)
             .await?
             .ok_or_else(|| not_found("notify_channel_not_found", "通知渠道不存在"))?;
-        if input.kind == existing.kind
-            && (input.config.pass.is_empty() || input.config.pass == "***")
-        {
-            input.config.pass = existing.config.pass.clone();
+        let preserve = input.kind == existing.kind
+            && (input.config.pass.is_empty() || input.config.pass == "***");
+        let mut config = input.normalized_config();
+        if preserve {
+            config.pass = existing.config.pass.clone();
+        } else {
+            config = encrypt_channel_pass(db, &config)?;
         }
-        input.validate()?;
-        let config = input.normalized_config();
         target = input.name.clone();
         detail = input.audit_detail(&config);
         let channel = db
@@ -1433,12 +1512,13 @@ async fn test_channel_handler(
     let mut target = format!("notify-channel#{id}");
     let mut detail = json!({ "id": id });
     let result = async {
-        let channel = access
+        let mut channel = access
             .state
             .db
             .get_notify_channel(id)
             .await?
             .ok_or_else(|| not_found("notify_channel_not_found", "通知渠道不存在"))?;
+        decrypt_channel_pass(&access.state.db, &mut channel)?;
         target = channel.name.clone();
         detail["name"] = json!(channel.name);
         detail["kind"] = json!(channel.kind);
@@ -2112,6 +2192,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_plaintext_channel_passwords_are_encrypted_in_place() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let config = ChannelConfig {
+            host: "smtp.example.com".into(),
+            port: 25,
+            user: "ops".into(),
+            pass: "legacy-smtp-pass".into(),
+            from: "ops@example.com".into(),
+            to: "a@example.com".into(),
+            url: String::new(),
+        };
+        let channel = db
+            .insert_notify_channel("legacy", "smtp", true, &config)
+            .await
+            .unwrap();
+        let secrets = crate::secret::SecretStore::from_hex(&"11".repeat(32)).unwrap();
+        encrypt_legacy_channel_passwords(&db, &secrets)
+            .await
+            .unwrap();
+        let stored = db.get_notify_channel(channel.id).await.unwrap().unwrap();
+        assert!(stored.config.pass.starts_with("v1:"));
+        assert!(!stored.config.pass.contains("legacy-smtp-pass"));
+        assert_eq!(
+            secrets.decrypt(&stored.config.pass).unwrap(),
+            "legacy-smtp-pass"
+        );
+        // 再次迁移应保持幂等。
+        encrypt_legacy_channel_passwords(&db, &secrets)
+            .await
+            .unwrap();
+        let again = db.get_notify_channel(channel.id).await.unwrap().unwrap();
+        assert_eq!(again.config.pass, stored.config.pass);
+    }
+
+    #[tokio::test]
     async fn alerts_api_crud_masks_secrets_and_writes_audit() {
         use crate::{
             api::AppState, api_router, auth::sha256_hex, config::Config, metrics::MetricsHub,
@@ -2208,6 +2323,64 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(listed["data"]["items"].as_array().unwrap().len(), 1);
         assert!(!raw.contains("smtp-secret"));
+
+        // SMTP 密码落库必须为密文，且接口更新时省略密码不会丢失原值。
+        let raw_config: String = db
+            .with_conn(move |c| {
+                Ok(c.query_row(
+                    "SELECT config_json FROM notify_channels WHERE id = ?1",
+                    [smtp_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(raw_config.contains("\"pass\":\"v1:"));
+        assert!(!raw_config.contains("smtp-secret"));
+        let stored: ChannelConfig = serde_json::from_str(&raw_config).unwrap();
+        assert_eq!(
+            db.secret_store().unwrap().decrypt(&stored.pass).unwrap(),
+            "smtp-secret"
+        );
+        let (status, updated, raw) = send(
+            addr,
+            "PUT",
+            &format!("/alerts/channels/{smtp_id}"),
+            &json!({
+                "name": "mail",
+                "kind": "smtp",
+                "enabled": true,
+                "config": {
+                    "host": "smtp.example.com",
+                    "port": 25,
+                    "user": "ops",
+                    "pass": "***",
+                    "from": "ops@example.com",
+                    "to": "a@example.com"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "{raw}");
+        assert_eq!(updated["data"]["has_password"], true);
+        assert!(!raw.contains("smtp-secret"));
+        let raw_config: String = db
+            .with_conn(move |c| {
+                Ok(c.query_row(
+                    "SELECT config_json FROM notify_channels WHERE id = ?1",
+                    [smtp_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(!raw_config.contains("smtp-secret"));
+        let stored: ChannelConfig = serde_json::from_str(&raw_config).unwrap();
+        assert_eq!(
+            db.secret_store().unwrap().decrypt(&stored.pass).unwrap(),
+            "smtp-secret"
+        );
 
         // 站内仪表盘渠道可直接测试成功。
         let (status, dash, raw) = send(

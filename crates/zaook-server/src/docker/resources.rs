@@ -156,8 +156,35 @@ pub(super) async fn containers_list() -> Result<Vec<ContainerView>, AppError> {
     Ok(parse_containers(&out))
 }
 
-pub(super) async fn containers(_access: DockerAccess) -> Reply<Items<ContainerView>> {
-    let items = containers_list().await?;
+async fn docker_allowed(access: &DockerAccess, ids: &[&str]) -> Result<bool, AppError> {
+    for id in ids {
+        if crate::resource_scope::is_resource_allowed(
+            &access.0.state.db,
+            access.0.user_id,
+            &access.0.role,
+            "docker",
+            id,
+            "read",
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) async fn containers(access: DockerAccess) -> Reply<Items<ContainerView>> {
+    let mut items = containers_list().await?;
+    if access.0.role != "admin" {
+        let mut kept = Vec::with_capacity(items.len());
+        for item in items {
+            if docker_allowed(&access, &[&item.id, &item.short_id, &item.name]).await? {
+                kept.push(item);
+            }
+        }
+        items = kept;
+    }
     ok(Items { items })
 }
 
@@ -329,11 +356,21 @@ pub(super) fn parse_images(stdout: &str) -> Vec<ImageView> {
     items
 }
 
-pub(super) async fn images(_access: DockerAccess) -> Reply<Items<ImageView>> {
+pub(super) async fn images(access: DockerAccess) -> Reply<Items<ImageView>> {
     let out = query(&["images", "-a", "--no-trunc", "--format", JSON]).await?;
-    ok(Items {
-        items: parse_images(&out),
-    })
+    let mut items = parse_images(&out);
+    if access.0.role != "admin" {
+        let mut kept = Vec::with_capacity(items.len());
+        for item in items {
+            let mut mut_ids: Vec<&str> = vec![&item.id, &item.short_id];
+            mut_ids.extend(item.tags.iter().map(String::as_str));
+            if docker_allowed(&access, &mut_ids).await? {
+                kept.push(item);
+            }
+        }
+        items = kept;
+    }
+    ok(Items { items })
 }
 
 fn valid_image_ref(id: &str, max_len: usize) -> bool {
@@ -502,7 +539,7 @@ fn parse_network_counts(stdout: &str) -> HashMap<String, u64> {
     counts
 }
 
-pub(super) async fn networks(_access: DockerAccess) -> Reply<Items<NetworkView>> {
+pub(super) async fn networks(access: DockerAccess) -> Reply<Items<NetworkView>> {
     let out = query(&["network", "ls", "--format", JSON]).await?;
     let mut items = parse_networks(&out);
     if !items.is_empty() {
@@ -525,6 +562,15 @@ pub(super) async fn networks(_access: DockerAccess) -> Reply<Items<NetworkView>>
                 }
             }
         }
+    }
+    if access.0.role != "admin" {
+        let mut kept = Vec::with_capacity(items.len());
+        for item in items {
+            if docker_allowed(&access, &[&item.id, &item.short_id, &item.name]).await? {
+                kept.push(item);
+            }
+        }
+        items = kept;
     }
     ok(Items { items })
 }
@@ -614,16 +660,24 @@ fn dangling_set(stdout: &str) -> HashSet<String> {
         .collect()
 }
 
-pub(super) async fn volumes(_access: DockerAccess) -> Reply<Items<VolumeView>> {
+pub(super) async fn volumes(access: DockerAccess) -> Reply<Items<VolumeView>> {
     let (list, dangling) = tokio::join!(
         query(&["volume", "ls", "--format", JSON]),
         query(&["volume", "ls", "-f", "dangling=true", "-q"]),
     );
     let list = list?;
     let dangling = dangling_set(&dangling.unwrap_or_default());
-    ok(Items {
-        items: parse_volumes(&list, &dangling),
-    })
+    let mut items = parse_volumes(&list, &dangling);
+    if access.0.role != "admin" {
+        let mut kept = Vec::with_capacity(items.len());
+        for item in items {
+            if docker_allowed(&access, &[&item.name]).await? {
+                kept.push(item);
+            }
+        }
+        items = kept;
+    }
+    ok(Items { items })
 }
 
 pub(super) async fn remove_volume(

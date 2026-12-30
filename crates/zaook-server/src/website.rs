@@ -684,8 +684,43 @@ fn edited(input: &WebsiteInput, old: &Website) -> Result<Website, AppError> {
     Ok(site)
 }
 
+async fn scope_allows(access: &FileAccess, site: &Website, action: &str) -> Result<bool, AppError> {
+    for domain in &site.domains {
+        if crate::resource_scope::is_resource_allowed(
+            &access.state.db,
+            access.user_id,
+            &access.role,
+            "website",
+            domain,
+            action,
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+    }
+    crate::resource_scope::is_resource_allowed(
+        &access.state.db,
+        access.user_id,
+        &access.role,
+        "website",
+        &site.name,
+        action,
+    )
+    .await
+}
+
 async fn list(access: FileAccess) -> Reply<WebsiteList> {
-    let items = list_sites(&access.state.db).await?;
+    let mut items = list_sites(&access.state.db).await?;
+    if access.role != "admin" {
+        let mut kept = Vec::with_capacity(items.len());
+        for site in items {
+            if scope_allows(&access, &site, "read").await? {
+                kept.push(site);
+            }
+        }
+        items = kept;
+    }
     let paths = WebsitePaths::from_env();
     let nginx = tokio::task::spawn_blocking(move || nginx_status(&paths))
         .await
@@ -704,6 +739,24 @@ async fn create(
     let detail = json!({"domains":input.domains,"kind":input.kind,"listen_port":input.listen_port,"enabled":input.enabled});
     let result = async {
         let site = validate_input(&input)?;
+        for domain in &site.domains {
+            if !crate::resource_scope::is_resource_allowed(
+                &access.state.db,
+                access.user_id,
+                &access.role,
+                "website",
+                domain,
+                "manage",
+            )
+            .await?
+            {
+                return Err(AppError::api(
+                    StatusCode::FORBIDDEN,
+                    "resource_scope_denied",
+                    "resource scope denied",
+                ));
+            }
+        }
         let db = access.state.db.clone();
         let paths = WebsitePaths::from_env();
         let _guard = SITE_CHANGES.lock().await;
@@ -730,6 +783,35 @@ async fn update(
     let started = Instant::now();
     let Json(input) = payload.map_err(|_| bad_request())?;
     let name = sanitize_text(&input.name);
+    let old = get_site(&access.state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    if !scope_allows(&access, &old, "manage").await? {
+        return Err(AppError::api(
+            StatusCode::FORBIDDEN,
+            "resource_scope_denied",
+            "resource scope denied",
+        ));
+    }
+    let candidate = validate_input(&input)?;
+    for domain in &candidate.domains {
+        if !crate::resource_scope::is_resource_allowed(
+            &access.state.db,
+            access.user_id,
+            &access.role,
+            "website",
+            domain,
+            "manage",
+        )
+        .await?
+        {
+            return Err(AppError::api(
+                StatusCode::FORBIDDEN,
+                "resource_scope_denied",
+                "resource scope denied",
+            ));
+        }
+    }
     let result = access
         .state
         .db

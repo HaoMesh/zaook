@@ -1059,12 +1059,16 @@ fn maintenance_card(state: &MaintState) -> View {
         .child(check_rows)
 }
 
+mod ext_auth;
+mod panel_access;
+mod resource_scopes;
+
 struct SettingsTab {
     key: &'static str,
     permission: Option<&'static str>,
 }
 
-static SETTINGS_TABS: [SettingsTab; 10] = [
+static SETTINGS_TABS: [SettingsTab; 13] = [
     SettingsTab {
         key: "settings.appearance_title",
         permission: None,
@@ -1104,6 +1108,18 @@ static SETTINGS_TABS: [SettingsTab; 10] = [
     SettingsTab {
         key: "settings.maint_title",
         permission: None,
+    },
+    SettingsTab {
+        key: "settings.access_title",
+        permission: Some("settings.manage"),
+    },
+    SettingsTab {
+        key: "settings.scope_title",
+        permission: Some("users.manage"),
+    },
+    SettingsTab {
+        key: "settings.ext_auth_title",
+        permission: Some("settings.manage"),
     },
 ];
 
@@ -1193,6 +1209,13 @@ pub fn settings_page(
             7 => sessions_card(&body_sessions).into_element(),
             8 => login_logs_card(&login_logs_state).into_element(),
             9 => maintenance_card(&maint).into_element(),
+            10 if can(permissions, "settings.manage")() => {
+                panel_access::access_card().into_element()
+            }
+            11 if can(permissions, "users.manage")() => {
+                resource_scopes::scopes_card().into_element()
+            }
+            12 if can(permissions, "settings.manage")() => ext_auth::ext_auth_card().into_element(),
             _ => appearance_card(theme_mode, saving, save_msg, save_is_error, on_save_theme)
                 .into_element(),
         }

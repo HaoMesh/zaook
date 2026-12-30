@@ -222,6 +222,22 @@ pub struct AlertsData {
     pub recent: Vec<RecentAlert>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HistoryConfigData {
+    pub persist_interval_secs: u32,
+    pub retention_days: u32,
+}
+
+impl Default for HistoryConfigData {
+    fn default() -> Self {
+        Self {
+            persist_interval_secs: 5,
+            retention_days: 1,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct NotifyChannel {
@@ -240,6 +256,10 @@ pub struct NotifyConfigData {
     pub recovery: bool,
     pub repeat_secs: u32,
     pub duration_secs: u32,
+    pub quiet_enabled: bool,
+    pub quiet_start: String,
+    pub quiet_end: String,
+    pub daily_limit: u32,
     pub channels: Vec<NotifyChannel>,
 }
 
@@ -249,6 +269,10 @@ impl Default for NotifyConfigData {
             recovery: true,
             repeat_secs: 1800,
             duration_secs: 60,
+            quiet_enabled: false,
+            quiet_start: String::new(),
+            quiet_end: String::new(),
+            daily_limit: 0,
             channels: Vec::new(),
         }
     }
@@ -480,6 +504,12 @@ pub struct Inner {
     pub history_loading: Signal<bool>,
     pub history_error: Signal<Option<SharedString>>,
     pub history_pick: Signal<Option<usize>>,
+    pub history_config: Signal<HistoryConfigData>,
+    pub history_cfg_open: Signal<bool>,
+    pub history_cfg_saving: Signal<bool>,
+    pub history_cfg_error: Signal<Option<SharedString>>,
+    pub history_cfg_interval: Signal<String>,
+    pub history_cfg_retention: Signal<String>,
     pub alerts: Signal<Option<AlertsData>>,
     pub alert_open: Signal<bool>,
     pub alert_saving: Signal<bool>,
@@ -500,6 +530,10 @@ pub struct Inner {
     pub notify_recovery: Signal<bool>,
     pub notify_duration: Signal<String>,
     pub notify_repeat: Signal<String>,
+    pub notify_quiet_enabled: Signal<bool>,
+    pub notify_quiet_start: Signal<String>,
+    pub notify_quiet_end: Signal<String>,
+    pub notify_daily_limit: Signal<String>,
     pub notify_editing: Signal<i32>,
     pub notify_form_name: Signal<String>,
     pub notify_form_kind: Signal<String>,
@@ -588,6 +622,12 @@ impl MonitorState {
                 history_loading: signal::<bool>(false),
                 history_error: signal::<Option<SharedString>>(None),
                 history_pick: signal::<Option<usize>>(None),
+                history_config: signal::<HistoryConfigData>(HistoryConfigData::default()),
+                history_cfg_open: signal::<bool>(false),
+                history_cfg_saving: signal::<bool>(false),
+                history_cfg_error: signal::<Option<SharedString>>(None),
+                history_cfg_interval: signal::<String>("5".to_string()),
+                history_cfg_retention: signal::<String>("1".to_string()),
                 alerts: signal::<Option<AlertsData>>(None),
                 alert_open: signal::<bool>(false),
                 alert_saving: signal::<bool>(false),
@@ -608,6 +648,10 @@ impl MonitorState {
                 notify_recovery: signal::<bool>(true),
                 notify_duration: signal::<String>("60".to_string()),
                 notify_repeat: signal::<String>("1800".to_string()),
+                notify_quiet_enabled: signal::<bool>(false),
+                notify_quiet_start: signal::<String>("23:00".to_string()),
+                notify_quiet_end: signal::<String>("07:00".to_string()),
+                notify_daily_limit: signal::<String>("0".to_string()),
                 notify_editing: signal::<i32>(-1),
                 notify_form_name: signal::<String>(String::new()),
                 notify_form_kind: signal::<String>("webhook".to_string()),
@@ -935,6 +979,7 @@ impl MonitorState {
         }
         self.started.set(true);
         self.refresh_history_data();
+        self.refresh_history_config(false);
         self.refresh_rules();
         self.refresh_channels();
         self.refresh_events();
@@ -964,6 +1009,77 @@ impl MonitorState {
         self.history_range.set(SharedString::from(range));
         self.history_pick.set(None);
         self.refresh_history();
+    }
+
+    fn refresh_history_config(&self, apply_draft: bool) {
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            if let Ok(cfg) =
+                crate::api_get_authed::<HistoryConfigData>("/api/v1/system/metrics/config").await
+            {
+                st.history_config.set(cfg.clone());
+                if apply_draft && !st.history_cfg_saving.get_untracked() {
+                    st.history_cfg_interval
+                        .set(cfg.persist_interval_secs.to_string());
+                    st.history_cfg_retention.set(cfg.retention_days.to_string());
+                }
+            }
+        });
+    }
+
+    pub fn open_history_cfg_modal(&self) {
+        let cfg = self.history_config.get_untracked();
+        self.history_cfg_interval
+            .set(cfg.persist_interval_secs.to_string());
+        self.history_cfg_retention
+            .set(cfg.retention_days.to_string());
+        self.history_cfg_error.set(None);
+        self.history_cfg_open.set(true);
+        self.refresh_history_config(true);
+    }
+
+    pub fn close_history_cfg_modal(&self) {
+        self.history_cfg_open.set(false);
+        self.history_cfg_error.set(None);
+    }
+
+    pub fn save_history_config(&self) {
+        if self.history_cfg_saving.get_untracked() {
+            return;
+        }
+        let interval = parse_u32_range(&self.history_cfg_interval.get_untracked(), 5, 300);
+        let retention = parse_u32_range(&self.history_cfg_retention.get_untracked(), 1, 30);
+        let (Some(persist_interval_secs), Some(retention_days)) = (interval, retention) else {
+            self.history_cfg_error.set(Some(SharedString::from(
+                t!("monitor.history_cfg_invalid").to_string(),
+            )));
+            return;
+        };
+        self.history_cfg_saving.set(true);
+        self.history_cfg_error.set(None);
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let body = json!({
+                "persist_interval_secs": persist_interval_secs,
+                "retention_days": retention_days,
+            });
+            match crate::api_put_authed::<HistoryConfigData>("/api/v1/system/metrics/config", &body)
+                .await
+            {
+                Ok(cfg) => {
+                    st.history_config.set(cfg.clone());
+                    st.history_cfg_interval
+                        .set(cfg.persist_interval_secs.to_string());
+                    st.history_cfg_retention.set(cfg.retention_days.to_string());
+                    st.history_cfg_open.set(false);
+                    st.alert_notice.set(Some(SharedString::from(
+                        t!("monitor.history_cfg_saved").to_string(),
+                    )));
+                }
+                Err(e) => st.history_cfg_error.set(Some(SharedString::from(e))),
+            }
+            st.history_cfg_saving.set(false);
+        });
     }
 
     pub fn open_alert_modal(&self) {
@@ -1038,6 +1154,10 @@ impl MonitorState {
         self.notify_recovery.set(true);
         self.notify_duration.set("60".to_string());
         self.notify_repeat.set("1800".to_string());
+        self.notify_quiet_enabled.set(false);
+        self.notify_quiet_start.set("23:00".to_string());
+        self.notify_quiet_end.set("07:00".to_string());
+        self.notify_daily_limit.set("0".to_string());
         self.notify_error.set(None);
         self.notify_test_result.set(None);
         self.notify_reset_form();
@@ -1074,6 +1194,21 @@ impl MonitorState {
                     st.notify_duration
                         .set(data.config.duration_secs.to_string());
                     st.notify_repeat.set(data.config.repeat_secs.to_string());
+                    st.notify_quiet_enabled.set(data.config.quiet_enabled);
+                    st.notify_quiet_start
+                        .set(if data.config.quiet_start.is_empty() {
+                            "23:00".to_string()
+                        } else {
+                            data.config.quiet_start
+                        });
+                    st.notify_quiet_end
+                        .set(if data.config.quiet_end.is_empty() {
+                            "07:00".to_string()
+                        } else {
+                            data.config.quiet_end
+                        });
+                    st.notify_daily_limit
+                        .set(data.config.daily_limit.to_string());
                 }
             }
         });
@@ -1158,16 +1293,41 @@ impl MonitorState {
         }
         let duration = parse_secs(&self.notify_duration.get_untracked(), 3600);
         let repeat = parse_secs(&self.notify_repeat.get_untracked(), 86_400);
-        let (Some(duration_secs), Some(repeat_secs)) = (duration, repeat) else {
+        let daily_limit = parse_secs(&self.notify_daily_limit.get_untracked(), 10_000);
+        let quiet_enabled = self.notify_quiet_enabled.get_untracked();
+        let quiet_start = self.notify_quiet_start.get_untracked().trim().to_string();
+        let quiet_end = self.notify_quiet_end.get_untracked().trim().to_string();
+        let quiet_valid = if quiet_enabled {
+            matches!(
+                (parse_hhmm(&quiet_start), parse_hhmm(&quiet_end)),
+                (Some(s), Some(e)) if s != e
+            )
+        } else {
+            (quiet_start.is_empty() || parse_hhmm(&quiet_start).is_some())
+                && (quiet_end.is_empty() || parse_hhmm(&quiet_end).is_some())
+        };
+        let (Some(duration_secs), Some(repeat_secs), Some(daily_limit)) =
+            (duration, repeat, daily_limit)
+        else {
             self.notify_error.set(Some(SharedString::from(
                 t!("monitor.notify_invalid_rule").to_string(),
             )));
             return;
         };
+        if !quiet_valid {
+            self.notify_error.set(Some(SharedString::from(
+                t!("monitor.notify_invalid_rule").to_string(),
+            )));
+            return;
+        }
         let config = NotifyConfigData {
             recovery: self.notify_recovery.get_untracked(),
             repeat_secs,
             duration_secs,
+            quiet_enabled,
+            quiet_start,
+            quiet_end,
+            daily_limit,
             channels: self.notify_channels.get_untracked(),
         };
         self.notify_saving.set(true);
@@ -1178,6 +1338,10 @@ impl MonitorState {
                 "recovery": config.recovery,
                 "repeat_secs": config.repeat_secs,
                 "duration_secs": config.duration_secs,
+                "quiet_enabled": config.quiet_enabled,
+                "quiet_start": config.quiet_start,
+                "quiet_end": config.quiet_end,
+                "daily_limit": config.daily_limit,
                 "channels": config.channels.iter().map(notify_channel_json).collect::<Vec<_>>(),
             });
             match crate::api_put_authed::<NotifyData>("/api/v1/system/metrics/alerts/notify", &body)
@@ -1189,6 +1353,11 @@ impl MonitorState {
                     st.notify_duration
                         .set(data.config.duration_secs.to_string());
                     st.notify_repeat.set(data.config.repeat_secs.to_string());
+                    st.notify_quiet_enabled.set(data.config.quiet_enabled);
+                    st.notify_quiet_start.set(data.config.quiet_start);
+                    st.notify_quiet_end.set(data.config.quiet_end);
+                    st.notify_daily_limit
+                        .set(data.config.daily_limit.to_string());
                     st.notify_events.set(data.events);
                     st.notify_open.set(false);
                     st.alert_notice.set(Some(SharedString::from(
@@ -2700,6 +2869,26 @@ fn history_frames(hist: Signal<Vec<HistoryPoint>>, pick: Signal<Option<usize>>) 
         )
 }
 
+fn history_export_url(range: &str, format: &str) -> String {
+    format!(
+        "{}/api/v1/system/metrics/history/export?range={range}&format={format}",
+        crate::api_base()
+    )
+}
+
+fn open_url(url: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(win) = web_sys::window() {
+            let _ = win.open_with_url_and_target(url, "_blank");
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = url;
+    }
+}
+
 fn history_section(state: MonitorState) -> View {
     let hist = state.history;
     let pick = state.history_pick;
@@ -2709,6 +2898,9 @@ fn history_section(state: MonitorState) -> View {
     let st1 = state.clone();
     let st2 = state.clone();
     let st3 = state.clone();
+    let st4 = state.clone();
+    let st5 = state.clone();
+    let cfg_state = state.clone();
     view()
         .w_full()
         .min_w(px(0.0))
@@ -2744,6 +2936,35 @@ fn history_section(state: MonitorState) -> View {
                             t!("monitor.history_range_24h").to_string(),
                             move || range.get().as_ref() == "24h",
                             move || st3.set_history_range("24h"),
+                        ))
+                        .child(filter_chip(
+                            t!("monitor.history_range_7d").to_string(),
+                            move || range.get().as_ref() == "7d",
+                            move || st4.set_history_range("7d"),
+                        ))
+                        .child(filter_chip(
+                            t!("monitor.history_range_30d").to_string(),
+                            move || range.get().as_ref() == "30d",
+                            move || st5.set_history_range("30d"),
+                        ))
+                        .child(filter_chip(
+                            t!("monitor.history_cfg_button").to_string(),
+                            || false,
+                            move || cfg_state.open_history_cfg_modal(),
+                        ))
+                        .child(filter_chip(
+                            t!("monitor.history_export_csv").to_string(),
+                            || false,
+                            move || {
+                                open_url(&history_export_url(range.get().as_ref(), "csv"));
+                            },
+                        ))
+                        .child(filter_chip(
+                            t!("monitor.history_export_json").to_string(),
+                            || false,
+                            move || {
+                                open_url(&history_export_url(range.get().as_ref(), "json"));
+                            },
                         )),
                 ),
         )
@@ -2979,6 +3200,106 @@ fn alerts_modal(state: MonitorState) -> impl IntoElement {
         )
 }
 
+fn parse_u32_range(raw: &str, min: u32, max: u32) -> Option<u32> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|v| (min..=max).contains(v))
+}
+
+fn history_cfg_modal(state: MonitorState) -> impl IntoElement {
+    let open_state = state.clone();
+    let cancel_state = state.clone();
+    let save_state = state.clone();
+    let interval = state.history_cfg_interval;
+    let retention = state.history_cfg_retention;
+    let error = state.history_cfg_error;
+    let saving = state.history_cfg_saving;
+
+    dialog()
+        .on_cancel(move || open_state.close_history_cfg_modal())
+        .child(
+            view()
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .bg(move || theme().foreground.opacity(0.32))
+                .child(
+                    card()
+                        .w(move || px(440.0_f32.min((window().width.0 - 32.0).max(240.0))))
+                        .child(
+                            text(t!("monitor.history_cfg_title"))
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(field_group(
+                            t!("monitor.history_cfg_interval").to_string(),
+                            text_field("5".to_string(), interval, move |value| interval.set(value)),
+                            None,
+                        ))
+                        .child(field_group(
+                            t!("monitor.history_cfg_retention").to_string(),
+                            text_field("1".to_string(), retention, move |value| {
+                                retention.set(value)
+                            }),
+                            None,
+                        ))
+                        .child(
+                            text(t!("monitor.history_cfg_hint"))
+                                .text_size(px(11.0))
+                                .line_height(px(16.0))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(when(
+                            move || error.get().is_some(),
+                            move || {
+                                inline_alert(
+                                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                                    || Tone::Danger,
+                                )
+                            },
+                        ))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(button_secondary_state(
+                                    t!("monitor.alerts_cancel"),
+                                    move || saving.get(),
+                                    move || cancel_state.close_history_cfg_modal(),
+                                ))
+                                .child(button_primary_state(
+                                    t!("monitor.alerts_save"),
+                                    move || saving.get(),
+                                    move || save_state.save_history_config(),
+                                )),
+                        ),
+                ),
+        )
+}
+
+fn parse_hhmm(raw: &str) -> Option<u16> {
+    let b = raw.as_bytes();
+    if b.len() != 5
+        || b[2] != b':'
+        || !b[0].is_ascii_digit()
+        || !b[1].is_ascii_digit()
+        || !b[3].is_ascii_digit()
+        || !b[4].is_ascii_digit()
+    {
+        return None;
+    }
+    let h = (b[0] - b'0') as u16 * 10 + (b[1] - b'0') as u16;
+    let m = (b[3] - b'0') as u16 * 10 + (b[4] - b'0') as u16;
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
 fn notify_modal(state: MonitorState) -> impl IntoElement {
     let open_state = state.clone();
     let save_form_state = state.clone();
@@ -2994,6 +3315,10 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
     let recovery = state.notify_recovery;
     let duration = state.notify_duration;
     let repeat = state.notify_repeat;
+    let quiet_enabled = state.notify_quiet_enabled;
+    let quiet_start = state.notify_quiet_start;
+    let quiet_end = state.notify_quiet_end;
+    let daily_limit = state.notify_daily_limit;
     let editing = state.notify_editing;
     let form_name = state.notify_form_name;
     let form_kind = state.notify_form_kind;
@@ -3104,6 +3429,79 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                                                         None,
                                                     ),
                                                 )),
+                                        )
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .child(filter_chip(
+                                                    t!("monitor.notify_quiet").to_string(),
+                                                    move || quiet_enabled.get(),
+                                                    move || quiet_enabled.set(!quiet_enabled.get()),
+                                                ))
+                                                .child(
+                                                    text(move || {
+                                                        if quiet_enabled.get() {
+                                                            t!("monitor.notify_quiet_on")
+                                                                .to_string()
+                                                        } else {
+                                                            t!("monitor.notify_quiet_off")
+                                                                .to_string()
+                                                        }
+                                                    })
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || theme().muted_foreground),
+                                                ),
+                                        )
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_start()
+                                                .gap(px(10.0))
+                                                .child(
+                                                    view().flex_1().min_w(px(0.0)).child(
+                                                        field_group(
+                                                            t!("monitor.notify_quiet_start")
+                                                                .to_string(),
+                                                            text_field(
+                                                                "23:00".to_string(),
+                                                                quiet_start,
+                                                                move |value| quiet_start.set(value),
+                                                            ),
+                                                            None,
+                                                        ),
+                                                    ),
+                                                )
+                                                .child(view().flex_1().min_w(px(0.0)).child(
+                                                    field_group(
+                                                        t!("monitor.notify_quiet_end").to_string(),
+                                                        text_field(
+                                                            "07:00".to_string(),
+                                                            quiet_end,
+                                                            move |value| quiet_end.set(value),
+                                                        ),
+                                                        None,
+                                                    ),
+                                                ))
+                                                .child(
+                                                    view().flex_1().min_w(px(0.0)).child(
+                                                        field_group(
+                                                            t!("monitor.notify_daily_limit")
+                                                                .to_string(),
+                                                            text_field(
+                                                                "0".to_string(),
+                                                                daily_limit,
+                                                                move |value| daily_limit.set(value),
+                                                            ),
+                                                            None,
+                                                        ),
+                                                    ),
+                                                ),
                                         )
                                         .child(
                                             text(t!("monitor.notify_rules_hint"))
@@ -4936,11 +5334,13 @@ pub fn monitor_page(state: MonitorState, wide: Memo<bool>) -> impl IntoElement {
     let notice = state.alert_notice;
     let alert_open = state.alert_open;
     let notify_open = state.notify_open;
+    let history_cfg_open = state.history_cfg_open;
     let rule_open = state.rule_open;
     let channel_open = state.channel_open;
     let tab = state.tab;
     let alert_state = state.clone();
     let notify_state = state.clone();
+    let history_cfg_state = state.clone();
     let rule_modal_state = state.clone();
     let channel_modal_state = state.clone();
     let tab_state = state.clone();
@@ -5107,6 +5507,10 @@ pub fn monitor_page(state: MonitorState, wide: Memo<bool>) -> impl IntoElement {
             move || notify_modal(notify_state.clone()),
         ))
         .child(when(
+            move || history_cfg_open.get(),
+            move || history_cfg_modal(history_cfg_state.clone()),
+        ))
+        .child(when(
             move || rule_open.get(),
             move || rule_modal(rule_modal_state.clone()),
         ))
@@ -5130,6 +5534,21 @@ mod tests {
             token: "tok".into(),
             target: "123".into(),
         }
+    }
+
+    #[test]
+    fn history_config_defaults_and_range_validation() {
+        let defaults: HistoryConfigData = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.persist_interval_secs, 5);
+        assert_eq!(defaults.retention_days, 1);
+        assert_eq!(parse_u32_range(" 5 ", 5, 300), Some(5));
+        assert_eq!(parse_u32_range("300", 5, 300), Some(300));
+        assert_eq!(parse_u32_range("4", 5, 300), None);
+        assert_eq!(parse_u32_range("301", 5, 300), None);
+        assert_eq!(parse_u32_range("1", 1, 30), Some(1));
+        assert_eq!(parse_u32_range("30", 1, 30), Some(30));
+        assert_eq!(parse_u32_range("0", 1, 30), None);
+        assert_eq!(parse_u32_range("31", 1, 30), None);
     }
 
     #[test]
@@ -5170,6 +5589,14 @@ mod tests {
     }
 
     #[test]
+    fn history_export_url_carries_selected_range_and_format() {
+        let csv = history_export_url("6h", "csv");
+        assert!(csv.ends_with("/api/v1/system/metrics/history/export?range=6h&format=csv"));
+        let json = history_export_url("24h", "json");
+        assert!(json.ends_with("/api/v1/system/metrics/history/export?range=24h&format=json"));
+    }
+
+    #[test]
     fn rule_seconds_parse_with_bounds() {
         assert_eq!(parse_secs(" 60 ", 3600), Some(60));
         assert_eq!(parse_secs("0", 3600), Some(0));
@@ -5191,6 +5618,12 @@ mod tests {
         assert!(defaults.recovery);
         assert_eq!(defaults.duration_secs, 60);
         assert_eq!(defaults.repeat_secs, 1800);
+        assert!(!defaults.quiet_enabled);
+        assert_eq!(defaults.daily_limit, 0);
+        assert_eq!(parse_hhmm("23:00"), Some(23 * 60));
+        assert_eq!(parse_hhmm("07:05"), Some(7 * 60 + 5));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(parse_hhmm("7:00"), None);
     }
 
     #[test]

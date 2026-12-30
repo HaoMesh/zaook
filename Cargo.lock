@@ -2149,6 +2149,9 @@ name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "is_terminal_polyfill"
@@ -5415,7 +5418,7 @@ dependencies = [
 
 [[package]]
 name = "zaook-server"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5428,6 +5431,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "ipnet",
  "lettre",
  "libc",
  "mail-parser",
@@ -5456,7 +5460,7 @@ dependencies = [
 
 [[package]]
 name = "zaook-web"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "env_logger",
  "futures-channel",

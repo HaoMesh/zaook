@@ -9,6 +9,9 @@ fn is_sensitive_key(key: &str) -> bool {
         || k.contains("secret")
         || k.contains("authorization")
         || k.contains("cookie")
+        || k.contains("credential")
+        || k.contains("passphrase")
+        || k.contains("signature")
         || k == "key"
         || k == "pass"
         || k.ends_with("_key")
@@ -45,12 +48,16 @@ pub fn sanitize_detail(detail: &Value) -> String {
 /// Best-effort redaction for raw text details that are not JSON objects.
 #[allow(dead_code)]
 pub fn sanitize_text(input: &str) -> String {
-    const MARKERS: [&str; 5] = [
+    const MARKERS: [&str; 9] = [
         "password=",
+        "password:",
         "token=",
+        "token:",
         "secret=",
+        "secret:",
         "Authorization: ",
         "Cookie: ",
+        "Bearer ",
     ];
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
@@ -71,7 +78,8 @@ pub fn sanitize_text(input: &str) -> String {
         out.push_str(&rest[..after_marker]);
         out.push_str("***");
         let tail = &rest[after_marker..];
-        let end = tail.find(['&', ';', ' ', '\n']).unwrap_or(tail.len());
+        let tail = tail.trim_start_matches([' ', '\t']);
+        let end = tail.find(['&', ';', ' ', '\t', '\n']).unwrap_or(tail.len());
         rest = &tail[end..];
     }
     out
@@ -138,5 +146,24 @@ mod tests {
         assert!(!clean.contains("hunter2"));
         assert!(!clean.contains("abc123"));
         assert!(clean.contains("username=admin"));
+    }
+
+    #[test]
+    fn redacts_credentials_passphrases_and_bearer_tokens() {
+        let raw = json!({
+            "credentials": {"api_token": "cf-token"},
+            "passphrase": "ssh-pass",
+            "nested": [{"signature": "sig"}, {"bind_password": "bind"}],
+            "safe": "keep"
+        });
+        let clean = sanitize_json(&raw);
+        assert_eq!(clean["credentials"], "***");
+        assert_eq!(clean["passphrase"], "***");
+        assert_eq!(clean["nested"][0]["signature"], "***");
+        assert_eq!(clean["nested"][1]["bind_password"], "***");
+        assert_eq!(clean["safe"], "keep");
+        let text = sanitize_text("password: a1 token: b2 Bearer c3 ok=1");
+        assert!(!text.contains("a1") && !text.contains("b2") && !text.contains("c3"));
+        assert!(text.contains("ok=1"));
     }
 }

@@ -259,6 +259,7 @@ pub(crate) async fn run_cli(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::agents::sandbox::apply(&mut cmd, handle.spec.timeout.as_secs());
     let mut child = cmd
         .spawn()
         .map_err(|e| AgentError::Unavailable(format!("cannot start `{program}`: {e}")))?;
@@ -393,6 +394,7 @@ pub(crate) async fn kill_child(handle: &AgentHandle) -> Result<(), AgentError> {
     handle.interrupted.store(true, Ordering::SeqCst);
     let mut slot = handle.child.lock().await;
     if let Some(child) = slot.as_mut() {
+        crate::agents::sandbox::kill_group(child.id());
         let _ = child.kill().await;
         *slot = None;
     }

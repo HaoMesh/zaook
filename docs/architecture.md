@@ -13,14 +13,16 @@ crates/zaook-server/src
 ├── rbac.rs        多用户角色与权限矩阵
 ├── secret.rs      AES-256-GCM 凭据加密共享底座
 ├── tasks.rs       后台任务进度、取消与持久化
-├── alert.rs / notify.rs   阈值告警与通知渠道
+├── alert.rs / notify.rs   规则告警、通知渠道与阈值告警通知
 ├── auth.rs / db.rs / audit.rs / error.rs / config.rs / backup.rs   基础设施
 └── 领域模块（互不共享可变状态，只通过 api.rs 组合）
     ├── files.rs (+ files/{upload,extract,find,preview,batch_rename})
     ├── diskscan.rs (+ diskscan/)
     ├── ops.rs / cron.rs      进程 / 端口 / systemd / crontab
     ├── terminal.rs           PTY 会话、录制
-    ├── metrics.rs (+ metrics/) /proc 指标采集、历史、告警
+    ├── metrics.rs (+ metrics/) /proc 指标采集、历史、阈值告警
+    ├── agents/              多 Agent 工作台（适配器、worktree、合并队列、编排）
+    ├── mailagg/             聚合邮箱（IMAP/SMTP、同步、发件队列、虚拟后端）
     ├── docker.rs (+ docker/{compose,logs,resources})
     ├── network.rs (+ network/{collect,connections,firewall,ufw,tests})
     ├── firewall.rs / ssh.rs / syslog.rs / backup_center.rs / toolbox.rs
@@ -36,13 +38,16 @@ crates/zaook-web/src
 ├── auth_pages.rs   登录与首次启动引导页（登录页复用桌面壁纸）
 ├── desktop_ui/     WebOS 桌面模式壳层与窗口状态机
 ├── apps_ui.rs / app_icons.rs   应用中心视图与内置品牌图标
-├── agents_ui.rs    多 Agent 协作页面（占位，规划中）
+├── agents_ui.rs    多 Agent 协作页面（房间、成员、消息流、审批与交接）
+├── mail_ui/        邮局与聚合邮箱界面
+├── firewall_ui/    防火墙页签（Docker 端口卫士、Fail2ban、GeoIP）
+├── pages/          设置分区（访问防护、资源作用域、外部认证等）
 ├── monitor.rs / ops_ui.rs / docker_ui.rs / network_ui.rs / modules_ui.rs   各页面状态与视图
 ├── files_ui/       文件页（不含终端、Docker 内部实现）
 └── terminal_ui/    终端页（WS 连接、分屏、回放）
 ```
 
-> **共享底座说明（规划中能力）**：`crates/zaook-server/src/secret.rs`（AES-256-GCM 凭据加密底座）、`auth.rs` 中预留的权限位以及前端 `crates/zaook-web/src/agents_ui.rs` 占位页面，均为规划中的「多 Agent 协作」与「聚合邮箱改造」预先搭建的共享底座；相关业务功能仍在分支开发中，尚未完成。
+> **共享底座说明**：`crates/zaook-server/src/secret.rs`（AES-256-GCM 凭据加密底座）为聚合邮箱账号、ACME/DNS 凭据与外部认证密钥提供加密存储；`auth.rs` 的 `agents.*` / `mail.*` 权限位与模块门禁分别保护多 Agent 工作台和聚合邮箱路由。安全模块由 `panel_access.rs`（安全入口/IP 白名单）、`resource_scope.rs`（资源作用域）、`ext_auth/`（OIDC/LDAP）、`security/`（Docker 端口卫士、Fail2ban、GeoIP）与 `firewall/`（UFW/firewalld/原生 nftables）组成，前端入口分别接入 `firewall_ui/` 与 `pages/`。
 
 ## 2. 模块声明
 

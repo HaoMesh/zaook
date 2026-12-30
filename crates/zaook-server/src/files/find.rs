@@ -24,6 +24,12 @@ pub struct FindQuery {
     limit: Option<usize>,
 }
 
+impl FindQuery {
+    pub(crate) fn root(&self) -> &str {
+        &self.root
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct Found {
     name: String,

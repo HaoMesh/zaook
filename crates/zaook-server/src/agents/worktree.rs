@@ -224,6 +224,7 @@ pub async fn run_argv(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::agents::sandbox::apply(&mut cmd, dur.as_secs());
     let mut child = cmd
         .spawn()
         .map_err(|e| AgentError::Io(format!("spawn `{program}`: {e}")))?;

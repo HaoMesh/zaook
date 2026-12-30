@@ -258,8 +258,13 @@ impl MetricsHub {
     pub async fn load_alerts(&self, db: &Db) {
         let config = AlertsConfig::load(db).await;
         let notify = NotifyConfig::load(db).await;
+        let history = super::history::HistoryConfig::load(db).await;
         self.apply_config(config);
-        self.lock().alerts.set_notify(notify);
+        {
+            let mut st = self.lock();
+            st.alerts.set_notify(notify);
+            st.history_config = history;
+        }
         match db.list_alert_rules().await {
             Ok(rules) => self.set_alert_rules(rules),
             Err(error) => tracing::warn!(error = %error, "failed to load alert rules"),

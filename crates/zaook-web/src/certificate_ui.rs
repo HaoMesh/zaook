@@ -56,6 +56,9 @@ impl CertItem {
     fn renewable(&self) -> bool {
         self.managed || self.source == "acme"
     }
+    fn deletable(&self) -> bool {
+        self.managed || (self.source == "acme" && !self.discovered)
+    }
     fn auto_label(&self) -> String {
         if !self.renewable() {
             t!("certificate.manual_renew")
@@ -99,6 +102,32 @@ impl CertItem {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct AcmeAccount {
+    id: i64,
+    name: String,
+    directory_url: String,
+    email: String,
+    account_url: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct DnsAccount {
+    id: i64,
+    name: String,
+    provider: String,
+    has_credentials: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct AcmeOrder {
+    id: i64,
+    name: String,
+    challenge: String,
+    status: String,
+    detail: String,
+}
+
 #[derive(Deserialize)]
 struct OpenSsl {
     available: bool,
@@ -115,6 +144,7 @@ struct Inventory {
 enum Dialog {
     Issue,
     Upload,
+    Acme,
     Details(Rc<CertItem>),
     Bind(Rc<CertItem>),
     Renew(Rc<CertItem>),
@@ -127,6 +157,7 @@ impl Dialog {
         match self {
             Self::Issue => t!("certificate.issue"),
             Self::Upload => t!("certificate.upload"),
+            Self::Acme => t!("certificate.acme_title"),
             Self::Details(_) => t!("certificate.details"),
             Self::Bind(_) => t!("certificate.bind"),
             Self::Renew(_) => t!("certificate.renew"),
@@ -159,6 +190,20 @@ struct State {
     site_id: Signal<Option<i64>>,
     busy: Signal<bool>,
     form_error: Signal<Option<String>>,
+    acme_accounts: Signal<Vec<Rc<AcmeAccount>>>,
+    dns_accounts: Signal<Vec<Rc<DnsAccount>>>,
+    acme_orders: Signal<Vec<AcmeOrder>>,
+    acme_account_id: Signal<Option<i64>>,
+    dns_account_id: Signal<Option<i64>>,
+    challenge: Signal<String>,
+    acme_account_name: Signal<String>,
+    acme_account_dir: Signal<String>,
+    acme_account_email: Signal<String>,
+    dns_name: Signal<String>,
+    dns_provider: Signal<String>,
+    dns_credentials: Signal<String>,
+    acme_error: Signal<Option<String>>,
+    acme_notice: Signal<bool>,
 }
 
 fn parse_domains(primary: &str, san: &str) -> Result<Vec<String>, String> {
@@ -206,6 +251,20 @@ impl State {
             site_id: signal(None),
             busy: signal(false),
             form_error: signal(None),
+            acme_accounts: signal(Vec::new()),
+            dns_accounts: signal(Vec::new()),
+            acme_orders: signal(Vec::new()),
+            acme_account_id: signal(None),
+            dns_account_id: signal(None),
+            challenge: signal("http-01".into()),
+            acme_account_name: signal(String::new()),
+            acme_account_dir: signal(String::new()),
+            acme_account_email: signal(String::new()),
+            dns_name: signal(String::new()),
+            dns_provider: signal("cloudflare".into()),
+            dns_credentials: signal(String::new()),
+            acme_error: signal(None),
+            acme_notice: signal(false),
         }
     }
     fn load(self) {
@@ -268,6 +327,17 @@ impl State {
         self.days.set("365".into());
         self.algorithm.set("RSA2048".into());
         self.site_id.set(None);
+        self.acme_error.set(None);
+        self.acme_notice.set(false);
+        if matches!(dialog, Dialog::Acme) {
+            self.acme_account_name.set(String::new());
+            self.acme_account_dir.set(String::new());
+            self.acme_account_email.set(String::new());
+            self.dns_name.set(String::new());
+            self.dns_credentials.set(String::new());
+            self.challenge.set("http-01".into());
+            self.load_acme();
+        }
         self.dialog.set(Some(dialog));
     }
 
@@ -314,6 +384,184 @@ impl State {
         }
     }
 
+    fn load_acme(self) {
+        spawn(async move {
+            let accounts =
+                crate::api_get_authed::<Vec<AcmeAccount>>("/api/v1/certificates/acme/accounts")
+                    .await;
+            let dns =
+                crate::api_get_authed::<Vec<DnsAccount>>("/api/v1/certificates/acme/dns-accounts")
+                    .await;
+            let orders = crate::api_get_authed::<Vec<AcmeOrder>>(
+                "/api/v1/certificates/acme/orders?limit=20",
+            )
+            .await;
+            match (accounts, dns, orders) {
+                (Ok(accounts), Ok(dns), Ok(orders)) => {
+                    let first_account = accounts.first().map(|a| a.id);
+                    let first_dns = dns.first().map(|d| d.id);
+                    self.acme_accounts
+                        .set(accounts.into_iter().map(Rc::new).collect());
+                    self.dns_accounts
+                        .set(dns.into_iter().map(Rc::new).collect());
+                    self.acme_orders.set(orders);
+                    if self.acme_account_id.get_untracked().is_none() {
+                        self.acme_account_id.set(first_account);
+                    }
+                    if self.dns_account_id.get_untracked().is_none() {
+                        self.dns_account_id.set(first_dns);
+                    }
+                    self.acme_error.set(None);
+                }
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => self.acme_error.set(Some(e)),
+            }
+        });
+    }
+
+    fn create_acme_account(self) {
+        let name = self.acme_account_name.get_untracked().trim().to_string();
+        let directory_url = self.acme_account_dir.get_untracked().trim().to_string();
+        let email = self.acme_account_email.get_untracked().trim().to_string();
+        if name.len() < 2 {
+            self.acme_error
+                .set(Some(t!("certificate.acme_err_account").to_string()));
+            return;
+        }
+        spawn(async move {
+            let result = crate::api_post_ok_authed(
+                "/api/v1/certificates/acme/accounts",
+                &json!({"name": name, "directory_url": directory_url, "email": email}),
+            )
+            .await;
+            match result {
+                Ok(()) => {
+                    self.acme_account_name.set(String::new());
+                    self.acme_account_dir.set(String::new());
+                    self.acme_account_email.set(String::new());
+                    self.acme_error.set(None);
+                    self.load_acme();
+                }
+                Err(e) => self.acme_error.set(Some(e)),
+            }
+        });
+    }
+
+    fn delete_acme_account(self, id: i64) {
+        spawn(async move {
+            match crate::api_delete_ok_authed(&format!("/api/v1/certificates/acme/accounts/{id}"))
+                .await
+            {
+                Ok(()) => self.load_acme(),
+                Err(e) => self.acme_error.set(Some(e)),
+            }
+        });
+    }
+
+    fn create_dns_account(self) {
+        let name = self.dns_name.get_untracked().trim().to_string();
+        let provider = self.dns_provider.get_untracked();
+        let raw = self.dns_credentials.get_untracked();
+        let credentials: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(_) => {
+                self.acme_error
+                    .set(Some(t!("certificate.acme_err_credentials").to_string()));
+                return;
+            }
+        };
+        if name.len() < 2 {
+            self.acme_error
+                .set(Some(t!("certificate.acme_err_dns_account").to_string()));
+            return;
+        }
+        spawn(async move {
+            let result = crate::api_post_ok_authed(
+                "/api/v1/certificates/acme/dns-accounts",
+                &json!({"name": name, "provider": provider, "credentials": credentials}),
+            )
+            .await;
+            match result {
+                Ok(()) => {
+                    self.dns_name.set(String::new());
+                    self.dns_credentials.set(String::new());
+                    self.acme_error.set(None);
+                    self.load_acme();
+                }
+                Err(e) => self.acme_error.set(Some(e)),
+            }
+        });
+    }
+
+    fn delete_dns_account(self, id: i64) {
+        spawn(async move {
+            match crate::api_delete_ok_authed(&format!(
+                "/api/v1/certificates/acme/dns-accounts/{id}"
+            ))
+            .await
+            {
+                Ok(()) => self.load_acme(),
+                Err(e) => self.acme_error.set(Some(e)),
+            }
+        });
+    }
+
+    fn acme_body(self) -> Result<Value, String> {
+        let name = self.name.get_untracked().trim().to_ascii_lowercase();
+        if !(2..=32).contains(&name.len())
+            || name.starts_with('-')
+            || name.ends_with('-')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(t!("certificate.err_name"));
+        }
+        let domains = parse_domains(&self.primary.get_untracked(), &self.san.get_untracked())?;
+        let account_id = self
+            .acme_account_id
+            .get_untracked()
+            .ok_or_else(|| t!("certificate.acme_choose_account").to_string())?;
+        let challenge = self.challenge.get_untracked();
+        if challenge == "dns-01" && self.dns_account_id.get_untracked().is_none() {
+            return Err(t!("certificate.acme_choose_dns").to_string());
+        }
+        Ok(json!({
+            "name": name,
+            "domains": domains,
+            "account_id": account_id,
+            "challenge": challenge,
+            "dns_account_id": if challenge == "dns-01" { self.dns_account_id.get_untracked() } else { None },
+        }))
+    }
+
+    fn submit_acme(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        let body = match self.acme_body() {
+            Ok(body) => body,
+            Err(e) => {
+                self.acme_error.set(Some(e));
+                return;
+            }
+        };
+        self.busy.set(true);
+        self.acme_error.set(None);
+        spawn(async move {
+            let result = crate::api_post_ok_authed("/api/v1/certificates/acme/issue", &body).await;
+            self.busy.set(false);
+            match result {
+                Ok(()) => {
+                    self.acme_notice.set(true);
+                    self.acme_error.set(None);
+                    self.load();
+                    self.load_acme();
+                }
+                Err(e) => self.acme_error.set(Some(e)),
+            }
+        });
+    }
+
     async fn send(self, dialog: Dialog) -> Result<(), String> {
         match dialog {
             Dialog::Issue => {
@@ -345,6 +593,7 @@ impl State {
             .map(|_| ()),
             Dialog::Delete(c) => crate::api_delete_ok_authed(&format!("{API}/{}", c.id)).await,
             Dialog::Details(_) => unreachable!("read-only dialog"),
+            Dialog::Acme => unreachable!("ACME dialog has its own actions"),
         }
     }
 
@@ -406,6 +655,9 @@ fn page_view(state: State) -> impl IntoElement {
         actions = actions
             .child(button_secondary(t!("certificate.upload"), move || {
                 state.open(Dialog::Upload)
+            }))
+            .child(button_secondary(t!("certificate.acme_issue"), move || {
+                state.open(Dialog::Acme)
             }))
             .child(button_primary_state(
                 t!("certificate.issue"),
@@ -597,7 +849,7 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
             move || disabled,
             move || state.open(Dialog::Bind(c.clone())),
         ));
-        if item.managed {
+        if item.deletable() {
             let c = item.clone();
             let bound = !c.website_ids.is_empty();
             actions = actions.child(button_danger_outline(
@@ -719,6 +971,8 @@ fn details(state: State, c: &CertItem) -> View {
         if !c.website_ids.is_empty() {
             body = body.child(td_muted(t!("certificate.in_use")));
         }
+    } else if c.deletable() && !c.website_ids.is_empty() {
+        body = body.child(td_muted(t!("certificate.in_use")));
     }
     if !c.has_key {
         body = body.child(inline_alert(t!("certificate.no_key"), || Tone::Warning));
@@ -763,12 +1017,224 @@ fn bind_form(state: State, c: &CertItem) -> View {
     })
 }
 
+fn acme_editor(state: State) -> View {
+    let accounts = state.acme_accounts;
+    let dns_accounts = state.dns_accounts;
+    let orders = state.acme_orders;
+    let selected_account = state.acme_account_id;
+    let selected_dns = state.dns_account_id;
+    let challenge = state.challenge;
+    let error = state.acme_error;
+    let notice = state.acme_notice;
+    let busy = state.busy;
+    let create_account_state = state;
+    let delete_account_state = state;
+    let create_dns_state = state;
+    let delete_dns_state = state;
+    let provider_state = state;
+
+    let account_list = dynamic(move || {
+        let list = accounts.get();
+        let mut col = view().w_full().flex_col().gap(px(4.0));
+        for account in list.iter() {
+            let id = account.id;
+            let st = delete_account_state;
+            col = col.child(toolbar(
+                filter_chip(
+                    format!("{} · {}", account.name, account.directory_url),
+                    move || selected_account.get() == Some(id),
+                    move || selected_account.set(Some(id)),
+                ),
+                button_secondary(t!("certificate.delete"), move || st.delete_acme_account(id)),
+            ));
+        }
+        col
+    });
+    let dns_list = dynamic(move || {
+        let list = dns_accounts.get();
+        let mut col = view().w_full().flex_col().gap(px(4.0));
+        for account in list.iter() {
+            let id = account.id;
+            let st = delete_dns_state;
+            col = col.child(toolbar(
+                filter_chip(
+                    format!("{} · {}", account.name, account.provider),
+                    move || selected_dns.get() == Some(id),
+                    move || selected_dns.set(Some(id)),
+                ),
+                button_secondary(t!("certificate.delete"), move || st.delete_dns_account(id)),
+            ));
+        }
+        col
+    });
+    let order_list = dynamic(move || {
+        let list = orders.get();
+        let mut col = view().w_full().flex_col().gap(px(2.0));
+        for order in list.iter() {
+            col = col.child(td_muted(format!(
+                "#{} {} · {} · {} {}",
+                order.id, order.name, order.challenge, order.status, order.detail
+            )));
+        }
+        col
+    });
+
+    let challenge_chips = chip_group()
+        .child(filter_chip(
+            "HTTP-01".into(),
+            move || challenge.with(|v| v == "http-01"),
+            move || challenge.set("http-01".into()),
+        ))
+        .child(filter_chip(
+            "DNS-01".into(),
+            move || challenge.with(|v| v == "dns-01"),
+            move || challenge.set("dns-01".into()),
+        ));
+    let provider_chips = chip_group()
+        .child(filter_chip(
+            "cloudflare".into(),
+            move || provider_state.dns_provider.with(|v| v == "cloudflare"),
+            move || provider_state.dns_provider.set("cloudflare".into()),
+        ))
+        .child(filter_chip(
+            "webhook".into(),
+            move || provider_state.dns_provider.with(|v| v == "webhook"),
+            move || provider_state.dns_provider.set("webhook".into()),
+        ));
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(inline_alert(t!("certificate.acme_hint"), || Tone::Warning))
+        .child(
+            text(t!("certificate.acme_accounts_title"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(account_list)
+        .child(
+            form_grid()
+                .child(form_cell(field_group(
+                    t!("certificate.acme_account_name"),
+                    text_field("letsencrypt".into(), state.acme_account_name, move |v| {
+                        state.acme_account_name.set(v)
+                    }),
+                    None,
+                )))
+                .child(form_cell(field_group(
+                    t!("certificate.acme_account_email"),
+                    text_field(
+                        "ops@example.com".into(),
+                        state.acme_account_email,
+                        move |v| state.acme_account_email.set(v),
+                    ),
+                    None,
+                )))
+                .child(form_cell(field_group(
+                    t!("certificate.acme_directory"),
+                    text_field(
+                        "https://acme-v02.api.letsencrypt.org/directory".into(),
+                        state.acme_account_dir,
+                        move |v| state.acme_account_dir.set(v),
+                    ),
+                    None,
+                )))
+                .child(form_cell(button_secondary_state(
+                    t!("certificate.acme_add_account"),
+                    move || busy.get(),
+                    move || create_account_state.create_acme_account(),
+                ))),
+        )
+        .child(
+            text(t!("certificate.acme_dns_title"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(dns_list)
+        .child(
+            form_grid()
+                .child(form_cell(field_group(
+                    t!("certificate.acme_dns_name"),
+                    text_field("cloudflare".into(), state.dns_name, move |v| {
+                        state.dns_name.set(v)
+                    }),
+                    None,
+                )))
+                .child(form_cell(field_group(
+                    t!("certificate.acme_dns_provider"),
+                    provider_chips,
+                    None,
+                )))
+                .child(form_cell(field_group(
+                    t!("certificate.acme_dns_credentials"),
+                    text_field(
+                        r#"{"api_token":"..."}"#.into(),
+                        state.dns_credentials,
+                        move |v| state.dns_credentials.set(v),
+                    ),
+                    None,
+                )))
+                .child(form_cell(button_secondary_state(
+                    t!("certificate.acme_add_dns"),
+                    move || busy.get(),
+                    move || create_dns_state.create_dns_account(),
+                ))),
+        )
+        .child(
+            text(t!("certificate.acme_issue_title"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(field_group(
+            t!("certificate.name"),
+            text_field(t!("certificate.name_hint"), state.name, move |v| {
+                state.name.set(v)
+            }),
+            None,
+        ))
+        .child(field_group(
+            t!("certificate.primary"),
+            text_field(t!("certificate.primary_hint"), state.primary, move |v| {
+                state.primary.set(v)
+            }),
+            None,
+        ))
+        .child(field_group(
+            t!("certificate.san"),
+            text_field(t!("certificate.san_hint"), state.san, move |v| {
+                state.san.set(v)
+            }),
+            Some(t!("certificate.acme_san_hint")),
+        ))
+        .child(field_group(
+            t!("certificate.acme_challenge"),
+            challenge_chips,
+            Some(t!("certificate.acme_challenge_hint")),
+        ))
+        .child(
+            text(t!("certificate.acme_orders_title"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(order_list)
+        .child(when(
+            move || notice.get(),
+            move || inline_alert(t!("certificate.acme_success"), || Tone::Success),
+        ))
+        .child(dynamic(move || {
+            error.get().map(|e| inline_alert(e, || Tone::Danger))
+        }))
+}
+
 fn modal(state: State, dialog: Dialog) -> impl IntoElement {
     let title = dialog.title();
     let close: Rc<dyn Fn()> = Rc::new(move || state.close());
     let content = match &dialog {
         Dialog::Issue => editor(state, false),
         Dialog::Upload => editor(state, true),
+        Dialog::Acme => acme_editor(state),
         Dialog::Details(c) => details(state, c),
         Dialog::Bind(c) => bind_form(state, c),
         Dialog::Auto(c) => inline_alert(
@@ -814,6 +1280,14 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 move || state.busy.get(),
                 move || state.close(),
             ));
+        if matches!(dialog, Dialog::Acme) {
+            frame = frame.footer(footer.child(button_primary_state(
+                t!("certificate.acme_issue"),
+                move || state.busy.get(),
+                move || state.submit_acme(),
+            )));
+            return modal_frame(frame);
+        }
         let label = move || {
             if state.busy.get() {
                 t!("certificate.busy")
@@ -838,6 +1312,28 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acme_payload_requires_account_and_dns_account() {
+        crate::with_page_owner(|| {
+            let state = State::new();
+            state.name.set("demo".into());
+            state.primary.set("demo.example.com".into());
+            assert!(state.acme_body().is_err());
+            state.acme_account_id.set(Some(1));
+            let body = state.acme_body().unwrap();
+            assert_eq!(body["account_id"], 1);
+            assert_eq!(body["challenge"], "http-01");
+            assert_eq!(body["domains"], json!(["demo.example.com"]));
+            state.challenge.set("dns-01".into());
+            assert!(state.acme_body().is_err());
+            state.dns_account_id.set(Some(2));
+            let body = state.acme_body().unwrap();
+            assert_eq!(body["dns_account_id"], 2);
+            state.name.set("x".into());
+            assert!(state.acme_body().is_err());
+        });
+    }
 
     #[test]
     fn primary_precedes_sans_and_duplicates_are_removed() {
@@ -899,6 +1395,7 @@ mod tests {
             for (action, expected) in [
                 ("certificate.upload", "certificate.key_pem"),
                 ("certificate.issue", "EC384"),
+                ("certificate.acme_issue", "certificate.acme_title"),
                 ("certificate.details", "certificate.ca_hint"),
                 ("certificate.bind", "new-site"),
                 ("certificate.renew", "certificate.renew_desc"),

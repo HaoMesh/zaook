@@ -116,6 +116,29 @@ impl Channel {
     }
 }
 
+const UTC8_OFFSET_SECS: i64 = 8 * 3600;
+pub const MAX_DAILY_LIMIT: u32 = 10_000;
+
+pub fn parse_hhmm(raw: &str) -> Option<u16> {
+    let b = raw.as_bytes();
+    if b.len() != 5
+        || b[2] != b':'
+        || !b[0].is_ascii_digit()
+        || !b[1].is_ascii_digit()
+        || !b[3].is_ascii_digit()
+        || !b[4].is_ascii_digit()
+    {
+        return None;
+    }
+    let h = (b[0] - b'0') as u16 * 10 + (b[1] - b'0') as u16;
+    let m = (b[3] - b'0') as u16 * 10 + (b[4] - b'0') as u16;
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+pub fn utc8_day_start(ts: i64) -> i64 {
+    (ts + UTC8_OFFSET_SECS).div_euclid(86_400) * 86_400 - UTC8_OFFSET_SECS
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotifyConfig {
@@ -126,6 +149,14 @@ pub struct NotifyConfig {
     #[serde(default = "default_duration")]
     pub duration_secs: u32,
     #[serde(default)]
+    pub quiet_enabled: bool,
+    #[serde(default)]
+    pub quiet_start: String,
+    #[serde(default)]
+    pub quiet_end: String,
+    #[serde(default)]
+    pub daily_limit: u32,
+    #[serde(default)]
     pub channels: Vec<Channel>,
 }
 
@@ -135,6 +166,10 @@ impl Default for NotifyConfig {
             recovery: true,
             repeat_secs: default_repeat(),
             duration_secs: default_duration(),
+            quiet_enabled: false,
+            quiet_start: String::new(),
+            quiet_end: String::new(),
+            daily_limit: 0,
             channels: Vec::new(),
         }
     }
@@ -147,12 +182,51 @@ impl NotifyConfig {
             .validated()
     }
 
+    pub fn in_quiet_hours(&self, ts: i64) -> bool {
+        if !self.quiet_enabled {
+            return false;
+        }
+        let (Some(start), Some(end)) = (parse_hhmm(&self.quiet_start), parse_hhmm(&self.quiet_end))
+        else {
+            return false;
+        };
+        if start == end {
+            return false;
+        }
+        let minute = ((ts + UTC8_OFFSET_SECS).rem_euclid(86_400) / 60) as u16;
+        if start < end {
+            minute >= start && minute < end
+        } else {
+            minute >= start || minute < end
+        }
+    }
+
     fn validated(mut self) -> Result<Self, AppError> {
+        self.quiet_start = self.quiet_start.trim().to_owned();
+        self.quiet_end = self.quiet_end.trim().to_owned();
         if self.repeat_secs > 86_400
             || self.duration_secs > 3_600
+            || self.daily_limit > MAX_DAILY_LIMIT
             || self.channels.len() > MAX_CHANNELS
         {
             return Err(invalid_config());
+        }
+        if self.quiet_enabled {
+            let (Some(start), Some(end)) =
+                (parse_hhmm(&self.quiet_start), parse_hhmm(&self.quiet_end))
+            else {
+                return Err(invalid_config());
+            };
+            if start == end {
+                return Err(invalid_config());
+            }
+        } else {
+            if !self.quiet_start.is_empty() && parse_hhmm(&self.quiet_start).is_none() {
+                return Err(invalid_config());
+            }
+            if !self.quiet_end.is_empty() && parse_hhmm(&self.quiet_end).is_none() {
+                return Err(invalid_config());
+            }
         }
         let mut ids = HashSet::with_capacity(self.channels.len());
         for (index, channel) in self.channels.iter_mut().enumerate() {
@@ -605,8 +679,23 @@ pub async fn dispatch(db: Db, mut config: NotifyConfig, events: Vec<AlertEvent>)
     config.channels.retain(|channel| channel.enabled);
     let agent = (!config.channels.is_empty()).then(|| notification_agent(REQUEST_TIMEOUT));
     for event in events.into_iter().take(MAX_EVENTS_PER_BATCH) {
-        dispatch_event(&db, &config.channels, agent.as_ref(), event).await;
+        let suppressed = suppression_reason(&db, &config, event.ts).await;
+        dispatch_event(&db, &config.channels, agent.as_ref(), event, suppressed).await;
     }
+}
+
+pub async fn suppression_reason(db: &Db, config: &NotifyConfig, ts: i64) -> Option<&'static str> {
+    if config.in_quiet_hours(ts) {
+        return Some("quiet_hours");
+    }
+    if config.daily_limit > 0 {
+        match db.count_alert_notifications_since(utc8_day_start(ts)).await {
+            Ok(sent_today) if sent_today >= config.daily_limit => return Some("daily_limit"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "failed to count daily alert notifications"),
+        }
+    }
+    None
 }
 
 #[derive(Serialize)]
@@ -620,6 +709,8 @@ struct DeliverySummary<'a> {
     sent: i64,
     failed: i64,
     errors: Vec<DeliveryFailure<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suppressed: Option<&'static str>,
 }
 
 async fn dispatch_event(
@@ -627,10 +718,13 @@ async fn dispatch_event(
     channels: &[Channel],
     agent: Option<&ureq::Agent>,
     event: AlertEvent,
+    suppressed: Option<&'static str>,
 ) {
     let mut sent = 0i64;
     let mut errors = Vec::new();
-    if let Some(agent) = agent {
+    if suppressed.is_none()
+        && let Some(agent) = agent
+    {
         let message = render(&event);
         let jobs = channels.iter().map(|channel| {
             let out = compose(channel, &event.event, &message, Some(&event));
@@ -666,6 +760,7 @@ async fn dispatch_event(
         sent,
         failed,
         errors,
+        suppressed,
     })
     .expect("serializable delivery summary");
     if let Err(e) = db.insert_alert_event(&event, sent, failed, &detail).await {
@@ -774,6 +869,34 @@ mod tests {
         assert!(NotifyConfig::parse(&json!({ "channels": too_many })).is_err());
         assert!(NotifyConfig::parse(&json!({ "duration_secs": 3601 })).is_err());
         assert!(NotifyConfig::parse(&json!({ "repeat_secs": 86401 })).is_err());
+        assert!(NotifyConfig::parse(&json!({ "daily_limit": MAX_DAILY_LIMIT + 1 })).is_err());
+        assert!(NotifyConfig::parse(&json!({ "quiet_enabled": true })).is_err());
+        assert!(
+            NotifyConfig::parse(&json!({
+                "quiet_enabled": true,
+                "quiet_start": "23:00",
+                "quiet_end": "23:00"
+            }))
+            .is_err()
+        );
+        assert!(NotifyConfig::parse(&json!({ "quiet_start": "24:00" })).is_err());
+        let quiet = NotifyConfig::parse(&json!({
+            "quiet_enabled": true,
+            "quiet_start": " 23:00 ",
+            "quiet_end": " 07:00 ",
+            "daily_limit": 20
+        }))
+        .unwrap();
+        assert!(quiet.quiet_enabled);
+        assert_eq!(quiet.quiet_start, "23:00");
+        assert_eq!(quiet.quiet_end, "07:00");
+        assert_eq!(quiet.daily_limit, 20);
+        // UTC+8 23:30 (UTC 15:30) and UTC+8 06:59 (UTC 22:59) are in [23:00, 07:00)
+        assert!(quiet.in_quiet_hours(15 * 3600 + 30 * 60));
+        assert!(quiet.in_quiet_hours(22 * 3600 + 59 * 60));
+        // UTC+8 07:00 (UTC 23:00) and UTC+8 22:59 (UTC 14:59) are outside
+        assert!(!quiet.in_quiet_hours(23 * 3600));
+        assert!(!quiet.in_quiet_hours(14 * 3600 + 59 * 60));
     }
 
     #[test]
@@ -1141,5 +1264,83 @@ mod tests {
                 json!([])
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_suppresses_during_quiet_hours_and_after_daily_limit() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let (addr, server) = serve_response("200 OK", "{}".into()).await;
+        let mut hook = channel(ChannelKind::Webhook);
+        hook.url = format!("http://{addr}/hook");
+
+        // UTC+8 23:30 (UTC 15:30) falls in [23:00, 07:00) -> suppressed by quiet_hours
+        let quiet_cfg = NotifyConfig {
+            quiet_enabled: true,
+            quiet_start: "23:00".into(),
+            quiet_end: "07:00".into(),
+            channels: vec![hook.clone()],
+            ..NotifyConfig::default()
+        };
+        let quiet_event = AlertEvent {
+            kind: "cpu".into(),
+            event: "firing".into(),
+            value: 95.0,
+            threshold: 90.0,
+            ts: 15 * 3600 + 30 * 60,
+        };
+        dispatch(db.clone(), quiet_cfg, vec![quiet_event]).await;
+        let rows = db.list_alert_events(10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].sent, rows[0].failed), (0, 0));
+        assert_eq!(
+            serde_json::from_str::<Value>(&rows[0].detail).unwrap()["suppressed"],
+            json!("quiet_hours")
+        );
+
+        // UTC+8 10:00 (UTC 02:00) outside quiet hours, daily_limit = 1: first delivers, second suppresses
+        let limit_cfg = NotifyConfig {
+            daily_limit: 1,
+            channels: vec![hook],
+            ..NotifyConfig::default()
+        };
+        let day_events = vec![
+            AlertEvent {
+                kind: "cpu".into(),
+                event: "firing".into(),
+                value: 96.0,
+                threshold: 90.0,
+                ts: 2 * 3600,
+            },
+            AlertEvent {
+                kind: "memory".into(),
+                event: "firing".into(),
+                value: 97.0,
+                threshold: 90.0,
+                ts: 2 * 3600 + 60,
+            },
+        ];
+        timeout(
+            Duration::from_secs(3),
+            dispatch(db.clone(), limit_cfg, day_events),
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let rows = db.list_alert_events(10).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        // Latest row (memory) suppressed by daily_limit
+        assert_eq!(rows[0].kind, "memory");
+        assert_eq!((rows[0].sent, rows[0].failed), (0, 0));
+        assert_eq!(
+            serde_json::from_str::<Value>(&rows[0].detail).unwrap()["suppressed"],
+            json!("daily_limit")
+        );
+        // Previous row (cpu) delivered once
+        assert_eq!(rows[1].kind, "cpu");
+        assert_eq!((rows[1].sent, rows[1].failed), (1, 0));
     }
 }

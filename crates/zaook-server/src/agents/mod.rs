@@ -10,6 +10,7 @@ pub mod harness_omp;
 pub mod merge_queue;
 pub mod model;
 pub mod orchestrator;
+pub mod sandbox;
 pub mod store;
 pub mod worktree;
 

@@ -32,6 +32,10 @@ use crate::{
     firewall::{Backend, RuleInput, status_snapshot},
 };
 
+mod docker_guard;
+mod fail2ban;
+mod geoip;
+
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/firewall/ip-bans", get(list_bans).post(create_ban))
@@ -44,6 +48,16 @@ pub(crate) fn routes() -> Router<AppState> {
             get(list_forwards).post(create_forward),
         )
         .route("/firewall/forwards/{id}", delete(delete_forward))
+        .route(
+            "/firewall/docker-guard",
+            get(docker_guard::get).put(docker_guard::put),
+        )
+        .route("/firewall/fail2ban", get(fail2ban::status))
+        .route("/firewall/fail2ban/ban", post(fail2ban::ban_ip))
+        .route("/firewall/fail2ban/unban", post(fail2ban::unban_ip))
+        .route("/firewall/fail2ban/reload", post(fail2ban::reload))
+        .route("/firewall/geoip", get(geoip::get).put(geoip::put))
+        .route("/firewall/geoip/import", post(geoip::import_zone))
         .route("/security/scan", post(run_scan))
         .route("/security/scans", get(list_scans))
         .route("/security/scans/{id}", get(get_scan))
@@ -359,7 +373,7 @@ fn ban_plan(backend: &Backend, ip: &IpAddr) -> String {
                 "firewall-cmd --permanent --add-rich-rule=rule family=\"{family}\" source address=\"{ip}\" drop && firewall-cmd --reload"
             )
         }
-        Backend::None => format!("iptables -A INPUT -s {ip} -j DROP"),
+        Backend::Nftables | Backend::None => format!("iptables -A INPUT -s {ip} -j DROP"),
     }
 }
 
@@ -490,10 +504,10 @@ async fn apply_ban(
             command(&bins.firewalld, &["--reload"], CMD_TIMEOUT).await?;
             Ok(format!("rich:{rule}"))
         }
-        Backend::None => Err(AppError::api(
+        Backend::Nftables | Backend::None => Err(AppError::api(
             StatusCode::SERVICE_UNAVAILABLE,
             "firewall_unavailable",
-            "未检测到防火墙后端，已保留 dry-run 封禁计划，未写入系统规则",
+            "IP 封禁需要 UFW 或 firewalld，已保留 dry-run 封禁计划，未写入系统规则",
         )),
     }
 }
@@ -1528,7 +1542,17 @@ async fn build_scan_report(state: &AppState) -> Result<Vec<ScanItem>, AppError> 
         ));
     }
 
-    if !fw.available || !fw.active {
+    if fw.backend == Backend::Nftables {
+        items.push(item(
+            "firewall_status",
+            "仅检测到 nftables",
+            "medium",
+            "warning",
+            "面板专属入站规则不代表全局防火墙策略已启用。",
+            "请核查主机入站默认策略和 SSH、面板端口的放行范围。",
+            Some(json!({"page":"firewall"})),
+        ));
+    } else if !fw.available || !fw.active {
         items.push(item(
             "firewall_status",
             "系统防火墙未启用或不可用",

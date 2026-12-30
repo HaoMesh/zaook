@@ -24,6 +24,7 @@ pub mod db;
 pub mod diskscan;
 pub mod docker;
 pub mod error;
+pub mod ext_auth;
 pub mod files;
 pub mod firewall;
 pub mod ftp;
@@ -34,7 +35,9 @@ pub mod modules;
 pub mod network;
 pub mod notify;
 pub mod ops;
+pub mod panel_access;
 pub mod rbac;
+pub mod resource_scope;
 pub mod secret;
 pub mod security;
 pub mod ssh;
@@ -78,9 +81,21 @@ pub fn api_router(state: api::AppState) -> Router {
         .route("/system/check", get(api::system_check))
         .route("/system/version", get(api::system_version))
         .route("/settings", get(api::get_settings).put(api::put_settings))
+        .route(
+            "/settings/access",
+            get(panel_access::get).put(panel_access::put),
+        )
         .route("/audit/logs", get(api::audit_logs))
         .route("/system/metrics", get(api::system_metrics))
         .route("/system/metrics/history", get(api::metrics_history))
+        .route(
+            "/system/metrics/history/export",
+            get(api::metrics_history_export),
+        )
+        .route(
+            "/system/metrics/config",
+            get(api::get_metrics_config).put(api::put_metrics_config),
+        )
         .route(
             "/system/metrics/alerts",
             get(api::get_alerts).put(api::put_alerts),
@@ -189,6 +204,8 @@ pub fn api_router(state: api::AppState) -> Router {
         .merge(backup_center::routes())
         .merge(alert::routes())
         .merge(rbac::routes())
+        .merge(resource_scope::routes())
+        .merge(ext_auth::routes())
         .merge(toolbox::routes())
         .fallback(api::api_not_found)
         .layer(middleware::from_fn_with_state(

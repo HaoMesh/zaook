@@ -1,6 +1,6 @@
 # zaook 部署与运维指南
 
-适用版本：`0.1.2`（`0.1.x` 开发阶段）
+适用版本：`0.1.3`（`0.1.x` 开发阶段）
 仓库地址：<https://github.com/HaoMesh/zaook>
 
 > 重要前置说明：**`zaook` 当前处于 `0.1.x` 开发阶段，暂不发布正式 Release**。因此当前通过 `install.sh --version vX.Y.Z` 从 GitHub Releases 在线安装的方式尚不可用（Releases 下没有对应产物）；正式版发布后，该方式即可直接使用。当前阶段请使用 `--package` 安装本地构建包或自建包，详见[第 3 章](#3-安装)。
@@ -71,7 +71,7 @@ zaook-<ver>-linux-<arch>.tar.gz
 zaook-<ver>-linux-<arch>.tar.gz.sha256
 ```
 
-其中 `<ver>` 形如 `0.1.1`、`0.1.2`，`<arch>` 为 `x86_64` 或 `aarch64`。每个压缩包在同一目录下都会提供对应的 `.sha256` 校验文件。
+其中 `<ver>` 形如 `0.1.1`、`0.1.3`，`<arch>` 为 `x86_64` 或 `aarch64`。每个压缩包在同一目录下都会提供对应的 `.sha256` 校验文件。
 
 解包后的目录结构为：
 
@@ -144,7 +144,7 @@ git clone https://github.com/HaoMesh/zaook.git
 cd zaook
 
 # 在线下载并安装指定版本（脚本会按当前架构自动选择 x86_64 / aarch64）
-sudo ./scripts/install.sh --version v0.1.2
+sudo ./scripts/install.sh --version v0.1.3
 ```
 
 脚本按以下顺序执行：
@@ -161,27 +161,27 @@ sudo ./scripts/install.sh --version v0.1.2
 
 ```bash
 # 1) 准备发布包（本地构建产物或内网分发的 tar.gz）
-ls -l zaook-0.1.2-linux-x86_64.tar.gz zaook-0.1.2-linux-x86_64.tar.gz.sha256
+ls -l zaook-0.1.3-linux-x86_64.tar.gz zaook-0.1.3-linux-x86_64.tar.gz.sha256
 
 # 2) 校验完整性
-sha256sum -c zaook-0.1.2-linux-x86_64.tar.gz.sha256
-# 期望输出：zaook-0.1.2-linux-x86_64.tar.gz: OK
+sha256sum -c zaook-0.1.3-linux-x86_64.tar.gz.sha256
+# 期望输出：zaook-0.1.3-linux-x86_64.tar.gz: OK
 
 # 3) 解包
-tar -xzf zaook-0.1.2-linux-x86_64.tar.gz
-cd zaook-0.1.2-linux-x86_64
+tar -xzf zaook-0.1.3-linux-x86_64.tar.gz
+cd zaook-0.1.3-linux-x86_64
 
 # 4) 可选：校验包内文件清单
 sha256sum -c SHA256SUMS
 
 # 5) 安装并启动
-sudo ./install.sh --package ../zaook-0.1.2-linux-x86_64.tar.gz
+sudo ./install.sh --package ../zaook-0.1.3-linux-x86_64.tar.gz
 ```
 
 若希望**先修改配置、再启动服务**（例如要把监听地址改为 `127.0.0.1`，或要配置反向代理）：
 
 ```bash
-sudo ./install.sh --package ../zaook-0.1.2-linux-x86_64.tar.gz --no-start
+sudo ./install.sh --package ../zaook-0.1.3-linux-x86_64.tar.gz --no-start
 sudo vi /etc/zaook/config.toml
 sudo systemctl start zaook.service
 ```
@@ -189,7 +189,7 @@ sudo systemctl start zaook.service
 若机器上已安装旧版本，并且要覆盖安装而不执行升级流程，可使用 `--force`：
 
 ```bash
-sudo ./install.sh --package ../zaook-0.1.2-linux-x86_64.tar.gz --force
+sudo ./install.sh --package ../zaook-0.1.3-linux-x86_64.tar.gz --force
 ```
 
 > 关于 `--package` 的路径：使用本地包安装时请始终显式传入 `.tar.gz` 压缩包路径（不传 `--package` 时脚本会尝试从 GitHub Releases 在线下载）。
@@ -341,6 +341,7 @@ sudo systemctl restart zaook.service
 | `session_ttl_hours` | `168` | 会话绝对有效期（小时），默认 7 天 |
 | `session_idle_minutes` | `120` | 会话空闲超时（分钟） |
 | `secure_cookie` | `false` | 为 Cookie 加 `Secure` 标记。**通过 HTTPS 反向代理对外服务时建议设为 `true`** |
+| `trusted_proxies` | `[]` | 可覆盖来源 IP 的直连反代 IP 列表（非网段）。默认只信任 TCP 对端，不信任转发头 |
 | `login_max_attempts` | `5` | 连续登录失败次数上限 |
 | `login_lockout_minutes` | `15` | 达到失败上限后的锁定时长（分钟） |
 
@@ -351,6 +352,10 @@ sudo systemctl restart zaook.service
 - 生产环境保持 `[]`。不要为了“方便”设置为 `["*"]`。
 
 关于 `secure_cookie`：设为 `true` 后，浏览器只会在 HTTPS 连接中回传 Cookie。如果通过 HTTP 直连访问，就会因为 Cookie 不被发送而无法登录；这是预期行为，并非故障。
+
+**发布二进制兼容性**：`scripts/build-release.sh --portable` 使用 `zaook-builder:debian12` 镜像在 Debian 12 基线环境构建发布包（glibc ≥ 2.36 可运行，覆盖 Debian 12/13、Ubuntu 24.04）；直接在当前开发发行版编译的二进制可能因 glibc 版本较新而无法在旧发行版运行。
+
+**反代升级注意**：访问防护、登录限流和审计共用来源。仅当 TCP 对端在 `trusted_proxies` 中时，面板才读取由该反代覆盖的单个 `X-Real-IP`；不采信 `X-Forwarded-For`。受信代理缺少有效地址或重复传头时会被拒绝（未启用 IP 白名单的健康探测除外）。同机 Nginx 可在 `[security]` 下配置 `trusted_proxies = ["127.0.0.1"]` 并按下例覆盖请求头；确保同机其他进程可信。Caddy 请在 `reverse_proxy` 内设置 `header_up X-Real-IP {remote_host}`。不要信任未受控的转发器。修改后重启服务，先核对「设置 → 访问防护」中的来源 IP，再启用白名单。启用安全入口时还应避免在反代访问日志中记录入口路径。
 
 ### 4.6 HTTPS 反向代理示例（Nginx）
 
@@ -1061,7 +1066,7 @@ zaook-<ver>-linux-<arch>.tar.gz.sha256
 5. **发布**：将各架构包与校验文件作为 Release 资产发布；
 6. **在线安装消费**：`scripts/install.sh --version vX.Y.Z` 正是按“当前架构 → 包名 → Release 资产 + `.sha256`”的方式拉取并校验。
 
-> **版本节奏提醒**：`zaook` 当前为 `0.1.2`，处于 `0.1.x` 开发阶段。**当前阶段不发布正式 Release**，因此没有可供 `--version` 消费的 Release 资产。待正式版发布后，第 3.1 节的在线安装方式才成立；在此之前请统一使用 `--package`。
+> **版本节奏提醒**：`zaook` 当前为 `0.1.3`，处于 `0.1.x` 开发阶段。**当前阶段不发布正式 Release**，因此没有可供 `--version` 消费的 Release 资产。待正式版发布后，第 3.1 节的在线安装方式才成立；在此之前请统一使用 `--package`。
 
 ---
 
