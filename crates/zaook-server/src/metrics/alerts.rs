@@ -273,7 +273,11 @@ impl MetricsHub {
 
     pub fn save_notify(&self, db: &Db, config: NotifyConfig) -> Result<(), AppError> {
         let _writer = self.config_write.lock().unwrap_or_else(|e| e.into_inner());
-        let encoded = serde_json::to_string(&config)
+        let mut stored = config.clone();
+        if stored.has_plaintext_secrets() {
+            stored.encrypt_secrets(&db.secret_store()?)?;
+        }
+        let encoded = serde_json::to_string(&stored)
             .map_err(|e| AppError::Internal(format!("serialize alerts.notify: {e}")))?;
         db.set_setting_blocking(crate::notify::CONFIG_KEY, &encoded)?;
         self.lock().alerts.set_notify(config);

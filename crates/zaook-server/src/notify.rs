@@ -245,10 +245,19 @@ impl NotifyConfig {
     pub async fn load(db: &Db) -> Self {
         match db.get_setting(CONFIG_KEY).await {
             Ok(Some(raw)) => {
-                if let Ok(config) = serde_json::from_str::<Self>(&raw)
-                    && let Ok(config) = config.validated()
-                {
-                    return config;
+                if let Ok(mut config) = serde_json::from_str::<Self>(&raw) {
+                    if config.has_encrypted_secrets() {
+                        match db.secret_store().and_then(|s| config.decrypt_secrets(&s)) {
+                            Ok(()) => {}
+                            Err(e) => {
+                                tracing::warn!(error = %e, "failed to decrypt alerts.notify, using defaults");
+                                return Self::default();
+                            }
+                        }
+                    }
+                    if let Ok(config) = config.validated() {
+                        return config;
+                    }
                 }
                 tracing::warn!("invalid alerts.notify, using defaults");
             }
@@ -257,6 +266,68 @@ impl NotifyConfig {
         }
         Self::default()
     }
+
+    fn has_encrypted_secrets(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|c| c.token.starts_with("v1:") || c.url.starts_with("v1:"))
+    }
+
+    pub(crate) fn has_plaintext_secrets(&self) -> bool {
+        self.channels.iter().any(|c| {
+            (!c.token.is_empty() && !c.token.starts_with("v1:"))
+                || (!c.url.is_empty() && !c.url.starts_with("v1:"))
+        })
+    }
+
+    pub fn encrypt_secrets(
+        &mut self,
+        secrets: &crate::secret::SecretStore,
+    ) -> Result<(), AppError> {
+        for channel in &mut self.channels {
+            for field in [&mut channel.token, &mut channel.url] {
+                if !field.is_empty() && !field.starts_with("v1:") {
+                    *field = secrets.encrypt(field)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decrypt_secrets(
+        &mut self,
+        secrets: &crate::secret::SecretStore,
+    ) -> Result<(), AppError> {
+        for channel in &mut self.channels {
+            for field in [&mut channel.token, &mut channel.url] {
+                if field.starts_with("v1:") {
+                    *field = secrets.decrypt(field)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 启动时将历史明文通知 token / URL 迁移为加密格式；幂等。
+pub(crate) async fn encrypt_legacy_notify_config(
+    db: &Db,
+    secrets: &crate::secret::SecretStore,
+) -> Result<(), AppError> {
+    let Some(raw) = db.get_setting(CONFIG_KEY).await? else {
+        return Ok(());
+    };
+    let Ok(mut config) = serde_json::from_str::<NotifyConfig>(&raw) else {
+        return Ok(());
+    };
+    if !config.has_plaintext_secrets() {
+        return Ok(());
+    }
+    config.encrypt_secrets(secrets)?;
+    let encoded = serde_json::to_string(&config)
+        .map_err(|e| AppError::Internal(format!("serialize alerts.notify: {e}")))?;
+    db.set_setting(CONFIG_KEY, &encoded).await?;
+    Ok(())
 }
 
 fn http_url(url: &str) -> bool {
@@ -1072,6 +1143,39 @@ mod tests {
         assert!(!result.ok);
         assert_eq!(result.error.as_deref(), Some("HTTP 500"));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_notify_token_and_url_are_encrypted_at_rest() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let dir = std::env::temp_dir().join(format!("zaook-notify-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        db.set_data_dir(&dir);
+        let secrets = crate::secret::SecretStore::open(&dir).unwrap();
+        let mut config = NotifyConfig::default();
+        config.channels.push(Channel {
+            id: "tg".into(),
+            name: "telegram".into(),
+            kind: ChannelKind::Telegram,
+            enabled: true,
+            url: "http://127.0.0.1:9/hook".into(),
+            token: "bot-token-secret".into(),
+            target: "chat-1".into(),
+        });
+        let raw = serde_json::to_string(&config).unwrap();
+        db.set_setting(CONFIG_KEY, &raw).await.unwrap();
+        encrypt_legacy_notify_config(&db, &secrets).await.unwrap();
+        let stored = db.get_setting(CONFIG_KEY).await.unwrap().unwrap();
+        assert!(!stored.contains("bot-token-secret"));
+        assert!(!stored.contains("127.0.0.1:9/hook"));
+        assert!(stored.contains("\"token\":\"v1:"));
+        assert!(stored.contains("\"url\":\"v1:"));
+        let loaded = NotifyConfig::load(&db).await;
+        assert_eq!(loaded.channels[0].token, "bot-token-secret");
+        assert_eq!(loaded.channels[0].url, "http://127.0.0.1:9/hook");
+        encrypt_legacy_notify_config(&db, &secrets).await.unwrap();
+        assert_eq!(db.get_setting(CONFIG_KEY).await.unwrap().unwrap(), stored);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

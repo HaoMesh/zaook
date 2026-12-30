@@ -156,7 +156,7 @@ pub(super) async fn containers_list() -> Result<Vec<ContainerView>, AppError> {
     Ok(parse_containers(&out))
 }
 
-async fn docker_allowed(access: &DockerAccess, ids: &[&str]) -> Result<bool, AppError> {
+pub(super) async fn docker_allowed(access: &DockerAccess, ids: &[&str]) -> Result<bool, AppError> {
     for id in ids {
         if crate::resource_scope::is_resource_allowed(
             &access.0.state.db,

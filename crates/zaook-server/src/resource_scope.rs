@@ -47,7 +47,7 @@ fn user_not_found() -> AppError {
     )
 }
 
-fn forbidden() -> AppError {
+pub(crate) fn forbidden() -> AppError {
     AppError::api(
         StatusCode::FORBIDDEN,
         "resource_scope_denied",
@@ -497,22 +497,43 @@ pub(crate) async fn guard_request(
         )
         .await?;
     }
-    if path.starts_with("/docker/")
-        && action == "manage"
-        && !path.starts_with("/docker/containers/")
-        && !path.starts_with("/docker/compose/")
-    {
-        let scopes = load_scopes(&state.db, auth.user_id).await?;
-        let typed: Vec<_> = scopes
-            .iter()
-            .filter(|s| s.resource_type == "docker")
-            .collect();
-        if !typed.is_empty()
-            && !typed
-                .iter()
-                .any(|s| s.resource_id == "*" && action_allows(&s.actions, "manage"))
+    if path.starts_with("/docker/") && action == "manage" {
+        for (prefix, suffix) in [
+            ("/docker/images/", "/remove"),
+            ("/docker/networks/", "/remove"),
+            ("/docker/volumes/", "/remove"),
+        ] {
+            if let Some(rest) = path.strip_prefix(prefix)
+                && let Some(id) = rest.strip_suffix(suffix).filter(|s| !s.is_empty())
+            {
+                check_resource_access(&state.db, auth.user_id, &auth.role, "docker", id, "manage")
+                    .await?;
+                return Ok(());
+            }
+        }
+        let compose_handled = matches!(
+            path,
+            "/docker/compose/file"
+                | "/docker/compose/create"
+                | "/docker/compose/diff"
+                | "/docker/compose/rollback"
+        );
+        if !compose_handled
+            && !path.starts_with("/docker/containers/")
+            && !path.starts_with("/docker/compose/")
         {
-            return Err(forbidden());
+            let scopes = load_scopes(&state.db, auth.user_id).await?;
+            let typed: Vec<_> = scopes
+                .iter()
+                .filter(|s| s.resource_type == "docker")
+                .collect();
+            if !typed.is_empty()
+                && !typed
+                    .iter()
+                    .any(|s| s.resource_id == "*" && action_allows(&s.actions, "manage"))
+            {
+                return Err(forbidden());
+            }
         }
     }
     Ok(())

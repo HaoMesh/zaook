@@ -236,12 +236,46 @@ fn load_compose(raw: &str, roots: &[PathBuf]) -> Result<(PathBuf, String, fs::Me
 // 读取接口
 // ---------------------------------------------------------------------------
 
+async fn check_compose_scope(
+    access: &DockerAccess,
+    raw_path: &str,
+    action: &str,
+) -> Result<(), AppError> {
+    if access.0.role == "admin" {
+        return Ok(());
+    }
+    let parent = Path::new(raw_path)
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str());
+    let mut ids: Vec<&str> = vec![raw_path];
+    if let Some(name) = parent {
+        ids.push(name);
+    }
+    for id in ids {
+        if crate::resource_scope::is_resource_allowed(
+            &access.0.state.db,
+            access.0.user_id,
+            &access.0.role,
+            "docker",
+            id,
+            action,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+    }
+    Err(crate::resource_scope::forbidden())
+}
+
 pub(super) async fn file(
-    _access: DockerAccess,
+    access: DockerAccess,
     Query(query): Query<HashMap<String, String>>,
 ) -> Reply {
     let raw = query.get("path").map(String::as_str).unwrap_or_default();
     lexical_compose_path(raw)?;
+    check_compose_scope(&access, raw, "read").await?;
     let roots = allowed_compose_roots().await;
     let (path, content, meta) = load_compose(raw, &roots)?;
     ok(json!({
@@ -259,6 +293,7 @@ pub(super) async fn backups(
 ) -> Reply<Items<BackupItem>> {
     let raw = query.get("path").map(String::as_str).unwrap_or_default();
     lexical_compose_path(raw)?;
+    check_compose_scope(&access, raw, "read").await?;
     let roots = allowed_compose_roots().await;
     let (path, _meta) = resolve_compose_path(raw, &roots)?;
     let target_filename = path
@@ -498,9 +533,10 @@ pub(super) struct ComposeDiffBody {
     pub(super) content: String,
 }
 
-pub(super) async fn diff(_access: DockerAccess, payload: Payload<ComposeDiffBody>) -> Reply {
+pub(super) async fn diff(access: DockerAccess, payload: Payload<ComposeDiffBody>) -> Reply {
     let body = json_body(payload)?;
     lexical_compose_path(&body.path)?;
+    check_compose_scope(&access, &body.path, "read").await?;
     let roots = allowed_compose_roots().await;
     let (_path, old, _meta) = load_compose(&body.path, &roots)?;
     let result = line_diff(&old, &body.content);
@@ -875,6 +911,19 @@ pub(super) async fn create(access: DockerAccess, payload: Payload<ComposeCreateB
     }
     let body = json_body(payload)?;
     check_project_name(&body.name)?;
+    if access.0.role != "admin"
+        && !crate::resource_scope::is_resource_allowed(
+            &access.0.state.db,
+            access.0.user_id,
+            &access.0.role,
+            "docker",
+            &body.name,
+            "manage",
+        )
+        .await?
+    {
+        return Err(crate::resource_scope::forbidden());
+    }
     let dir = lexical_absolute_path(&body.dir)?;
     check_create_content(&body.content)?;
     let data = json!({
@@ -985,6 +1034,7 @@ async fn perform_save(
 
 pub(super) async fn save(access: DockerAccess, payload: Payload<ComposeSaveBody>) -> Reply {
     let body = json_body(payload)?;
+    check_compose_scope(&access, &body.path, "manage").await?;
     let started = Instant::now();
     let fallback = body.path.clone();
     let result = perform_save(&access, body).await;
@@ -1075,6 +1125,7 @@ async fn perform_rollback(
 
 pub(super) async fn rollback(access: DockerAccess, payload: Payload<ComposeRollbackBody>) -> Reply {
     let body = json_body(payload)?;
+    check_compose_scope(&access, &body.path, "manage").await?;
     let started = Instant::now();
     let fallback = body.path.clone();
     let result = perform_rollback(&access, body).await;
@@ -1366,8 +1417,17 @@ pub(super) async fn project_list() -> Result<Vec<ComposeProject>, AppError> {
     .map_err(|e| AppError::Internal(format!("compose project scan: {e}")))
 }
 
-pub(super) async fn list(_access: DockerAccess) -> Reply<Items<ComposeProject>> {
-    let items = project_list().await?;
+pub(super) async fn list(access: DockerAccess) -> Reply<Items<ComposeProject>> {
+    let mut items = project_list().await?;
+    if access.0.role != "admin" {
+        let mut kept = Vec::with_capacity(items.len());
+        for item in items {
+            if super::resources::docker_allowed(&access, &[&item.name, &item.working_dir]).await? {
+                kept.push(item);
+            }
+        }
+        items = kept;
+    }
     ok(Items { items })
 }
 

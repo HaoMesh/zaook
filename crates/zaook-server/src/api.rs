@@ -87,6 +87,7 @@ impl AppState {
         crate::database::encrypt_legacy_passwords(&db, &secrets).await?;
         encrypt_legacy_totp(&db, &secrets).await?;
         crate::alert::encrypt_legacy_channel_passwords(&db, &secrets).await?;
+        crate::notify::encrypt_legacy_notify_config(&db, &secrets).await?;
         let modules = Arc::new(ModuleRegistry::new(&db).await?);
         let panel_access =
             Arc::new(crate::panel_access::PanelAccess::load(&db, &config.security).await?);

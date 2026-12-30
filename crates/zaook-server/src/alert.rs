@@ -236,15 +236,33 @@ pub struct ChannelView {
 
 fn encrypt_channel_pass(db: &Db, config: &ChannelConfig) -> Result<ChannelConfig, AppError> {
     let mut stored = config.clone();
-    if !stored.pass.is_empty() && !stored.pass.starts_with("v1:") {
-        stored.pass = db.secret_store()?.encrypt(&stored.pass)?;
+    let needs_pass = !stored.pass.is_empty() && !stored.pass.starts_with("v1:");
+    let needs_url = !stored.url.is_empty() && !stored.url.starts_with("v1:");
+    if !needs_pass && !needs_url {
+        return Ok(stored);
+    }
+    let secrets = db.secret_store()?;
+    if needs_pass {
+        stored.pass = secrets.encrypt(&stored.pass)?;
+    }
+    if needs_url {
+        stored.url = secrets.encrypt(&stored.url)?;
     }
     Ok(stored)
 }
 
 fn decrypt_channel_pass(db: &Db, channel: &mut NotifyChannel) -> Result<(), AppError> {
-    if channel.config.pass.starts_with("v1:") {
-        channel.config.pass = db.secret_store()?.decrypt(&channel.config.pass)?;
+    let needs_pass = channel.config.pass.starts_with("v1:");
+    let needs_url = channel.config.url.starts_with("v1:");
+    if !needs_pass && !needs_url {
+        return Ok(());
+    }
+    let secrets = db.secret_store()?;
+    if needs_pass {
+        channel.config.pass = secrets.decrypt(&channel.config.pass)?;
+    }
+    if needs_url {
+        channel.config.url = secrets.decrypt(&channel.config.url)?;
     }
     Ok(())
 }
@@ -276,10 +294,17 @@ pub(crate) async fn encrypt_legacy_channel_passwords(
         let Ok(mut config) = serde_json::from_str::<ChannelConfig>(&raw) else {
             continue;
         };
-        if config.pass.is_empty() || config.pass.starts_with("v1:") {
+        let needs_pass = !config.pass.is_empty() && !config.pass.starts_with("v1:");
+        let needs_url = !config.url.is_empty() && !config.url.starts_with("v1:");
+        if !needs_pass && !needs_url {
             continue;
         }
-        config.pass = secrets.encrypt(&config.pass)?;
+        if needs_pass {
+            config.pass = secrets.encrypt(&config.pass)?;
+        }
+        if needs_url {
+            config.url = secrets.encrypt(&config.url)?;
+        }
         let encoded = serde_json::to_string(&config)
             .map_err(|e| AppError::Internal(format!("serialize channel config: {e}")))?;
         updates.push((id, encoded));
@@ -1388,26 +1413,25 @@ async fn delete_rule(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<V
 }
 
 async fn list_channels(access: FileAccess) -> Reply<ChannelList> {
-    let items = access
-        .state
-        .db
-        .list_notify_channels()
-        .await?
-        .iter()
-        .map(ChannelView::from)
-        .collect();
+    let mut channels = access.state.db.list_notify_channels().await?;
+    let mut items = Vec::with_capacity(channels.len());
+    for channel in &mut channels {
+        decrypt_channel_pass(&access.state.db, channel)?;
+        items.push(ChannelView::from(&*channel));
+    }
     Ok(Json(ApiResponse {
         data: ChannelList { items },
     }))
 }
 
 async fn get_channel(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<ChannelView> {
-    let channel = access
+    let mut channel = access
         .state
         .db
         .get_notify_channel(id)
         .await?
         .ok_or_else(|| not_found("notify_channel_not_found", "通知渠道不存在"))?;
+    decrypt_channel_pass(&access.state.db, &mut channel)?;
     Ok(Json(ApiResponse {
         data: ChannelView::from(&channel),
     }))
@@ -1426,11 +1450,12 @@ async fn create_channel(
         let config = encrypt_channel_pass(&access.state.db, &input.normalized_config())?;
         target = input.name.clone();
         detail = input.audit_detail(&config);
-        let channel = access
+        let mut channel = access
             .state
             .db
             .insert_notify_channel(&input.name, &input.kind, input.enabled, &config)
             .await?;
+        decrypt_channel_pass(&access.state.db, &mut channel)?;
         Ok(ChannelView::from(&channel))
     }
     .await;
@@ -1466,10 +1491,11 @@ async fn update_channel(
         }
         target = input.name.clone();
         detail = input.audit_detail(&config);
-        let channel = db
+        let mut channel = db
             .update_notify_channel(id, &input.name, &input.kind, input.enabled, &config)
             .await?
             .ok_or_else(|| not_found("notify_channel_not_found", "通知渠道不存在"))?;
+        decrypt_channel_pass(db, &mut channel)?;
         Ok(ChannelView::from(&channel))
     }
     .await;
@@ -2381,6 +2407,44 @@ mod tests {
             db.secret_store().unwrap().decrypt(&stored.pass).unwrap(),
             "smtp-secret"
         );
+
+        // Webhook URL 同样加密落库，但接口返回明文供管理员编辑。
+        let hook_url = "http://127.0.0.1:9/hook-secret-token";
+        let (status, hook, raw) = send(
+            addr,
+            "POST",
+            "/alerts/channels",
+            &json!({
+                "name": "hook",
+                "kind": "webhook",
+                "enabled": true,
+                "config": { "url": hook_url }
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "{raw}");
+        assert_eq!(hook["data"]["config"]["url"], hook_url);
+        let hook_id = hook["data"]["id"].as_i64().unwrap();
+        let hook_raw: String = db
+            .with_conn(move |c| {
+                Ok(c.query_row(
+                    "SELECT config_json FROM notify_channels WHERE id = ?1",
+                    [hook_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(hook_raw.contains("\"url\":\"v1:"));
+        assert!(!hook_raw.contains("hook-secret-token"));
+        let (status, listed, raw) = send(addr, "GET", "/alerts/channels", "").await;
+        assert_eq!(status, 200, "{raw}");
+        assert_eq!(listed["data"]["items"].as_array().unwrap().len(), 2);
+        assert!(raw.contains(hook_url));
+        let (status, _, raw) =
+            send(addr, "DELETE", &format!("/alerts/channels/{hook_id}"), "").await;
+        assert_eq!(status, 200, "{raw}");
 
         // 站内仪表盘渠道可直接测试成功。
         let (status, dash, raw) = send(
