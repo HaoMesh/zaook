@@ -1,6 +1,10 @@
 //! 统一应用中心：按需启用、安装、更新与操作计划确认。
 
+mod market;
+
 use std::{collections::BTreeMap, rc::Rc};
+
+use market::category_label;
 
 use nsh_base::{SelectItem, button, select, theme};
 use nsh_core::element::ImageSrc;
@@ -50,6 +54,13 @@ pub struct ParameterSpec {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppResources {
+    pub min_memory_mb: u32,
+    pub min_disk_mb: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct AppVariant {
     #[serde(default)]
     pub id: String,
@@ -57,6 +68,8 @@ pub struct AppVariant {
     pub driver: String,
     #[serde(default)]
     pub requirements: Vec<Value>,
+    #[serde(default)]
+    pub resources: AppResources,
     #[serde(default)]
     pub permissions: Vec<String>,
     #[serde(default)]
@@ -243,6 +256,9 @@ struct AppsInner {
     search: Signal<String>,
     sort: Signal<&'static str>,
     category: Signal<&'static str>,
+    driver: Signal<&'static str>,
+    status: Signal<String>,
+    compact: Signal<bool>,
     page: Signal<usize>,
     page_size: Signal<usize>,
     detail_tab: Signal<&'static str>,
@@ -250,6 +266,17 @@ struct AppsInner {
     plan: Signal<Option<PlanView>>,
     detail: Signal<Option<Rc<AppDetailView>>>,
     plan_error: Signal<Option<String>>,
+}
+
+impl AppsInner {
+    fn clear_filters(&self) {
+        self.search.set(String::new());
+        self.sort.set("default");
+        self.category.set("");
+        self.driver.set("");
+        self.status.set("all".into());
+        self.page.set(1);
+    }
 }
 
 #[derive(Clone)]
@@ -274,6 +301,9 @@ impl AppsState {
                 search: signal(String::new()),
                 sort: signal("default"),
                 category: signal(""),
+                driver: signal(""),
+                status: signal("all".into()),
+                compact: signal(false),
                 page: signal(1usize),
                 page_size: signal(10usize),
                 detail_tab: signal("overview"),
@@ -294,10 +324,8 @@ impl AppsState {
         i.busy.set(false);
         i.error.set(None);
         i.notice.set(None);
-        i.search.set(String::new());
-        i.sort.set("default");
-        i.category.set("");
-        i.page.set(1);
+        i.clear_filters();
+        i.compact.set(false);
         i.page_size.set(10);
         i.detail_tab.set("overview");
         i.load_seq.update(|seq| *seq += 1);
@@ -333,14 +361,6 @@ impl AppsState {
                 csrf.as_deref(),
             )
             .await;
-            let caps_res = crate::api_send(
-                "GET",
-                "/api/v1/apps/capabilities",
-                None,
-                token.as_deref(),
-                csrf.as_deref(),
-            )
-            .await;
             if load_seq.get_untracked() != seq {
                 return;
             }
@@ -355,10 +375,23 @@ impl AppsState {
                 },
                 Err(e) => error.set(Some(e)),
             }
-            if let Ok((status, body)) = caps_res
-                && let Ok(data) = crate::decode_api::<CapabilitySummary>(status, &body)
-            {
-                caps.set(Some(data));
+        });
+        // 能力探测与目录独立，慢请求不应阻塞首屏或覆盖后续刷新。
+        let token = crate::session_token();
+        let csrf = crate::session_csrf();
+        crate::spawn_root(i.owner, async move {
+            let res = crate::api_send(
+                "GET",
+                "/api/v1/apps/capabilities",
+                None,
+                token.as_deref(),
+                csrf.as_deref(),
+            )
+            .await;
+            if load_seq.get_untracked() == seq {
+                caps.set(res.ok().and_then(|(status, body)| {
+                    crate::decode_api::<CapabilitySummary>(status, &body).ok()
+                }));
             }
         });
     }
@@ -378,13 +411,17 @@ impl AppsState {
         let seq = modal_seq.get_untracked() + 1;
         modal_seq.set(seq);
         i.busy.set(true);
-        i.detail.set(None);
+        let detail = i.detail;
         i.plan_error.set(None);
         i.error.set(None);
         i.notice.set(None);
         let plan = i.plan;
         let busy = i.busy;
-        let error = i.error;
+        let error = if detail.with_untracked(Option::is_some) {
+            i.plan_error
+        } else {
+            i.error
+        };
         let token = crate::session_token();
         let csrf = crate::session_csrf();
         crate::spawn_root(i.owner, async move {
@@ -403,7 +440,10 @@ impl AppsState {
             busy.set(false);
             match res {
                 Ok((status, text)) => match crate::decode_api::<PlanView>(status, &text) {
-                    Ok(p) => plan.set(Some(p)),
+                    Ok(p) => {
+                        detail.set(None);
+                        plan.set(Some(p));
+                    }
                     Err(_) => error.set(Some(error_message(status, &text))),
                 },
                 Err(e) => error.set(Some(e)),
@@ -517,6 +557,7 @@ impl AppsState {
         let modal_seq = i.modal_seq;
         let seq = modal_seq.get_untracked() + 1;
         modal_seq.set(seq);
+        i.plan_error.set(None);
         let detail = i.detail;
         let error = i.error;
         let detail_tab = i.detail_tab;
@@ -606,25 +647,6 @@ fn deployment_label(driver: &str) -> String {
     }
 }
 
-fn category_label(category: &str) -> String {
-    match category {
-        "core" => t!("apps_ui.cat_core"),
-        "monitor" => t!("apps_ui.cat_monitor"),
-        "system" => t!("apps_ui.cat_system"),
-        "web" => t!("apps_ui.cat_web"),
-        "database" => t!("apps_ui.cat_database"),
-        "mail" => t!("apps_ui.cat_mail"),
-        "security" => t!("apps_ui.cat_security"),
-        "storage" => t!("apps_ui.cat_storage"),
-        "network" => t!("apps_ui.cat_network"),
-        "container" => t!("apps_ui.cat_container"),
-        "plugin" => t!("apps_ui.cat_plugin"),
-        "example" => t!("apps_ui.cat_example"),
-        "" => t!("common.unknown"),
-        other => other.to_owned(),
-    }
-}
-
 fn health_label(status: &str) -> String {
     match status {
         "healthy" => t!("apps_ui.health_healthy"),
@@ -635,7 +657,6 @@ fn health_label(status: &str) -> String {
     }
 }
 
-#[allow(dead_code)]
 fn health_tone(status: &str) -> Tone {
     match status {
         "healthy" => Tone::Success,
@@ -666,259 +687,26 @@ fn pill(label: impl IntoReactive<SharedString>) -> View {
 // ---------------------------------------------------------------------------
 
 pub fn apps_page(state: AppsState) -> impl IntoElement {
-    let inner = state.inner.clone();
-    let items = inner.items;
-    let caps = inner.caps;
-    let loading = inner.loading;
-    let error = inner.error;
-    let notice = inner.notice;
-    let search = inner.search;
-    let sort = inner.sort;
-    let category = inner.category;
-    let page = inner.page;
-    let page_size = inner.page_size;
-    let plan = inner.plan;
-    let detail = inner.detail;
-
-    if !inner.loaded.get_untracked() && !loading.get_untracked() {
+    let inner = &state.inner;
+    if !inner.loaded.get_untracked() && !inner.loading.get_untracked() {
         state.load();
     }
-
-    let refresh_state = state.clone();
-    let plan_modal_state = state.clone();
-    let detail_state = state.clone();
-    let body_state = state.clone();
-
-    let header = crate::ui_layout::toolbar(
-        view(),
-        crate::ui_layout::action_group().child(button_secondary_state(
-            t!("common.refresh"),
-            move || loading.get(),
-            move || refresh_state.load(),
-        )),
-    );
-
-    let summary_banner = dynamic(move || {
-        let (total, on, plugins) = items.with(|list| {
-            (
-                list.len(),
-                list.iter().filter(|a| app_active(a)).count(),
-                list.iter().filter(|a| a.id.starts_with("plugin.")).count(),
-            )
-        });
-        let off = total.saturating_sub(on);
-        let mut text_line =
-            t!("apps_ui.banner_summary", total = total, on = on, off = off).to_string();
-        if plugins > 0 {
-            text_line.push_str(" · ");
-            text_line.push_str(&t!("apps_ui.banner_plugins", n = plugins));
-        }
-        view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .flex_wrap()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(move || theme().border)
-            .bg(move || theme().card)
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(
-                        view()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .flex_none()
-                            .rounded(px(999.0))
-                            .bg(move || theme().primary),
-                    )
-                    .child(
-                        text(SharedString::from(text_line))
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                    ),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(button_secondary(
-                        t!("apps_ui.sort_cycle", label = sort_label(sort.get())).to_string(),
-                        move || {
-                            sort.set(match sort.get_untracked() {
-                                "default" => "name",
-                                "name" => "state",
-                                _ => "default",
-                            });
-                            page.set(1);
-                        },
-                    )),
-            )
-    });
-
-    let caps_strip = dynamic(move || {
-        caps.with(|summary| {
-            summary.as_ref().map(|summary| {
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .children(summary.capabilities.iter().map(|cap| {
-                        let tone = if cap.available {
-                            Tone::Success
-                        } else {
-                            Tone::Muted
-                        };
-                        status_badge(cap_label(&cap.id), move || tone)
-                    }))
-            })
-        })
-    });
-
-    let filters = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(8.0))
-        .child(
-            view()
-                .w(move || px(240.0_f32.min((window().width.0 - 64.0).max(160.0))))
-                .max_w_full()
-                .child(text_field(
-                    t!("apps_ui.search_placeholder"),
-                    search,
-                    move |v| {
-                        search.set(v);
-                        page.set(1);
-                    },
-                )),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap(px(6.0))
-                .children(CATEGORY_TABS.iter().map(|&(val, key)| {
-                    filter_chip(
-                        t!(key).to_string(),
-                        move || category.get() == val,
-                        move || {
-                            category.set(val);
-                            page.set(1);
-                        },
-                    )
-                })),
-        );
-
+    let plan = inner.plan;
+    let detail = inner.detail;
+    let plan_state = state.clone();
     view()
         .flex_1()
         .flex_col()
         .w_full()
         .min_w(px(0.0))
         .overflow_hidden()
-        .child(crate::ui_layout::page_shell(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(12.0))
-                .child(header)
-                .child(summary_banner)
-                .child(caps_strip)
-                .child(filters)
-                .child(when(
-                    move || error.with(Option::is_some),
-                    move || inline_alert(move || error.get().unwrap_or_default(), || Tone::Danger),
-                ))
-                .child(when(
-                    move || notice.with(Option::is_some),
-                    move || {
-                        inline_alert(move || notice.get().unwrap_or_default(), || Tone::Success)
-                    },
-                ))
-                .child(when(
-                    move || loading.get() && items.with(Vec::is_empty),
-                    move || {
-                        text(t!("common.loading"))
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground)
-                    },
-                ))
-                .child(dynamic(move || {
-                    let query = search.get().trim().to_ascii_lowercase();
-                    let category = category.get();
-                    let sort = sort.get();
-                    let size = page_size.get().max(1);
-                    let requested = page.get();
-                    items.with(|items| {
-                        let list = filtered_items(items, &query, category, sort);
-                        let total = list.len();
-                        let (current, pages) = page_bounds(total, size, requested);
-                        if requested != current {
-                            page.set(current);
-                        }
-                        if total == 0 {
-                            return view().w_full().py(px(16.0)).child(
-                                text(t!("apps_ui.empty"))
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground),
-                            );
-                        }
-                        let start = (current - 1) * size;
-                        let slice = &list[start..(start + size).min(total)];
-                        view()
-                            .w_full()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(app_table(&body_state, slice))
-                            .child(pagination_bar(page, page_size, total, current, pages))
-                    })
-                })),
-        ))
+        .child(crate::ui_layout::page_shell(market::body(state.clone())))
         .child(dynamic(move || {
-            plan.get().map(|p| plan_modal(plan_modal_state.clone(), p))
+            plan.get().map(|p| plan_modal(plan_state.clone(), p))
         }))
         .child(dynamic(move || {
-            detail.get().map(|d| detail_modal(detail_state.clone(), d))
+            detail.get().map(|d| detail_modal(state.clone(), d))
         }))
-}
-
-fn filtered_items<'a>(
-    items: &'a [AppSummary],
-    query: &str,
-    category: &str,
-    sort: &str,
-) -> Vec<&'a AppSummary> {
-    let mut list: Vec<_> = items
-        .iter()
-        .filter(|a| {
-            (category.is_empty() || a.category == category)
-                && (query.is_empty()
-                    || a.name.to_ascii_lowercase().contains(query)
-                    || a.id.to_ascii_lowercase().contains(query)
-                    || a.description.to_ascii_lowercase().contains(query))
-        })
-        .collect();
-    match sort {
-        "name" => list.sort_by_cached_key(|a| a.name.to_lowercase()),
-        "state" => list.sort_by_key(|a| !app_active(a)),
-        _ => {}
-    }
-    list
 }
 
 fn page_bounds(total: usize, size: usize, requested: usize) -> (usize, usize) {
@@ -950,12 +738,13 @@ fn panel_icon(app_id: &str) -> Option<Icon> {
     Some(match module {
         "overview" => Icon::Overview,
         "monitor" => Icon::Monitor,
-        "processes" => Icon::Processes,
+        "auth" => Icon::Shield,
+        "audit" | "logs" => Icon::Logs,
+        "ops" | "processes" => Icon::Processes,
         "files" => Icon::Files,
         "terminal" => Icon::Terminal,
         "services" => Icon::Services,
         "cron" => Icon::Cron,
-        "logs" => Icon::Logs,
         "syslog" => Icon::Syslog,
         "docker" => Icon::Docker,
         "network" => Icon::Network,
@@ -982,7 +771,7 @@ fn category_icon(category: &str) -> Icon {
         "container" => Icon::Docker,
         "mail" => Icon::Mail,
         "plugin" => Icon::Modules,
-        "example" => Icon::FileCode,
+        "example" | "development" => Icon::FileCode,
         "core" | "monitor" | "system" => Icon::System,
         _ => Icon::PackageOpen,
     }
@@ -997,6 +786,7 @@ fn app_icon(app_id: &str, name: &str, category: &str, size: f32) -> View {
             .child(ui_icon(icon, size).text_color(move || theme().primary));
     }
     if let Some(markup) = app_icons::brand_svg(app_id, name) {
+        let dark_tile = app_id == "docker.mailpit";
         return view()
             .w(px(size))
             .h(px(size))
@@ -1005,7 +795,13 @@ fn app_icon(app_id: &str, name: &str, category: &str, size: f32) -> View {
             .items_center()
             .justify_center()
             .rounded(px(size * 0.24))
-            .bg(move || theme().foreground.opacity(0.12))
+            .bg(move || {
+                if dark_tile {
+                    nsh_core::element::AdaptiveColor::rgb(0x2d4a5f, 0x2d4a5f)
+                } else {
+                    theme().foreground.opacity(0.09)
+                }
+            })
             .child(
                 svg(ImageSrc::svg_markup(markup))
                     .w(px(size * 0.82))
@@ -1025,9 +821,32 @@ fn app_icon(app_id: &str, name: &str, category: &str, size: f32) -> View {
         .child(ui_icon(category_icon(category), size * 0.62).text_color(move || tone_fg(tone)))
 }
 
+fn allowed(permission: &str) -> bool {
+    crate::auth_signals().is_none_or(|auth| {
+        auth.permissions
+            .with(|permissions| permissions.iter().any(|p| p == "*" || p == permission))
+    })
+}
+
+fn delivery_names(app: &AppSummary) -> String {
+    app.variants
+        .iter()
+        .map(|v| match v.driver.as_str() {
+            "docker" => "Docker".to_owned(),
+            "apt" => "APT".to_owned(),
+            driver => deployment_label(driver),
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 fn primary_driver(app: &AppSummary) -> &str {
-    // 双模应用的 enabled 仅表示 APT 状态，容器可能已经单独部署。
-    if !app.enabled && app.instance_count > 0 && app.variants.iter().any(|v| v.driver == "docker") {
+    // 后端将仅有容器实例的双模应用也置为 enabled，主实例 ID 才能区分来源。
+    if app
+        .primary_instance_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("docker:"))
+    {
         return "docker";
     }
     app.variants
@@ -1042,6 +861,18 @@ fn app_active(app: &AppSummary) -> bool {
 fn app_status(app: &AppSummary) -> (String, Tone) {
     if app.core {
         (t!("apps_ui.state_core"), Tone::Info)
+    } else if is_system_app(app) && app.observed_state == "stopped" {
+        (t!("apps_ui.state_stopped"), Tone::Warning)
+    } else if app_active(app)
+        && matches!(
+            app.health.status.as_str(),
+            "unhealthy" | "degraded" | "unavailable"
+        )
+    {
+        (
+            health_label(&app.health.status),
+            health_tone(&app.health.status),
+        )
     } else if primary_driver(app) == "docker" {
         if app_active(app) {
             (t!("apps_ui.state_deployed"), Tone::Success)
@@ -1067,8 +898,7 @@ fn plan_button(
     action: &'static str,
     label: SharedString,
     primary: bool,
-    variant_id: Option<String>,
-    parameters: Value,
+    picker: Option<VersionPicker>,
 ) -> nsh_base::ButtonElement {
     let s = state.clone();
     let target = id.to_string();
@@ -1077,12 +907,15 @@ fn plan_button(
         if busy.get_untracked() {
             return;
         }
-        s.request_plan(
-            target.clone(),
-            action,
-            variant_id.clone(),
-            parameters.clone(),
-        );
+        // 点击时取当前值。渲染按钮时读取会让计划忽略之后输入的端口和密码。
+        let variant = picker
+            .as_ref()
+            .and_then(|p| p.selected())
+            .map(|(m, _)| m.variant_id.clone());
+        let parameters = picker
+            .as_ref()
+            .map_or(Value::Null, VersionPicker::parameters);
+        s.request_plan(target.clone(), action, variant, parameters);
     };
     if primary {
         button_primary_state(label, move || busy.get(), press)
@@ -1113,7 +946,8 @@ fn is_installed_system(app: &AppSummary) -> bool {
 }
 
 fn can_update(app: &AppSummary) -> bool {
-    action_has(app, "update")
+    app.ownership != "external"
+        && action_has(app, "update")
         && app.variants.iter().any(|v| {
             // 双模摘要只有 APT 的当前版本，Docker 的标签须在详情中按实例核对。
             if (v.driver == "apt" && action_has(app, "install"))
@@ -1130,12 +964,13 @@ fn can_update(app: &AppSummary) -> bool {
         })
 }
 
-/// 列表和概览共用同一组可执行操作，只有「更新」的导航入口不同。
 fn management_actions(state: &AppsState, app: &AppSummary, on_update: impl Fn() + 'static) -> View {
-    let mut row = view().flex_row().items_center().flex_wrap().gap(px(6.0));
-    if app.ownership == "external" {
-        return row;
-    }
+    let mut row = view()
+        .max_w_full()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0));
     if can_update(app) {
         row = row.child(button_primary(t!("apps_ui.action_update"), on_update));
     }
@@ -1164,172 +999,9 @@ fn management_actions(state: &AppsState, app: &AppSummary, on_update: impl Fn() 
             SharedString::from(label),
             action == "enable",
             None,
-            Value::Null,
         ));
     }
     row
-}
-
-fn row_actions(state: &AppsState, app: &AppSummary) -> View {
-    let s = state.clone();
-    let id = app.id.clone();
-    let open = move || s.open_detail(id.clone(), "overview");
-    if is_system_app(app) && !is_installed_system(app) {
-        return view().child(button_primary(t!("apps_ui.action_install"), open));
-    }
-    let s = state.clone();
-    let id = app.id.clone();
-    management_actions(state, app, move || s.open_detail(id.clone(), "versions"))
-        .child(button_secondary(t!("apps_ui.btn_detail"), open))
-}
-
-fn app_list_row(state: &AppsState, app: &AppSummary, last: bool) -> View {
-    let (status_text, status_tone) = app_status(app);
-    let driver = primary_driver(app);
-    let meta = format!(
-        "{} · {} · {}",
-        app.id,
-        deployment_label(driver),
-        category_label(&app.category)
-    );
-    let detail_state = state.clone();
-    let detail_id = app.id.clone();
-    let name_text = view().min_w(px(0.0)).child(
-        text(SharedString::from(app.name.clone()))
-            .text_size(px(13.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(move || theme().foreground)
-            .truncate()
-            .on_press(move || detail_state.open_detail(detail_id.clone(), "overview")),
-    );
-    let name_row = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(name_text);
-    let name_cell = view()
-        .w(px(236.0))
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(px(10.0))
-        .child(app_icon(&app.id, &app.name, &app.category, 32.0))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(2.0))
-                .child(name_row)
-                .child(
-                    text(SharedString::from(meta))
-                        .text_size(px(10.5))
-                        .text_color(move || theme().muted_foreground)
-                        .truncate(),
-                ),
-        );
-
-    let mut desc_cell = view()
-        .flex_1()
-        .min_w(px(120.0))
-        .flex_col()
-        .gap(px(2.0))
-        .child(
-            view().w_full().max_h(px(34.0)).overflow_hidden().child(
-                text(SharedString::from(app.description.clone()))
-                    .text_size(px(12.0))
-                    .line_height(px(17.0))
-                    .text_color(move || theme().muted_foreground),
-            ),
-        );
-    let health_message = app.health.message.trim();
-    if !health_message.is_empty() {
-        desc_cell = desc_cell.child(
-            text(SharedString::from(health_message.to_string()))
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground)
-                .truncate(),
-        );
-    }
-
-    let mut row = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .items_center()
-        .gap(px(12.0))
-        .px(px(12.0))
-        .py(px(10.0))
-        .child(name_cell)
-        .child(desc_cell)
-        .child(
-            view()
-                .w(px(84.0))
-                .flex_none()
-                .child(status_badge(SharedString::from(status_text), move || {
-                    status_tone
-                })),
-        )
-        .child(row_actions(state, app).min_w(px(0.0)));
-    if !last {
-        row = row.border_b_1().border_color(move || theme().border);
-    }
-    row
-}
-
-fn col_head(label: String, extra: View) -> View {
-    extra.child(
-        text(SharedString::from(label))
-            .text_size(px(11.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || theme().muted_foreground),
-    )
-}
-
-fn app_table(state: &AppsState, list: &[&AppSummary]) -> View {
-    let total = list.len();
-    let mut panel = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().card)
-        .overflow_hidden()
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .px(px(12.0))
-                .py(px(7.0))
-                .border_b_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().background)
-                .child(col_head(
-                    t!("apps_ui.col_name").to_string(),
-                    view().w(px(236.0)).flex_none(),
-                ))
-                .child(col_head(
-                    t!("apps_ui.col_desc").to_string(),
-                    view().flex_1().min_w(px(120.0)),
-                ))
-                .child(col_head(
-                    t!("apps_ui.col_status").to_string(),
-                    view().w(px(84.0)).flex_none(),
-                ))
-                .child(col_head(
-                    t!("apps_ui.col_actions").to_string(),
-                    view().flex_none(),
-                )),
-        );
-    for (index, app) in list.iter().enumerate() {
-        panel = panel.child(app_list_row(state, app, index + 1 == total));
-    }
-    panel
 }
 
 fn cap_label(id: &str) -> String {
@@ -1341,21 +1013,6 @@ fn cap_label(id: &str) -> String {
         other => other.to_owned(),
     }
 }
-
-const CATEGORY_TABS: [(&str, &str); 12] = [
-    ("", "apps_ui.cat_all"),
-    ("monitor", "apps_ui.cat_monitor"),
-    ("system", "apps_ui.cat_system"),
-    ("web", "apps_ui.cat_web"),
-    ("database", "apps_ui.cat_database"),
-    ("mail", "apps_ui.cat_mail"),
-    ("security", "apps_ui.cat_security"),
-    ("storage", "apps_ui.cat_storage"),
-    ("network", "apps_ui.cat_network"),
-    ("container", "apps_ui.cat_container"),
-    ("plugin", "apps_ui.cat_plugin"),
-    ("core", "apps_ui.cat_core"),
-];
 
 fn plan_modal(state: AppsState, plan: PlanView) -> impl IntoElement {
     let plan_sig = state.inner.plan;
@@ -1407,7 +1064,12 @@ fn plan_modal(state: AppsState, plan: PlanView) -> impl IntoElement {
                 .items_center()
                 .flex_wrap()
                 .gap(px(8.0))
-                .child(status_badge(plan_driver_label.clone(), || Tone::Info)),
+                .child(status_badge(plan_driver_label, || Tone::Info))
+                .child(if plan.executable {
+                    status_badge(t!("apps_ui.plan_ready"), || Tone::Success)
+                } else {
+                    status_badge(t!("apps_ui.plan_blocked"), || Tone::Danger)
+                }),
         );
 
     if !plan.conflicts.is_empty() {
@@ -1647,7 +1309,9 @@ fn pagination_bar(
         )
         .child(
             view()
+                .max_w_full()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
                 .child(
@@ -1832,6 +1496,7 @@ impl ParameterForm {
 fn param_label(spec: &ParameterSpec) -> String {
     match spec.key.as_str() {
         "version" => t!("apps_ui.param_version").to_string(),
+        "port" if !spec.label.is_empty() => spec.label.clone(),
         "port" => t!("apps_ui.param_port").to_string(),
         "domain" => t!("apps_ui.param_domain").to_string(),
         "admin_user" => t!("apps_ui.param_admin_user").to_string(),
@@ -1845,7 +1510,7 @@ fn param_label(spec: &ParameterSpec) -> String {
 
 fn param_hint(spec: &ParameterSpec) -> String {
     match spec.key.as_str() {
-        "port" => t!(
+        "port" | "smtp_port" => t!(
             "apps_ui.param_port_hint",
             min = spec.min.unwrap_or(1024),
             max = spec.max.unwrap_or(65535)
@@ -1910,8 +1575,9 @@ fn param_select_field(
         })
 }
 
+#[derive(Clone)]
 struct VersionPicker {
-    modes: Vec<VersionMode>,
+    modes: Rc<[VersionMode]>,
     update: bool,
     // 模式与版本索引一次写入，渲染和生成计划共用同一份只读选项。
     selection: Signal<(usize, usize)>,
@@ -1933,7 +1599,7 @@ impl VersionPicker {
             form.reset_for(&selected.schema);
         }
         Self {
-            modes,
+            modes: modes.into(),
             update,
             selection: signal((mode, 0)),
             form,
@@ -2046,7 +1712,12 @@ impl VersionPicker {
         let mode = &self.modes[index];
         let mut controls = view().w_full().flex_col().gap(px(8.0));
         if self.modes.len() > 1 {
-            let mut chips = view().flex_row().items_center().flex_wrap().gap(px(6.0));
+            let mut chips = view()
+                .max_w_full()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0));
             for (i, other) in self.modes.iter().enumerate() {
                 let next = if update {
                     mode.versions
@@ -2072,7 +1743,12 @@ impl VersionPicker {
             controls = controls.child(mode_row(t!("apps_ui.install_mode"), chips));
         }
         if !mode.versions.is_empty() {
-            let mut chips = view().flex_row().items_center().flex_wrap().gap(px(6.0));
+            let mut chips = view()
+                .max_w_full()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0));
             for (i, ver) in mode.versions.iter().enumerate() {
                 chips = chips.child(filter_chip(
                     ver.clone(),
@@ -2106,7 +1782,7 @@ fn version_action(state: &AppsState, app: &AppSummary, picker: &VersionPicker) -
         };
         (
             "update",
-            t!("apps_ui.btn_update_now", version = format!("v{version}")),
+            t!("apps_ui.btn_update_now", version = format_version(version)),
         )
     } else if mode.driver == "docker" {
         ("deploy", t!("apps_ui.btn_deploy_now"))
@@ -2119,18 +1795,68 @@ fn version_action(state: &AppsState, app: &AppSummary, picker: &VersionPicker) -
         action,
         SharedString::from(label),
         true,
-        Some(mode.variant_id.clone()),
-        picker.parameters(),
+        Some(picker.clone()),
     ))
+}
+
+fn format_version(version: &str) -> String {
+    match version.as_bytes().first() {
+        None => "—".into(),
+        Some(b'0'..=b'9') => format!("v{version}"),
+        _ => version.to_owned(),
+    }
+}
+
+fn install_requirements(state: &AppsState, app: &AppSummary, picker: &VersionPicker) -> View {
+    let Some((mode, _)) = picker.selected() else {
+        return view();
+    };
+    let Some(variant) = app.variants.iter().find(|v| v.id == mode.variant_id) else {
+        return view();
+    };
+    let resources = &variant.resources;
+    let mut row = view().w_full().flex_col().gap(px(6.0));
+    if resources.min_memory_mb > 0 || resources.min_disk_mb > 0 {
+        row = row.child(
+            text(t!(
+                "apps_ui.resources",
+                memory = resources.min_memory_mb,
+                disk = resources.min_disk_mb
+            ))
+            .text_size(px(11.5))
+            .text_color(move || theme().muted_foreground),
+        );
+    }
+    let missing = state.inner.caps.with(|caps| {
+        let mut missing = Vec::new();
+        if let Some(caps) = caps {
+            for req in &variant.requirements {
+                if req["kind"] == "capability"
+                    && let Some(id) = req["id"].as_str()
+                    && caps
+                        .capabilities
+                        .iter()
+                        .any(|cap| cap.id == id && !cap.available)
+                {
+                    missing.push(cap_label(id));
+                }
+            }
+        }
+        missing
+    });
+    if !missing.is_empty() {
+        row = row.child(inline_alert(
+            t!("apps_ui.missing_caps", names = missing.join("、")),
+            || Tone::Warning,
+        ));
+    }
+    row
 }
 
 fn detail_overview_tab(state: &AppsState, detail: &AppDetailView, install: &VersionPicker) -> View {
     let app = &detail.app;
-    let version_text = if app.version.is_empty() {
-        "—".to_string()
-    } else {
-        format!("v{}", app.version)
-    };
+    let version_text = format_version(&app.version);
+    let manage = allowed("apps.manage");
     let mut body = view().w_full().flex_col().gap(px(10.0));
     body = body.child(
         text(SharedString::from(app.description.clone()))
@@ -2165,7 +1891,10 @@ fn detail_overview_tab(state: &AppsState, detail: &AppDetailView, install: &Vers
             )),
     );
 
-    if !install.modes.is_empty() {
+    if !manage {
+        body = body.child(inline_alert(t!("apps_ui.read_only"), || Tone::Info));
+    }
+    if manage && !install.modes.is_empty() {
         body = body.child(
             view()
                 .w_full()
@@ -2183,11 +1912,13 @@ fn detail_overview_tab(state: &AppsState, detail: &AppDetailView, install: &Vers
                         .text_color(move || theme().card_foreground),
                 )
                 .child(install.controls())
+                .child(install_requirements(state, app, install))
                 .child(install.parameter_form())
                 .child(version_action(state, app, install)),
         );
     }
-    if app.ownership != "external"
+    if manage
+        && app.ownership != "external"
         && (is_installed_system(app) || action_has(app, "enable") || action_has(app, "disable"))
     {
         let tab = state.inner.detail_tab;
@@ -2229,7 +1960,7 @@ fn detail_overview_tab(state: &AppsState, detail: &AppDetailView, install: &Vers
                 .child(col),
         );
     }
-    if !detail.dependencies.is_empty() {
+    if !detail.dependencies.is_empty() && !is_system_app(app) {
         body = body.child(
             view()
                 .w_full()
@@ -2384,14 +2115,10 @@ fn detail_versions_tab(state: &AppsState, app: &AppSummary, picker: &VersionPick
     let detail_tab = state.inner.detail_tab;
     let selected = picker.selected();
     let current = selected.map_or(app.version.as_str(), |(mode, _)| mode.current.as_str());
-    let current_text = if current.is_empty() {
-        "—".to_string()
-    } else {
-        format!("v{current}")
-    };
+    let current_text = format_version(current);
     let latest_text = selected
         .and_then(|(mode, _)| mode.versions.first())
-        .map(|v| format!("v{v}"))
+        .map(|v| format_version(v))
         .unwrap_or_else(|| current_text.clone());
     let mut body = view().w_full().flex_col().gap(px(10.0));
     body = body.child(
@@ -2445,6 +2172,9 @@ fn detail_versions_tab(state: &AppsState, app: &AppSummary, picker: &VersionPick
                     move || open_external(&url),
                 )),
         );
+    }
+    if !allowed("apps.manage") {
+        return body.child(inline_alert(t!("apps_ui.read_only"), || Tone::Info));
     }
     if picker.update {
         if app.ownership == "external" {
@@ -2501,12 +2231,11 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
     let app = &detail.app;
     let title = SharedString::from(app.name.clone());
     let (status_text, status_tone) = app_status(app);
-    let version_text = if app.version.is_empty() {
-        "—".to_string()
+    let subtitle = if app.version.is_empty() {
+        app.id.clone()
     } else {
-        format!("v{}", app.version)
+        format!("{} · {}", app.id, format_version(&app.version))
     };
-    let subtitle = format!("{} · {}", app.id, version_text);
 
     let header = view()
         .w_full()
@@ -2525,9 +2254,7 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
         .child(status_badge(SharedString::from(status_text), move || {
             status_tone
         }))
-        .child(pill(SharedString::from(deployment_label(primary_driver(
-            app,
-        )))));
+        .child(pill(delivery_names(app)));
 
     let mut tabs: Vec<(&'static str, String)> = vec![
         ("overview", t!("apps_ui.tab_overview").to_string()),
@@ -2538,9 +2265,10 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
         tabs.push(("plugin", t!("apps_ui.tab_plugin").to_string()));
     }
     let mut sidebar = view()
-        .w(px(132.0))
+        .w_full()
         .flex_none()
-        .flex_col()
+        .flex_row()
+        .flex_wrap()
         .gap(px(2.0))
         .p(px(6.0))
         .rounded(px(8.0))
@@ -2550,7 +2278,6 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
     for (key, label) in tabs {
         sidebar = sidebar.child(
             button()
-                .w_full()
                 .h(px(30.0))
                 .px(px(10.0))
                 .flex_row()
@@ -2580,8 +2307,14 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
         );
     }
 
-    let install = VersionPicker::new(install_modes(app), false);
+    let mut modes = install_modes(app);
+    let driver = state.inner.driver.get_untracked();
+    if let Some(index) = modes.iter().position(|m| m.driver == driver) {
+        modes.swap(0, index);
+    }
+    let install = VersionPicker::new(modes, false);
     let update = VersionPicker::new(update_modes(&detail), true);
+    let plan_error = state.inner.plan_error;
     let content = dynamic(move || {
         let app = &detail.app;
         let tab = detail_tab.get();
@@ -2609,33 +2342,22 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
         .flex_col()
         .gap(px(10.0))
         .child(header)
+        .child(sidebar)
+        .child(when(
+            move || plan_error.with(Option::is_some),
+            move || {
+                inline_alert(
+                    move || plan_error.get().unwrap_or_default(),
+                    || Tone::Danger,
+                )
+            },
+        ))
         .child(
-            view()
-                .w_full()
+            scroll()
                 .flex_1()
-                .min_h(px(0.0))
-                .flex_row()
-                .items_stretch()
-                .gap(px(12.0))
-                .child(sidebar)
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .flex_col()
-                        .child(
-                            scroll()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .w_full()
-                                .h(move || {
-                                    px(((window().height.0 - 32.0).clamp(240.0, 540.0) - 132.0)
-                                        .max(120.0))
-                                })
-                                .child(view().w_full().min_w(px(0.0)).flex_col().child(content)),
-                        ),
-                ),
+                .min_h(px(0.))
+                .w_full()
+                .child(view().w_full().min_w(px(0.)).flex_col().child(content)),
         );
 
     modal_frame(
@@ -2659,9 +2381,11 @@ fn state_label(state: &str) -> String {
     match state {
         "enabled" => t!("apps_ui.state_enabled"),
         "disabled" => t!("apps_ui.state_disabled"),
-        "running" => t!("apps_ui.state_enabled"),
-        "stopped" => t!("apps_ui.state_disabled"),
-        "installed" => t!("apps_ui.state_enabled"),
+        "running" => t!("apps_ui.state_running"),
+        "stopped" => t!("apps_ui.state_stopped"),
+        "installed" => t!("apps_ui.state_installed"),
+        "missing" => t!("apps_ui.state_not_installed"),
+        "unknown" => t!("common.unknown"),
         other => other.to_owned(),
     }
 }
@@ -2756,7 +2480,8 @@ fn plugin_ui_panel(plugin_id: &str, ui: &Value) -> View {
             }
         }
     }
-    if let Some(buttons) = ui.get("buttons").and_then(Value::as_array)
+    if allowed("apps.plugin.manage")
+        && let Some(buttons) = ui.get("buttons").and_then(Value::as_array)
         && !buttons.is_empty()
     {
         let mut row = view().flex_row().flex_wrap().gap(px(8.0));
@@ -2830,6 +2555,7 @@ fn plugin_ui_panel(plugin_id: &str, ui: &Value) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use market::filtered_items;
 
     use nsh_core::{
         ApproxTextEngine, Core, MountItem, NodeId, ViewKind, element::Root, platform::Os,
@@ -3099,12 +2825,57 @@ mod tests {
             dual,
         ];
         assert_eq!(
-            filtered_items(&items, "sys.", "web", "name")[0].name,
+            filtered_items(&items, "sys.", "web", "", "all", "name")[0].name,
             "Dual"
         );
-        assert!(filtered_items(&items, "alpha", "web", "name").is_empty());
-        assert_eq!(filtered_items(&items, "", "", "state")[0].name, "Dual");
-        assert_eq!(filtered_items(&items, "", "", "name")[0].name, "Alpha");
+        assert!(filtered_items(&items, "alpha", "web", "", "all", "name").is_empty());
+        assert_eq!(
+            filtered_items(&items, "", "", "", "all", "state")[0].name,
+            "Dual"
+        );
+        assert_eq!(
+            filtered_items(&items, "", "", "", "all", "name")[0].name,
+            "Alpha"
+        );
+    }
+
+    #[test]
+    fn catalog_search_intersects_terms_sources_states_and_categories() {
+        crate::with_page_owner(|| {
+            let mut dual = dual_app();
+            dual.tags = vec!["反代".into()];
+            dual.category = "web".into();
+            dual.enabled = true;
+            dual.primary_instance_id = Some("docker:dual:default".into());
+            dual.instance_count = 1;
+            dual.observed_state = "stopped".into();
+            assert_eq!(primary_driver(&dual), "docker");
+            let items = [dual, parameter_app()];
+            for source in ["apt", "docker"] {
+                let matches = filtered_items(
+                    &items,
+                    "  反代  DUAL ",
+                    "web",
+                    source,
+                    "attention",
+                    "default",
+                );
+                assert_eq!(
+                    matches
+                        .iter()
+                        .map(|item| item.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["sys.dual"]
+                );
+            }
+            assert!(filtered_items(&items, "反代", "", "builtin", "all", "default").is_empty());
+            assert!(filtered_items(&items, "", "", "apt", "inactive", "default").is_empty());
+            assert_eq!(
+                filtered_items(&items, "", "", "docker", "inactive", "default")[0].name,
+                "WordPress"
+            );
+            assert_eq!(format_version("v1.35.1"), "v1.35.1");
+        });
     }
 
     #[component]

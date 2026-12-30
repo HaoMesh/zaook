@@ -60,6 +60,9 @@ pub fn brand_svg(id: &str, name: &str) -> Option<&'static str> {
             .flat_map(|c| c.to_lowercase())
             .collect();
         let svg = match norm.as_str() {
+            // Dashboard Icons (Apache-2.0), see app_icons/LICENSE.
+            "adminer" => include_str!("app_icons/adminer.svg"),
+            "mailpit" => include_str!("app_icons/mailpit.svg"),
             "wordpress" => WORDPRESS_SVG,
             "halo" => HALO_SVG,
             "nginxproxymanager" => NGINX_PROXY_MANAGER_SVG,
@@ -108,6 +111,8 @@ mod tests {
             ("sys.fail2ban", "Fail2ban"),
             ("sys.docker-engine", "Docker Engine"),
             ("sys.vsftpd", "vsftpd"),
+            ("docker.adminer", "Adminer"),
+            ("docker.mailpit", "Mailpit"),
             ("docker.wordpress", "WordPress"),
             ("docker.halo", "Halo"),
             ("docker.nginx-proxy-manager", "Nginx Proxy Manager"),

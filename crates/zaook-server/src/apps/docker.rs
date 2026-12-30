@@ -43,6 +43,27 @@ pub struct DockerRecipe {
     pub min_disk_mb: u32,
 }
 
+impl DockerRecipe {
+    /// 首个映射沿用 port；其他映射只有显式声明后才允许覆盖。
+    pub(super) fn port_key(&self, index: usize) -> Option<&'static str> {
+        match (self.id, index) {
+            (_, 0) => Some("port"),
+            ("mailpit", 1) => Some("smtp_port"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn host_port<'a>(&self, index: usize, params: &'a DockerParams) -> &'a str {
+        match self.port_key(index) {
+            Some("port") => params.port.as_deref(),
+            Some("smtp_port") => params.smtp_port.as_deref(),
+            _ => None,
+        }
+        .filter(|port| port.parse::<u16>().is_ok())
+        .unwrap_or(self.ports[index].0)
+    }
+}
+
 /// 随主应用一起部署的固定辅助服务（如 WordPress 的独立 MariaDB）。
 #[derive(Debug, Clone, Copy)]
 pub struct Sidecar {
@@ -155,6 +176,22 @@ const RECIPES: &[DockerRecipe] = &[
         min_disk_mb: 1200,
     },
     DockerRecipe {
+        id: "adminer",
+        name: "Adminer",
+        description: "轻量 Web 数据库管理工具，可连接容器网络可达的 MySQL、MariaDB、PostgreSQL 等数据库，不附带数据库服务",
+        category: "database",
+        image: "adminer",
+        versions: &["6.3.4"],
+        ports: &[("8083", "8080")],
+        volumes: &[],
+        env: &[],
+        secrets: &[],
+        memory: "256m",
+        risk: RiskLevel::High,
+        min_memory_mb: 128,
+        min_disk_mb: 200,
+    },
+    DockerRecipe {
         id: "valkey",
         name: "Valkey",
         description: "兼容 Redis 协议的键值存储与缓存，数据持久化到实例目录，仅限本机访问",
@@ -201,6 +238,22 @@ const RECIPES: &[DockerRecipe] = &[
         risk: RiskLevel::High,
         min_memory_mb: 1024,
         min_disk_mb: 2048,
+    },
+    DockerRecipe {
+        id: "mailpit",
+        name: "Mailpit",
+        description: "开发测试用 SMTP 收件箱，可在 Web 界面预览邮件。默认不对外投递，邮件仅临时保存，服务退出后清除",
+        category: "development",
+        image: "axllent/mailpit",
+        versions: &["v1.35.1"],
+        ports: &[("8025", "8025"), ("1025", "1025")],
+        volumes: &[],
+        env: &[],
+        secrets: &[],
+        memory: "128m",
+        risk: RiskLevel::Medium,
+        min_memory_mb: 64,
+        min_disk_mb: 100,
     },
     DockerRecipe {
         id: "registry",
@@ -350,7 +403,7 @@ const RECIPES: &[DockerRecipe] = &[
         id: "gitea",
         name: "Gitea",
         description: "轻量自托管 Git 代码托管服务（Docker 部署）",
-        category: "system",
+        category: "development",
         image: "gitea/gitea",
         versions: &["1.22", "1.21", "1.20"],
         ports: &[("3000", "3000")],
@@ -369,7 +422,7 @@ const RECIPES: &[DockerRecipe] = &[
         id: "freshrss",
         name: "FreshRSS",
         description: "自托管 RSS 阅读器（Docker 部署）",
-        category: "system",
+        category: "web",
         image: "freshrss/freshrss",
         versions: &["1.24", "1.23", "1.22"],
         ports: &[("8088", "80")],
@@ -479,10 +532,28 @@ pub fn docker_variant(recipe: &DockerRecipe) -> AppVariant {
 }
 
 pub fn descriptor(recipe: &DockerRecipe) -> AppDescriptor {
-    let mut tags = vec!["docker".to_string(), "container".to_string()];
-    if recipe.category == "web" {
-        tags.push("web".to_string());
-    }
+    let features: &[&str] = match recipe.id {
+        "wordpress" | "halo" => &["blog", "cms"],
+        "nginx-proxy-manager" => &["reverse proxy", "ssl", "https"],
+        "mongodb" => &["nosql", "document"],
+        "adminer" => &["sql", "mysql", "mariadb", "postgresql"],
+        "valkey" => &["redis", "cache"],
+        "grafana" => &["dashboard", "metrics"],
+        "jenkins" => &["ci/cd", "pipeline"],
+        "mailpit" => &["smtp", "email", "邮件测试"],
+        "registry" => &["oci", "镜像仓库"],
+        "mysql" => &["sql"],
+        "uptime-kuma" => &["uptime", "status page"],
+        "ntfy" => &["push", "notification"],
+        "gitea" => &["git", "代码托管"],
+        "freshrss" => &["rss", "atom", "订阅"],
+        _ => &[],
+    };
+    let tags = ["docker", "container", recipe.category]
+        .into_iter()
+        .chain(features.iter().copied())
+        .map(str::to_owned)
+        .collect();
     AppDescriptor {
         id: app_id_of(recipe),
         module_id: None,
@@ -551,10 +622,6 @@ pub fn compose_yaml_with_params(
         .as_deref()
         .filter(|dir| !dir.is_empty())
         .unwrap_or(parameters::DEFAULT_DATA_DIR);
-    let port_override = params
-        .port
-        .as_deref()
-        .filter(|port| port.parse::<u16>().is_ok());
     let domain = params.domain.as_deref().filter(|value| !value.is_empty());
     let mut env: Vec<(String, String)> = recipe
         .env
@@ -596,12 +663,8 @@ pub fn compose_yaml_with_params(
     }
     if !recipe.ports.is_empty() {
         out.push_str("    ports:\n");
-        for (index, (host, container)) in recipe.ports.iter().enumerate() {
-            let host = if index == 0 {
-                port_override.unwrap_or(host)
-            } else {
-                host
-            };
+        for (index, (_, container)) in recipe.ports.iter().enumerate() {
+            let host = recipe.host_port(index, params);
             out.push_str(&format!("      - \"127.0.0.1:{host}:{container}\"\n"));
         }
     }
@@ -1032,6 +1095,8 @@ pub fn changelog_url(recipe: &DockerRecipe) -> &'static str {
             "https://github.com/NginxProxyManager/nginx-proxy-manager/releases"
         }
         "mongodb" => "https://www.mongodb.com/docs/manual/release-notes/",
+        "adminer" => "https://github.com/vrana/adminer/releases",
+        "mailpit" => "https://github.com/axllent/mailpit/releases",
         "valkey" => "https://github.com/valkey-io/valkey/releases",
         "grafana" => "https://github.com/grafana/grafana/releases",
         "jenkins" => "https://www.jenkins.io/changelog-stable/",
@@ -1382,6 +1447,8 @@ mod tests {
             ("nginx-proxy-manager", "web"),
             ("mongodb", "database"),
             ("valkey", "database"),
+            ("adminer", "database"),
+            ("mailpit", "development"),
             ("grafana", "monitor"),
             ("jenkins", "development"),
             ("registry", "development"),
@@ -1414,11 +1481,65 @@ mod tests {
     }
 
     #[test]
+    fn docker_search_tags_distinguish_development_web_and_database_tools() {
+        for (id, category, feature) in [
+            ("adminer", "database", "sql"),
+            ("mailpit", "development", "smtp"),
+            ("gitea", "development", "git"),
+            ("jenkins", "development", "ci/cd"),
+            ("freshrss", "web", "rss"),
+        ] {
+            let app = descriptor(find_recipe(id).unwrap());
+            assert_eq!(app.id, format!("docker.{id}"));
+            assert_eq!(app.category, category);
+            for tag in ["docker", "container", category, feature] {
+                assert!(app.tags.iter().any(|t| t == tag), "{id}: {tag}");
+            }
+            assert!(!app.tags.iter().any(|t| t == "system"));
+        }
+    }
+
+    #[test]
+    fn lightweight_tools_publish_only_loopback_ports() {
+        let mut defaults = std::collections::HashSet::new();
+        for recipe in recipes() {
+            for &(host, _) in recipe.ports {
+                assert!(
+                    defaults.insert(host),
+                    "{}: duplicate port {host}",
+                    recipe.id
+                );
+            }
+        }
+        for (id, image, expected) in [
+            ("adminer", "adminer", &["127.0.0.1:8083:8080"][..]),
+            (
+                "mailpit",
+                "axllent/mailpit",
+                &["127.0.0.1:8025:8025", "127.0.0.1:1025:1025"][..],
+            ),
+        ] {
+            let recipe = find_recipe(id).unwrap();
+            let tag = resolve_tag(recipe, None).unwrap();
+            let yaml = compose_yaml_with_tag(recipe, &app_id_of(recipe), &instance_id(recipe), tag);
+            assert_eq!(parse_compose_tag(&yaml, image), Some(tag));
+            assert!(resolve_tag(recipe, Some(&Value::from("latest"))).is_err());
+            let ports: Vec<_> = yaml
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("- "))
+                .map(|line| line.trim_matches('"'))
+                .collect();
+            assert_eq!(ports, expected);
+        }
+    }
+
+    #[test]
     fn compose_renders_parameters_and_wordpress_sidecar() {
         let recipe = find_recipe("wordpress").unwrap();
         let params = DockerParams {
             version: "6.9-php8.3-apache".to_string(),
             port: Some("8099".to_string()),
+            smtp_port: None,
             domain: Some("blog.example.com".to_string()),
             admin_user: Some("wp_admin".to_string()),
             admin_password: Some("Str0ng-pass!".to_string()),
@@ -1465,6 +1586,7 @@ mod tests {
         let params = DockerParams {
             version: "6.9-php8.3-apache".to_string(),
             port: Some("8099".to_string()),
+            smtp_port: None,
             domain: None,
             admin_user: Some("wp_admin".to_string()),
             admin_password: Some("Str0ng-pass!".to_string()),

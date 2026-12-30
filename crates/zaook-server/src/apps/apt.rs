@@ -17,6 +17,7 @@ pub struct Recipe {
     pub name: &'static str,
     pub description: &'static str,
     pub category: &'static str,
+    pub tags: &'static [&'static str],
     /// 受控包名，仅来自静态配方，禁止外部输入。
     pub package: &'static str,
     pub service: Option<&'static str>,
@@ -32,6 +33,7 @@ const RECIPES: &[Recipe] = &[
         name: "Memcached",
         description: "分布式内存缓存服务，使用发行版的 memcached 配置与 systemd 单元",
         category: "database",
+        tags: &["内存缓存", "分布式缓存", "键值", "cache", "kv"],
         package: "memcached",
         service: Some("memcached"),
         ports: &[11211],
@@ -43,7 +45,8 @@ const RECIPES: &[Recipe] = &[
         id: "supervisor",
         name: "Supervisor",
         description: "管理后台进程，支持自动启动、故障重启与日志轮转",
-        category: "development",
+        category: "system",
+        tags: &["进程守护", "进程管理", "自动重启", "supervisord"],
         package: "supervisor",
         service: Some("supervisor"),
         ports: &[],
@@ -56,6 +59,14 @@ const RECIPES: &[Recipe] = &[
         name: "Nginx",
         description: "高性能 Web 服务器与反向代理（系统安装，systemd 服务 nginx）",
         category: "web",
+        tags: &[
+            "web",
+            "网站",
+            "反代",
+            "reverse proxy",
+            "负载均衡",
+            "静态托管",
+        ],
         package: "nginx",
         service: Some("nginx"),
         ports: &[80, 443],
@@ -68,6 +79,14 @@ const RECIPES: &[Recipe] = &[
         name: "Caddy",
         description: "自动 HTTPS 的现代 Web 服务器与反向代理（系统安装，systemd 服务 caddy）",
         category: "web",
+        tags: &[
+            "web",
+            "网站",
+            "反代",
+            "reverse proxy",
+            "自动证书",
+            "静态托管",
+        ],
         package: "caddy",
         service: Some("caddy"),
         ports: &[80, 443],
@@ -80,6 +99,7 @@ const RECIPES: &[Recipe] = &[
         name: "Redis",
         description: "内存键值数据库与缓存（系统安装，systemd 服务 redis-server）",
         category: "database",
+        tags: &["缓存", "键值", "内存数据库", "cache", "kv", "nosql"],
         package: "redis-server",
         service: Some("redis-server"),
         ports: &[6379],
@@ -92,6 +112,7 @@ const RECIPES: &[Recipe] = &[
         name: "MariaDB",
         description: "MySQL 兼容关系数据库（系统安装，systemd 服务 mariadb）",
         category: "database",
+        tags: &["mysql", "关系型数据库", "sql"],
         package: "mariadb-server",
         service: Some("mariadb"),
         ports: &[3306],
@@ -104,6 +125,7 @@ const RECIPES: &[Recipe] = &[
         name: "PostgreSQL",
         description: "对象关系数据库（系统安装，systemd 服务 postgresql）",
         category: "database",
+        tags: &["pg", "postgres", "psql", "关系型数据库", "sql"],
         package: "postgresql",
         service: Some("postgresql"),
         ports: &[5432],
@@ -116,6 +138,7 @@ const RECIPES: &[Recipe] = &[
         name: "Fail2ban",
         description: "SSH 暴力破解防护与自动封禁（系统安装，systemd 服务 fail2ban）",
         category: "security",
+        tags: &["ssh", "防爆破", "IP 封禁", "入侵防护"],
         package: "fail2ban",
         service: Some("fail2ban"),
         ports: &[],
@@ -128,6 +151,7 @@ const RECIPES: &[Recipe] = &[
         name: "Docker Engine",
         description: "容器运行时引擎（系统安装 docker.io，后续 Docker 应用依赖）",
         category: "container",
+        tags: &["docker", "容器引擎", "镜像", "docker.io"],
         package: "docker.io",
         service: Some("docker"),
         ports: &[],
@@ -139,7 +163,8 @@ const RECIPES: &[Recipe] = &[
         id: "vsftpd",
         name: "vsftpd",
         description: "轻量 FTP 服务器（系统安装 vsftpd，systemd 服务 vsftpd）",
-        category: "network",
+        category: "storage",
+        tags: &["ftp", "ftps", "文件传输", "文件服务器"],
         package: "vsftpd",
         service: Some("vsftpd"),
         ports: &[21],
@@ -170,13 +195,10 @@ pub fn recipe_from_app_id(app_id: &str) -> Option<&'static Recipe> {
 }
 
 pub fn descriptor(recipe: &Recipe) -> AppDescriptor {
-    let mut tags = vec!["system".to_string(), "apt".to_string()];
-    if recipe.ports.iter().any(|p| *p == 80 || *p == 443) {
-        tags.push("web".to_string());
-    }
-    if recipe.id == "docker-engine" {
-        tags.push("docker".to_string());
-    }
+    let mut tags = Vec::with_capacity(recipe.tags.len() + 3);
+    tags.push("system".to_string());
+    tags.push("apt".to_string());
+    tags.extend(recipe.tags.iter().map(|tag| tag.to_string()));
     let mut variants = vec![AppVariant {
         id: "apt".to_string(),
         driver: DriverKind::Apt,
@@ -687,6 +709,14 @@ mod tests {
             restart,
             systemd_available().then(|| CmdSpec::new("systemctl", &["try-restart", "nginx"]))
         );
+    }
+
+    #[test]
+    fn apt_search_distinguishes_ftp_from_sftp() {
+        let ftp = descriptor(find_recipe("vsftpd").unwrap());
+        assert_eq!(ftp.category, "storage");
+        assert!(ftp.tags.iter().any(|tag| tag == "ftp"));
+        assert!(!ftp.tags.iter().any(|tag| tag == "sftp"));
     }
 
     #[test]

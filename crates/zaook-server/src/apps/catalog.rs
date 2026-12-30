@@ -42,19 +42,86 @@ pub fn risk_for_module(module_id: &str) -> RiskLevel {
 }
 
 pub fn map_category(module_id: &str, raw_category: &str) -> String {
-    if module_id == "monitor" {
-        return "monitor".to_string();
+    match (module_id, raw_category) {
+        (_, "core") => "core",
+        ("monitor", _) => "monitor",
+        ("ftp", _) => "storage",
+        ("firewall" | "ssh" | "terminal" | "syslog", _) => "security",
+        (_, "ops") => "system",
+        (_, "data") => "database",
+        (_, other) => other,
     }
-    match raw_category {
-        "core" => "core".to_string(),
-        "ops" => "system".to_string(),
-        "data" => "database".to_string(),
-        "mail" => "mail".to_string(),
-        "storage" => "storage".to_string(),
-        "network" => "network".to_string(),
-        "container" => "container".to_string(),
-        "example" => "example".to_string(),
-        other => other.to_string(),
+    .to_string()
+}
+
+fn builtin_aliases(module_id: &str) -> &'static [&'static str] {
+    match module_id {
+        "overview" => &["主机信息", "系统信息", "仪表盘", "dashboard"],
+        "auth" => &["登录", "会话", "账号", "认证"],
+        "audit" => &["操作日志", "操作记录", "审计"],
+        "settings" => &["偏好设置", "模块管理", "应用市场", "应用中心"],
+        "monitor" => &["cpu", "内存", "磁盘", "流量", "指标", "告警"],
+        "ops" => &[
+            "进程",
+            "端口",
+            "系统服务",
+            "计划任务",
+            "定时任务",
+            "systemd",
+            "cron",
+            "processes",
+            "services",
+            "ports",
+        ],
+        "files" => &["文件编辑", "磁盘分析", "磁盘占用", "文件管理器"],
+        "terminal" => &["命令行", "shell", "webtty", "终端录制", "会话"],
+        "network" => &["网卡", "网络接口", "防火墙"],
+        "toolbox" => &[
+            "网络检测",
+            "端口检测",
+            "dns",
+            "路由追踪",
+            "系统清理",
+            "supervisor",
+            "进程管理",
+        ],
+        "docker" => &["docker", "镜像", "数据卷", "compose", "容器网络"],
+        "ssh" => &[
+            "openssh",
+            "sshd",
+            "远程登录",
+            "公钥",
+            "密钥",
+            "authorized_keys",
+        ],
+        "sample" => &["示例", "演示", "demo"],
+        "website" => &["nginx", "站点", "静态网站", "反代", "reverse proxy"],
+        "certificate" => &["ssl", "tls", "https", "本地 CA", "自动续签"],
+        "firewall" => &["ufw", "firewalld", "IP 封禁", "端口转发", "安全体检"],
+        "syslog" => &["journalctl", "journald", "/var/log", "日志搜索"],
+        "database" => &[
+            "mysql",
+            "postgresql",
+            "pg",
+            "postgres",
+            "sqlite",
+            "关系型数据库",
+            "sql",
+        ],
+        "mail" => &[
+            "邮局",
+            "聚合邮箱",
+            "多账号",
+            "收件箱",
+            "邮件收发",
+            "imap",
+            "smtp",
+            "postfix",
+            "dovecot",
+        ],
+        "ftp" => &["ftp", "sftp", "文件传输", "vsftpd", "目录权限"],
+        "backups" => &["备份还原", "系统备份", "网站备份", "数据库备份", "restore"],
+        _ => &[],
     }
 }
 
@@ -66,13 +133,13 @@ pub fn builtin_descriptor(d: &ModuleDescriptor) -> AppDescriptor {
             id: (*dep).to_string(),
         })
         .collect();
-    let mut tags = vec!["builtin".to_string()];
+    let aliases = builtin_aliases(d.id);
+    let mut tags = Vec::with_capacity(1 + usize::from(d.core) + aliases.len());
+    tags.push("builtin".to_string());
     if d.core {
         tags.push("core".to_string());
     }
-    if d.id == "docker" {
-        tags.push("docker".to_string());
-    }
+    tags.extend(aliases.iter().map(|tag| tag.to_string()));
     let variant = AppVariant {
         id: "builtin".to_string(),
         driver: DriverKind::Builtin,
@@ -207,7 +274,7 @@ pub fn adapt_module_detail(view: &ModuleView, all: &[ModuleView]) -> AppDetailVi
         "driver": "builtin",
         "entries": [
             { "label": "模块 ID", "value": module_id },
-            { "label": "分类", "value": view.descriptor.category },
+            { "label": "分类", "value": app.descriptor.category },
             { "label": "版本", "value": view.descriptor.version },
             { "label": "依赖模块", "value": join(&dep_modules) },
             { "label": "页面标识", "value": join(&slugs) },
@@ -421,6 +488,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn market_categories_distinguish_modules_with_shared_source_categories() {
+        assert_eq!(map_category("ftp", "data"), "storage");
+        assert_eq!(map_category("database", "data"), "database");
+        assert_eq!(map_category("network", "network"), "network");
+        assert_eq!(map_category("firewall", "network"), "security");
+        assert_eq!(map_category("terminal", "ops"), "security");
+        assert_eq!(map_category("ops", "ops"), "system");
+        assert_eq!(map_category("audit", "core"), "core");
+    }
     #[test]
     fn module_app_id_roundtrip() {
         assert_eq!(app_id_for_module("docker"), "panel.docker");

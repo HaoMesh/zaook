@@ -77,9 +77,33 @@ fn join_list(items: &[String]) -> String {
     }
 }
 
+// 计划、详情和实例使用相同的端口键。旧实例可能只保存了主端口。
+fn docker_ports<'a>(
+    recipe: &'a docker::DockerRecipe,
+    params: &'a Value,
+) -> impl Iterator<Item = (&'a str, &'static str)> {
+    recipe
+        .ports
+        .iter()
+        .enumerate()
+        .map(move |(index, &(default, container))| {
+            let host = recipe
+                .port_key(index)
+                .and_then(|key| params.get(key))
+                .and_then(Value::as_str)
+                .filter(|s| {
+                    s.parse::<u16>()
+                        .is_ok_and(|port| port >= parameters::PORT_MIN)
+                })
+                .unwrap_or(default);
+            (host, container)
+        })
+}
+
 fn docker_config(
     recipe: &docker::DockerRecipe,
     probe: &docker::DockerProbe,
+    params: &Value,
 ) -> (Vec<Value>, Value) {
     let tag = if probe.deployed {
         probe.tag.as_deref()
@@ -90,9 +114,7 @@ fn docker_config(
         || recipe.image.to_owned(),
         |tag| format!("{}:{tag}", recipe.image),
     );
-    let ports = recipe
-        .ports
-        .iter()
+    let ports = docker_ports(recipe, params)
         .map(|(host, container)| format!("127.0.0.1:{host} → {container}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -148,7 +170,7 @@ fn docker_config(
     ];
     let raw = json!({
         "image": image,
-        "ports": recipe.ports.iter().map(|(host, container)| json!({ "host": host, "container": container, "bind": "127.0.0.1" })).collect::<Vec<_>>(),
+        "ports": docker_ports(recipe, params).map(|(host, container)| json!({ "host": host, "container": container, "bind": "127.0.0.1" })).collect::<Vec<_>>(),
         "volumes": recipe.volumes.iter().map(|(host, container)| json!({ "host": host, "container": container })).collect::<Vec<_>>(),
         "env": recipe.env.iter().map(|(key, value)| json!({ "key": key, "value": value })).collect::<Vec<_>>(),
         "secrets": recipe.secrets,
@@ -259,7 +281,7 @@ impl AppService {
         for recipe in docker::recipes().iter().filter(|r| !docker::is_dual(r)) {
             let id = docker::instance_id(recipe);
             let dp = dprobe.get(&id).unwrap_or(&missing_docker);
-            let (summary, _) = docker_summary(recipe, dp, managed_instance(&rows, &id).is_some());
+            let summary = docker_summary(recipe, dp, managed_instance(&rows, &id).is_some());
             items.push(summary);
         }
         for p in plugin::list_installed() {
@@ -298,7 +320,7 @@ impl AppService {
         for recipe in docker::recipes() {
             let id = docker::instance_id(recipe);
             let Some(dp) = dprobe.get(&id) else { continue };
-            items.extend(docker_summary(recipe, dp, managed_instance(&rows, &id).is_some()).1);
+            items.extend(docker_detail(recipe, dp, managed_instance(&rows, &id)).1);
         }
         for p in plugin::list_installed() {
             if let (_, Some(instance)) = plugin_summary(&p) {
@@ -359,11 +381,11 @@ impl AppService {
         if let Some(recipe) = docker::pure_recipe_from_app_id(app_id) {
             let rows = state.db.list_app_instances().await?;
             let id = docker::instance_id(recipe);
-            let managed = managed_instance(&rows, &id).is_some();
+            let managed = managed_instance(&rows, &id);
             let mut dprobe = self.probe_docker().await;
             let dp = dprobe.remove(&id).unwrap_or_default();
-            let (summary, instance) = docker_summary(recipe, &dp, managed);
-            let (entries, raw) = docker_config(recipe, &dp);
+            let (summary, instance, params) = docker_detail(recipe, &dp, managed);
+            let (entries, raw) = docker_config(recipe, &dp, &params);
             return Ok(AppDetailView {
                 app: summary,
                 instances: instance.into_iter().collect(),
@@ -419,13 +441,16 @@ impl AppService {
                 let id = docker::instance_id(drecipe);
                 let mut dprobe = self.probe_docker().await;
                 let dp = dprobe.remove(&id).unwrap_or_default();
-                let docker_managed = managed_instance(&rows, &id).is_some();
-                augment_dual_docker(&mut summary, drecipe, &dp, docker_managed);
-                if dp.deployed {
-                    let (_, instance) = docker_summary(drecipe, &dp, docker_managed);
+                let docker_managed = managed_instance(&rows, &id);
+                augment_dual_docker(&mut summary, drecipe, &dp, docker_managed.is_some());
+                let params = if dp.deployed {
+                    let (_, instance, params) = docker_detail(drecipe, &dp, docker_managed);
                     instances.extend(instance);
-                }
-                let (dentries, draw) = docker_config(drecipe, &dp);
+                    params
+                } else {
+                    Value::Null
+                };
+                let (dentries, draw) = docker_config(drecipe, &dp, &params);
                 for entry in dentries {
                     let label = entry["label"].as_str().unwrap_or("Docker");
                     entries.push(config_entry(
@@ -1318,19 +1343,8 @@ impl AppService {
         match req.action {
             AppAction::Deploy => {
                 if !recipe.ports.is_empty() {
-                    let port_override = req.parameters.get("port").and_then(Value::as_str);
-                    let ports: Vec<String> = recipe
-                        .ports
-                        .iter()
-                        .enumerate()
-                        .map(|(index, (host, _))| {
-                            let host = if index == 0 {
-                                port_override.unwrap_or(host)
-                            } else {
-                                host
-                            };
-                            format!("127.0.0.1:{host}")
-                        })
+                    let ports: Vec<String> = docker_ports(recipe, &req.parameters)
+                        .map(|(host, _)| format!("127.0.0.1:{host}"))
                         .collect();
                     warnings.push(format!("部署后仅在本地回环监听：{}", ports.join(", ")));
                 }
@@ -2772,7 +2786,7 @@ fn docker_summary(
     recipe: &docker::DockerRecipe,
     probe: &docker::DockerProbe,
     managed: bool,
-) -> (AppSummaryView, Option<AppInstanceView>) {
+) -> AppSummaryView {
     let mut descriptor = docker::descriptor(recipe);
     let deployed = probe.deployed;
     let current = probe.tag.as_deref().filter(|_| deployed);
@@ -2811,21 +2825,7 @@ fn docker_summary(
         actions.push(AppAction::Deploy);
     }
     let primary_instance_id = deployed.then(|| docker::instance_id(recipe));
-    let instance = primary_instance_id.as_ref().map(|id| AppInstanceView {
-        id: id.clone(),
-        app_id: descriptor.id.clone(),
-        variant_id: "docker".to_string(),
-        display_name: recipe.name.to_string(),
-        driver: DriverKind::Docker,
-        ownership,
-        desired_state: desired,
-        observed_state: observed,
-        health: health.clone(),
-        version: current.map_or_else(String::new, |tag| format!("{}:{tag}", recipe.image)),
-        config: docker_instance_config(recipe, current, None),
-        updated_at: now_unix(),
-    });
-    let summary = AppSummaryView {
+    AppSummaryView {
         descriptor,
         availability: Availability::Supported,
         desired_state: desired,
@@ -2839,8 +2839,38 @@ fn docker_summary(
         available_versions,
         update_versions,
         changelog_url: docker::changelog_url(recipe).to_string(),
+    }
+}
+
+fn docker_detail(
+    recipe: &docker::DockerRecipe,
+    probe: &docker::DockerProbe,
+    row: Option<&AppInstanceRow>,
+) -> (AppSummaryView, Option<AppInstanceView>, Value) {
+    let summary = docker_summary(recipe, probe, row.is_some());
+    let Some(id) = &summary.primary_instance_id else {
+        return (summary, None, Value::Null);
     };
-    (summary, instance)
+    let params = row
+        .and_then(|row| serde_json::from_str::<Value>(&row.config_json).ok())
+        .and_then(|mut config| config.get_mut("parameters").map(Value::take))
+        .unwrap_or_default();
+    let current = probe.tag.as_deref();
+    let instance = AppInstanceView {
+        id: id.clone(),
+        app_id: summary.descriptor.id.clone(),
+        variant_id: "docker".to_string(),
+        display_name: recipe.name.to_string(),
+        driver: DriverKind::Docker,
+        ownership: summary.ownership,
+        desired_state: summary.desired_state,
+        observed_state: summary.observed_state,
+        health: summary.health.clone(),
+        version: current.map_or_else(String::new, |tag| format!("{}:{tag}", recipe.image)),
+        config: docker_instance_config(recipe, current, &params),
+        updated_at: now_unix(),
+    };
+    (summary, Some(instance), params)
 }
 
 fn docker_instance_row(recipe: &docker::DockerRecipe, app_id: &str, tag: &str) -> AppInstanceRow {
@@ -2866,7 +2896,12 @@ fn docker_instance_row_with_params(
         ownership: "managed".to_string(),
         display_name: recipe.name.to_string(),
         version: format!("{}:{tag}", recipe.image),
-        config_json: docker_instance_config(recipe, Some(tag), Some(params)).to_string(),
+        config_json: {
+            let params = params.public_value();
+            let mut config = docker_instance_config(recipe, Some(tag), &params);
+            config["parameters"] = params;
+            config.to_string()
+        },
         created_at: now,
         updated_at: now,
     }
@@ -2875,19 +2910,15 @@ fn docker_instance_row_with_params(
 fn docker_instance_config(
     recipe: &docker::DockerRecipe,
     tag: Option<&str>,
-    params: Option<&parameters::DockerParams>,
+    params: &Value,
 ) -> Value {
-    let mut config = json!({
+    json!({
         "template": recipe.id,
         "image": recipe.image,
         "tag": tag,
-        "ports": recipe.ports,
+        "ports": docker_ports(recipe, params).collect::<Vec<_>>(),
         "instance_dir": docker::instance_dir(recipe).display().to_string(),
-    });
-    if let Some(params) = params {
-        config["parameters"] = params.public_value();
-    }
-    config
+    })
 }
 
 fn augment_dual_docker(
@@ -3449,7 +3480,6 @@ mod tests {
         );
         assert!(
             docker_summary(recipe, &probe, true)
-                .0
                 .descriptor
                 .version
                 .is_empty()
@@ -3461,13 +3491,14 @@ mod tests {
                 .unwrap()
                 .contains("Compose")
         );
-        let (unknown, instance) = docker_summary(recipe, &probe, true);
+        let row = docker_instance_row(recipe, "sys.nginx", "1.26-alpine");
+        let (unknown, instance, _) = docker_detail(recipe, &probe, Some(&row));
         assert!(unknown.descriptor.version.is_empty());
         assert!(unknown.update_versions.is_empty());
         assert!(instance.unwrap().version.is_empty());
 
         probe.tag = Some("1.26-alpine".to_string());
-        let (external, _) = docker_summary(recipe, &probe, false);
+        let external = docker_summary(recipe, &probe, false);
         assert_eq!(external.descriptor.version, "1.26-alpine");
         assert!(external.update_versions.is_empty());
         assert!(!external.available_actions.contains(&AppAction::Update));
@@ -3477,13 +3508,43 @@ mod tests {
                 .contains("未纳入")
         );
 
-        let (managed, instance) = docker_summary(recipe, &probe, true);
+        let (managed, instance, _) = docker_detail(recipe, &probe, Some(&row));
         assert_eq!(managed.update_versions, ["1.27-alpine"]);
         assert!(managed.available_actions.contains(&AppAction::Update));
         assert_eq!(instance.unwrap().config["tag"], "1.26-alpine");
         assert!(conflict(&probe, true, "1.27-alpine").is_none());
         assert!(conflict(&probe, true, "1.26-alpine").is_some());
         assert!(conflict(&probe, true, "1.25-alpine").is_some());
+    }
+
+    #[test]
+    fn mailpit_ports_match_the_saved_instance_and_detail() {
+        let recipe = docker::find_recipe("mailpit").unwrap();
+        let params = parameters::validate_docker_stored(
+            recipe,
+            AppAction::Deploy,
+            &json!({"port": 18025, "smtp_port": 2525}),
+        )
+        .unwrap();
+        let row =
+            docker_instance_row_with_params(recipe, "docker.mailpit", &params.version, &params);
+        let probe = docker::DockerProbe {
+            deployed: true,
+            running: true,
+            tag: Some(params.version),
+        };
+        let (_, instance, saved) = docker_detail(recipe, &probe, Some(&row));
+        assert_eq!(
+            instance.unwrap().config["ports"],
+            json!([["18025", "8025"], ["2525", "1025"]])
+        );
+        let (_, raw) = docker_config(recipe, &probe, &saved);
+        assert_eq!(raw["ports"][1]["host"], "2525");
+        let (_, _, params) = docker_detail(recipe, &docker::DockerProbe::default(), Some(&row));
+        assert_eq!(
+            docker_ports(recipe, &params).collect::<Vec<_>>(),
+            recipe.ports
+        );
     }
 
     #[test]

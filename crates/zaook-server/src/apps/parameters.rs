@@ -69,6 +69,7 @@ impl ParameterError {
 pub struct DockerParams {
     pub version: String,
     pub port: Option<String>,
+    pub smtp_port: Option<String>,
     pub domain: Option<String>,
     pub admin_user: Option<String>,
     pub admin_password: Option<String>,
@@ -85,6 +86,7 @@ impl DockerParams {
         }
         for (key, value) in [
             ("port", &self.port),
+            ("smtp_port", &self.smtp_port),
             ("domain", &self.domain),
             ("admin_user", &self.admin_user),
             ("admin_password", &self.admin_password),
@@ -143,11 +145,19 @@ pub fn docker_schema(recipe: &DockerRecipe) -> Vec<ParameterSpec> {
                 .collect(),
         },
     }];
-    if let Some((host, _)) = recipe.ports.first() {
+    for (index, (host, _)) in recipe.ports.iter().enumerate() {
+        let Some(key) = recipe.port_key(index) else {
+            continue;
+        };
+        let label = match (recipe.id, key) {
+            ("mailpit", "port") => "Web 访问端口",
+            (_, "smtp_port") => "SMTP 收件端口",
+            _ => "访问端口",
+        };
         schema.push(ParameterSpec {
-            key: "port".to_string(),
+            key: key.to_string(),
             default: (*host).to_string(),
-            label: "访问端口".to_string(),
+            label: label.to_string(),
             description: "仅监听本机 127.0.0.1，范围 1024-65535".to_string(),
             required: true,
             kind: ParameterKind::Port {
@@ -330,11 +340,14 @@ pub fn validate_docker(
                 }
             }
             ParameterKind::Port { min, max } => {
+                let target = match spec.key.as_str() {
+                    "port" => &mut params.port,
+                    "smtp_port" => &mut params.smtp_port,
+                    _ => unreachable!("undeclared Docker port parameter"),
+                };
                 let Some(raw_value) = present else {
                     normalized.insert(spec.key.clone(), Value::String(spec.default.clone()));
-                    if spec.key == "port" {
-                        params.port = Some(spec.default.clone());
-                    }
+                    *target = Some(spec.default.clone());
                     continue;
                 };
                 let parsed = match raw_value {
@@ -347,23 +360,8 @@ pub fn validate_docker(
                 match parsed {
                     Some(port) if u32::from(*min) <= port && port <= u32::from(*max) => {
                         let port_text = port.to_string();
-                        let collides = recipe
-                            .ports
-                            .iter()
-                            .skip(1)
-                            .any(|(host, _)| *host == port_text);
-                        if collides {
-                            conflicts.push(format!(
-                                "参数「{}」与配方内其他固定端口冲突：{port_text}",
-                                label_of(spec)
-                            ));
-                            normalized.insert(spec.key.clone(), raw_value.clone());
-                        } else {
-                            normalized.insert(spec.key.clone(), Value::String(port_text.clone()));
-                            if spec.key == "port" {
-                                params.port = Some(port_text);
-                            }
-                        }
+                        normalized.insert(spec.key.clone(), Value::String(port_text.clone()));
+                        *target = Some(port_text);
                     }
                     _ => {
                         conflicts.push(format!(
@@ -452,6 +450,19 @@ pub fn validate_docker(
                 };
                 normalized.insert(spec.key.clone(), Value::String(normalized_value.clone()));
                 apply_text_param(&spec.key, &normalized_value, &mut params);
+            }
+        }
+    }
+    // 必须先解析所有端口；两个可配置端口互换时并不冲突。
+    if let Some(port) = params.port.as_deref() {
+        for index in 1..recipe.ports.len() {
+            if recipe.host_port(index, &params) == port {
+                let other = if recipe.port_key(index).is_some() {
+                    "SMTP 收件端口"
+                } else {
+                    "配方内其他固定端口"
+                };
+                conflicts.push(format!("参数「访问端口」与{other}冲突：{port}"));
             }
         }
     }
@@ -641,7 +652,7 @@ mod tests {
     use crate::apps::model::ParameterKind;
     use serde_json::json;
 
-    fn new_recipe_ids() -> [&'static str; 8] {
+    fn new_recipe_ids() -> [&'static str; 10] {
         [
             "wordpress",
             "halo",
@@ -651,6 +662,8 @@ mod tests {
             "grafana",
             "jenkins",
             "registry",
+            "adminer",
+            "mailpit",
         ]
     }
 
@@ -692,6 +705,71 @@ mod tests {
                 .any(|spec| spec.key == "admin_password" && spec.kind == ParameterKind::Password)
         );
         assert!(schema.iter().any(|spec| spec.key == "domain"));
+    }
+
+    #[test]
+    fn mailpit_ports_round_trip_through_plans_and_updates() {
+        let recipe = docker::find_recipe("mailpit").unwrap();
+        for (raw, web, smtp) in [
+            (Value::Null, "8025", "1025"),
+            (json!({"port": 1025, "smtp_port": "08025"}), "1025", "8025"),
+            (json!({"smtp_port": 65535}), "8025", "65535"),
+            (json!({"port": 1024}), "1024", "1025"),
+        ] {
+            let plan = validate_docker(recipe, AppAction::Deploy, &raw).unwrap();
+            assert!(plan.conflicts.is_empty(), "{raw}");
+            let params = validate_docker_stored(recipe, AppAction::Deploy, &plan.value).unwrap();
+            let config = params.public_value();
+            assert_eq!(config["port"], web);
+            assert_eq!(config["smtp_port"], smtp);
+            let merged = merge_update_parameters(&Value::Null, Some(&config));
+            let updated = validate_docker_stored(recipe, AppAction::Update, &merged).unwrap();
+            let yaml = docker::compose_yaml_with_params(
+                recipe,
+                "docker.mailpit",
+                &docker::instance_id(recipe),
+                &updated.version,
+                &updated,
+            );
+            assert!(yaml.contains(&format!("127.0.0.1:{web}:8025")));
+            assert!(yaml.contains(&format!("127.0.0.1:{smtp}:1025")));
+        }
+    }
+
+    #[test]
+    fn smtp_override_is_mailpit_only_and_cannot_collide_or_escape_loopback() {
+        let mailpit = docker::find_recipe("mailpit").unwrap();
+        for raw in [
+            json!({"port": 1025}),
+            json!({"smtp_port": "8025"}),
+            json!({"port": "09000", "smtp_port": 9000}),
+            json!({"smtp_port": 1023}),
+            json!({"smtp_port": 65536}),
+            json!({"smtp_port": "0.0.0.0:2525"}),
+        ] {
+            let plan = validate_docker(mailpit, AppAction::Deploy, &raw).unwrap();
+            assert!(!plan.conflicts.is_empty(), "{raw}");
+            assert!(validate_docker_stored(mailpit, AppAction::Deploy, &plan.value).is_err());
+        }
+        for id in ["adminer", "caddy", "nginx-proxy-manager"] {
+            let recipe = docker::find_recipe(id).unwrap();
+            assert!(
+                validate_docker(recipe, AppAction::Deploy, &json!({"smtp_port": 2525})).is_err()
+            );
+        }
+        let caddy = docker::find_recipe("caddy").unwrap();
+        assert!(validate_docker_stored(caddy, AppAction::Deploy, &json!({"port": 8443})).is_err());
+        let adminer = docker::find_recipe("adminer").unwrap();
+        let params =
+            validate_docker_stored(adminer, AppAction::Deploy, &json!({"port": 18083})).unwrap();
+        let yaml = docker::compose_yaml_with_params(
+            adminer,
+            "docker.adminer",
+            &docker::instance_id(adminer),
+            &params.version,
+            &params,
+        );
+        assert!(yaml.contains("127.0.0.1:18083:8080"));
     }
 
     #[test]

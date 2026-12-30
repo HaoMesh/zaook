@@ -681,8 +681,8 @@ impl PanelModule for Mail {
     fn descriptor(&self) -> ModuleDescriptor {
         ModuleDescriptor {
             id: "mail",
-            name: "邮局管理",
-            description: "管理 Postfix / Dovecot 虚拟域名与邮箱",
+            name: "邮局与聚合邮箱",
+            description: "管理本机 Postfix / Dovecot 虚拟域名与邮箱，通过 IMAP / SMTP 聚合多个账号收发邮件",
             category: "mail",
             version: VERSION,
             core: false,
@@ -700,7 +700,7 @@ impl PanelModule for Mail {
         if !status.openssl.available {
             return ModuleHealth::new(
                 "unavailable",
-                "未检测到 OpenSSL，请先安装 openssl 后再使用邮局管理",
+                "未检测到 OpenSSL，请先安装 openssl 后再管理本机邮局",
             );
         }
         let mut parts = vec![format!("OpenSSL {}", status.openssl.version)];
@@ -3119,7 +3119,7 @@ esac"#,
         assert!(items.iter().any(|a| a["id"] == "panel.docker"));
         let ssh = items.iter().find(|a| a["id"] == "panel.ssh").unwrap();
         assert_eq!(ssh["risk"], "critical");
-        assert_eq!(ssh["category"], "network");
+        assert_eq!(ssh["category"], "security");
         assert_eq!(ssh["enabled"], false);
         let database = items.iter().find(|a| a["id"] == "panel.database").unwrap();
         assert_eq!(database["risk"], "high");
@@ -3127,7 +3127,7 @@ esac"#,
         assert_eq!(database["enabled"], false);
         let syslog = items.iter().find(|a| a["id"] == "panel.syslog").unwrap();
         assert_eq!(syslog["risk"], "high");
-        assert_eq!(syslog["category"], "system");
+        assert_eq!(syslog["category"], "security");
         assert_eq!(syslog["enabled"], false);
         let summary = items.iter().find(|a| a["id"] == "panel.docker").unwrap();
         assert_eq!(summary["ownership"], "builtin");
@@ -3760,6 +3760,8 @@ esac"#,
             ("docker.grafana", "monitor", false),
             ("docker.jenkins", "development", false),
             ("docker.registry", "development", true),
+            ("docker.adminer", "database", false),
+            ("docker.mailpit", "development", false),
         ];
         for (id, category, has_data_dir) in new_templates {
             let item = items
@@ -3800,6 +3802,28 @@ esac"#,
             }
             assert!(!item["changelog_url"].as_str().unwrap().is_empty(), "{id}");
         }
+        let mailpit = app
+            .request(
+                "POST",
+                "/apps/plans",
+                SESSION,
+                &json!({"app_id":"docker.mailpit", "action":"deploy", "variant_id":"docker",
+                "parameters":{"port":"18025", "smtp_port":"2525"}})
+                .to_string(),
+                200,
+            )
+            .await;
+        assert!(
+            mailpit["data"]["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| warning
+                    .as_str()
+                    .unwrap()
+                    .contains("127.0.0.1:18025, 127.0.0.1:2525"))
+        );
+
         let wordpress = items
             .iter()
             .find(|app| app["id"] == "docker.wordpress")
