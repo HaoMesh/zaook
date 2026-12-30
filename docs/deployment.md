@@ -3,7 +3,7 @@
 适用版本：`0.1.3`（`0.1.x` 开发阶段）
 仓库地址：<https://github.com/HaoMesh/zaook>
 
-> 重要前置说明：**`zaook` 当前处于 `0.1.x` 开发阶段，暂不发布正式 Release**。因此当前通过 `install.sh --version vX.Y.Z` 从 GitHub Releases 在线安装的方式尚不可用（Releases 下没有对应产物）；正式版发布后，该方式即可直接使用。当前阶段请使用 `--package` 安装本地构建包或自建包，详见[第 3 章](#3-安装)。
+> 说明：`zaook` 当前处于 `0.1.x` 开发阶段；`v0.1.3` 已提供 GitHub Release 双架构资产，可通过 `install.sh --version v0.1.3` 在线安装，或使用 `--package` 离线安装本地构建包，详见[第 3 章](#3-安装)。
 
 ---
 
@@ -134,9 +134,9 @@ scripts/install.sh [--version vX.Y.Z] [--package PATH] [--prefix /usr/local] [--
 | `--no-start` | 完成安装与 systemd 注册（`enable`），但不立即启动服务，适合先改配置再启动的场景 |
 | `--force` | 兼容选项；可重复执行覆盖二进制与单元文件，但**仍不会覆盖**已存在的 `/etc/zaook/config.toml` |
 
-### 3.1 方式一：从 GitHub Releases 在线安装（正式发布后可用）
+### 3.1 方式一：从 GitHub Releases 在线安装
 
-> ⚠️ **当前不可用**：`zaook` 当前处于 `0.1.x` 开发阶段，不发布正式 Release，Releases 页面下没有 `zaook-<ver>-linux-<arch>.tar.gz` 资产。因此现在执行 `--version` 会因下载失败而中止。待正式版发布后，以下步骤即可直接使用。
+> `v0.1.3` 起 Release 提供 `x86_64` 与 `aarch64` 两种资产及对应 `.sha256` 校验文件，可直接使用 `--version v0.1.3` 在线安装。
 
 ```bash
 # 获取安装脚本（克隆仓库，或从 Release 资产中取安装脚本）
@@ -454,7 +454,7 @@ scripts/upgrade.sh [--version vX.Y.Z | --package PATH]
 
 | 参数 | 说明 |
 | --- | --- |
-| `--version vX.Y.Z` | 从 GitHub Releases 在线获取目标版本（当前 0.1.x 开发阶段不可用） |
+| `--version vX.Y.Z` | 从 GitHub Releases 在线获取目标版本（如 `v0.1.3`） |
 | `--package PATH` | 使用本地发布包升级（离线/开发阶段） |
 
 ### 5.1 `upgrade.sh` 执行流程
@@ -1066,7 +1066,7 @@ zaook-<ver>-linux-<arch>.tar.gz.sha256
 5. **发布**：将各架构包与校验文件作为 Release 资产发布；
 6. **在线安装消费**：`scripts/install.sh --version vX.Y.Z` 正是按“当前架构 → 包名 → Release 资产 + `.sha256`”的方式拉取并校验。
 
-> **版本节奏提醒**：`zaook` 当前为 `0.1.3`，处于 `0.1.x` 开发阶段。**当前阶段不发布正式 Release**，因此没有可供 `--version` 消费的 Release 资产。待正式版发布后，第 3.1 节的在线安装方式才成立；在此之前请统一使用 `--package`。
+> **版本节奏提醒**：`zaook` 当前为 `0.1.3`，处于 `0.1.x` 开发阶段。`v0.1.3` Release 已提供双架构资产，在线安装/升级可直接消费；后续迭代请同步更新版本号与 Release 资产。
 
 ---
 
