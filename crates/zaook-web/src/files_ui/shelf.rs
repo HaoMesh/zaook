@@ -86,6 +86,7 @@ fn transfer_button(state: Files, moving: bool) -> nsh_base::ButtonElement {
 pub(super) fn bar(state: Files) -> View {
     let FilesState { shelf, busy, .. } = *state;
     let dest_path = state.clone();
+    let dest_tip = state.clone();
     let archive = state.clone();
     let delete = state.clone();
     let clear = state.clone();
@@ -125,7 +126,13 @@ pub(super) fn bar(state: Files) -> View {
                     .min_w(px(0.0))
                     .truncate()
                     .text_size(px(11.0))
-                    .text_color(move || theme().muted_foreground),
+                    .text_color(move || theme().muted_foreground)
+                    .tooltip(text_tooltip(move || {
+                        SharedString::from(nsh_core::t!(
+                            "files_ui.destination",
+                            path = dest_tip.current().path()
+                        ))
+                    })),
                 )
                 .child(when(
                     move || !shelf.with(Vec::is_empty),
@@ -204,7 +211,8 @@ pub(super) fn bar(state: Files) -> View {
                                             .min_w(px(0.0))
                                             .truncate()
                                             .text_size(px(11.5))
-                                            .text_color(move || theme().muted_foreground),
+                                            .text_color(move || theme().muted_foreground)
+                                            .tooltip(text_tooltip(move || item.get())),
                                     )
                                     .child(
                                         button_secondary_state(

@@ -464,16 +464,15 @@ pub(super) fn batch_bar(state: Files) -> impl IntoElement {
                 .bg(move || theme().primary.opacity(0.08))
                 .border_1()
                 .border_color(move || theme().primary.opacity(0.3))
-                .child(
-                    text(move || {
+                .child(status_badge(
+                    move || {
                         nsh_core::t!(
                             "files_ui.selected_count",
                             count = count_state.current().marked.with(Vec::len)
                         )
-                    })
-                    .text_size(px(12.0))
-                    .text_color(move || theme().primary),
-                )
+                    },
+                    || Tone::Info,
+                ))
                 .child(
                     button_secondary_state(
                         nsh_core::t!("files_ui.batch_stage"),
@@ -1066,6 +1065,7 @@ fn path_list(paths: Vec<String>) -> impl IntoElement {
                     .truncate()
                     .text_size(px(12.0))
                     .text_color(move || theme().foreground)
+                    .tooltip(text_tooltip(move || p.get()))
             },
         )))
 }
@@ -1105,14 +1105,10 @@ fn submit_new_file(
     });
 }
 
-fn confirmation(state: Files, action: Rc<Action>) -> View {
+fn confirmation(state: Files, action: Rc<Action>) -> ModalFrame {
     let current = state.action;
-    let dismiss = move || current.set(None);
-    let mut content = card()
-        .w_full()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .child(heading(action.title()));
+    let dismiss: Rc<dyn Fn()> = Rc::new(move || current.set(None));
+    let mut body = view().w_full().min_w(px(0.0)).flex_col().gap(px(10.0));
     let input = signal(match action.as_ref() {
         Action::Rename(path) => path.rsplit('/').next().unwrap_or_default().to_owned(),
         Action::Chmod(_, mode) => mode.clone(),
@@ -1123,31 +1119,38 @@ fn confirmation(state: Files, action: Rc<Action>) -> View {
     match action.as_ref() {
         Action::Ancestors(id, paths) => {
             let pane = state.panes[*id];
-            return content
-                .child(
-                    scroll()
-                        .h(px(200.0))
-                        .child(view().flex_col().gap(px(6.0)).child(each(
-                            paths.clone(),
-                            |p: &String| p.clone(),
-                            move |path, _| {
-                                small_button(
-                                    move || path.get(),
-                                    move || {
-                                        dismiss();
-                                        pane.go(path.get_untracked());
-                                    },
-                                )
-                            },
-                        ))),
-                )
-                .child(button_secondary(nsh_core::t!("files_ui.close"), dismiss));
+            let close = dismiss.clone();
+            let row_dismiss = dismiss.clone();
+            let rows = each(
+                paths.clone(),
+                |p: &String| p.clone(),
+                move |path, _| {
+                    let dismiss = row_dismiss.clone();
+                    small_button(
+                        move || path.get(),
+                        move || {
+                            dismiss();
+                            pane.go(path.get_untracked());
+                        },
+                    )
+                },
+            );
+            let footer = row()
+                .w_full()
+                .flex_wrap()
+                .justify_end()
+                .child(button_secondary(
+                    nsh_core::t!("files_ui.close"),
+                    move || close(),
+                ));
+            return ModalFrame::new(action.title(), 540.0, dismiss, body.child(rows))
+                .footer(footer);
         }
         Action::NewFile(path) => {
             let check = action.clone();
             let submit_state = state.clone();
             let submit_action = action.clone();
-            content = content
+            body = body
                 .child(hint(path.clone()))
                 .child(
                     text_field(nsh_core::t!("files_ui.new_file_name"), input, move |s| {
@@ -1178,7 +1181,7 @@ fn confirmation(state: Files, action: Rc<Action>) -> View {
                 nsh_core::t!("files_ui.new_name")
             };
             let check = action.clone();
-            content = content
+            body = body
                 .child(hint(path.clone()))
                 .child(text_field(label, input, move |s| input.set(s)).select_text_on_focus(true))
                 .child(when(
@@ -1193,7 +1196,7 @@ fn confirmation(state: Files, action: Rc<Action>) -> View {
                 ));
         }
         Action::Transfer { sources, dest, .. } => {
-            content = content
+            body = body
                 .child(hint(nsh_core::t!(
                     "files_ui.destination",
                     path = dest.clone()
@@ -1201,9 +1204,9 @@ fn confirmation(state: Files, action: Rc<Action>) -> View {
                 .child(path_list(sources.clone()));
         }
         Action::Quarantine(op) => {
-            content = content.child(crate::hub_ui::paragraph(op.description()));
+            body = body.child(crate::hub_ui::paragraph(op.description()));
             if let cleanup::Operation::Put(plan, _) = op {
-                content = content.child(path_list(plan.paths()));
+                body = body.child(path_list(plan.paths()));
             }
         }
         Action::Delete(items) => {
@@ -1211,7 +1214,7 @@ fn confirmation(state: Files, action: Rc<Action>) -> View {
                 .iter()
                 .filter_map(|i| i["size"].as_u64())
                 .fold(0, u64::saturating_add);
-            content = content
+            body = body
                 .child(inline_alert(nsh_core::t!("files_ui.warning"), || {
                     Tone::Danger
                 }))
@@ -1228,17 +1231,23 @@ fn confirmation(state: Files, action: Rc<Action>) -> View {
                 ));
         }
         Action::Extract(path) => {
-            content = content
+            body = body
                 .child(hint(path.clone()))
                 .child(hint(nsh_core::t!("files_ui.extract_hint")));
         }
     }
 
+    let cancel = dismiss.clone();
     let mut buttons = row()
         .w_full()
         .flex_wrap()
         .justify_end()
-        .child(button_secondary(nsh_core::t!("files_ui.cancel"), dismiss));
+        .child(button_secondary(
+            nsh_core::t!("files_ui.cancel"),
+            move || {
+                cancel();
+            },
+        ));
     let confirm = action.clone();
     let submit_state = state.clone();
     let submit = move || {
@@ -1269,16 +1278,14 @@ fn confirmation(state: Files, action: Rc<Action>) -> View {
             submit,
         ));
     }
-    content.child(buttons)
+    ModalFrame::new(action.title(), 540.0, dismiss, body).footer(buttons)
 }
 
 pub(super) fn dialogs(state: Files) -> impl IntoElement {
     let action = state.action;
     dynamic(move || {
-        action.get().map(|a| {
-            modal(540.0, confirmation(state.clone(), a), move || {
-                action.set(None)
-            })
-        })
+        action
+            .get()
+            .map(|a| modal_frame(confirmation(state.clone(), a)).into_element())
     })
 }

@@ -617,7 +617,8 @@ fn project_card(state: DockerState, p: ComposeProject) -> View {
                     .font_family(mono_font)
                     .max_w_full()
                     .truncate()
-                    .text_color(move || theme().foreground),
+                    .text_color(move || theme().foreground)
+                    .tooltip(text_tooltip(f.clone())),
             );
         }
     }
@@ -671,7 +672,8 @@ fn project_card(state: DockerState, p: ComposeProject) -> View {
                                 .truncate()
                                 .text_size(px(15.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().card_foreground),
+                                .text_color(move || theme().card_foreground)
+                                .tooltip(text_tooltip(p.name.clone())),
                         )
                         .child(status_badge(badge, move || tone))
                         .child(status_badge(
@@ -684,14 +686,16 @@ fn project_card(state: DockerState, p: ComposeProject) -> View {
                 )
                 .child(actions),
         )
-        .child(
-            text(t!("docker_ui.compose_workdir", dir = p.working_dir.clone()))
+        .child({
+            let workdir = t!("docker_ui.compose_workdir", dir = p.working_dir.clone());
+            text(workdir.clone())
                 .text_size(px(12.0))
                 .font_family(mono_font)
                 .max_w_full()
                 .truncate()
-                .text_color(move || theme().muted_foreground),
-        )
+                .text_color(move || theme().muted_foreground)
+                .tooltip(text_tooltip(workdir))
+        })
         .child(files_col)
         .child(services_row)
 }
@@ -1024,7 +1028,8 @@ fn backups_panel(state: DockerState, ed: ComposeEditorState) -> AnyElement {
                                                 .font_family(mono_font)
                                                 .max_w_full()
                                                 .truncate()
-                                                .text_color(move || theme().foreground),
+                                                .text_color(move || theme().foreground)
+                                                .tooltip(text_tooltip(item.name.clone())),
                                         )
                                         .child(
                                             text(format!(
@@ -1120,7 +1125,15 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
                                     .truncate()
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().card_foreground),
+                                    .text_color(move || theme().card_foreground)
+                                    .tooltip(text_tooltip(
+                                        move || {
+                                            SharedString::from(t!(
+                                                "docker_ui.editor_title",
+                                                project = project.get().to_string()
+                                            ))
+                                        },
+                                    )),
                                 )
                                 .child(when(
                                     move || ed_dirty.is_dirty(),
@@ -1165,7 +1178,8 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
                                         .font_family(mono_font)
                                         .max_w_full()
                                         .truncate()
-                                        .text_color(move || theme().muted_foreground),
+                                        .text_color(move || theme().muted_foreground)
+                                        .tooltip(text_tooltip(move || current_path.get())),
                                 )
                                 .child(
                                     text(move || {
@@ -1387,86 +1401,91 @@ pub(super) fn create_overlay(state: DockerState) -> impl IntoElement {
             let st_name = state.clone();
             let st_dir = state.clone();
             let st_content = state.clone();
-            modal(
-                640.0,
-                card()
-                    .w_full()
-                    .max_h(move || px((window().height.0 - 48.0).max(280.0)))
-                    .gap(px(10.0))
-                    .child(
-                        text(t!("docker_ui.compose_create_title"))
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().card_foreground),
-                    )
-                    .child(field_group(
-                        t!("docker_ui.compose_create_name").to_string(),
-                        text_field(
-                            t!("docker_ui.compose_create_name_ph").to_string(),
-                            name,
-                            move |v| st_name.create_name.set(v),
-                        ),
-                        None,
-                    ))
-                    .child(field_group(
-                        t!("docker_ui.compose_create_dir").to_string(),
-                        text_field(
-                            t!("docker_ui.compose_create_dir_ph").to_string(),
-                            dir,
-                            move |v| st_dir.create_dir.set(v),
-                        ),
-                        None,
-                    ))
-                    .child(field_group(
-                        t!("docker_ui.compose_create_content").to_string(),
-                        view()
-                            .w_full()
-                            .h(px(220.0))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .overflow_hidden()
-                            .child(
-                                editor()
-                                    .w_full()
-                                    .h(px(220.0))
-                                    .language("yaml")
-                                    .line_numbers(true)
-                                    .value(move || SharedString::from(content.get()))
-                                    .on_change(move |v: &SharedString| {
-                                        st_content.create_content.set(v.to_string());
-                                    }),
-                            ),
-                        None,
-                    ))
-                    .child(when(
-                        move || error.get().is_some(),
-                        move || {
-                            inline_alert(
-                                move || error.get().map(|e| e.to_string()).unwrap_or_default(),
-                                || Tone::Danger,
-                            )
-                        },
-                    ))
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .flex_wrap()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(button_secondary_state(
-                                t!("docker_ui.cancel"),
-                                move || busy.get(),
-                                move || st_cancel_btn.close_create_compose(),
-                            ))
-                            .child(button_primary_state(
-                                t!("docker_ui.compose_create_submit"),
-                                move || busy.get(),
-                                move || st_submit.submit_create_compose(),
-                            )),
+            let on_close: Rc<dyn Fn()> = Rc::new(move || st_cancel_esc.close_create_compose());
+            let body = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(10.0))
+                .child(field_group(
+                    t!("docker_ui.compose_create_name").to_string(),
+                    text_field(
+                        t!("docker_ui.compose_create_name_ph").to_string(),
+                        name,
+                        move |v| st_name.create_name.set(v),
                     ),
-                move || st_cancel_esc.close_create_compose(),
+                    None,
+                ))
+                .child(field_group(
+                    t!("docker_ui.compose_create_dir").to_string(),
+                    text_field(
+                        t!("docker_ui.compose_create_dir_ph").to_string(),
+                        dir,
+                        move |v| st_dir.create_dir.set(v),
+                    ),
+                    None,
+                ))
+                .child(field_group(
+                    t!("docker_ui.compose_create_content").to_string(),
+                    view()
+                        .w_full()
+                        .h(px(220.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .overflow_hidden()
+                        .child(
+                            editor()
+                                .w_full()
+                                .h(px(220.0))
+                                .language("yaml")
+                                .line_numbers(true)
+                                .value(move || SharedString::from(content.get()))
+                                .on_change(move |v: &SharedString| {
+                                    st_content.create_content.set(v.to_string());
+                                }),
+                        ),
+                    None,
+                ))
+                .child(when(
+                    move || busy.get(),
+                    || status_badge(t!("system4_processing"), || Tone::Warning),
+                ))
+                .child(when(
+                    move || error.get().is_some(),
+                    move || {
+                        inline_alert(
+                            move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                            || Tone::Danger,
+                        )
+                    },
+                ));
+            let footer = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(button_secondary_state(
+                    t!("docker_ui.cancel"),
+                    move || busy.get(),
+                    move || st_cancel_btn.close_create_compose(),
+                ))
+                .child(button_primary_state(
+                    move || {
+                        if busy.get() {
+                            t!("system4_processing")
+                        } else {
+                            t!("docker_ui.compose_create_submit")
+                        }
+                    },
+                    move || busy.get(),
+                    move || st_submit.submit_create_compose(),
+                ));
+            modal_frame(
+                ModalFrame::new(t!("docker_ui.compose_create_title"), 640.0, on_close, body)
+                    .footer(footer),
             )
         },
     )

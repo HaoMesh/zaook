@@ -256,6 +256,7 @@ fn tabs(state: State) -> AnyElement {
         for tab in state.tabs.borrow().iter() {
             let id = tab.id;
             let label = state.clone();
+            let tip_state = state.clone();
             let select = state.clone();
             let close = state.clone();
             let count = tab.panes.len();
@@ -302,7 +303,31 @@ fn tabs(state: State) -> AnyElement {
                                     } else {
                                         theme().foreground
                                     }
-                                }),
+                                })
+                                .tooltip(text_tooltip(
+                                    move || {
+                                        tip_state.focused.get();
+                                        let tab_info = tip_state
+                                            .tabs
+                                            .borrow()
+                                            .iter()
+                                            .find(|t| t.id == id)
+                                            .map(|t| {
+                                                let p = &t.panes[&t.focus];
+                                                if let Some(c) = &p.container {
+                                                    format!("exec:{}", short_container_label(c))
+                                                } else {
+                                                    short_path(&p.cwd)
+                                                }
+                                            })
+                                            .unwrap_or_default();
+                                        SharedString::from(t!(
+                                            "terminal_ui.tab",
+                                            id = id,
+                                            path = tab_info
+                                        ))
+                                    },
+                                )),
                             ),
                     )
                     .child(

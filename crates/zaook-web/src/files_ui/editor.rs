@@ -194,7 +194,8 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
                             .truncate()
                             .text_size(px(14.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().card_foreground),
+                            .text_color(move || theme().card_foreground)
+                            .tooltip(text_tooltip(move || doc.path.get())),
                     ),
                 )
                 .child(errors(doc.error))

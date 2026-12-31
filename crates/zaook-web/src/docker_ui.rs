@@ -11,7 +11,7 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::time::Duration;
 
-use nsh_base::theme;
+use nsh_base::{button, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -20,9 +20,10 @@ use serde_json::{Value, json};
 use crate::encode_segment;
 use crate::ui::mono_font;
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_danger_outline, button_primary, button_secondary,
-    button_secondary_state, card, filter_chip, inline_alert, modal, modal_frame, status_badge,
+    ModalFrame, Tone, button_danger_outline, button_primary, button_secondary_state, card,
+    filter_chip, inline_alert, modal, modal_frame, status_badge,
 };
+use crate::ui_layout::{page_shell, text_tooltip};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(8);
 const NOTICE_TTL: Duration = Duration::from_secs(4);
@@ -331,6 +332,36 @@ pub(super) fn small_danger_btn(
     button_danger_outline(label, disabled, on_press)
         .h(px(28.0))
         .px(px(10.0))
+}
+
+pub(super) fn danger_state_button(
+    label: impl IntoReactive<SharedString> + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    button()
+        .h(px(30.0))
+        .px(px(12.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .bg(move || theme().destructive)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.8))
+        .disabled(disabled)
+        .disabled_style(|s| s.opacity(0.5))
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    theme()
+                        .color("destructive-foreground")
+                        .unwrap_or_else(|| theme().background)
+                }),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -1067,7 +1098,17 @@ fn status_bar(state: DockerState) -> View {
                                     .unwrap_or_else(|| t!("common.unknown"));
                                 t!("docker_ui.version_docker", ver = ver)
                             },
-                            || Tone::Success,
+                            move || {
+                                if summary
+                                    .get()
+                                    .and_then(|s| s.server_version)
+                                    .is_some_and(|v| !v.trim().is_empty())
+                                {
+                                    Tone::Success
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
                         ))
                         .child(status_badge(
                             move || {
@@ -1166,6 +1207,10 @@ fn status_bar(state: DockerState) -> View {
                                 t!("docker_ui.stat_networks", total = total)
                             },
                             || Tone::Info,
+                        ))
+                        .child(when(
+                            move || busy.get(),
+                            || status_badge(t!("system4_processing"), || Tone::Warning),
                         )),
                 )
                 .child(button_secondary_state(
@@ -1350,7 +1395,19 @@ fn confirm_overlay(state: DockerState) -> AnyElement {
                 .min_w(px(0.0))
                 .flex_col()
                 .gap(px(10.0))
-                .child(status_badge(t!("chrome2_command_danger"), || Tone::Danger))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(status_badge(t!("chrome2_command_danger"), || Tone::Danger))
+                        .child(when(
+                            move || busy.get(),
+                            || status_badge(t!("system4_processing"), || Tone::Warning),
+                        )),
+                )
                 .child(
                     text(move || confirm.get().map(|c| c.body()).unwrap_or_default())
                         .text_size(px(13.0))
@@ -1364,18 +1421,27 @@ fn confirm_overlay(state: DockerState) -> AnyElement {
                 .justify_end()
                 .flex_wrap()
                 .gap(px(8.0))
-                .child(button_secondary(t!("docker_ui.cancel"), move || {
-                    if !busy.get_untracked() {
-                        confirm.set(None);
-                    }
-                }))
-                .child(button_danger(
+                .child(button_secondary_state(
+                    t!("docker_ui.cancel"),
+                    move || busy.get(),
                     move || {
-                        confirm
-                            .get()
-                            .map(|c| c.confirm_label())
-                            .unwrap_or_else(|| t!("docker_ui.confirm"))
+                        if !busy.get_untracked() {
+                            confirm.set(None);
+                        }
                     },
+                ))
+                .child(danger_state_button(
+                    move || {
+                        if busy.get() {
+                            t!("system4_processing")
+                        } else {
+                            confirm
+                                .get()
+                                .map(|c| c.confirm_label())
+                                .unwrap_or_else(|| t!("docker_ui.confirm"))
+                        }
+                    },
+                    move || busy.get(),
                     move || st_exec.execute_confirm(),
                 ));
             modal_frame(
@@ -1423,67 +1489,63 @@ pub(crate) fn page_with_state(state: DockerState) -> View {
         .min_h(px(0.0))
         .overflow_hidden()
         .flex_col()
-        .child(
-            scroll().flex_1().min_w(px(0.0)).child(
-                view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_col()
-                    .gap(px(14.0))
-                    .px(px(16.0))
-                    .py(px(14.0))
-                    .child(banners(st_banners))
-                    .child(dynamic(move || {
-                        let sum = summary.get();
-                        match sum {
-                            None => {
-                                if summary_loading.get() {
-                                    view()
-                                        .py(px(24.0))
-                                        .child(
-                                            text(t!("docker_ui.loading"))
-                                                .text_size(px(13.0))
-                                                .text_color(move || theme().muted_foreground),
-                                        )
-                                        .into_element()
-                                } else {
-                                    view().into_element()
-                                }
-                            }
-                            Some(s) if !s.available => {
-                                unavailable_card(st_unavail.clone()).into_element()
-                            }
-                            Some(_) => {
-                                let body_st = st_body.clone();
+        .child(page_shell(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(14.0))
+                .child(banners(st_banners))
+                .child(dynamic(move || {
+                    let sum = summary.get();
+                    match sum {
+                        None => {
+                            if summary_loading.get() {
                                 view()
-                                    .w_full()
-                                    .min_w(px(0.0))
-                                    .flex_col()
-                                    .gap(px(14.0))
-                                    .child(status_bar(st_bar.clone()))
-                                    .child(dynamic(move || match tab.get() {
-                                        DockerTab::Containers => {
-                                            containers::tab_view(body_st.clone()).into_element()
-                                        }
-                                        DockerTab::Images => {
-                                            resources::images_view(body_st.clone()).into_element()
-                                        }
-                                        DockerTab::Networks => {
-                                            resources::networks_view(body_st.clone()).into_element()
-                                        }
-                                        DockerTab::Volumes => {
-                                            resources::volumes_view(body_st.clone()).into_element()
-                                        }
-                                        DockerTab::Compose => {
-                                            compose::tab_view(body_st.clone()).into_element()
-                                        }
-                                    }))
+                                    .py(px(24.0))
+                                    .child(
+                                        text(t!("docker_ui.loading"))
+                                            .text_size(px(13.0))
+                                            .text_color(move || theme().muted_foreground),
+                                    )
                                     .into_element()
+                            } else {
+                                view().into_element()
                             }
                         }
-                    })),
-            ),
-        )
+                        Some(s) if !s.available => {
+                            unavailable_card(st_unavail.clone()).into_element()
+                        }
+                        Some(_) => {
+                            let body_st = st_body.clone();
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(14.0))
+                                .child(status_bar(st_bar.clone()))
+                                .child(dynamic(move || match tab.get() {
+                                    DockerTab::Containers => {
+                                        containers::tab_view(body_st.clone()).into_element()
+                                    }
+                                    DockerTab::Images => {
+                                        resources::images_view(body_st.clone()).into_element()
+                                    }
+                                    DockerTab::Networks => {
+                                        resources::networks_view(body_st.clone()).into_element()
+                                    }
+                                    DockerTab::Volumes => {
+                                        resources::volumes_view(body_st.clone()).into_element()
+                                    }
+                                    DockerTab::Compose => {
+                                        compose::tab_view(body_st.clone()).into_element()
+                                    }
+                                }))
+                                .into_element()
+                        }
+                    }
+                })),
+        ))
         .child(confirm_overlay(st_confirm))
         .child(compose::editor_overlay(st_editor))
         .child(logs::overlay(st_logs))

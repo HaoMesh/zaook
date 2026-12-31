@@ -253,7 +253,8 @@ fn render_entry(
                 .min_w(px(0.0))
                 .truncate()
                 .text_size(px(12.5))
-                .text_color(move || theme().foreground),
+                .text_color(move || theme().foreground)
+                .tooltip(text_tooltip(move || item.get().name.clone())),
         )
         .child(
             text(move || {

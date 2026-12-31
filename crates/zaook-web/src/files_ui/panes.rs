@@ -1414,7 +1414,10 @@ fn entry_row(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> View {
                         .min_w(px(0.0))
                         .truncate()
                         .text_size(px(12.5))
-                        .text_color(move || theme().foreground),
+                        .text_color(move || theme().foreground)
+                        .tooltip(text_tooltip(move || {
+                            SharedString::from(item.with(|e| e.name.clone()))
+                        })),
                 )
                 .child(dynamic(move || {
                     let mut cells: Vec<AnyElement> = Vec::new();
@@ -1599,7 +1602,10 @@ fn entry_card_sized(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>, mode: u8
                     .max_w_full()
                     .truncate()
                     .text_size(px(12.0))
-                    .text_color(move || theme().foreground),
+                    .text_color(move || theme().foreground)
+                    .tooltip(text_tooltip(move || {
+                        SharedString::from(item.with(|e| e.name.clone()))
+                    })),
             ),
         )
         .child(
@@ -2060,12 +2066,13 @@ fn meta_row(label: String, value: String) -> View {
                 .text_color(move || theme().muted_foreground),
         )
         .child(
-            text(value)
+            text(value.clone())
                 .w_full()
                 .max_w_full()
                 .truncate()
                 .text_size(px(12.0))
-                .text_color(move || theme().foreground),
+                .text_color(move || theme().foreground)
+                .tooltip(text_tooltip(value)),
         )
 }
 
@@ -2609,7 +2616,13 @@ fn tabs_bar(state: Files, open_terminal: Rc<dyn Fn(String)>) -> View {
                                         } else {
                                             theme().muted_foreground
                                         }
-                                    }),
+                                    })
+                                    .tooltip(text_tooltip(
+                                        move || {
+                                            let path = item.with(|it| it.1.clone());
+                                            SharedString::from(tab_label(&path))
+                                        },
+                                    )),
                                 )
                                 .child(when(
                                     move || tabs.with(|l| l.len() > 1) && !tab_analysis.get(),

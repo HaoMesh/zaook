@@ -116,20 +116,12 @@ pub(super) fn dialog(state: Files) -> impl IntoElement {
             let submit_state = state.clone();
             let submit_batch = batch.clone();
             let cancel_state = state.clone();
-            let panel = card()
+            let title = nsh_core::t!("files_ui.batch_rename_title", count = batch.rows.len());
+            let body = view()
                 .w_full()
                 .min_w(px(0.0))
-                .overflow_hidden()
                 .flex_col()
-                .child(
-                    text(nsh_core::t!(
-                        "files_ui.batch_rename_title",
-                        count = batch.rows.len()
-                    ))
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().card_foreground),
-                )
+                .gap(px(10.0))
                 .child(hint(nsh_core::t!("files_ui.batch_rename_hint")))
                 .child(
                     scroll().h(px(320.0)).w_full().child(
@@ -151,12 +143,13 @@ pub(super) fn dialog(state: Files) -> impl IntoElement {
                                         .items_center()
                                         .gap(px(8.0))
                                         .child(
-                                            text(old)
+                                            text(old.clone())
                                                 .w(px(190.0))
                                                 .flex_none()
                                                 .truncate()
                                                 .text_size(px(12.0))
-                                                .text_color(move || theme().muted_foreground),
+                                                .text_color(move || theme().muted_foreground)
+                                                .tooltip(text_tooltip(old)),
                                         )
                                         .child(
                                             ui_icon(Icon::ArrowRight, 12.0)
@@ -176,35 +169,42 @@ pub(super) fn dialog(state: Files) -> impl IntoElement {
                             )),
                     ),
                 )
-                .child(errors(batch.error))
-                .child(
-                    row()
-                        .w_full()
-                        .flex_wrap()
-                        .justify_end()
-                        .child(button_secondary(
-                            nsh_core::t!("files_ui.cancel"),
-                            move || {
-                                if !saving.get_untracked() {
-                                    cancel_state.batch_rename.set(None);
-                                }
-                            },
-                        ))
-                        .child(button_primary_state(
-                            nsh_core::t!("files_ui.confirm"),
-                            move || saving.get() || !valid.get(),
-                            move || submit(submit_state.clone(), submit_batch.clone()),
-                        )),
-                );
+                .child(errors(batch.error));
+            let footer = row()
+                .w_full()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(8.0))
+                .child(button_secondary_state(
+                    nsh_core::t!("files_ui.cancel"),
+                    move || saving.get(),
+                    move || {
+                        if !saving.get_untracked() {
+                            cancel_state.batch_rename.set(None);
+                        }
+                    },
+                ))
+                .child(button_primary_state(
+                    move || {
+                        if saving.get() {
+                            nsh_core::t!("files_ui.saving")
+                        } else {
+                            nsh_core::t!("files_ui.confirm")
+                        }
+                    },
+                    move || saving.get() || !valid.get(),
+                    move || submit(submit_state.clone(), submit_batch.clone()),
+                ));
             let close_state = close_state.clone();
-            modal(620.0, panel, move || {
+            let on_close: Rc<dyn Fn()> = Rc::new(move || {
                 let busy = close_state
                     .batch_rename
                     .with_untracked(|b| b.as_ref().is_some_and(|b| b.saving.get_untracked()));
                 if !busy {
                     close_state.batch_rename.set(None);
                 }
-            })
+            });
+            modal_frame(ModalFrame::new(title, 620.0, on_close, body).footer(footer))
         })
     })
 }

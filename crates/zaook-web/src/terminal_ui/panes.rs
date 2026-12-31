@@ -154,8 +154,12 @@ impl Layout<'_> {
                     .min_w(px(0.0))
                     .px(px(6.0))
                     .h(px(30.0))
+                    .child(status_badge(
+                        move || status_label(&status.get()),
+                        move || status_tone(&status.get()),
+                    ))
                     .child(
-                        text(message)
+                        text(message.clone())
                             .min_w(px(0.0))
                             .flex_1()
                             .truncate()
@@ -166,7 +170,8 @@ impl Layout<'_> {
                                 } else {
                                     tone_fg(Tone::Danger)
                                 }
-                            }),
+                            })
+                            .tooltip(text_tooltip(message)),
                     )
                     .child(when(!connecting, move || {
                         let p = pane.clone();
@@ -245,6 +250,7 @@ impl Layout<'_> {
             Some(c) => format!("exec:{}", short_container_label(c)),
             None => page::short_path(&pane.cwd),
         };
+        let path_tip = path.clone();
         let focus = self.state.clone();
         let selected = pane.clone();
         let split = |label, dir| {
@@ -281,7 +287,10 @@ impl Layout<'_> {
                         text(move || format!("{} · {path}", title.get()))
                             .max_w(px(200.0))
                             .truncate()
-                            .text_size(px(12.0)),
+                            .text_size(px(12.0))
+                            .tooltip(text_tooltip(move || {
+                                SharedString::from(format!("{} · {path_tip}", title.get()))
+                            })),
                     ),
             )
             .child(split(t!("terminal_ui.horizontal"), Direction::Horizontal))

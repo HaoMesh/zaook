@@ -203,11 +203,6 @@ pub(super) fn images_view(state: DockerState) -> View {
             }
             col.into_element()
         }))
-        .child(
-            text(move || t!("docker_ui.images_total", total = images.with(Vec::len)))
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
-        )
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +226,8 @@ fn network_row(state: DockerState, net: NetworkView) -> View {
                 .truncate()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(move || theme().foreground),
+                .text_color(move || theme().foreground)
+                .tooltip(text_tooltip(net.name.clone())),
         )
         .child(
             text(net.short_id.clone())
@@ -416,7 +412,8 @@ fn volume_row(state: DockerState, vol: VolumeView) -> View {
                 .truncate()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(move || theme().foreground),
+                .text_color(move || theme().foreground)
+                .tooltip(text_tooltip(vol.name.clone())),
         )
         .child(status_badge(
             t!("docker_ui.volume_driver", driver = vol.driver.clone()),
@@ -428,16 +425,15 @@ fn volume_row(state: DockerState, vol: VolumeView) -> View {
 
     let mut detail_col = view().w_full().flex_col().gap(px(4.0));
     if !vol.mountpoint.trim().is_empty() {
+        let mountpoint = t!("docker_ui.volume_mountpoint", path = vol.mountpoint.clone());
         detail_col = detail_col.child(
-            text(t!(
-                "docker_ui.volume_mountpoint",
-                path = vol.mountpoint.clone()
-            ))
-            .w_full()
-            .truncate()
-            .text_size(px(12.0))
-            .font_family(mono_font)
-            .text_color(move || theme().muted_foreground),
+            text(mountpoint.clone())
+                .w_full()
+                .truncate()
+                .text_size(px(12.0))
+                .font_family(mono_font)
+                .text_color(move || theme().muted_foreground)
+                .tooltip(text_tooltip(mountpoint)),
         );
     }
     if !vol.created_at.trim().is_empty() {
@@ -595,60 +591,57 @@ pub(super) fn pull_overlay(state: DockerState) -> impl IntoElement {
             let st_cancel_btn = state.clone();
             let st_cancel_esc = state.clone();
             let st_image = state.clone();
-            modal(
-                520.0,
-                card()
-                    .w_full()
-                    .gap(px(10.0))
-                    .child(
-                        text(t!("docker_ui.pull_title"))
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().card_foreground),
-                    )
-                    .child(field_group(
-                        t!("docker_ui.pull_image").to_string(),
-                        text_field("nginx:latest".to_string(), image, move |v| {
-                            st_image.pull_image.set(v)
-                        }),
-                        None,
-                    ))
-                    .child(when(
-                        move || busy.get(),
-                        move || {
-                            text(t!("docker_ui.saving"))
-                                .text_size(px(12.0))
-                                .text_color(move || theme().muted_foreground)
-                        },
-                    ))
-                    .child(when(
-                        move || error.get().is_some(),
-                        move || {
-                            inline_alert(
-                                move || error.get().map(|e| e.to_string()).unwrap_or_default(),
-                                || Tone::Danger,
-                            )
-                        },
-                    ))
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .flex_wrap()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(button_secondary_state(
-                                t!("docker_ui.cancel"),
-                                move || busy.get(),
-                                move || st_cancel_btn.close_pull_image(),
-                            ))
-                            .child(button_primary_state(
-                                t!("docker_ui.pull_submit"),
-                                move || busy.get(),
-                                move || st_submit.submit_pull_image(),
-                            )),
-                    ),
-                move || st_cancel_esc.close_pull_image(),
+            let on_close: Rc<dyn Fn()> = Rc::new(move || st_cancel_esc.close_pull_image());
+            let body = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(10.0))
+                .child(field_group(
+                    t!("docker_ui.pull_image").to_string(),
+                    text_field("nginx:latest".to_string(), image, move |v| {
+                        st_image.pull_image.set(v)
+                    }),
+                    None,
+                ))
+                .child(when(
+                    move || busy.get(),
+                    || status_badge(t!("system4_processing"), || Tone::Warning),
+                ))
+                .child(when(
+                    move || error.get().is_some(),
+                    move || {
+                        inline_alert(
+                            move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                            || Tone::Danger,
+                        )
+                    },
+                ));
+            let footer = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(button_secondary_state(
+                    t!("docker_ui.cancel"),
+                    move || busy.get(),
+                    move || st_cancel_btn.close_pull_image(),
+                ))
+                .child(button_primary_state(
+                    move || {
+                        if busy.get() {
+                            t!("system4_processing")
+                        } else {
+                            t!("docker_ui.pull_submit")
+                        }
+                    },
+                    move || busy.get(),
+                    move || st_submit.submit_pull_image(),
+                ));
+            modal_frame(
+                ModalFrame::new(t!("docker_ui.pull_title"), 520.0, on_close, body).footer(footer),
             )
         },
     )

@@ -161,7 +161,8 @@ impl Library {
                             .min_w(px(0.0))
                             .max_w_full()
                             .truncate()
-                            .text_size(px(13.0)),
+                            .text_size(px(13.0))
+                            .tooltip(text_tooltip(name.clone())),
                     )
                     .child(status_badge(t!("terminal_ui.record"), || Tone::Info)),
             )
@@ -419,26 +420,21 @@ fn player(cast: Rc<Cast>, selected: Signal<Option<Rc<Cast>>>) -> impl IntoElemen
         p.pause();
         selected.set(None);
     };
-    let cancel = close.clone();
-    let content = card()
+    let on_close: Rc<dyn Fn()> = Rc::new(close.clone());
+    let title = format!("{} · {} × {}", cast.name, size.cols, size.rows);
+    let body = view()
         .w_full()
         .min_w(px(0.0))
-        .overflow_hidden()
-        .h(move || {
-            px((window().height.0 - 36.0)
-                .min(size.rows as f32 * TERMINAL_LINE_HEIGHT + 152.0)
-                .max(260.0))
-        })
+        .flex_1()
+        .min_h(px(0.0))
+        .flex_col()
+        .gap(px(6.0))
         .child(
-            row()
+            view()
                 .w_full()
-                .min_w(px(0.0))
-                .child(
-                    text(format!("{} · {} × {}", cast.name, size.cols, size.rows))
-                        .min_w(px(0.0))
-                        .flex_1()
-                        .truncate(),
-                )
+                .flex_row()
+                .items_center()
+                .justify_end()
                 .child(status_badge(
                     move || {
                         if playing.get() {
@@ -462,19 +458,23 @@ fn player(cast: Rc<Cast>, selected: Signal<Option<Rc<Cast>>>) -> impl IntoElemen
                             Tone::Info
                         }
                     },
-                ))
-                .child(action(t!("terminal_ui.close"), close)),
+                )),
         )
         .child(
             scroll()
                 .horizontal()
                 .flex_1()
+                .min_h(px(0.0))
                 .w_full()
                 .min_w(px(0.0))
                 .child(output),
-        )
-        .child(controls.w_full().min_w(px(0.0)));
-    modal(1040.0, content, cancel)
+        );
+    let footer = controls.w_full().min_w(px(0.0));
+    modal_frame(
+        ModalFrame::new(title, 1040.0, on_close, body)
+            .height(640.0)
+            .footer(footer),
+    )
 }
 
 #[cfg(test)]

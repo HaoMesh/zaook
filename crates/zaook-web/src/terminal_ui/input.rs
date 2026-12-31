@@ -175,27 +175,43 @@ pub(super) fn dialogs(state: State) -> AnyElement {
     dynamic(move || {
         let question = confirm.get()?;
         let accept = state.clone();
-        let cancel = move || confirm.set(None);
-        let buttons = row()
-            .w_full()
-            .flex_wrap()
-            .justify_end()
-            .child(action(t!("terminal_ui.cancel"), cancel));
-        let content = match question.as_ref() {
+        let on_close: Rc<dyn Fn()> = Rc::new(move || confirm.set(None));
+        match question.as_ref() {
             Confirm::Close(id, count) => {
                 let id = *id;
-                card()
+                let count = *count;
+                let body = view()
                     .w_full()
                     .min_w(px(0.0))
-                    .overflow_hidden()
-                    .child(heading(t!("terminal_ui.close_tab")))
-                    .child(text(t!("terminal_ui.close_warning", count = *count)))
+                    .flex_col()
+                    .gap(px(10.0))
                     .child(
-                        buttons.child(button_danger(t!("terminal_ui.close_tab"), move || {
-                            cancel();
-                            accept.close_tab(id);
-                        })),
+                        text(t!("terminal_ui.close_warning", count = count))
+                            .text_size(px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(move || theme().muted_foreground),
+                    );
+                let cancel_close = on_close.clone();
+                let danger_close = on_close.clone();
+                let footer = view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(action(t!("terminal_ui.cancel"), move || cancel_close()))
+                    .child(button_danger(t!("terminal_ui.close_tab"), move || {
+                        danger_close();
+                        accept.close_tab(id);
+                    }));
+                Some(
+                    modal_frame(
+                        ModalFrame::new(t!("terminal_ui.close_tab"), 560.0, on_close, body)
+                            .footer(footer),
                     )
+                    .into_element(),
+                )
             }
             Confirm::Paste { targets, data } => {
                 let (preview, clipped) = preview(data);
@@ -213,6 +229,7 @@ pub(super) fn dialogs(state: State) -> AnyElement {
                     scroll().horizontal().w_full().child(
                         view()
                             .p(px(10.0))
+                            .rounded(px(6.0))
                             .bg(move || theme().muted)
                             .child(text(preview).text_size(px(13.0))),
                     ),
@@ -220,44 +237,52 @@ pub(super) fn dialogs(state: State) -> AnyElement {
                 if clipped {
                     details = details.child(hint(t!("terminal_ui.clipped")));
                 }
-                card()
+                let body = view()
                     .w_full()
                     .min_w(px(0.0))
-                    .overflow_hidden()
-                    .child(heading(t!("terminal_ui.paste_title")))
+                    .flex_col()
+                    .gap(px(10.0))
                     .child(status_badge(
                         t!("terminal_ui.targets", count = targets.len()),
                         || Tone::Warning,
                     ))
-                    .child(
-                        scroll()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .h(move || px((window().height.0 * 0.5).min(390.0)))
-                            .child(details),
-                    )
-                    .child(
-                        buttons.child(button_primary(t!("terminal_ui.send"), move || {
-                            if !accept.keyboard_enabled.get_untracked() {
+                    .child(details);
+                let cancel_paste = on_close.clone();
+                let close_send = on_close.clone();
+                let footer = view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(action(t!("terminal_ui.cancel"), move || cancel_paste()))
+                    .child(button_primary(t!("terminal_ui.send"), move || {
+                        if !accept.keyboard_enabled.get_untracked() {
+                            return;
+                        }
+                        close_send();
+                        if let Confirm::Paste { targets, data } = send.as_ref() {
+                            let ready = accept.targets();
+                            if ids(&ready) != *targets {
+                                accept.error(t!("terminal_ui.targets_changed"));
                                 return;
                             }
-                            cancel();
-                            if let Confirm::Paste { targets, data } = send.as_ref() {
-                                let ready = accept.targets();
-                                if ids(&ready) != *targets {
-                                    accept.error(t!("terminal_ui.targets_changed"));
-                                    return;
-                                }
-                                accept.deliver(&ready, data);
-                                if let Some(pane) = accept.current() {
-                                    pane.focus();
-                                }
+                            accept.deliver(&ready, data);
+                            if let Some(pane) = accept.current() {
+                                pane.focus();
                             }
-                        })),
+                        }
+                    }));
+                Some(
+                    modal_frame(
+                        ModalFrame::new(t!("terminal_ui.paste_title"), 560.0, on_close, body)
+                            .footer(footer),
                     )
+                    .into_element(),
+                )
             }
-        };
-        Some(modal(560.0, content, cancel))
+        }
     })
 }
 
