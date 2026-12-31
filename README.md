@@ -118,7 +118,7 @@
 **后端**
 
 - Rust `1.101.0`（Edition 2024）+ `tokio` + `axum`
-- `rusqlite`（bundled SQLite，WAL 模式；当前开发分支使用单一 schema 快照 `SCHEMA_EPOCH=1`，不为旧版本追加兼容迁移）
+- `rusqlite`（bundled SQLite，WAL 模式；单一 schema 快照 `SCHEMA_EPOCH=2`，旧库启动时归档并重建，不维护兼容迁移）
 - `tracing` / `rust-i18n` / `portable-pty` / `argon2` / `ureq` / `libc`
 
 **前端**
@@ -179,7 +179,7 @@ scripts/                 安装/升级/卸载、发布打包与 WSL 开发辅助
 
 ## 安装与部署
 
-zaook 以单个可执行文件交付，前端静态资源由 `rust-embed` 内嵌。当前开发分支改为直接修改 schema 快照，不再维护旧版本迁移链；启动遇到旧库会提示 `schema_reset_required` 而不会自动修改或删除数据。开发期可用 `zaook-server db reset --yes` 将原库与 WAL 文件归档后重建。
+zaook 以单个可执行文件交付，前端静态资源由 `rust-embed` 内嵌。数据库采用单一 schema 快照（当前 `SCHEMA_EPOCH=2`），不维护旧版本迁移链；启动遇到旧库或结构不完整的库会将其与 WAL 文件归档后直接从当前快照重建。也可手动运行 `zaook-server db reset --yes` 归档并重建。
 
 支持两种安装方式：
 

@@ -62,7 +62,7 @@ DB_SCHEMA_EPOCH = 当前开发快照
 
 启动：
   当前 schema == DB_SCHEMA_EPOCH -> 正常运行
-  schema 不匹配 -> 返回 schema_reset_required
+  schema 不匹配 -> 归档旧库及 WAL 后从当前快照重建
 
 开发命令：
   zaook-server db reset

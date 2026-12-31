@@ -65,7 +65,7 @@ crates/zaook-web/src
 
 除 `auth` 自身与依赖 `monitor` 的 `sample` 外，各模块均依赖 `auth`；除 `overview`、`audit`、`monitor` 外，这些模块还依赖 `audit`。新装仅 `agents` 和 `sample` 默认停用。`ops` 包含进程与端口、服务、计划任务；`files` 包含文件管理。
 
-SQLite schema：当前开发分支采用单一快照（`db::SCHEMA_EPOCH = 1`），由 `schema.sql`、`connections.sql`、`hub.sql` 组成，不维护历史迁移链。启动时核对 epoch 与关键表，旧库返回 `schema_reset_required`；备份与恢复同样执行只读 schema 校验。面板快照与主密钥分开存放，见[恢复要求](deployment.md#7-备份恢复与自检)。
+SQLite schema：采用单一快照（`db::SCHEMA_EPOCH = 2`），由 `schema.sql`、`connections.sql`、`hub.sql` 及各领域 `.sql` 拼接组成，不维护历史迁移链。启动时核对 epoch 与关键表，不匹配的库会被归档并从当前快照重建；备份与恢复仍执行只读 schema 校验，拒绝导入不兼容快照。面板快照与主密钥分开存放，见[恢复要求](deployment.md#7-备份恢复与自检)。
 
 枢纽领域：`connections` 保存个人服务账号的加密凭据引用与状态，`bots` 保存独立身份、会话、运行、事件与审批。所有个人资源通过 `hub::Access` 绑定登录用户与角色权限；独立 API Key 没有个人归属，不能访问账号库与 Bot 历史。Bot 的只读检查来自 `health_center::CHECKS`，外部模型摘要必须先获得明确审批，并绑定账号凭据版本。
 

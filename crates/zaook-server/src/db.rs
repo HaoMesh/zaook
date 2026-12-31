@@ -26,9 +26,10 @@ pub const DEFAULT_THEME_KEY: &str = "ui.theme";
 pub const DEFAULT_THEME_VALUE: &str = "system";
 pub const ONBOARDING_KEY: &str = "onboarding.completed";
 
-/// Marker of the current schema snapshot. Incompatible databases are archived
-/// and rebuilt from scratch; there is no incremental migration path.
-pub(crate) const SCHEMA_EPOCH: i64 = 1;
+/// Marker of the current schema snapshot. Bump whenever `SCHEMA` changes:
+/// databases with an older marker are archived and rebuilt from scratch,
+/// with no incremental migration path.
+pub(crate) const SCHEMA_EPOCH: i64 = 2;
 
 const SCHEMA: &str = concat!(
     include_str!("schema.sql"),

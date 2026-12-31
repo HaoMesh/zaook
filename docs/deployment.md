@@ -1,6 +1,6 @@
 # zaook 部署与运维指南
 
-适用版本：`0.1.3`。当前开发分支已改为单一 SQLite schema 快照（`SCHEMA_EPOCH = 1`），不维护旧版本迁移链；旧库启动会返回 `schema_reset_required`，不会自动修改或删除数据。下文的计划保留、扩展业务备份、主密钥预检和 Agent CLI 配置指当前源码，不代表旧发布包已包含这些变更。
+适用版本：`0.1.3`。当前开发分支采用单一 SQLite schema 快照（`SCHEMA_EPOCH = 2`），不维护旧版本迁移链；旧库启动会先归档原库及 WAL 文件，再从当前快照重建。下文的计划保留、扩展业务备份、主密钥预检和 Agent CLI 配置指当前源码，不代表旧发布包已包含这些变更。
 仓库地址：<https://github.com/HaoMesh/zaook>
 
 > 说明：`zaook` 当前处于 `0.1.x` 开发阶段；`v0.1.3` 已提供 GitHub Release 双架构资产，可通过 `install.sh --version v0.1.3` 在线安装，或使用 `--package` 离线安装本地构建包，详见[第 3 章](#3-安装)。

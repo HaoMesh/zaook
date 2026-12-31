@@ -11,7 +11,7 @@
 #   wsl -d Ubuntu -u root -e sleep infinity
 #
 # 用法（WSL 内）：
-#   bash /root/zaook/scripts/wsl-dev.sh [--no-sync] [--restart-nsh] [--wait <seconds>]
+#   bash /root/zaook/scripts/wsl-dev.sh [--no-sync] [--no-build] [--restart-nsh] [--wait <seconds>]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -20,17 +20,19 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 export LANG="${LANG:-C.UTF-8}"
 
 DO_SYNC=1
+DO_BUILD=1
 RESTART_NSH=0
 WAIT_SECS="${WSL_DEV_WAIT_SECS:-90}"
 
 usage() {
   cat <<'EOF'
-Usage: wsl-dev.sh [--no-sync] [--restart-nsh] [--wait <seconds>] [-h|--help]
+Usage: wsl-dev.sh [--no-sync] [--no-build] [--restart-nsh] [--wait <seconds>] [-h|--help]
 
 Options:
-  --no-sync         跳过 WSL -> Windows (/mnt/e/ROOT/zaook) 源码镜像同步
-  --restart-nsh     等待前先重启 zaook-dev-nsh（通过 Windows UNC 修改前端代码后建议加此项）
-  --wait <seconds>  覆盖健康检查超时时间（默认 90 秒，也可用 WSL_DEV_WAIT_SECS 指定）
+    --no-sync         跳过 WSL -> Windows (/mnt/e/ROOT/zaook) 源码镜像同步
+    --no-build        跳过后端 cargo build（默认会重新编译并重启 zaook-dev-server）
+    --restart-nsh     等待前先重启 zaook-dev-nsh（通过 Windows UNC 修改前端代码后建议加此项）
+    --wait <seconds>  覆盖健康检查超时时间（默认 90 秒，也可用 WSL_DEV_WAIT_SECS 指定）
   -h, --help        显示帮助并退出
 EOF
 }
@@ -39,6 +41,10 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --no-sync)
       DO_SYNC=0
+      shift
+      ;;
+    --no-build)
+      DO_BUILD=0
       shift
       ;;
     --restart-nsh)
@@ -82,19 +88,35 @@ if [ "$DO_SYNC" -eq 1 ] && [ -d /mnt/e/ROOT/zaook ]; then
     || echo "[wsl-dev] mirror sync skipped" >&2
 fi
 
-NSH_WAS_ACTIVE=0
-if systemctl is-active --quiet zaook-dev-nsh; then
-  NSH_WAS_ACTIVE=1
+if [ "$DO_BUILD" -eq 1 ]; then
+  echo "[wsl-dev] building zaook-server..."
+  (cd "$ROOT" && CARGO_NET_OFFLINE=true cargo build --locked --bin zaook-server)
 fi
 
-if [ "$RESTART_NSH" -eq 1 ]; then
-  echo "[wsl-dev] restarting zaook-dev-nsh..."
-  systemctl restart zaook-dev-nsh
-  NSH_WAS_ACTIVE=0
+nsh_needs_restart="$RESTART_NSH"
+if [ "$nsh_needs_restart" -eq 0 ] && systemctl is-active --quiet zaook-dev-nsh; then
+  nsh_ts="$(journalctl -u zaook-dev-nsh -n 120 --no-pager -o short-unix 2>/dev/null \
+    | grep 'open in a browser:' | tail -n 1 | awk '{print int($1)}' || true)"
+  if [ -n "$nsh_ts" ] && [ "$nsh_ts" -gt 0 ] 2>/dev/null; then
+    for p in "$ROOT/crates/zaook-web/src" "$ROOT/crates/zaook-web/locales"; do
+      if [ -d "$p" ] && [ "$(find "$p" -type f -newermt "@$nsh_ts" -print -quit 2>/dev/null)" != "" ]; then
+        nsh_needs_restart=1
+        break
+      fi
+    done
+  fi
 fi
 
 for unit in zaook-dev-server zaook-dev-nsh nginx; do
   systemctl enable "$unit" >/dev/null 2>&1 || true
+done
+# Always restart the backend so the running process uses the freshly built binary.
+systemctl restart zaook-dev-server
+if [ "$nsh_needs_restart" -eq 1 ]; then
+  echo "[wsl-dev] restarting zaook-dev-nsh..."
+  systemctl restart zaook-dev-nsh
+fi
+for unit in zaook-dev-nsh nginx; do
   if ! systemctl is-active --quiet "$unit"; then
     systemctl start "$unit"
   fi
@@ -144,46 +166,7 @@ for i in $(seq 1 "$WAIT_SECS"); do
     echo "[wsl-dev] backend  http://127.0.0.1:8080 (health ok)"
     echo "[wsl-dev] frontend http://127.0.0.1:8790 (HTTP 200 -> nsh 8791, auto-reload)"
 
-    if [ "$NSH_WAS_ACTIVE" -eq 1 ]; then
-      nsh_ts="$(journalctl -u zaook-dev-nsh -n 80 --no-pager -o short-unix 2>/dev/null \
-        | grep 'open in a browser:' \
-        | tail -n 1 \
-        | awk '{print int($1)}' || true)"
-      if [ -z "$nsh_ts" ] || [ "$nsh_ts" -eq 0 ] 2>/dev/null; then
-        active_ts="$(systemctl show -p ActiveEnterTimestamp --value zaook-dev-nsh 2>/dev/null || true)"
-        if [ -n "$active_ts" ]; then
-          nsh_ts="$(date -d "$active_ts" +%s 2>/dev/null || echo 0)"
-        else
-          nsh_ts=0
-        fi
-      fi
-
-      watch_paths=()
-      for p in \
-        "$ROOT/crates/zaook-web/src" \
-        "$ROOT/crates/zaook-web/locales" \
-        "$ROOT/crates/zaook-web/Cargo.toml" \
-        "$ROOT/crates/zaook-web/nsh.json"; do
-        if [ -e "$p" ]; then
-          watch_paths+=("$p")
-        fi
-      done
-
-      web_mtime=0
-      if [ "${#watch_paths[@]}" -gt 0 ]; then
-        web_mtime="$(find "${watch_paths[@]}" -type f -printf '%T@\n' 2>/dev/null \
-          | sort -n \
-          | tail -n 1 \
-          | awk '{print int($1)}' || true)"
-        web_mtime="${web_mtime:-0}"
-      fi
-
-      if [ "$web_mtime" -gt $((nsh_ts + 2)) ] 2>/dev/null; then
-        echo '[wsl-dev] notice: crates/zaook-web has files newer than last nsh build; Windows UNC (\\wsl.localhost\...) edits do not trigger WSL inotify -> run: systemctl restart zaook-dev-nsh (or bash scripts/wsl-dev.sh --no-sync --restart-nsh)'
-      else
-        echo '[wsl-dev] tip: zaook-dev-nsh reused; edits via Windows UNC (\\wsl.localhost\...) do not trigger WSL inotify — if frontend changes do not apply, run: systemctl restart zaook-dev-nsh'
-      fi
-    fi
+    echo '[wsl-dev] tip: edits via Windows UNC (\\wsl.localhost\...) do not trigger WSL inotify — if frontend changes do not apply, run: bash scripts/wsl-dev.sh --no-sync --restart-nsh'
 
     exit 0
   fi
