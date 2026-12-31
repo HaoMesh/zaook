@@ -1400,7 +1400,7 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
         }));
 
     let title = match form.editing {
-        Some(_) => nsh_core::t!("cron.dialog_edit", name = form.name.get()),
+        Some(_) => nsh_core::t!("cron.dialog_edit", name = form.name.get_untracked()),
         None => nsh_core::t!("cron.dialog_new"),
     };
     let footer = actions()

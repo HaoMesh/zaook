@@ -345,6 +345,7 @@ impl State {
         if !self.busy.get_untracked() {
             self.key.set(String::new());
             self.cert.set(String::new());
+            self.dns_credentials.set(String::new());
             self.dialog.set(None);
         }
     }
@@ -400,15 +401,23 @@ impl State {
                 (Ok(accounts), Ok(dns), Ok(orders)) => {
                     let first_account = accounts.first().map(|a| a.id);
                     let first_dns = dns.first().map(|d| d.id);
+                    let account_still_valid = self
+                        .acme_account_id
+                        .get_untracked()
+                        .is_some_and(|id| accounts.iter().any(|a| a.id == id));
+                    let dns_still_valid = self
+                        .dns_account_id
+                        .get_untracked()
+                        .is_some_and(|id| dns.iter().any(|d| d.id == id));
                     self.acme_accounts
                         .set(accounts.into_iter().map(Rc::new).collect());
                     self.dns_accounts
                         .set(dns.into_iter().map(Rc::new).collect());
                     self.acme_orders.set(orders);
-                    if self.acme_account_id.get_untracked().is_none() {
+                    if !account_still_valid {
                         self.acme_account_id.set(first_account);
                     }
-                    if self.dns_account_id.get_untracked().is_none() {
+                    if !dns_still_valid {
                         self.dns_account_id.set(first_dns);
                     }
                     self.acme_error.set(None);
