@@ -1792,7 +1792,7 @@ pub(crate) async fn authenticate_ws(
     query: &std::collections::HashMap<String, String>,
     mut headers: HeaderMap,
     permission: &str,
-) -> Result<(), AppError> {
+) -> Result<crate::auth::SessionAuth, AppError> {
     // 浏览器 WebSocket 不能自定义请求头：开发环境跨端口场景用 ?token= 传入会话令牌。
     if let Some(token) = query.get("token").filter(|t| !t.is_empty())
         && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
@@ -1814,6 +1814,27 @@ pub(crate) async fn authenticate_ws(
             "forbidden",
             rust_i18n::t!("errors.forbidden").to_string(),
         ));
+    }
+    Ok(auth)
+}
+
+async fn require_service_scope(
+    state: &AppState,
+    auth: &crate::auth::SessionAuth,
+    unit: &str,
+    action: &str,
+) -> Result<(), AppError> {
+    if !crate::resource_scope::is_resource_allowed(
+        &state.db,
+        auth.user_id,
+        &auth.role,
+        "service",
+        unit,
+        action,
+    )
+    .await?
+    {
+        return Err(crate::resource_scope::forbidden());
     }
     Ok(())
 }
@@ -2213,6 +2234,7 @@ pub async fn service_action(
     payload: Result<Json<ServiceActionBody>, JsonRejection>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let auth = authenticate(&state, &headers, &Method::POST).await?;
+    require_service_scope(&state, &auth, &unit, "manage").await?;
     let body = json_body(payload)?;
     let ip = client_ip(&headers);
     let data = crate::ops::service_action(
@@ -2233,7 +2255,8 @@ pub async fn service_journal(
     Path(unit): Path<String>,
     Query(query): Query<JournalQuery>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    let _auth = authenticate(&state, &headers, &Method::GET).await?;
+    let auth = authenticate(&state, &headers, &Method::GET).await?;
+    require_service_scope(&state, &auth, &unit, "read").await?;
     let data = crate::ops::service_journal(&unit, query.lines.unwrap_or(200)).await?;
     Ok(Json(ApiResponse { data }))
 }
@@ -2244,8 +2267,9 @@ pub async fn ws_service_journal_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
-    authenticate_ws(&state, &query, headers, "ops.read").await?;
+    let auth = authenticate_ws(&state, &query, headers, "ops.read").await?;
     let unit = query.remove("unit").unwrap_or_default();
+    require_service_scope(&state, &auth, &unit, "read").await?;
     let lines = query.remove("lines");
     Ok(ws.on_upgrade(move |socket| handle_journal_socket(socket, unit, lines)))
 }
@@ -2322,7 +2346,8 @@ pub async fn get_unit(
     headers: HeaderMap,
     Path(unit): Path<String>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    let _auth = authenticate(&state, &headers, &Method::GET).await?;
+    let auth = authenticate(&state, &headers, &Method::GET).await?;
+    require_service_scope(&state, &auth, &unit, "read").await?;
     let data = crate::ops::get_unit(&unit, &state).await?;
     Ok(Json(ApiResponse { data }))
 }
@@ -2334,6 +2359,7 @@ pub async fn put_unit(
     payload: Result<Json<crate::ops::UnitSaveBody>, JsonRejection>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let auth = authenticate(&state, &headers, &Method::PUT).await?;
+    require_service_scope(&state, &auth, &unit, "manage").await?;
     let body = json_body(payload)?;
     let ip = client_ip(&headers);
     let data = crate::ops::save_unit(&unit, &body, &auth.username, &ip, &state).await?;
@@ -2347,6 +2373,7 @@ pub async fn rollback_unit(
     payload: Result<Json<crate::ops::UnitRollbackBody>, JsonRejection>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let auth = authenticate(&state, &headers, &Method::POST).await?;
+    require_service_scope(&state, &auth, &unit, "manage").await?;
     let body = json_body(payload)?;
     let ip = client_ip(&headers);
     let data = crate::ops::rollback_unit(&unit, &body, &auth.username, &ip, &state).await?;
