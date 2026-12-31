@@ -2,6 +2,7 @@
 //! Agent 设置五个子页；房间内提供消息流与 @mention/# 输入、成员座位、文件所有权与共享记忆、
 //! 审批与合并队列、交接预览与新建弹窗。
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use crate::ui_layout::{
 
 const API: &str = "/api/v1/agents";
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const MESSAGE_PAGE_SIZE: i64 = 100;
 const MAX_RENDER_CHARS: usize = 8000;
 
 // ---------------------------------------------------------------------------
@@ -189,6 +191,7 @@ enum ModalKind {
     AddMember,
     Handoff,
     Review(i64),
+    DeleteRoom,
 }
 
 /// 工作台子页：由外层导航选择后传入 [`agents_subpage`]。
@@ -259,6 +262,61 @@ fn role_tone(role: &str) -> Tone {
 
 fn room_title(room: &Room) -> String {
     format!("{} · {}", room.name, room.branch)
+}
+
+/// Map backend validation errors to readable Chinese; keep localized messages as-is.
+fn humanize_agent_error(message: &str) -> String {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return nsh_core::t!("agents_ui.error_generic").to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let key = if lower.contains("room not found") {
+        "agents_ui.err_room_not_found"
+    } else if lower.contains("repo not found") {
+        "agents_ui.err_repo_not_found"
+    } else if lower.contains("member not found") {
+        "agents_ui.err_member_not_found"
+    } else if lower.contains("job not found") {
+        "agents_ui.err_job_not_found"
+    } else if lower.contains("invalid repo name") {
+        "agents_ui.err_invalid_repo_name"
+    } else if lower.contains("invalid display_name") {
+        "agents_ui.err_invalid_display_name"
+    } else if lower.contains("unsupported harness") {
+        "agents_ui.err_unsupported_harness"
+    } else if lower.contains("binary is not available") {
+        "agents_ui.err_harness_unavailable"
+    } else if lower.contains("invalid path_glob") {
+        "agents_ui.err_invalid_path_glob"
+    } else if lower.contains("member does not belong to room") {
+        "agents_ui.err_member_not_in_room"
+    } else if lower.contains("message content must be") {
+        "agents_ui.err_message_length"
+    } else if lower.contains("memory content must be") {
+        "agents_ui.err_memory_length"
+    } else if lower.contains("cannot delete room while a merge is in progress") {
+        "agents_ui.err_delete_during_merge"
+    } else if lower.contains("multi-agent workbench is disabled")
+        || lower.contains("agents_disabled")
+    {
+        "agents_ui.err_workbench_disabled"
+    } else if lower.contains("job status is") {
+        "agents_ui.err_job_status"
+    } else if lower.contains("forbidden") {
+        "agents_ui.err_forbidden"
+    } else {
+        return trimmed.to_string();
+    };
+    nsh_core::t!(key).to_string()
+}
+
+fn prepend_older_messages(existing: Vec<MessageRow>, older: Vec<MessageRow>) -> Vec<MessageRow> {
+    let mut seen: HashSet<i64> = existing.iter().map(|m| m.id).collect();
+    let mut merged: Vec<MessageRow> = older.into_iter().filter(|m| seen.insert(m.id)).collect();
+    merged.extend(existing);
+    merged.sort_by_key(|m| m.id);
+    merged
 }
 
 // ---------------------------------------------------------------------------
@@ -371,7 +429,7 @@ impl AgentsState {
     }
 
     fn set_error(self, message: impl Into<String>) {
-        self.error.set(Some(message.into()));
+        self.error.set(Some(humanize_agent_error(&message.into())));
     }
 
     fn clear_feedback(self) {
@@ -498,8 +556,9 @@ impl AgentsState {
             if self.selected_room.get_untracked() != Some(room_id) {
                 return;
             }
-            // 切换房间时重置锁/成员表单选择。
-            if self.detail.get_untracked().map(|d| d.room.id) != Some(room_id) {
+            // 切换房间或成员变动时保持锁表单的成员选择有效。
+            let current = self.lock_member.get_untracked();
+            if !detail.members.iter().any(|m| m.id.to_string() == current) {
                 self.lock_member.set(
                     detail
                         .members
@@ -510,7 +569,7 @@ impl AgentsState {
             }
             self.detail.set(Some(detail));
         }
-        let path = format!("{API}/rooms/{room_id}/messages?limit=100");
+        let path = format!("{API}/rooms/{room_id}/messages?limit={MESSAGE_PAGE_SIZE}");
         if let Ok(data) = crate::api_get_authed::<MessageListData>(&path).await
             && self.selected_room.get_untracked() == Some(room_id)
         {
@@ -599,9 +658,45 @@ impl AgentsState {
                     st.load_room_inner().await;
                 }
                 Err(err) => {
-                    st.input.set(content);
+                    // 只在用户没有继续输入时恢复本次草稿，避免覆盖更新的内容。
+                    if st.input.get_untracked().is_empty() {
+                        st.input.set(content);
+                    }
                     st.set_error(err);
                 }
+            }
+        });
+    }
+
+    fn load_older_messages(self) {
+        let st = self;
+        let Some(room_id) = st.selected_room.get_untracked() else {
+            return;
+        };
+        let Some(before_id) = st.messages.get_untracked().first().map(|m| m.id) else {
+            return;
+        };
+        if st.busy.get_untracked() {
+            return;
+        }
+        st.busy.set(true);
+        st.clear_feedback();
+        let path = format!(
+            "{API}/rooms/{room_id}/messages?limit={MESSAGE_PAGE_SIZE}&before_id={before_id}"
+        );
+        spawn(async move {
+            let res = crate::api_get_authed::<MessageListData>(&path).await;
+            st.busy.set(false);
+            match res {
+                Ok(data) => {
+                    if st.selected_room.get_untracked() == Some(room_id) {
+                        let merged =
+                            prepend_older_messages(st.messages.get_untracked(), data.items);
+                        st.messages.set(merged);
+                        st.message_total.set(data.total);
+                    }
+                }
+                Err(err) => st.set_error(err),
             }
         });
     }
@@ -724,7 +819,10 @@ impl AgentsState {
                         jobs.push(job);
                     }
                     st.merge_jobs.set(jobs);
-                    st.toast.set(Some(format!("合并任务 #{id} · {status}")));
+                    st.toast.set(Some(
+                        nsh_core::t!("agents_ui.toast_merge_action", id = id, status = status)
+                            .to_string(),
+                    ));
                 }
                 Err(err) => st.set_error(err),
             }
@@ -737,12 +835,9 @@ impl AgentsState {
             return;
         };
         spawn(async move {
-            match crate::api_request::<Room>(
-                "PATCH",
+            match crate::api_patch_authed::<Room>(
                 &format!("{API}/rooms/{room_id}"),
-                Some(&json!({"mode": mode})),
-                crate::session_token().as_deref(),
-                crate::session_csrf().as_deref(),
+                &json!({"mode": mode}),
             )
             .await
             {
@@ -758,12 +853,9 @@ impl AgentsState {
             return;
         };
         spawn(async move {
-            match crate::api_request::<Room>(
-                "PATCH",
+            match crate::api_patch_authed::<Room>(
                 &format!("{API}/rooms/{room_id}"),
-                Some(&json!({"auto_merge": value})),
-                crate::session_token().as_deref(),
-                crate::session_csrf().as_deref(),
+                &json!({"auto_merge": value}),
             )
             .await
             {
@@ -782,6 +874,7 @@ impl AgentsState {
         spawn(async move {
             match crate::api_delete_ok_authed(&format!("{API}/rooms/{room_id}")).await {
                 Ok(()) => {
+                    st.modal.set(None);
                     st.selected_room.set(None);
                     st.detail.set(None);
                     st.messages.set(Vec::new());
@@ -904,12 +997,9 @@ impl AgentsState {
             return;
         };
         spawn(async move {
-            match crate::api_request::<Member>(
-                "PATCH",
+            match crate::api_patch_authed::<Member>(
                 &format!("{API}/rooms/{room_id}/members/{member_id}"),
-                Some(&json!({"status": status})),
-                crate::session_token().as_deref(),
-                crate::session_csrf().as_deref(),
+                &json!({"status": status}),
             )
             .await
             {
@@ -1261,6 +1351,7 @@ fn rooms_column(state: AgentsState) -> View {
 
     view()
         .w(px(230.0))
+        .max_w_full()
         .flex_none()
         .flex_col()
         .gap(px(12.0))
@@ -1338,6 +1429,7 @@ fn message_column(state: AgentsState) -> View {
     let messages = state.messages;
     let total = state.message_total;
     let st_input = state;
+    let st_older = state;
     let busy = state.busy;
 
     let col = card()
@@ -1389,6 +1481,19 @@ fn message_column(state: AgentsState) -> View {
                                 ),
                             ),
                     )
+                    .child(when(
+                        move || {
+                            let shown = messages.get().len() as i64;
+                            shown > 0 && shown < total.get()
+                        },
+                        move || {
+                            button_secondary_state(
+                                nsh_core::t!("agents_ui.load_older").to_string(),
+                                move || busy.get(),
+                                move || st_older.load_older_messages(),
+                            )
+                        },
+                    ))
                     .child(
                         text(move || {
                             nsh_core::t!(
@@ -1407,6 +1512,7 @@ fn message_column(state: AgentsState) -> View {
         ));
     col.flex_1()
         .min_w(px(320.0))
+        .max_w_full()
         .child(when(
             move || detail.get().is_some(),
             move || {
@@ -1563,7 +1669,7 @@ fn room_controls(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> 
                         .child(button_danger_outline(
                             nsh_core::t!("agents_ui.delete_room"),
                             || false,
-                            move || st_delete.delete_room(),
+                            move || st_delete.modal.set(Some(ModalKind::DeleteRoom)),
                         )),
                 ),
         )
@@ -1641,18 +1747,24 @@ fn member_strip(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> V
                         let status = m.status.clone();
                         let tone = member_tone(&status);
                         let mid = m.id;
-                        button()
-                            .h(px(26.0))
-                            .px(px(8.0))
+                        view()
                             .flex_row()
                             .items_center()
-                            .gap(px(5.0))
-                            .rounded(px(999.0))
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .bg(move || theme().background)
-                            .on_press(move || st_ment.append_input(&format!("@{name}")))
-                            .child(status_badge(move || label.clone(), move || tone))
+                            .gap(px(4.0))
+                            .child(
+                                button()
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .rounded(px(999.0))
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .bg(move || theme().background)
+                                    .on_press(move || st_ment.append_input(&format!("@{name}")))
+                                    .child(status_badge(move || label.clone(), move || tone)),
+                            )
                             .child(when(move || status == "running", {
                                 move || {
                                     button()
@@ -1678,42 +1790,47 @@ fn member_strip(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> V
 fn composer(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> View {
     let st_send = state;
     let st_input = state;
+    let st_mention = state;
+    let st_parallel = state;
     let input = state.input;
     let busy = state.busy;
-    let names: Vec<(i64, String)> = detail
-        .get_untracked()
-        .map(|d| {
-            d.members
-                .iter()
-                .map(|m| (m.id, m.display_name.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
 
-    let mut mentions = view().flex_row().flex_wrap().items_center().gap(px(6.0));
-    for (_, name) in &names {
-        let st_m = st_input;
-        let token = format!("@{name}");
-        mentions = mentions.child(filter_chip(
-            token.clone(),
+    let mentions = dynamic(move || {
+        let names: Vec<String> = detail.with(|d| {
+            d.as_ref()
+                .map(|r| {
+                    r.members
+                        .iter()
+                        .map(|m| format!("@{}", m.display_name))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        let mut chips = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+        for token in &names {
+            let st_m = st_mention;
+            let token = token.clone();
+            chips = chips.child(filter_chip(
+                token.clone(),
+                || false,
+                move || st_m.append_input(&token),
+            ));
+        }
+        let parallel_names = names.clone();
+        let st_par = st_parallel;
+        chips.child(filter_chip(
+            nsh_core::t!("agents_ui.parallel_chip").to_string(),
             || false,
-            move || st_m.append_input(&token),
-        ));
-    }
-    let st_parallel = st_input;
-    let parallel_names: Vec<String> = names.iter().map(|(_, n)| format!("@{n}")).collect();
-    mentions = mentions.child(filter_chip(
-        nsh_core::t!("agents_ui.parallel_chip").to_string(),
-        || false,
-        move || {
-            let prefix = format!("# {}\n", parallel_names.join(", "));
-            let cur = st_parallel.input.get_untracked();
-            if cur.starts_with('#') {
-                return;
-            }
-            st_parallel.input.set(format!("{prefix}{cur}"));
-        },
-    ));
+            move || {
+                let prefix = format!("# {}\n", parallel_names.join(", "));
+                let cur = st_par.input.get_untracked();
+                if cur.starts_with('#') {
+                    return;
+                }
+                st_par.input.set(format!("{prefix}{cur}"));
+            },
+        ))
+    });
 
     view()
         .w_full()
@@ -1750,6 +1867,7 @@ fn composer(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> View 
 fn control_column(state: AgentsState) -> View {
     view()
         .w(px(320.0))
+        .max_w_full()
         .flex_none()
         .flex_col()
         .gap(px(12.0))
@@ -1888,15 +2006,6 @@ fn locks_card(state: AgentsState) -> View {
     let st_glob = state;
     let lock_glob = state.lock_glob;
     let lock_member = state.lock_member;
-    let members: Vec<(String, String)> = detail
-        .get_untracked()
-        .map(|d| {
-            d.members
-                .iter()
-                .map(|m| (m.id.to_string(), m.display_name.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
 
     card()
         .child(
@@ -1942,7 +2051,19 @@ fn locks_card(state: AgentsState) -> View {
                     .into_element(),
             )
         }))
-        .child(
+        .child(dynamic(move || {
+            let members: Vec<SelectItem> = detail.with(|d| {
+                d.as_ref()
+                    .map(|r| {
+                        r.members
+                            .iter()
+                            .map(|m| SelectItem::new(m.id.to_string(), m.display_name.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+            let st_glob = st_glob;
+            let lock_glob = lock_glob;
             view()
                 .w_full()
                 .flex_col()
@@ -1950,14 +2071,9 @@ fn locks_card(state: AgentsState) -> View {
                 .child(choice_field(
                     nsh_core::t!("agents_ui.field_member").to_string(),
                     lock_member,
-                    members
-                        .into_iter()
-                        .map(|(value, title)| SelectItem::new(value, title))
-                        .collect(),
+                    members,
                     || false,
-                    |v| {
-                        let _ = v;
-                    },
+                    |_| {},
                 ))
                 .child(text_field(
                     nsh_core::t!("agents_ui.field_path_glob").to_string(),
@@ -1967,8 +2083,8 @@ fn locks_card(state: AgentsState) -> View {
                 .child(button_secondary(
                     nsh_core::t!("agents_ui.claim_lock").to_string(),
                     move || st_glob.claim_lock(),
-                )),
-        )
+                ))
+        }))
 }
 
 fn memory_card(state: AgentsState) -> View {
@@ -2671,6 +2787,7 @@ fn render_modals(state: AgentsState) -> impl IntoElement {
             Some(ModalKind::AddMember) => add_member_modal(state).into_element(),
             Some(ModalKind::Handoff) => handoff_modal(state).into_element(),
             Some(ModalKind::Review(id)) => review_modal(state, id).into_element(),
+            Some(ModalKind::DeleteRoom) => confirm_delete_room_modal(state).into_element(),
             None => view().into_element(),
         },
     ))
@@ -3046,6 +3163,8 @@ fn review_modal(state: AgentsState, id: i64) -> impl IntoElement {
                 if !content.is_empty() {
                     body = body.child(
                         text(content)
+                            .w_full()
+                            .min_w(px(0.0))
                             .text_size(px(12.0))
                             .text_color(move || theme().foreground),
                     );
@@ -3099,6 +3218,45 @@ fn review_modal(state: AgentsState, id: i64) -> impl IntoElement {
             body,
         )
         .footer(footer),
+    )
+}
+
+fn confirm_delete_room_modal(state: AgentsState) -> impl IntoElement {
+    let on_close = close_fn(state);
+    let st_delete = state;
+    let busy = state.busy;
+    let room_name = state
+        .detail
+        .with(|d| d.as_ref().map(|d| room_title(&d.room)).unwrap_or_default());
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            text(nsh_core::t!("agents_ui.delete_room_confirm", room = room_name).to_string())
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(12.5))
+                .text_color(move || theme().foreground),
+        );
+    modal_frame(
+        ModalFrame::new(nsh_core::t!("agents_ui.delete_room"), 460.0, on_close, body).footer(
+            view()
+                .flex_row()
+                .justify_end()
+                .items_center()
+                .gap(px(8.0))
+                .child(button_secondary(
+                    nsh_core::t!("common.cancel").to_string(),
+                    move || st_delete.modal.set(None),
+                ))
+                .child(button_danger_outline(
+                    nsh_core::t!("agents_ui.delete_room"),
+                    move || busy.get(),
+                    move || st_delete.delete_room(),
+                )),
+        ),
     )
 }
 
@@ -3266,5 +3424,162 @@ mod tests {
         assert_eq!(get("单次 Agent 运行超时"), Some("600 秒"));
         assert!(get("默认门禁命令").is_some_and(|v| v.contains("scripts/check.sh")));
         assert!(get("默认成员 Token 预算").is_some_and(|v| v.contains('0')));
+    }
+
+    #[test]
+    fn prepend_older_messages_keeps_chronological_order_without_duplicates() {
+        let existing = vec![
+            MessageRow {
+                id: 3,
+                content: "c".into(),
+                ..Default::default()
+            },
+            MessageRow {
+                id: 5,
+                content: "e".into(),
+                ..Default::default()
+            },
+        ];
+        let older = vec![
+            MessageRow {
+                id: 2,
+                content: "b".into(),
+                ..Default::default()
+            },
+            MessageRow {
+                id: 3,
+                content: "stale".into(),
+                ..Default::default()
+            },
+            MessageRow {
+                id: 1,
+                content: "a".into(),
+                ..Default::default()
+            },
+        ];
+        let merged = prepend_older_messages(existing, older);
+        assert_eq!(
+            merged.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 5]
+        );
+        assert_eq!(merged[2].content, "c");
+        assert_eq!(prepend_older_messages(Vec::new(), Vec::new()).len(), 0);
+    }
+
+    #[test]
+    fn humanize_agent_error_maps_backend_validation_and_keeps_localized_text() {
+        crate::with_page_owner(|| {
+            assert_eq!(
+                humanize_agent_error("room not found"),
+                nsh_core::t!("agents_ui.err_room_not_found").to_string()
+            );
+            assert_eq!(
+                humanize_agent_error("invalid display_name"),
+                nsh_core::t!("agents_ui.err_invalid_display_name").to_string()
+            );
+            assert_eq!(
+                humanize_agent_error("invalid path_glob"),
+                nsh_core::t!("agents_ui.err_invalid_path_glob").to_string()
+            );
+            assert_eq!(
+                humanize_agent_error("cannot delete room while a merge is in progress"),
+                nsh_core::t!("agents_ui.err_delete_during_merge").to_string()
+            );
+            assert_eq!(
+                humanize_agent_error("当前账号无权执行该操作"),
+                "当前账号无权执行该操作"
+            );
+            assert_eq!(
+                humanize_agent_error("  "),
+                nsh_core::t!("agents_ui.error_generic").to_string()
+            );
+        });
+    }
+
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem,
+        element::Root,
+        geometry::{Points, Size},
+        platform::Os,
+    };
+
+    #[component]
+    fn ReactiveAgentsFormSurface() -> impl IntoElement {
+        let state = AgentsState::new(AgentSubpage::Rooms);
+        let st_load = state;
+        view().flex_1().child(
+            locks_card(state)
+                .child(composer(state, state.detail))
+                .child(
+                    button()
+                        .on_press(move || {
+                            st_load.detail.set(Some(RoomDetailData {
+                                members: vec![Member {
+                                    id: 7,
+                                    display_name: "Alice".into(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }));
+                            st_load.lock_member.set("7".into());
+                        })
+                        .child(text("TEST_LOAD_MEMBERS")),
+                ),
+        )
+    }
+
+    fn press_label(
+        core: &mut Core<ApproxTextEngine>,
+        items: &[MountItem],
+        label: &str,
+    ) -> Vec<MountItem> {
+        let mut target = items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text.contains(label) => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text: {label}"));
+        while !core.listens(target, EventKind::Press) {
+            target = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == target => Some(*parent),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing press target: {label}"));
+        }
+        core.component_event(target, EventKind::Press, &EventPayload::None);
+        core.commit().map(|batch| batch.items).unwrap_or_default()
+    }
+
+    #[test]
+    fn lock_member_and_mention_options_react_to_room_detail() {
+        let size = Size::new(Points(1280.0), Points(800.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<ReactiveAgentsFormSurface>(|| ()));
+        let has_text = |items: &[MountItem], key: &str| {
+            items
+                .iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. } if text.text.contains(key)))
+        };
+        let initial = core.commit().unwrap().items;
+        assert!(!has_text(&initial, "@Alice"));
+
+        let updated = press_label(&mut core, &initial, "TEST_LOAD_MEMBERS");
+        assert!(
+            has_text(&updated, "@Alice"),
+            "mention chip must appear once room members load"
+        );
+        assert!(
+            has_text(&updated, "Alice"),
+            "lock form member title must appear once room members load"
+        );
     }
 }

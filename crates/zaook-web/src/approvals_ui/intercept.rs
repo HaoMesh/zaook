@@ -438,6 +438,7 @@ impl State {
         }));
         let busy = move || self.saving.get();
         let clear = move |_: String| self.error.set(None);
+        let expanded = signal(false);
         let body = column()
             .gap(px(SECTION_GAP))
             .child(field_group(
@@ -468,36 +469,7 @@ impl State {
                         clear,
                     );
                 }
-                let expanded = signal(false);
-                column()
-                    .child(field_group(
-                        t!("intercept.prefix_label"),
-                        text_field(t!("intercept.prefix_example"), prefix, move |s| {
-                            prefix.set(s)
-                        })
-                        .multiline(true)
-                        .h(px(76.0)),
-                        Some(t!("intercept.prefix_hint")),
-                    ))
-                    .child(action_group().child(button_secondary_state(
-                        move || {
-                            if expanded.get() {
-                                t!("intercept.hide_order")
-                            } else {
-                                t!("intercept.show_order")
-                            }
-                        },
-                        busy,
-                        move || expanded.set(!expanded.get_untracked()),
-                    )))
-                    .child(when(
-                        move || expanded.get(),
-                        || {
-                            column().children(WRITE_TOOL_PARAMS.iter().map(|(id, params)| {
-                                muted_text(format!("{id} · {}", params.join(" → ")))
-                            }))
-                        },
-                    ))
+                prefix_help(expanded, prefix, busy)
             }))
             .child(
                 form_grid()
@@ -554,6 +526,44 @@ impl State {
 
 fn column() -> View {
     view().w_full().min_w(px(0.0)).flex_col().gap(px(6.0))
+}
+
+fn prefix_help(
+    expanded: Signal<bool>,
+    prefix: Signal<String>,
+    busy: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    column()
+        .child(field_group(
+            t!("intercept.prefix_label"),
+            text_field(t!("intercept.prefix_example"), prefix, move |s| {
+                prefix.set(s)
+            })
+            .multiline(true)
+            .h(px(76.0)),
+            Some(t!("intercept.prefix_hint")),
+        ))
+        .child(action_group().child(button_secondary_state(
+            move || {
+                if expanded.get() {
+                    t!("intercept.hide_order")
+                } else {
+                    t!("intercept.show_order")
+                }
+            },
+            busy,
+            move || expanded.set(!expanded.get_untracked()),
+        )))
+        .child(when(
+            move || expanded.get(),
+            || {
+                column().children(
+                    WRITE_TOOL_PARAMS
+                        .iter()
+                        .map(|(id, params)| muted_text(format!("{id} · {}", params.join(" → ")))),
+                )
+            },
+        ))
 }
 
 fn toggle_label(enabled: bool) -> String {
@@ -621,6 +631,12 @@ fn decision_row(item: &Decision) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
+        element::{Environment, Root},
+        geometry::{Points, Size},
+        platform::Os,
+    };
 
     fn prefix(raw: &str) -> RuleSpec {
         RuleSpec {
@@ -666,6 +682,111 @@ mod tests {
             prefix(r#"["mail.send","1","2","3","4","5","6","7"]"#)
                 .validated()
                 .is_ok()
+        );
+    }
+
+    fn node_for(items: &[MountItem], label: &str) -> NodeId {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. }
+                    if text.text == label
+                        || text
+                            .text
+                            .split_once('.')
+                            .is_some_and(|(_, key)| key == label) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text: {label}"))
+    }
+
+    fn press(
+        core: &mut Core<ApproxTextEngine>,
+        items: &[MountItem],
+        label: &str,
+    ) -> Vec<MountItem> {
+        let mut target = node_for(items, label);
+        while !core.listens(target, EventKind::Press) {
+            target = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == target => Some(*parent),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing press target: {label}"));
+        }
+        core.component_event(target, EventKind::Press, &EventPayload::None);
+        core.commit().map(|b| b.items).unwrap_or_default()
+    }
+
+    #[component]
+    fn PrefixHelpSurface() -> impl IntoElement {
+        let kind = signal("argv_prefix".to_string());
+        let expanded = signal(false);
+        let prefix = signal(String::new());
+        view()
+            .child(dynamic(move || {
+                if kind.with(|v| v == "tool") {
+                    return muted_text("tool selected");
+                }
+                prefix_help(expanded, prefix, || false)
+            }))
+            .child(button_secondary_state(
+                "switch kind",
+                || false,
+                move || {
+                    let next = if kind.get_untracked() == "tool" {
+                        "argv_prefix"
+                    } else {
+                        "tool"
+                    };
+                    kind.set(next.into());
+                },
+            ))
+    }
+
+    #[test]
+    fn parameter_order_hint_keeps_expanded_state_across_kind_switch() {
+        let size = Size::new(Points(1280.0), Points(800.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<PrefixHelpSurface>(|| ()));
+        let mut items = core.commit().unwrap().items;
+        items.extend(press(&mut core, &items, "intercept.show_order"));
+        assert!(
+            items.iter().any(|item| matches!(item,
+                MountItem::Text { text, .. } if text.text.contains("mail.send"))),
+            "parameter order list should be visible"
+        );
+        items.extend(press(&mut core, &items, "switch kind"));
+        node_for(&items, "tool selected");
+        items.extend(press(&mut core, &items, "switch kind"));
+        assert!(
+            items.iter().any(|item| matches!(item,
+                MountItem::Text { text, .. } if text.text.contains("mail.send"))),
+            "expanded hint must survive a dynamic re-evaluation"
+        );
+        node_for(&items, "intercept.hide_order");
+        let collapsed = press(&mut core, &items, "intercept.hide_order");
+        assert!(
+            collapsed.iter().any(|item| matches!(item,
+                MountItem::Text { text, .. }
+                    if text.text.split_once('.').is_some_and(|(_, key)| key == "intercept.show_order"))),
+            "toggle should return to show order after collapsing"
+        );
+        assert!(
+            !collapsed.iter().any(|item| matches!(item,
+                MountItem::Text { text, .. } if text.text.contains("mail.send"))),
+            "parameter order list should be hidden"
         );
     }
 

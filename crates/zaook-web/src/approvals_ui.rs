@@ -508,17 +508,24 @@ impl State {
         self.request_id.set(request);
         crate::spawn_root(self.owner, async move {
             let result = api_get_authed::<ApprovalList>(&format!("{API}?status=all")).await;
-            if self.request_id.get_untracked() != request {
-                return;
-            }
-            if let Ok(list) = result {
+            self.apply_poll(request, result);
+        });
+    }
+
+    fn apply_poll(self, request: u64, result: Result<ApprovalList, String>) {
+        if self.request_id.get_untracked() != request {
+            return;
+        }
+        match result {
+            Ok(list) => {
                 self.items.set(list.items);
                 self.pending_count.set(list.pending_count);
                 self.error.set(None);
             }
-            self.tick.set(now_secs());
-            self.reconcile_confirm();
-        });
+            Err(message) => self.error.set(Some(SharedString::from(message))),
+        }
+        self.tick.set(now_secs());
+        self.reconcile_confirm();
     }
 
     fn decide(self, id: i64, approve: bool) {
@@ -557,6 +564,7 @@ impl State {
         self.deciding.set(Some(id));
         self.confirm.set(None);
         self.error.set(None);
+        self.outcome.set(None);
         let classification = approval.classification;
         let tool_id = approval.tool_id;
         crate::spawn_root(self.owner, async move {
@@ -1200,6 +1208,12 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
+        element::{Environment, Root},
+        geometry::{Points, Size},
+        platform::Os,
+    };
 
     #[test]
     fn pending_expiry_uses_server_expires_at() {
@@ -1359,5 +1373,131 @@ mod tests {
         };
         let outcome = decide_outcome(7, false, "sensitive_write", "mail.send", &denied);
         assert!(outcome.message.contains("运行已取消"));
+    }
+
+    #[test]
+    fn poll_surfaces_errors_and_recovers_on_next_success() {
+        crate::with_page_owner(|| {
+            let st = State::new();
+            st.loaded.set(true);
+            let request = st.request_id.get_untracked() + 1;
+            st.request_id.set(request);
+            st.apply_poll(request, Err("后端未连接".into()));
+            assert_eq!(
+                st.error.get().map(|msg| msg.to_string()),
+                Some("后端未连接".to_string())
+            );
+
+            // A superseded poll response must not clear the error or stale data.
+            st.apply_poll(
+                request - 1,
+                Ok(ApprovalList {
+                    items: Vec::new(),
+                    pending_count: 0,
+                }),
+            );
+            assert!(st.error.get().is_some());
+
+            st.apply_poll(
+                request,
+                Ok(ApprovalList {
+                    items: vec![sample_approval()],
+                    pending_count: 1,
+                }),
+            );
+            assert!(st.error.get().is_none());
+            assert_eq!(st.items.get_untracked().len(), 1);
+            assert_eq!(st.pending_count.get_untracked(), 1);
+        });
+    }
+
+    fn node_for(items: &[MountItem], label: &str) -> NodeId {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. }
+                    if text.text == label
+                        || text
+                            .text
+                            .split_once('.')
+                            .is_some_and(|(_, key)| key == label) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text: {label}"))
+    }
+
+    fn press(
+        core: &mut Core<ApproxTextEngine>,
+        items: &[MountItem],
+        label: &str,
+    ) -> Vec<MountItem> {
+        let mut target = node_for(items, label);
+        while !core.listens(target, EventKind::Press) {
+            target = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == target => Some(*parent),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing press target: {label}"));
+        }
+        core.component_event(target, EventKind::Press, &EventPayload::None);
+        core.commit().map(|b| b.items).unwrap_or_default()
+    }
+
+    fn live_approval() -> Approval {
+        let now = now_secs();
+        let mut approval = sample_approval();
+        approval.created_at = now - 60;
+        approval.expires_at = now + 3600;
+        approval
+    }
+
+    #[component]
+    fn SensitiveConfirmSurface() -> impl IntoElement {
+        let st = State::new();
+        let approval = live_approval();
+        let now = now_secs();
+        st.items.set(vec![approval.clone()]);
+        st.loaded.set(true);
+        st.tick.set(now);
+        view()
+            .child(text(move || format!("confirm:{:?}", st.confirm.get())))
+            .child(text(move || format!("deciding:{:?}", st.deciding.get())))
+            .child(pending_card(st, approval, now))
+    }
+
+    #[test]
+    fn sensitive_approval_requires_explicit_confirmation_before_request() {
+        let size = Size::new(Points(1280.0), Points(800.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<SensitiveConfirmSurface>(|| ()));
+        let mut items = core.commit().unwrap().items;
+        assert!(items.iter().any(|item| matches!(item,
+            MountItem::Text { text, .. } if text.text == "confirm:None")));
+        node_for(&items, "批准敏感操作");
+
+        items.extend(press(&mut core, &items, "批准敏感操作"));
+        assert!(items.iter().any(|item| matches!(item,
+            MountItem::Text { text, .. } if text.text == "confirm:Some(7)")));
+        assert!(items.iter().any(|item| matches!(item,
+            MountItem::Text { text, .. } if text.text == "deciding:None")));
+        node_for(&items, "确认执行敏感写入？");
+        node_for(&items, "确认批准敏感操作");
+
+        items.extend(press(&mut core, &items, "取消"));
+        assert!(items.iter().any(|item| matches!(item,
+            MountItem::Text { text, .. } if text.text == "confirm:None")));
+        node_for(&items, "批准敏感操作");
     }
 }

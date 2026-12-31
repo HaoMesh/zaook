@@ -19,7 +19,6 @@ use crate::ui_layout::{
 };
 
 const API: &str = "/api/v1/mail";
-const DELETE_LABEL: &str = "删除";
 const DRAFT_DELETED_LABEL: &str = "草稿已删除";
 const NEVER_SYNCED_LABEL: &str = "尚未同步";
 const SYNC_STATUS_LABEL: &str = "同步状态";
@@ -207,9 +206,31 @@ struct TestResult {
 
 type Message = Signal<Option<SharedString>>;
 
-fn read_only() -> bool {
+/// `true` when the permission list grants `permission` (or the admin wildcard).
+fn grants(perms: &[String], permission: &str) -> bool {
+    perms.iter().any(|p| p == "*" || p == permission)
+}
+
+/// `true` when the signed-in account holds `permission` (or admin wildcard).
+fn has(permission: &str) -> bool {
     crate::auth_signals()
-        .is_some_and(|auth| auth.role.with(|role| role.as_deref() == Some("viewer")))
+        .is_none_or(|auth| auth.permissions.with(|perms| grants(perms, permission)))
+}
+
+fn can_write() -> bool {
+    has("mail.write")
+}
+
+fn can_send() -> bool {
+    has("mail.send")
+}
+
+fn can_manage() -> bool {
+    has("mail.manage")
+}
+
+fn can_compose() -> bool {
+    can_write() || can_send()
 }
 
 fn t(key: &str) -> String {
@@ -238,6 +259,7 @@ pub struct AccountEditor {
     pub pop3_host: Signal<String>,
     pub tls: Signal<String>,
     pub sync_interval: Signal<String>,
+    pub enabled: bool,
     pub error: Message,
 }
 
@@ -256,6 +278,7 @@ impl AccountEditor {
             pop3_host,
             tls,
             sync_interval,
+            enabled,
         ) = if let Some(a) = item {
             (
                 Some(a.id),
@@ -270,6 +293,7 @@ impl AccountEditor {
                 a.pop3_host.clone(),
                 a.imap_tls.clone(),
                 a.sync_interval_sec.to_string(),
+                a.enabled,
             )
         } else {
             let p = providers.first().cloned().unwrap_or_default();
@@ -286,6 +310,7 @@ impl AccountEditor {
                 p.pop3_host,
                 p.imap_tls,
                 "60".into(),
+                true,
             )
         };
         Self {
@@ -302,6 +327,7 @@ impl AccountEditor {
             pop3_host: signal(pop3_host),
             tls: signal(tls),
             sync_interval: signal(sync_interval),
+            enabled,
             error: signal(None),
         }
     }
@@ -324,19 +350,37 @@ impl AccountEditor {
         let username = self.username.get().trim().to_string();
         let imap_host = self.imap_host.get().trim().to_string();
         let smtp_host = self.smtp_host.get().trim().to_string();
-        if name.is_empty() || !email.contains('@') || (imap_host.is_empty() && smtp_host.is_empty())
+        if name.is_empty()
+            || !valid_email_address(&email)
+            || (imap_host.is_empty() && smtp_host.is_empty())
         {
             return Err(t("mailagg_ui.invalid_account"));
         }
-        let imap_port = self.imap_port.get().trim().parse::<u16>().unwrap_or(993);
-        let smtp_port = self.smtp_port.get().trim().parse::<u16>().unwrap_or(465);
+        let invalid = t("mailagg_ui.invalid_account");
+        let imap_port = self
+            .imap_port
+            .get()
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| invalid.clone())?;
+        let smtp_port = self
+            .smtp_port
+            .get()
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| invalid.clone())?;
         let sync_interval = self
             .sync_interval
             .get()
             .trim()
             .parse::<i64>()
-            .unwrap_or(60)
-            .clamp(30, 86400);
+            .ok()
+            .filter(|sec| (30..=86400).contains(sec))
+            .ok_or(invalid)?;
         Ok(json!({
             "name": name,
             "email": email,
@@ -349,12 +393,12 @@ impl AccountEditor {
             "smtp_port": smtp_port,
             "pop3_host": self.pop3_host.get().trim(),
             "imap_tls": self.tls.get(),
-            "smtp_tls": if self.smtp_port.get().trim() == "587" {
+            "smtp_tls": if smtp_port == 587 {
                 "starttls".to_string()
             } else {
                 self.tls.get()
             },
-            "enabled": true,
+            "enabled": self.enabled,
             "sync_interval_sec": sync_interval,
         }))
     }
@@ -363,6 +407,7 @@ impl AccountEditor {
 #[derive(Clone, Copy, PartialEq)]
 pub struct ComposeEditor {
     pub account_id: Signal<i64>,
+    pub account_key: Signal<String>,
     pub draft_id: Signal<Option<i64>>,
     pub to_addrs: Signal<String>,
     pub cc_addrs: Signal<String>,
@@ -409,6 +454,7 @@ impl ComposeEditor {
             .unwrap_or_default();
         Self {
             account_id: signal(account_id),
+            account_key: signal(account_id.to_string()),
             draft_id: signal(draft_id),
             to_addrs: signal(to),
             cc_addrs: signal(cc),
@@ -441,20 +487,28 @@ impl ComposeEditor {
             .set(self.autosave_gen.get_untracked().wrapping_add(1));
     }
 
+    fn set_account(&self, state: AggState, id: i64) {
+        self.edit(state, move |e| {
+            e.account_id.set(id);
+            e.account_key.set(id.to_string());
+        });
+    }
+
     fn attachments_json(&self) -> String {
         serde_json::to_string(&self.attachments.get_untracked()).unwrap_or_else(|_| "[]".into())
     }
 
     fn payload(&self) -> Result<Value, String> {
         let to = self.to_addrs.get().trim().to_string();
-        if !to.contains('@') {
+        let cc = self.cc_addrs.get().trim().to_string();
+        if !valid_addr_list(&to) || (!cc.is_empty() && !valid_addr_list(&cc)) {
             return Err(t("mailagg_ui.invalid_recipient"));
         }
         Ok(json!({
             "account_id": self.account_id.get(),
             "draft_id": self.draft_id.get(),
             "to_addrs": to,
-            "cc_addrs": self.cc_addrs.get().trim(),
+            "cc_addrs": cc,
             "subject": self.subject.get(),
             "body_text": self.body_text.get(),
             "attachments_json": self.attachments_json()
@@ -560,16 +614,21 @@ impl AggState {
     }
 
     async fn load_secondary(self) {
+        let account_query = account_query(self.account_id.get_untracked());
         match self.scope {
             AggScope::Mail => self.load_mail().await,
             AggScope::Drafts => {
-                match crate::api_get_authed::<DraftsData>(&format!("{API}/drafts")).await {
+                match crate::api_get_authed::<DraftsData>(&format!("{API}/drafts{account_query}"))
+                    .await
+                {
                     Ok(data) => self.drafts.set(data.items),
                     Err(e) => self.error.set(Some(e.into())),
                 }
             }
             AggScope::Outbox => {
-                match crate::api_get_authed::<OutboxData>(&format!("{API}/outbox")).await {
+                match crate::api_get_authed::<OutboxData>(&format!("{API}/outbox{account_query}"))
+                    .await
+                {
                     Ok(data) => self.outbox.set(data.items),
                     Err(e) => self.error.set(Some(e.into())),
                 }
@@ -665,7 +724,7 @@ impl AggState {
                 Ok(detail) => {
                     let was_unread = !detail.item.flags.contains("\\Seen");
                     self.selected.set(Some(detail));
-                    if was_unread {
+                    if was_unread && can_write() {
                         let _ = crate::api_post_ok_authed(
                             &format!("{API}/messages/{id}/flags"),
                             &json!({"seen": true}),
@@ -680,7 +739,7 @@ impl AggState {
     }
 
     fn set_flags(self, id: i64, seen: Option<bool>, flagged: Option<bool>) {
-        if read_only() {
+        if !can_write() {
             return;
         }
         spawn(async move {
@@ -696,26 +755,7 @@ impl AggState {
                     if let Some(mut detail) = self.selected.get_untracked()
                         && detail.item.id == id
                     {
-                        if let Some(seen) = seen {
-                            if seen {
-                                detail.item.flags = "\\Seen".into();
-                            } else {
-                                detail.item.flags.clear();
-                            }
-                        }
-                        if let Some(flagged) = flagged {
-                            if flagged && !detail.item.flags.contains("\\Flagged") {
-                                detail.item.flags.push_str(" \\Flagged");
-                            } else if !flagged {
-                                detail.item.flags = detail
-                                    .item
-                                    .flags
-                                    .split_whitespace()
-                                    .filter(|f| *f != "\\Flagged")
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
-                            }
-                        }
+                        detail.item.flags = apply_flag_tokens(&detail.item.flags, seen, flagged);
                         self.selected.set(Some(detail));
                     }
                     self.refresh();
@@ -726,7 +766,7 @@ impl AggState {
     }
 
     fn delete_message(self, id: i64) {
-        if read_only() {
+        if !can_write() {
             return;
         }
         spawn(async move {
@@ -743,7 +783,7 @@ impl AggState {
     }
 
     fn delete_draft(self, id: i64) {
-        if read_only() {
+        if !can_write() {
             return;
         }
         spawn(async move {
@@ -759,7 +799,7 @@ impl AggState {
     }
 
     fn sync(self, id: i64) {
-        if read_only() {
+        if !can_manage() {
             return;
         }
         self.busy.set(true);
@@ -780,6 +820,9 @@ impl AggState {
     }
 
     fn test_connection(self, id: i64) {
+        if !can_manage() {
+            return;
+        }
         spawn(async move {
             match crate::api_post_authed::<TestResult>(
                 &format!("{API}/accounts/{id}/test"),
@@ -803,7 +846,7 @@ impl AggState {
     }
 
     fn submit_account(self, ed: AccountEditor) {
-        if read_only() {
+        if !can_manage() {
             return;
         }
         let body = match ed.payload() {
@@ -838,7 +881,7 @@ impl AggState {
     }
 
     fn delete_account(self, id: i64) {
-        if read_only() {
+        if !can_manage() {
             return;
         }
         self.busy.set(true);
@@ -865,14 +908,11 @@ impl AggState {
     }
 
     fn save_draft_inner(self, ed: ComposeEditor, quiet: bool) {
-        if read_only() {
+        if !can_write() {
             return;
         }
-        // 尚未填写收件人或主题时仅缓存正文，不强制报错打断输入。
-        if quiet
-            && ed.to_addrs.get_untracked().trim().is_empty()
-            && ed.body_text.get_untracked().trim().is_empty()
-        {
+        // 静默自动保存只在收件人已有效时写草稿，避免输入正文过程中弹出后端校验错误。
+        if quiet && !valid_addr_list(&ed.to_addrs.get_untracked()) {
             return;
         }
         let body = match ed.payload() {
@@ -893,11 +933,7 @@ impl AggState {
             };
             match result {
                 Ok(v) => {
-                    if let Some(id) = v
-                        .get("data")
-                        .and_then(|d| d.get("id"))
-                        .and_then(|i| i.as_i64())
-                    {
+                    if let Some(id) = draft_id_from_response(&v) {
                         ed.draft_id.set(Some(id));
                     }
                     if !quiet {
@@ -915,7 +951,7 @@ impl AggState {
 
     /// 选择本地文件并以 base64 JSON 上传，返回附件引用写入写信器状态。
     fn upload_attachments(self, ed: ComposeEditor) {
-        if read_only() {
+        if !can_manage() {
             return;
         }
         spawn(async move {
@@ -929,6 +965,11 @@ impl AggState {
                 }
             };
             if picked.is_empty() {
+                return;
+            }
+            if ed.attachments.get_untracked().len() + picked.len() > 10 {
+                ed.error
+                    .set(Some(t("mailagg_ui.too_many_attachments").into()));
                 return;
             }
             let files: Vec<Value> = picked
@@ -950,7 +991,6 @@ impl AggState {
                 Ok(data) => {
                     let mut items = ed.attachments.get_untracked();
                     items.extend(data.items);
-                    items.truncate(10);
                     ed.attachments.set(items);
                     ed.schedule_autosave(self);
                 }
@@ -962,7 +1002,7 @@ impl AggState {
     }
 
     fn send(self, ed: ComposeEditor) {
-        if read_only() {
+        if !can_send() {
             return;
         }
         ed.cancel_autosave();
@@ -990,6 +1030,9 @@ impl AggState {
     }
 
     fn cancel_outbox(self, id: i64) {
+        if !can_send() {
+            return;
+        }
         spawn(async move {
             match crate::api_post_ok_authed(&format!("{API}/outbox/{id}/cancel"), &json!({})).await
             {
@@ -1004,6 +1047,9 @@ impl AggState {
     }
 
     fn retry_outbox(self, id: i64) {
+        if !can_send() {
+            return;
+        }
         spawn(async move {
             match crate::api_post_ok_authed(&format!("{API}/outbox/{id}/retry"), &json!({})).await {
                 Ok(()) => self.refresh(),
@@ -1013,7 +1059,7 @@ impl AggState {
     }
 
     fn reset_demo(self) {
-        if !self.fixtures.get_untracked() || read_only() {
+        if !self.fixtures.get_untracked() || !can_manage() {
             return;
         }
         spawn(async move {
@@ -1053,6 +1099,88 @@ fn url_encode(raw: &str) -> String {
         }
     }
     out
+}
+
+/// 与后端 `model::valid_email` / `validate_addr_list` 保持一致的前端地址校验。
+fn valid_email_address(raw: &str) -> bool {
+    let Some((local, domain)) = raw.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && local.len() <= 64
+        && !local.contains(char::is_whitespace)
+        && valid_host(domain)
+}
+
+fn valid_host(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 253 {
+        return false;
+    }
+    let host = raw.trim_end_matches('.');
+    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn valid_addr_list(raw: &str) -> bool {
+    let parts: Vec<&str> = raw
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    !parts.is_empty()
+        && parts.len() <= 50
+        && parts.iter().all(|part| {
+            let addr = match (part.find('<'), part.find('>')) {
+                (Some(start), Some(end)) if end > start => part[start + 1..end].trim(),
+                _ => part.trim(),
+            };
+            valid_email_address(addr)
+        })
+}
+
+/// `api_post_authed` / `api_put_authed` 返回已解包的 `data`（Draft 对象）。
+fn draft_id_from_response(value: &Value) -> Option<i64> {
+    value.get("id").and_then(Value::as_i64)
+}
+
+/// 与后端 `sync::update_message_flags` 一致地按标记词更新，避免清除星标。
+fn apply_flag_tokens(current: &str, seen: Option<bool>, flagged: Option<bool>) -> String {
+    let mut flags: Vec<&str> = current.split_whitespace().collect();
+    if let Some(seen) = seen {
+        let marker = "\\Seen";
+        if seen && !flags.contains(&marker) {
+            flags.push(marker);
+        } else if !seen {
+            flags.retain(|f| *f != marker);
+        }
+    }
+    if let Some(flagged) = flagged {
+        let marker = "\\Flagged";
+        if flagged && !flags.contains(&marker) {
+            flags.push(marker);
+        } else if !flagged {
+            flags.retain(|f| *f != marker);
+        }
+    }
+    flags.join(" ")
+}
+
+fn account_query(account_id: i64) -> String {
+    if account_id > 0 {
+        format!("?account_id={account_id}")
+    } else {
+        String::new()
+    }
 }
 
 fn input(
@@ -1152,12 +1280,12 @@ fn account_switcher(state: AggState) -> View {
         action_group()
             .child(button_secondary_state(
                 t("mailagg_ui.sync_now"),
-                move || state.busy.get() || read_only(),
+                move || state.busy.get() || !can_manage(),
                 move || state.sync(id),
             ))
             .child(button_secondary_state(
                 t("mailagg_ui.test_connection"),
-                read_only,
+                move || !can_manage(),
                 move || state.test_connection(id),
             ))
     });
@@ -1230,7 +1358,7 @@ fn refresh_button(state: AggState) -> nsh_base::ButtonElement {
 }
 
 fn open_compose(state: AggState) {
-    if read_only() || state.accounts.get_untracked().is_empty() {
+    if !can_compose() || state.accounts.get_untracked().is_empty() {
         return;
     }
     let account_id = state.account_id.get_untracked();
@@ -1242,7 +1370,7 @@ fn open_compose(state: AggState) {
 fn compose_button(state: AggState) -> nsh_base::ButtonElement {
     button_primary_state(
         t("mailagg_ui.compose"),
-        move || read_only() || state.accounts.get().is_empty(),
+        move || !can_compose() || state.accounts.get().is_empty(),
         move || open_compose(state),
     )
 }
@@ -1621,8 +1749,11 @@ fn reader(state: AggState) -> View {
                                     move || state.set_flags(id, None, Some(!starred)),
                                 ))
                                 .child(button_secondary(t("mailagg_ui.reply"), move || {
-                                    let item = state.selected.get_untracked().map(|d| d.item);
                                     let account_id = state.account_id.get_untracked();
+                                    if !can_compose() || account_id <= 0 {
+                                        return;
+                                    }
+                                    let item = state.selected.get_untracked().map(|d| d.item);
                                     state.dialog.set(Some(AggDialog::Compose(ComposeEditor::new(
                                         account_id,
                                         None,
@@ -1708,8 +1839,8 @@ fn drafts_body(state: AggState) -> View {
                         .child(col().child(th(t("mailagg_ui.to"))))
                         .child(
                             view()
-                                .w(px(180.0))
-                                .flex_none()
+                                .min_w(px(0.0))
+                                .max_w(px(180.0))
                                 .child(th(nsh_core::t!("mail.actions"))),
                         ),
                 )
@@ -1747,12 +1878,12 @@ fn draft_row(state: AggState, d: Draft) -> View {
         .child(col().child(td_muted(to)))
         .child(
             action_group()
-                .w(px(180.0))
-                .flex_none()
+                .min_w(px(0.0))
+                .max_w(px(180.0))
                 .justify_end()
                 .child(button_secondary_state(
                     t("mailagg_ui.open_draft"),
-                    read_only,
+                    move || !can_compose(),
                     move || {
                         let ed = ComposeEditor::new(d.account_id, Some(&d), None);
                         state.dialog.set(Some(AggDialog::Compose(ed)));
@@ -1760,7 +1891,7 @@ fn draft_row(state: AggState, d: Draft) -> View {
                 ))
                 .child(button_danger_outline(
                     t("mailagg_ui.delete_draft"),
-                    read_only,
+                    move || !can_write(),
                     move || state.delete_draft(id),
                 )),
         )
@@ -1788,14 +1919,14 @@ fn outbox_body(state: AggState) -> View {
                         .child(col().child(th(t("mailagg_ui.subject"))))
                         .child(
                             view()
-                                .w(px(120.0))
-                                .flex_none()
+                                .min_w(px(0.0))
+                                .max_w(px(120.0))
                                 .child(th(nsh_core::t!("mail.status"))),
                         )
                         .child(
                             view()
-                                .w(px(190.0))
-                                .flex_none()
+                                .min_w(px(0.0))
+                                .max_w(px(190.0))
                                 .child(th(nsh_core::t!("mail.actions"))),
                         ),
                 )
@@ -1844,23 +1975,23 @@ fn outbox_row(state: AggState, item: OutboxItem) -> View {
         .child(subject_cell)
         .child(
             view()
-                .w(px(120.0))
-                .flex_none()
+                .min_w(px(0.0))
+                .max_w(px(120.0))
                 .child(status_badge(status, move || tone)),
         )
         .child(
             action_group()
-                .w(px(190.0))
-                .flex_none()
+                .min_w(px(0.0))
+                .max_w(px(190.0))
                 .justify_end()
                 .child(button_secondary_state(
                     t("mailagg_ui.retry_send"),
-                    move || !is_failed || read_only(),
+                    move || !is_failed || !can_send(),
                     move || state.retry_outbox(id),
                 ))
                 .child(button_danger_outline(
-                    DELETE_LABEL,
-                    move || !can_cancel || read_only(),
+                    t("mailagg_ui.cancel_send"),
+                    move || !can_cancel || !can_send(),
                     move || state.cancel_outbox(id),
                 )),
         )
@@ -1878,7 +2009,7 @@ fn accounts_body(state: AggState) -> View {
                 .child(refresh_button(state))
                 .child(button_secondary_state(
                     t("mailagg_ui.add_account"),
-                    read_only,
+                    move || !can_manage(),
                     move || {
                         let providers = state.providers.get_untracked();
                         state.dialog.set(Some(AggDialog::Account(AccountEditor::new(
@@ -1888,9 +2019,11 @@ fn accounts_body(state: AggState) -> View {
                 ))
                 .child(dynamic(move || {
                     state.fixtures.get().then(|| {
-                        button_secondary_state(t("mailagg_ui.reset_demo"), read_only, move || {
-                            state.reset_demo()
-                        })
+                        button_secondary_state(
+                            t("mailagg_ui.reset_demo"),
+                            move || !can_manage(),
+                            move || state.reset_demo(),
+                        )
                     })
                 }))
                 .child(compose_button(state)),
@@ -1901,11 +2034,16 @@ fn accounts_body(state: AggState) -> View {
                 .child(
                     table_head()
                         .child(col().child(th(t("mailagg_ui.account_name"))))
-                        .child(view().w(px(260.0)).flex_none().child(th(SYNC_STATUS_LABEL)))
                         .child(
                             view()
-                                .w(px(300.0))
-                                .flex_none()
+                                .min_w(px(0.0))
+                                .max_w(px(260.0))
+                                .child(th(SYNC_STATUS_LABEL)),
+                        )
+                        .child(
+                            view()
+                                .min_w(px(0.0))
+                                .max_w(px(300.0))
                                 .child(th(nsh_core::t!("mail.actions"))),
                         ),
                 )
@@ -1940,7 +2078,11 @@ fn account_row(state: AggState, acc: Account) -> View {
     let edit_acc = acc.clone();
     let delete_name = acc.name.clone();
     let title = format!("{name} <{email}>");
-    let mut sync_cell = view().w(px(260.0)).flex_none().flex_col().gap(px(3.0));
+    let mut sync_cell = view()
+        .min_w(px(0.0))
+        .max_w(px(260.0))
+        .flex_col()
+        .gap(px(3.0));
     if !last_error.is_empty() {
         sync_cell = sync_cell
             .child(status_badge(t("mailagg_ui.sync_error"), || Tone::Danger))
@@ -1967,12 +2109,12 @@ fn account_row(state: AggState, acc: Account) -> View {
         })))
         .child(
             action_group()
-                .w(px(300.0))
-                .flex_none()
+                .min_w(px(0.0))
+                .max_w(px(300.0))
                 .justify_end()
                 .child(button_secondary_state(
                     t("mailagg_ui.edit_account"),
-                    read_only,
+                    move || !can_manage(),
                     move || {
                         state.dialog.set(Some(AggDialog::Account(AccountEditor::new(
                             Some(&edit_acc),
@@ -1982,19 +2124,23 @@ fn account_row(state: AggState, acc: Account) -> View {
                 ))
                 .child(button_secondary_state(
                     t("mailagg_ui.sync_now"),
-                    move || state.busy.get() || read_only(),
+                    move || state.busy.get() || !can_manage(),
                     move || state.sync(id),
                 ))
                 .child(button_secondary_state(
                     t("mailagg_ui.test_connection"),
-                    read_only,
+                    move || !can_manage(),
                     move || state.test_connection(id),
                 ))
-                .child(button_danger_outline(DELETE_LABEL, read_only, move || {
-                    state
-                        .dialog
-                        .set(Some(AggDialog::DeleteAccount(id, delete_name.clone())));
-                })),
+                .child(button_danger_outline(
+                    nsh_core::t!("common.delete"),
+                    move || !can_manage(),
+                    move || {
+                        state
+                            .dialog
+                            .set(Some(AggDialog::DeleteAccount(id, delete_name.clone())));
+                    },
+                )),
         )
 }
 
@@ -2019,11 +2165,16 @@ fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
         .iter()
         .map(|p| nsh_base::SelectItem::new(p.id.clone(), p.label.clone()))
         .collect();
-    let provider_note = providers
-        .iter()
-        .find(|p| p.id == ed.provider.get_untracked())
-        .map(|p| p.note.clone())
-        .unwrap_or_default();
+    let note_providers = providers.clone();
+    let provider_note = dynamic(move || {
+        let id = ed.provider.get();
+        let note = note_providers
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.note.clone())
+            .unwrap_or_default();
+        (!note.is_empty()).then(|| label(note))
+    });
     let title = if ed.id.is_some() {
         t("mailagg_ui.edit_account")
     } else {
@@ -2043,8 +2194,9 @@ fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
                 move || state.busy.get(),
                 move |id| ed.apply_provider(&id, &providers),
             ),
-            Some(provider_note),
+            None,
         ))
+        .child(provider_note)
         .child(
             crate::ui_layout::form_grid()
                 .child(form_cell(field_group(
@@ -2143,7 +2295,7 @@ fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
                     nsh_core::t!("common.save")
                 }
             },
-            move || state.busy.get() || read_only(),
+            move || state.busy.get() || !can_manage(),
             move || state.submit_account(ed),
         ));
     if let Some(id) = ed.id {
@@ -2164,6 +2316,12 @@ fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
 }
 
 fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
+    let on_close: Rc<dyn Fn()> = Rc::new(move || {
+        if !state.busy.get_untracked() {
+            ed.cancel_autosave();
+            state.dialog.set(None);
+        }
+    });
     let accounts = state.accounts.get_untracked();
     let account_items = accounts
         .iter()
@@ -2205,12 +2363,12 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
             t("mailagg_ui.accounts"),
             crate::ui::choice_field(
                 t("mailagg_ui.accounts"),
-                signal(ed.account_id.get_untracked().to_string()),
+                ed.account_key,
                 account_items,
                 move || false,
                 move |v| {
                     if let Ok(id) = v.parse::<i64>() {
-                        ed.edit(state, move |e| e.account_id.set(id));
+                        ed.set_account(state, id);
                     }
                 },
             ),
@@ -2251,24 +2409,24 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
         .child(dynamic(move || {
             ed.error.get().map(|msg| inline_alert(msg, || Tone::Danger))
         }));
+    let cancel_close = on_close.clone();
     let footer = action_group()
         .w_full()
         .justify_end()
         .child(button_secondary(nsh_core::t!("common.cancel"), move || {
-            ed.cancel_autosave();
-            state.dialog.set(None)
+            cancel_close()
         }))
         .child(button_secondary_state(
             t("mailagg_ui.save_draft"),
-            move || state.busy.get() || read_only(),
+            move || state.busy.get() || !can_write(),
             move || state.save_draft(ed),
         ))
         .child(button_primary_state(
             t("mailagg_ui.compose"),
-            move || state.busy.get() || read_only(),
+            move || state.busy.get() || !can_send(),
             move || state.send(ed),
         ));
-    modal_shell(state, t("mailagg_ui.compose"), 600.0, body, footer)
+    modal_frame(ModalFrame::new(t("mailagg_ui.compose"), 600.0, on_close, body).footer(footer))
 }
 
 fn attachment_downloads(raw: &str) -> View {
@@ -2280,7 +2438,9 @@ fn attachment_downloads(raw: &str) -> View {
     }
     view()
         .w_full()
+        .min_w(px(0.0))
         .flex_row()
+        .flex_wrap()
         .gap(px(4.0))
         .children(refs.into_iter().map(|att| {
             let url = format!("{}/api/v1/mail/uploads/{}", crate::api_base(), att.token);
@@ -2374,6 +2534,94 @@ mod tests {
             assert!(compose.payload().is_err());
             compose.to_addrs.set("bob@example.com".into());
             assert_eq!(compose.payload().unwrap()["to_addrs"], "bob@example.com");
+            compose.cc_addrs.set("not-an-email".into());
+            assert!(compose.payload().is_err());
+            compose.cc_addrs.set(String::new());
+            compose
+                .to_addrs
+                .set("Bob <bob@example.com>, carol@example.com".into());
+            assert_eq!(
+                compose.payload().unwrap()["to_addrs"],
+                "Bob <bob@example.com>, carol@example.com"
+            );
+
+            let disabled = Account {
+                id: 7,
+                name: "停用账号".into(),
+                email: "alice@example.com".into(),
+                imap_host: "imap.example.com".into(),
+                smtp_host: "smtp.example.com".into(),
+                imap_port: 993,
+                smtp_port: 465,
+                enabled: false,
+                sync_interval_sec: 60,
+                ..Default::default()
+            };
+            let ed = AccountEditor::new(Some(&disabled), &[]);
+            assert_eq!(ed.payload().unwrap()["enabled"], false);
+            for port in ["0", "70000", "abc"] {
+                ed.imap_port.set(port.into());
+                assert!(ed.payload().is_err(), "imap port {port}");
+            }
+            ed.imap_port.set("993".into());
+            ed.smtp_port.set("587".into());
+            assert_eq!(ed.payload().unwrap()["smtp_tls"], "starttls");
+            for interval in ["0", "29", "86401", "abc"] {
+                ed.sync_interval.set(interval.into());
+                assert!(ed.payload().is_err(), "sync interval {interval}");
+            }
+            ed.sync_interval.set("120".into());
+            assert_eq!(ed.payload().unwrap()["sync_interval_sec"], 120);
+        });
+    }
+
+    #[test]
+    fn permission_grants_match_backend_mail_scopes() {
+        let perms = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert!(grants(&perms(&["*"]), "mail.manage"));
+        assert!(grants(&perms(&["mail.read", "mail.send"]), "mail.send"));
+        assert!(!grants(&perms(&["mail.read", "mail.send"]), "mail.manage"));
+        assert!(!grants(&perms(&["mail.read"]), "mail.write"));
+        assert!(!grants(&[], "mail.write"));
+    }
+
+    #[test]
+    fn draft_autosave_tracks_unwrapped_id_and_flag_updates_preserve_star() {
+        assert_eq!(
+            draft_id_from_response(&json!({"id": 42, "subject": "草稿"})),
+            Some(42)
+        );
+        assert_eq!(draft_id_from_response(&json!({"data": {"id": 42}})), None);
+        assert_eq!(
+            apply_flag_tokens("\\Seen \\Flagged", Some(false), None),
+            "\\Flagged"
+        );
+        assert_eq!(
+            apply_flag_tokens("\\Flagged", Some(true), None),
+            "\\Flagged \\Seen"
+        );
+        assert_eq!(
+            apply_flag_tokens("\\Seen \\Flagged", None, Some(false)),
+            "\\Seen"
+        );
+    }
+
+    #[test]
+    fn account_query_filters_drafts_and_outbox_by_selected_account() {
+        assert_eq!(account_query(0), "");
+        assert_eq!(account_query(-1), "");
+        assert_eq!(account_query(7), "?account_id=7");
+    }
+
+    #[test]
+    fn compose_account_selection_keeps_selector_signal_in_sync() {
+        crate::with_page_owner(|| {
+            let state = AggState::new(AggScope::Drafts, "");
+            let ed = ComposeEditor::new(3, None, None);
+            assert_eq!(ed.account_key.get_untracked(), "3");
+            ed.set_account(state, 8);
+            assert_eq!(ed.account_id.get_untracked(), 8);
+            assert_eq!(ed.account_key.get_untracked(), "8");
         });
     }
 
@@ -2381,6 +2629,59 @@ mod tests {
     fn url_encode_escapes_special_chars() {
         assert_eq!(url_encode("a b&c"), "a%20b%26c");
         assert_eq!(url_encode("中文"), "%E4%B8%AD%E6%96%87");
+    }
+
+    #[component]
+    fn AggSurface() -> impl IntoElement {
+        let state = AggState::new(AggScope::Accounts, "");
+        state.accounts.set(vec![Account {
+            id: 1,
+            name: "工作".into(),
+            email: "alice@example.com".into(),
+            ..Default::default()
+        }]);
+        state.drafts.set(vec![Draft {
+            id: 2,
+            account_id: 1,
+            subject: "草稿主题".into(),
+            to_addrs: "bob@example.com".into(),
+            ..Default::default()
+        }]);
+        state.outbox.set(vec![OutboxItem {
+            id: 3,
+            account_id: 1,
+            status: "queued".into(),
+            can_cancel: true,
+            ..Default::default()
+        }]);
+        view()
+            .flex_col()
+            .child(accounts_body(state))
+            .child(drafts_body(state))
+            .child(outbox_body(state))
+    }
+
+    #[test]
+    fn rendered_aggregator_rows_show_account_draft_and_outbox_actions() {
+        use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+        let size = Size::new(Points(420.0), Points(800.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<AggSurface>(|| ()));
+        let mounted = core.commit().unwrap().items;
+        let has = |key: &str| {
+            mounted.iter().any(
+                |item| matches!(item, MountItem::Text { text, .. } if text.text.ends_with(key)),
+            )
+        };
+        assert!(has("mailagg_ui.edit_account"));
+        assert!(has("mailagg_ui.open_draft"));
+        assert!(has("mailagg_ui.cancel_send"));
+        assert!(has("mailagg_ui.status_queued"));
     }
 
     #[test]

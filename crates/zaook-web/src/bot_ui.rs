@@ -425,6 +425,7 @@ struct Console {
     memories: Signal<Vec<Memory>>,
     triggers: Signal<Vec<Trigger>>,
     trigger_note: Signal<Option<(i64, String, bool)>>,
+    hooks: webhooks::Panel,
     tools: Signal<Vec<String>>,
     skill: Signal<String>,
     runbook: Signal<String>,
@@ -461,6 +462,7 @@ impl Console {
             memories: signal(Vec::new()),
             triggers: signal(Vec::new()),
             trigger_note: signal(None),
+            hooks: webhooks::Panel::new(),
             tools: signal(Vec::new()),
             skill: signal(String::new()),
             runbook: signal(String::new()),
@@ -562,6 +564,10 @@ impl Console {
         self.memories.set(Vec::new());
         self.triggers.set(Vec::new());
         self.trigger_note.set(None);
+        self.hooks.switch_bot(id.unwrap_or(0));
+        if id.is_some() {
+            self.hooks.refresh();
+        }
         if changed {
             self.mem_content.set(String::new());
             self.mem_kind.set("fact".into());
@@ -720,6 +726,7 @@ impl Console {
         let Some(bot) = self.bot.get_untracked() else {
             return;
         };
+        self.hooks.refresh();
         self.request(async move { self.load_triggers(bot).await });
     }
 
@@ -737,7 +744,10 @@ impl Console {
         self.request(async move {
             match tab {
                 "memory" => self.load_memory(bot).await,
-                "triggers" => self.load_triggers(bot).await,
+                "triggers" => {
+                    self.hooks.refresh();
+                    self.load_triggers(bot).await
+                }
                 _ => Ok(()),
             }
         });
@@ -1803,7 +1813,7 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
     let work_bot = bot.clone();
     let content = dynamic(move || match st.tab.get() {
         "memory" => memory_view(st).into_element(),
-        "triggers" => triggers_view(st, wide, &work_catalog, id).into_element(),
+        "triggers" => triggers_view(st, wide, &work_catalog).into_element(),
         _ => work_view(st, wide, &work_catalog, &work_bot).into_element(),
     });
     body.child(tabs).child(content)
@@ -2982,11 +2992,11 @@ fn memory_form(st: Console) -> View {
         )
 }
 
-fn triggers_view(st: Console, wide: Memo<bool>, catalog: &Catalog, bot_id: i64) -> View {
+fn triggers_view(st: Console, wide: Memo<bool>, catalog: &Catalog) -> View {
     let busy = move || st.busy.get();
     let mut body = column()
         .gap(px(SECTION_GAP))
-        .child(webhooks::panel(bot_id, wide));
+        .child(webhooks::panel(st.hooks, wide));
     body = body.child(toolbar(
         action_group().max_w_full().child(td_muted(move || {
             st.triggers
@@ -4363,6 +4373,109 @@ mod tests {
         assert_eq!(trigger_label(&run), "Webhook 触发");
         assert!(!run.retryable());
     }
+    #[test]
+    fn triggers_view_does_not_issue_requests_or_mutate_state_during_render() {
+        crate::with_page_owner(|| {
+            let st = Console::new();
+            st.hooks.switch_bot(7);
+            assert!(!st.hooks.busy.get_untracked());
+            assert!(!st.hooks.loaded.get_untracked());
+            let _view = triggers_view(st, computed(|| false), &Catalog::default());
+            assert!(
+                !st.hooks.busy.get_untracked(),
+                "rendering the triggers tab must not start a webhook request"
+            );
+            assert!(!st.hooks.loaded.get_untracked());
+            assert_eq!(st.hooks.bot_id.get_untracked(), 7);
+        });
+    }
+
+    fn live_sensitive_run() -> Run {
+        let mut run = sample_sensitive_run();
+        run.approval.as_mut().unwrap().expires_at = now_secs() + 900;
+        run
+    }
+
+    #[component]
+    fn SensitiveApprovalSurface() -> impl IntoElement {
+        let st = Console::new();
+        let run = Rc::new(live_sensitive_run());
+        st.runs.set(vec![run.clone()]);
+        view()
+            .flex_1()
+            .flex_col()
+            .child(dynamic(move || approval(st, &run)))
+    }
+
+    fn rendered_text(items: &[nsh_core::MountItem], label: &str) -> nsh_core::NodeId {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                nsh_core::MountItem::Text { id, text, .. } if text.text == label => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text: {label}"))
+    }
+
+    fn press_label(
+        core: &mut nsh_core::Core<nsh_core::ApproxTextEngine>,
+        items: &[nsh_core::MountItem],
+        label: &str,
+    ) -> Vec<nsh_core::MountItem> {
+        let mut target = rendered_text(items, label);
+        while !core.listens(target, nsh_core::EventKind::Press) {
+            target = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    nsh_core::MountItem::Insert { parent, child, .. } if *child == target => {
+                        Some(*parent)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing press target: {label}"));
+        }
+        core.component_event(
+            target,
+            nsh_core::EventKind::Press,
+            &nsh_core::EventPayload::None,
+        );
+        core.commit().map(|b| b.items).unwrap_or_default()
+    }
+
+    #[test]
+    fn sensitive_approval_requires_explicit_confirmation_in_rendered_ui() {
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem, Points, Size,
+            element::{Environment, Root},
+            platform::Os,
+        };
+        let size = Size::new(Points(720.), Points(560.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<SensitiveApprovalSurface>(|| ()));
+        let initial = core.commit().unwrap().items;
+        assert!(initial.iter().any(|item| matches!(
+            item,
+            MountItem::Text { text, .. } if text.text == "批准敏感操作"
+        )));
+        let confirmed = press_label(&mut core, &initial, "批准敏感操作");
+        assert!(confirmed.iter().any(|item| matches!(
+            item,
+            MountItem::Text { text, .. } if text.text == "确认批准敏感操作"
+        )));
+        assert!(confirmed.iter().any(|item| matches!(
+            item,
+            MountItem::Text { text, .. }
+                if text.text.contains("敏感写入会直接影响系统服务")
+        )));
+    }
+
     #[test]
     fn polling_includes_waiting_approval_runs() {
         let waiting = sample_run();

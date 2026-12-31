@@ -1,7 +1,6 @@
 //! 邮局管理页：Postfix / Dovecot 虚拟域名与邮箱的增删改。
 //!
 //! 布局遵循 `docs/ui-spec.md`：`page_shell` + `toolbar` + 双表格 + `modal_frame`。
-#![allow(dead_code)] // 本机邮局视图保留完整能力，供「本机邮局」Tab 与原有单测使用
 
 use std::rc::Rc;
 
@@ -106,8 +105,10 @@ struct MailList {
 type Message = Signal<Option<SharedString>>;
 
 fn read_only() -> bool {
-    crate::auth_signals()
-        .is_some_and(|auth| auth.role.with(|role| role.as_deref() == Some("viewer")))
+    crate::auth_signals().is_some_and(|auth| {
+        auth.permissions
+            .with(|perms| !perms.iter().any(|p| p == "*" || p == "mail.manage"))
+    })
 }
 
 fn valid_domain(value: &str) -> bool {
@@ -408,10 +409,6 @@ impl MailState {
             }
         });
     }
-}
-
-pub fn mail_page() -> impl IntoElement {
-    mail_subpage(MailSubpage::Inbox)
 }
 
 fn page_view(state: MailState) -> View {
@@ -949,7 +946,7 @@ mod tests {
                 json!({"domain": "example.com", "enabled": true})
             );
 
-            let mut mb = MailboxEditor::new(None, None);
+            let mb = MailboxEditor::new(None, None);
             mb.local_part.set("Alice".into());
             mb.password.set("secret-pass".into());
             assert!(mb.payload().is_err());

@@ -114,7 +114,6 @@ pub(super) fn build_items(enabled: impl Fn(&str) -> bool, theme_label: String) -
     items
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn overlay(
     state: PaletteState,
     on_page: impl Fn(&str) + Copy + 'static,
@@ -152,10 +151,13 @@ pub(super) fn overlay(
                         .right(px(0.0))
                         .flex_col()
                         .items_center()
+                        .px(px(16.0))
                         .child(
                             view()
-                                .w(px(600.0))
-                                .max_w(px(760.0))
+                                .w(move || {
+                                    px(600.0_f32.min((window().width.0 - 32.0).max(0.0)))
+                                })
+                                .max_w_full()
                                 .rounded(px(14.0))
                                 .bg(move || theme().card)
                                 .border_1()
@@ -215,7 +217,11 @@ pub(super) fn stack(state: ToastState) -> impl IntoElement {
         move || !state.entries.with(|list| list.is_empty()),
         move || {
             let entries = state.entries.get();
-            let mut column = view().flex_col().gap(px(8.0)).w(px(320.0)).max_w(px(380.0));
+            let mut column = view()
+                .flex_col()
+                .gap(px(8.0))
+                .w(move || px(320.0_f32.min((window().width.0 - 40.0).max(160.0))))
+                .max_w_full();
             for (id, message, tone) in entries {
                 let dismiss = state;
                 column = column.child(
@@ -331,5 +337,80 @@ mod tests {
             state.close();
             assert!(!state.open.get_untracked());
         });
+    }
+
+    #[component]
+    fn PaletteSurface() -> impl IntoElement {
+        let state = PaletteState::new();
+        let selected: Signal<SharedString> = signal(SharedString::from(""));
+        view()
+            .flex_1()
+            .child(
+                button()
+                    .on_press(move || {
+                        state.toggle(build_items(|slug| slug == "overview", "深色".into()));
+                    })
+                    .child(text("open palette")),
+            )
+            .child(text(move || selected.get()))
+            .child(overlay(
+                state,
+                move |slug| selected.set(SharedString::from(slug.to_owned())),
+                || {},
+                || {},
+                || {},
+            ))
+    }
+
+    #[test]
+    fn palette_card_fits_narrow_viewport() {
+        use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+
+        let size = Size::new(Points(360.), Points(640.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<PaletteSurface>(|| ()));
+        let init = core.commit().unwrap().items;
+        let label = init
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == "open palette" => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let mut target = label;
+        while !core.listens(target, EventKind::Press) {
+            target = init
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == target => Some(*parent),
+                    _ => None,
+                })
+                .unwrap();
+        }
+        core.component_event(target, EventKind::Press, &EventPayload::None);
+        let opened = core.commit().unwrap().items;
+        let widths: Vec<f32> = opened
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Frame { frame, .. } => Some(frame.size.width.0),
+                _ => None,
+            })
+            .collect();
+        assert!(!widths.is_empty());
+        assert!(
+            widths.iter().all(|w| *w <= size.width.0),
+            "palette overflows narrow viewport: {widths:?}"
+        );
+        assert!(
+            widths.iter().any(|w| *w <= size.width.0 - 32.0),
+            "palette ignores viewport padding: {widths:?}"
+        );
     }
 }

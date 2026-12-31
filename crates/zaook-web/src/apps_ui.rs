@@ -624,20 +624,6 @@ fn error_message(status: u16, body: &str) -> String {
     crate::decode_api_error(status, body)
 }
 
-#[allow(dead_code)]
-fn format_ts(ts: i64) -> String {
-    if ts <= 0 {
-        return t!("common.unknown");
-    }
-    let raw = ts as u64;
-    let ms = if raw < 100_000_000_000 {
-        raw.saturating_mul(1000)
-    } else {
-        raw
-    };
-    crate::pages::format_datetime_utc8(ms)
-}
-
 fn deployment_label(driver: &str) -> String {
     match driver {
         "builtin" => t!("apps_ui.deploy_builtin"),
@@ -1703,7 +1689,9 @@ impl VersionPicker {
         let update = self.update;
         let selection = self.selection;
         let (index, version) = selection.get();
-        let mode = &self.modes[index];
+        let Some(mode) = self.modes.get(index) else {
+            return view();
+        };
         let mut controls = view().w_full().flex_col().gap(px(8.0));
         if self.modes.len() > 1 {
             let mut chips = view()
@@ -2384,15 +2372,6 @@ fn state_label(state: &str) -> String {
     }
 }
 
-#[allow(dead_code)]
-fn join_or_unknown(values: &[String]) -> String {
-    if values.is_empty() {
-        t!("common.unknown")
-    } else {
-        values.join(", ")
-    }
-}
-
 fn plugin_ui_panel(plugin_id: &str, ui: &Value) -> View {
     let owner = Owner::current();
     let msg: Signal<Option<String>> = signal(None);
@@ -2614,6 +2593,23 @@ mod tests {
             "available_versions": ["6.9-php8.3-apache", "6.8-php8.3-apache"]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn version_picker_controls_tolerate_empty_and_stale_selections() {
+        crate::with_page_owner(|| {
+            let empty = VersionPicker::new(Vec::new(), false);
+            assert!(empty.selected().is_none());
+            assert!(empty.parameters().is_null());
+            let _ = empty.controls();
+
+            let app = parameter_app();
+            let picker = VersionPicker::new(install_modes(&app), false);
+            picker.selection.set((5, 9));
+            assert!(picker.selected().is_none());
+            assert!(picker.parameters().is_null());
+            let _ = picker.controls();
+        });
     }
 
     #[test]

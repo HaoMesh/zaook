@@ -603,7 +603,7 @@ async fn update_bot(
             "bot.update",
             &id.to_string(),
             "success",
-            json!({"name": bot.name}),
+            json!({"name": bot.name, "enabled": bot.enabled}),
         )
         .await;
     Ok(Json(ApiResponse { data: bot }))
@@ -734,6 +734,14 @@ async fn create_session(
             load_session(conn, user_id, id)?.ok_or_else(not_found)
         })
         .await?;
+    access
+        .audit(
+            "bot.session.create",
+            &session.id.to_string(),
+            "success",
+            json!({"bot_id": bot_id, "title": session.title}),
+        )
+        .await;
     Ok(Json(ApiResponse { data: session }))
 }
 
@@ -759,6 +767,14 @@ async fn rename_session(
             load_session(conn, user_id, id)?.ok_or_else(not_found)
         })
         .await?;
+    access
+        .audit(
+            "bot.session.rename",
+            &session.id.to_string(),
+            "success",
+            json!({"title": session.title}),
+        )
+        .await;
     Ok(Json(ApiResponse { data: session }))
 }
 
@@ -2266,6 +2282,14 @@ async fn create_memory(
             load_memory(conn, user_id, id)?.ok_or_else(not_found)
         })
         .await?;
+    access
+        .audit(
+            "bot.memory.create",
+            &memory.id.to_string(),
+            "success",
+            json!({"bot_id": bot_id, "kind": memory.kind}),
+        )
+        .await;
     Ok(Json(ApiResponse { data: memory }))
 }
 
@@ -2309,6 +2333,14 @@ async fn update_memory(
             load_memory(conn, user_id, id)?.ok_or_else(not_found)
         })
         .await?;
+    access
+        .audit(
+            "bot.memory.update",
+            &memory.id.to_string(),
+            "success",
+            json!({"pinned": memory.pinned}),
+        )
+        .await;
     Ok(Json(ApiResponse { data: memory }))
 }
 
@@ -4888,6 +4920,112 @@ mod tests {
         assert!(
             alert["detail"].as_str().unwrap().contains("上限"),
             "{alert}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn latest_audit(state: &AppState, action: &str, target: &str) -> Value {
+        let db = state.db.clone();
+        let action = action.to_string();
+        let target = target.to_string();
+        db.with_conn(move |conn| -> Result<Value, AppError> {
+            let raw: String = conn.query_row(
+                "SELECT detail FROM audit_logs WHERE action=?1 AND target=?2 AND result='success'
+                 ORDER BY id DESC LIMIT 1",
+                params![action, target],
+                |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw).unwrap_or(Value::Null))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bot_enable_session_and_memory_changes_are_audited() {
+        let (state, addr, dir) = spawn_app("audit-config").await;
+        let bot_id = create_bot(
+            addr,
+            r#"{"name":"审计巡检","tools":["system.health.read"]}"#,
+        )
+        .await;
+        let disabled = request_json(
+            addr,
+            "PUT",
+            &format!("/bots/{bot_id}"),
+            SESSION_A,
+            r#"{"name":"审计巡检","tools":["system.health.read"],"enabled":false}"#,
+            200,
+        )
+        .await;
+        assert_eq!(disabled["data"]["enabled"], false);
+        assert_eq!(
+            latest_audit(&state, "bot.update", &bot_id.to_string()).await["enabled"],
+            false
+        );
+
+        let enabled = request_json(
+            addr,
+            "PUT",
+            &format!("/bots/{bot_id}"),
+            SESSION_A,
+            r#"{"name":"审计巡检","tools":["system.health.read"],"enabled":true}"#,
+            200,
+        )
+        .await;
+        assert_eq!(enabled["data"]["enabled"], true);
+        assert_eq!(
+            latest_audit(&state, "bot.update", &bot_id.to_string()).await["enabled"],
+            true
+        );
+
+        let session_id = create_session(addr, bot_id).await;
+        assert_eq!(
+            latest_audit(&state, "bot.session.create", &session_id.to_string()).await["bot_id"],
+            bot_id
+        );
+        let renamed = request_json(
+            addr,
+            "PUT",
+            &format!("/bot-sessions/{session_id}"),
+            SESSION_A,
+            r#"{"title":"周末巡检"}"#,
+            200,
+        )
+        .await;
+        assert_eq!(renamed["data"]["title"], "周末巡检");
+        assert_eq!(
+            latest_audit(&state, "bot.session.rename", &session_id.to_string()).await["title"],
+            "周末巡检"
+        );
+
+        let memory = request_json(
+            addr,
+            "POST",
+            &format!("/bots/{bot_id}/memory"),
+            SESSION_A,
+            r#"{"content":"仅在周日重启","kind":"instruction"}"#,
+            200,
+        )
+        .await;
+        let memory_id = memory["data"]["id"].as_i64().unwrap();
+        assert_eq!(
+            latest_audit(&state, "bot.memory.create", &memory_id.to_string()).await["kind"],
+            "instruction"
+        );
+        let pinned = request_json(
+            addr,
+            "PUT",
+            &format!("/bot-memory/{memory_id}"),
+            SESSION_A,
+            r#"{"pinned":true}"#,
+            200,
+        )
+        .await;
+        assert_eq!(pinned["data"]["pinned"], true);
+        assert_eq!(
+            latest_audit(&state, "bot.memory.update", &memory_id.to_string()).await["pinned"],
+            true
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
