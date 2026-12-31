@@ -245,7 +245,7 @@ pub(crate) fn page_view(state: SyslogState, wide: Memo<bool>) -> View {
             if level == "all" {
                 t!("syslog.all")
             } else {
-                level.to_string()
+                level_label(level)
             },
             move || state.level.get() == level,
             move || {
@@ -446,6 +446,20 @@ fn detail_dialog(state: SyslogState, line: &Line) -> impl IntoElement {
     )
 }
 
+fn level_label(level: &str) -> String {
+    match level {
+        "emerg" => t!("core4_syslog_level_emerg").to_string(),
+        "alert" => t!("core4_syslog_level_alert").to_string(),
+        "crit" => t!("core4_syslog_level_crit").to_string(),
+        "err" => t!("core4_syslog_level_err").to_string(),
+        "warning" => t!("core4_syslog_level_warning").to_string(),
+        "notice" => t!("core4_syslog_level_notice").to_string(),
+        "info" => t!("core4_syslog_level_info").to_string(),
+        "debug" => t!("core4_syslog_level_debug").to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn badge(level: &str) -> View {
     let tone = match level {
         "emerg" | "alert" | "crit" | "err" => Tone::Danger,
@@ -453,7 +467,7 @@ fn badge(level: &str) -> View {
         "notice" | "info" => Tone::Info,
         _ => Tone::Muted,
     };
-    status_badge(level.to_string(), move || tone)
+    status_badge(level_label(level), move || tone)
 }
 
 fn column(width: f32) -> View {

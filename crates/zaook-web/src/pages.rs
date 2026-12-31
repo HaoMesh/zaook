@@ -525,14 +525,12 @@ pub fn overview_page(
     monitor_enabled: impl Fn() -> bool + 'static,
     on_refresh: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    scroll().flex_1().w_full().min_w(px(0.0)).child(
+    page_shell(
         view()
             .flex_col()
             .w_full()
             .min_w(px(0.0))
             .gap(px(12.0))
-            .px(px(16.0))
-            .py(px(14.0))
             .child(when(
                 move || load_error.get().is_some(),
                 move || error_card(load_error),
@@ -1565,7 +1563,7 @@ fn account_card(state: &AccountCardState) -> View {
                         if enabled.get() {
                             Tone::Success
                         } else {
-                            Tone::Muted
+                            Tone::Warning
                         }
                     },
                 )),
@@ -1839,7 +1837,7 @@ fn user_row(state: &UsersCardState, user: UserItem) -> View {
             },
         ));
         let del = on_delete.clone();
-        row = row.child(button_secondary_state(
+        row = row.child(button_danger_outline(
             nsh_core::t!("settings.users_delete"),
             move || busy.get(),
             move || {

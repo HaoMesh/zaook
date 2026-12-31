@@ -221,7 +221,7 @@ pub(super) fn access_card() -> View {
                             if form.enabled.get() {
                                 Tone::Success
                             } else {
-                                Tone::Warning
+                                Tone::Danger
                             }
                         },
                     ))

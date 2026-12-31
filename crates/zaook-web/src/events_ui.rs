@@ -310,27 +310,20 @@ impl Inbox {
         }
         self.load(self.only_unread.get_untracked(), false);
         let busy = move || self.pending.get();
-        let tabs = chip_group()
-            .child(filter_chip(
-                "全部".into(),
-                move || !self.only_unread.get(),
-                move || self.load(false, false),
-            ))
-            .child(filter_chip(
-                "未读".into(),
-                move || self.only_unread.get(),
-                move || self.load(true, false),
-            ))
-            .child(status_badge(
-                move || format!("{} 条未读", self.count.get()),
-                move || {
-                    if self.count.get() > 0 {
-                        Tone::Warning
-                    } else {
-                        Tone::Muted
-                    }
-                },
-            ));
+        let tabs = dynamic(move || {
+            let unread = self.count.get();
+            chip_group()
+                .child(filter_chip(
+                    "全部".to_string(),
+                    move || !self.only_unread.get(),
+                    move || self.load(false, false),
+                ))
+                .child(filter_chip(
+                    format!("未读 {unread}"),
+                    move || self.only_unread.get(),
+                    move || self.load(true, false),
+                ))
+        });
         let actions = action_group()
             .child(button_secondary_state(
                 "全部标为已读",
