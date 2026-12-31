@@ -39,9 +39,9 @@
 | `TABLE_HEAD_H` | 34px | 表格表头高度 |
 | `TABLE_ROW_H` | 44px | 表格数据行最小高度 |
 | `SIDE_NAV_W` | 208px | 左右分栏左侧导航宽度 |
-| 弹窗 | 10px 圆角，`ModalFrame` | 统一遮罩 `foreground @ 0.32`、最大高 = 视口 − 32px |
+| 弹窗 | 12px 圆角，`ModalFrame` | 统一遮罩 `foreground @ 0.40`、整卡最大高 = 视口 − 32px（窄屏 − 16px），Header/Footer 固定、仅 Body 滚动 |
 
-字号层级：18（页头标题）/ 15（弹窗标题）/ 14（分组标题、图标按钮区域标题）/ 13（导航项、输入框文字）/ 12（正文、表格）/ 11（表头、辅助）/ 10.5（键值标签）。
+字号层级：18（页头标题）/ 16（弹窗标题）/ 14（分组标题、图标按钮区域标题）/ 13（导航项、输入框文字）/ 12（正文、表格）/ 11（表头、辅助）/ 10.5（键值标签）。
 
 颜色语义（`theme()`）：`background` 页面底、`card` 面板底、`border` 描边与分隔线、`foreground` 主文字、`muted_foreground` 次要文字、`primary` 强调 / 主按钮、`destructive` 危险、`accent` hover / 选中底色；状态色走 `Tone::{Success, Warning, Danger, Info, Muted}` + `status_badge` / `tone_dot`。
 
@@ -90,7 +90,7 @@
 
 展示：`status_badge(label, tone)`、`tone_dot`、`kv_row`、`inline_alert`、`card()`（仅在允许场景使用）。
 
-弹窗：统一 `modal_frame(ModalFrame::new(title, width, on_close, body).height(h).subtitle(..).footer(..))`；宽度与高度按视口钳制，正文自带滚动，Esc / 遮罩 / 关闭按钮统一走 `on_close`；有 `footer` 时不再自动追加底部关闭按钮，禁止同时出现两个「关闭」。
+弹窗：统一 `modal_frame(ModalFrame::new(title, width, on_close, body).height(h).subtitle(..).footer(..))`；卡片 `flex_col`、12px 圆角、`theme().card` 底色与 `border` 描边，遮罩 `theme().foreground.opacity(0.40)`。宽度桌面取 `min(width, window.width − 32)`，窄屏（<640px）取 `window.width − 16`（左右至少 8px）；整卡 `max_h = 视口 − 32`（窄屏 `− 16`）。默认模式 Header/Footer `flex_none` 固定，仅 Body `scroll().flex_auto().min_h(0)` 滚动（卡片高度自适应时用 `flex_auto`，避免 `flex_1` 的 `flex-basis: 0` 把正文压成 0 高），不嵌套滚动容器；`.height(h)` 模式保持固定高度合同，正文 `flex_1().min_h(0).overflow_hidden()`，由调用方安排内部滚动。Header 为 16px/Semibold 标题 + 可选 12px/muted 副标题 + 右侧 28×28 图标关闭按钮（`✕`，hover `theme().accent`，`accessibility_label(common.close)`）。Footer `border_t` + `px(20).py(12)` + `justify_end` + `flex_wrap` + `gap(8)`。Esc、点击遮罩、头部关闭按钮统一走同一个 `on_close`；有 `footer` 时不再自动追加底部关闭按钮，禁止同时出现两个「关闭」文字按钮。
 
 图标：只使用 `icons.rs::Icon` 枚举，尺寸 15~16px（`ui_icon(icon, size)` / `icon(icon)`），不引入外部图标字体或图片。
 
@@ -152,9 +152,14 @@ split_layout(
 
 ### 4.4 弹窗
 
-- 全部走 `modal_frame`；详情 / 计划类固定高度 800×540（矮视口自动收缩），左侧标签切换 + 右侧滚动。
-- 标题 15/Semibold，副标题 12/muted；底部操作区右对齐，主按钮在右。
-- 提交中禁用关闭与重复提交。
+- 全部走 `modal_frame`（`role=Dialog` + `accessibility_label(title)`，保证每档弹窗有可访问标题）；废弃的 `modal()` 仅兼容旧调用方。
+- 布局必须是 `flex_col`：Header（`flex_none`）与 Footer（`flex_none`）始终留在视口内，长表单只有 Body 滚动，禁止整卡溢出或多层嵌套滚动。
+- **默认模式**（不调用 `.height()`）：整卡 `max_h = window.height − 32`（窄屏 `− 16`），Body 是唯一 `scroll().flex_auto().min_h(px(0.0))` 滚动区（短弹窗随内容增高，长内容在视口内收缩并滚动）；不要手写 `window.height - 152` 之类的正文高度常量。
+- **固定高度模式**（`.height(h)`）：卡片高度钳制到 `h` 与视口最大高度之较小值，Body `flex_1().min_h(0).overflow_hidden()`，由调用方安排内部滚动；详情 / 计划类可用 800×540（矮视口自动收缩）。
+- 宽度：桌面 `min(width, window.width − 32)`；窄屏（<640px）占满并左右各留 8px。
+- 标题 16/Semibold，副标题 12/muted；右侧关闭控件为紧凑图标按钮（28×28 ghost、`✕`、`accessibility_label(common.close)`）。
+- Footer `border_t` + `px(20).py(12)` + `justify_end` + `flex_wrap` + `gap(8)`；破坏性确认把安全操作（取消）放左、危险操作放右，危险按钮更显眼；无底部按钮的弹窗补「关闭 / 取消」操作。
+- Esc、遮罩点击、头部关闭与底部取消全部调用同一个 `on_close`；提交中（busy）由调用方的 busy guard 阻止关闭与重复提交。
 
 ---
 
@@ -172,8 +177,9 @@ split_layout(
 | 分页越界 | 刷新后把页码钳制到 `[1, total_pages]`（参考 `apps_ui::page_bounds`） |
 | 破坏性操作 | `button_danger` / `button_danger_outline` + 二次确认弹窗，确认按钮文案写明动作 |
 | 禁用态 | 用 `*_state` 系列按钮的 `disabled` 闭包 + `opacity 0.5`，不要隐藏按钮 |
-| 弹窗矮视口 | `ModalFrame` 高度钳制到 `视口 − 32px`，最小 240px；正文滚动，底部操作区固定 |
-| 键盘 | 弹窗 Esc 关闭；表单回车提交（`on_submit`）；文件页快捷键沿用 `files_ui` |
+| 弹窗矮视口 | `ModalFrame` 整卡高度钳制到 `视口 − 32px`（窄屏 `− 16px`），最小 240px；Header / Footer 固定，仅正文滚动 |
+| 移动端弹窗留白 | 视口宽度 <640px 时卡片左右各留 8px、上下各留 8px；Footer 按钮 `flex_wrap` 换行不裁切 |
+| 键盘 / 可访问性 | `dialog()` 提供 `role=Dialog` 与 `accessibility_label(title)`；Esc 触发 `on_close`；表单回车提交（`on_submit`）；文件页快捷键沿用 `files_ui` |
 | 暗色主题 | 只使用 `theme()` Token；半透明底色用 Token `.opacity(..)`，不写 `rgba` |
 | 图标无文字 | `icon_button*` 必须传 `accessibility_label` |
 

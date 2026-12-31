@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use nsh_base::{button, dialog, editor, theme};
+use nsh_base::{button, editor, theme};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 
@@ -1606,100 +1606,65 @@ pub fn ops_overlays(state: OpsState) -> View {
             let s_cancel_esc = st_cancel.clone();
             let s_cancel_btn = st_cancel.clone();
             let s_danger = st_y.clone();
-            dialog()
-            .on_cancel(move || s_cancel_esc.confirm.set(None))
-            .child(
-                view()
-                    .w_full()
-                    .h_full()
-                    .bg(theme().foreground.opacity(0.32))
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        view()
-                            .w(move || px(460.0_f32.min((window().width.0 - 32.0).max(260.0))))
-                            .max_h(move || px((window().height.0 - 32.0).max(240.0)))
-                            .overflow_hidden()
-                            .flex_col()
-                            .gap(px(12.0))
-                            .p(px(20.0))
-                            .rounded(px(10.0))
-                            .bg(move || theme().card)
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .child(
-                                text(move || {
-                                    confirm.get().map(|a| a.title()).unwrap_or_default()
-                                })
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().foreground),
-                            )
-                            .child(
-                                text(move || {
-                                    confirm.get().map(|a| a.detail()).unwrap_or_default()
-                                })
-                                .text_size(px(12.0))
-                                .line_height(px(19.0))
-                                .text_color(move || theme().muted_foreground),
-                            )
-                            .child(when(
-                                move || {
-                                    matches!(
-                                        confirm.get(),
-                                        Some(ConfirmAction::ProcessSignal { signal, .. }) if signal == "TERM"
-                                    )
-                                },
-                                move || {
-                                    small_button(
-                                        nsh_core::t!("ops.upgrade_kill"),
-                                        move || {
-                                            if let Some(ConfirmAction::ProcessSignal {
-                                                pid,
-                                                name,
-                                                start_ticks,
-                                                ..
-                                            }) = confirm.get()
-                                            {
-                                                confirm.set(Some(ConfirmAction::ProcessSignal {
-                                                    pid,
-                                                    name,
-                                                    start_ticks,
-                                                    signal: "KILL".to_string(),
-                                                }));
-                                            }
-                                        },
-                                    )
-                                },
-                            ))
-                            .child(
-                                view()
-                                    .w_full()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .justify_end()
-                                    .gap(px(8.0))
-                                    .child(button_secondary(
-                                        nsh_core::t!("ops.cancel"),
-                                        move || {
-                                            s_cancel_btn.confirm.set(None);
-                                        },
-                                    ))
-                                    .child(button_danger(
-                                        nsh_core::t!("ops.confirm"),
-                                        move || {
-                                            if busy.get_untracked() {
-                                                return;
-                                            }
-                                            if let Some(action) = confirm.get_untracked() {
-                                                let s = s_danger.clone();
-                                                spawn(run_confirm(s, action));
-                                            }
-                                        },
-                                    )),
-                            ),
-                    ),
+            let on_close: Rc<dyn Fn()> = Rc::new(move || s_cancel_esc.confirm.set(None));
+            let title = SharedString::from(confirm.get().map(|a| a.title()).unwrap_or_default());
+            let body = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    text(move || confirm.get().map(|a| a.detail()).unwrap_or_default())
+                        .text_size(px(12.0))
+                        .line_height(px(19.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(when(
+                    move || {
+                        matches!(
+                            confirm.get(),
+                            Some(ConfirmAction::ProcessSignal { signal, .. }) if signal == "TERM"
+                        )
+                    },
+                    move || {
+                        small_button(nsh_core::t!("ops.upgrade_kill"), move || {
+                            if let Some(ConfirmAction::ProcessSignal {
+                                pid,
+                                name,
+                                start_ticks,
+                                ..
+                            }) = confirm.get()
+                            {
+                                confirm.set(Some(ConfirmAction::ProcessSignal {
+                                    pid,
+                                    name,
+                                    start_ticks,
+                                    signal: "KILL".to_string(),
+                                }));
+                            }
+                        })
+                    },
+                ));
+            let footer = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(8.0))
+                .child(button_secondary(nsh_core::t!("ops.cancel"), move || {
+                    s_cancel_btn.confirm.set(None);
+                }))
+                .child(button_danger(nsh_core::t!("ops.confirm"), move || {
+                    if busy.get_untracked() {
+                        return;
+                    }
+                    if let Some(action) = confirm.get_untracked() {
+                        let s = s_danger.clone();
+                        spawn(run_confirm(s, action));
+                    }
+                }));
+            crate::ui::modal_frame(
+                crate::ui::ModalFrame::new(title, 460.0, on_close, body).footer(footer),
             )
         },
     );
@@ -1710,108 +1675,85 @@ pub fn ops_overlays(state: OpsState) -> View {
             let s_esc = st_jcancel.clone();
             let s_close = st_jcancel.clone();
             let s_follow = st_jcancel.clone();
-            dialog().on_cancel(move || close_journal(&s_esc)).child(
-                view()
-                    .w_full()
-                    .h_full()
-                    .bg(theme().foreground.opacity(0.32))
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        view()
-                            .w(move || px(860.0_f32.min((window().width.0 - 32.0).max(260.0))))
-                            .h(move || px(560.0_f32.min((window().height.0 - 32.0).max(260.0))))
-                            .overflow_hidden()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .p(px(18.0))
-                            .rounded(px(10.0))
-                            .bg(move || theme().card)
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .child(
-                                text(move || {
-                                    nsh_core::t!(
-                                        "ops.journal_title",
-                                        unit =
-                                            j_open.get().map(|u| u.to_string()).unwrap_or_default()
-                                    )
-                                })
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().foreground)
-                                .max_w_full()
-                                .truncate(),
-                            )
-                            .child(
-                                view()
-                                    .w_full()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(ui_filter_chip(
-                                        nsh_core::t!("ops.journal_follow").to_string(),
-                                        move || j_follow.get(),
-                                        move || toggle_journal_follow(s_follow.clone()),
-                                    ))
-                                    .child(
-                                        text(move || {
-                                            if j_follow.get() {
-                                                nsh_core::t!("ops.journal_follow_on").to_string()
-                                            } else {
-                                                nsh_core::t!("ops.journal_follow_off").to_string()
-                                            }
-                                        })
-                                        .text_size(px(11.0))
-                                        .text_color(move || theme().muted_foreground),
-                                    ),
-                            )
-                            .child(when(
-                                move || j_follow_err.get().is_some(),
-                                move || {
-                                    inline_alert(
-                                        move || {
-                                            j_follow_err
-                                                .get()
-                                                .map(|e| e.to_string())
-                                                .unwrap_or_default()
-                                        },
-                                        || Tone::Warning,
-                                    )
-                                },
-                            ))
-                            .child(when(
-                                move || journal_error.get().is_some(),
-                                move || {
-                                    inline_alert(
-                                        move || {
-                                            journal_error
-                                                .get()
-                                                .map(|e| e.to_string())
-                                                .unwrap_or_default()
-                                        },
-                                        || Tone::Danger,
-                                    )
-                                },
-                            ))
-                            .child(
-                                scroll().flex_1().w_full().min_w(px(0.0)).child(
-                                    scroll().horizontal().w_full().child(
-                                        text(move || journal_text.get())
-                                            .text_size(px(11.0))
-                                            .line_height(px(17.0))
-                                            .text_color(move || theme().foreground),
-                                    ),
-                                ),
-                            )
-                            .child(view().w_full().flex_row().justify_end().child(
-                                button_secondary(nsh_core::t!("ops.close"), move || {
-                                    close_journal(&s_close);
-                                }),
-                            )),
+            let on_close: Rc<dyn Fn()> = Rc::new(move || close_journal(&s_esc));
+            let title = SharedString::from(nsh_core::t!(
+                "ops.journal_title",
+                unit = j_open.get().map(|u| u.to_string()).unwrap_or_default()
+            ));
+            let body = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(ui_filter_chip(
+                            nsh_core::t!("ops.journal_follow").to_string(),
+                            move || j_follow.get(),
+                            move || toggle_journal_follow(s_follow.clone()),
+                        ))
+                        .child(
+                            text(move || {
+                                if j_follow.get() {
+                                    nsh_core::t!("ops.journal_follow_on").to_string()
+                                } else {
+                                    nsh_core::t!("ops.journal_follow_off").to_string()
+                                }
+                            })
+                            .text_size(px(11.0))
+                            .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(when(
+                    move || j_follow_err.get().is_some(),
+                    move || {
+                        inline_alert(
+                            move || {
+                                j_follow_err
+                                    .get()
+                                    .map(|e| e.to_string())
+                                    .unwrap_or_default()
+                            },
+                            || Tone::Warning,
+                        )
+                    },
+                ))
+                .child(when(
+                    move || journal_error.get().is_some(),
+                    move || {
+                        inline_alert(
+                            move || {
+                                journal_error
+                                    .get()
+                                    .map(|e| e.to_string())
+                                    .unwrap_or_default()
+                            },
+                            || Tone::Danger,
+                        )
+                    },
+                ))
+                .child(
+                    scroll().flex_1().w_full().min_w(px(0.0)).child(
+                        scroll().horizontal().w_full().child(
+                            text(move || journal_text.get())
+                                .text_size(px(11.0))
+                                .line_height(px(17.0))
+                                .text_color(move || theme().foreground),
+                        ),
                     ),
+                );
+            let footer = view().child(button_secondary(nsh_core::t!("ops.close"), move || {
+                close_journal(&s_close);
+            }));
+            crate::ui::modal_frame(
+                crate::ui::ModalFrame::new(title, 860.0, on_close, body)
+                    .height(560.0)
+                    .footer(footer),
             )
         },
     );
@@ -1825,171 +1767,122 @@ pub fn ops_overlays(state: OpsState) -> View {
             let s_roll = st_ucl.clone();
             let s_pv = st_ucl.clone();
             let draft_ed = st_draft;
-            dialog().on_cancel(move || s_esc.unit_data.set(None)).child(
-                view()
-                    .w_full()
-                    .h_full()
-                    .bg(theme().foreground.opacity(0.32))
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        view()
-                            .w(move || px(900.0_f32.min((window().width.0 - 32.0).max(260.0))))
-                            .h(move || px(640.0_f32.min((window().height.0 - 32.0).max(260.0))))
-                            .overflow_hidden()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .p(px(18.0))
-                            .rounded(px(10.0))
-                            .bg(move || theme().card)
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .child(
-                                text(move || match unit_open.get() {
-                                    Some(u) => {
-                                        nsh_core::t!("ops.unit_title", unit = u.unit, path = u.path)
-                                    }
-                                    None => String::new(),
+            let on_close: Rc<dyn Fn()> = Rc::new(move || s_esc.unit_data.set(None));
+            let title = SharedString::from(match unit_open.get() {
+                Some(u) => nsh_core::t!("ops.unit_title", unit = u.unit, path = u.path),
+                None => String::new(),
+            });
+            let body = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(10.0))
+                .child(when(
+                    move || unit_error.get().is_some(),
+                    move || {
+                        inline_alert(
+                            move || unit_error.get().map(|e| e.to_string()).unwrap_or_default(),
+                            || Tone::Danger,
+                        )
+                    },
+                ))
+                .child(when(
+                    move || st_pv.get(),
+                    move || {
+                        scroll().w_full().h(px(180.0)).child(
+                            scroll().horizontal().w_full().child(
+                                text(move || match (unit_open.get(), st_draft.get()) {
+                                    (Some(u), d) => line_diff(&u.content, &d).join("\n"),
+                                    _ => String::new(),
                                 })
-                                .max_w_full()
-                                .truncate()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().foreground),
-                            )
-                            .child(when(
-                                move || unit_error.get().is_some(),
-                                move || {
-                                    inline_alert(
-                                        move || {
-                                            unit_error
-                                                .get()
-                                                .map(|e| e.to_string())
-                                                .unwrap_or_default()
-                                        },
-                                        || Tone::Danger,
-                                    )
-                                },
-                            ))
-                            .child(when(
-                                move || st_pv.get(),
-                                move || {
-                                    scroll().w_full().h(px(180.0)).child(
-                                        scroll().horizontal().w_full().child(
-                                            text(move || match (unit_open.get(), st_draft.get()) {
-                                                (Some(u), d) => {
-                                                    line_diff(&u.content, &d).join("\n")
-                                                }
-                                                _ => String::new(),
-                                            })
-                                            .text_size(px(11.0))
-                                            .line_height(px(17.0))
-                                            .text_color(move || theme().muted_foreground),
-                                        ),
-                                    )
-                                },
-                            ))
-                            .child(
-                                view()
-                                    .w_full()
-                                    .flex_1()
-                                    .min_h(px(180.0))
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(move || theme().border)
-                                    .overflow_hidden()
-                                    .child(
-                                        editor()
-                                            .w_full()
-                                            .h_full()
-                                            .language("ini")
-                                            .line_numbers(true)
-                                            .soft_wrap(false)
-                                            .value(move || SharedString::from(draft_ed.get()))
-                                            .on_change(move |value: &SharedString| {
-                                                draft_ed.set(value.to_string());
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .w_full()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        text(move || match unit_open.get() {
-                                            Some(u) if !u.editable => {
-                                                nsh_core::t!("ops.unit_readonly_hint")
-                                            }
-                                            Some(u) if !u.backups.is_empty() => {
-                                                nsh_core::t!(
-                                                    "ops.unit_backups",
-                                                    n = u.backups.len()
-                                                )
-                                            }
-                                            _ => String::new(),
-                                        })
-                                        .text_size(px(11.0))
-                                        .text_color(move || theme().muted_foreground),
-                                    )
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(small_button(
-                                                nsh_core::t!("ops.preview_diff"),
-                                                move || {
-                                                    let cur =
-                                                        s_pv.unit_preview_diff.get_untracked();
-                                                    s_pv.unit_preview_diff.set(!cur);
-                                                },
-                                            ))
-                                            .child(small_button(
-                                                nsh_core::t!("ops.unit_rollback"),
-                                                move || {
-                                                    if let Some(u) = unit_open.get()
-                                                        && let Some(b) = u.backups.first()
-                                                    {
-                                                        s_roll.confirm.set(Some(
-                                                            ConfirmAction::UnitRollback {
-                                                                unit: u.unit,
-                                                                backup: b.clone(),
-                                                            },
-                                                        ));
-                                                    }
-                                                },
-                                            ))
-                                            .child(button_secondary(
-                                                nsh_core::t!("ops.close"),
-                                                move || {
-                                                    s_close.unit_data.set(None);
-                                                },
-                                            ))
-                                            .child(button_primary(
-                                                nsh_core::t!("ops.unit_save"),
-                                                move || {
-                                                    if let Some(u) = unit_open.get() {
-                                                        if !u.editable {
-                                                            return;
-                                                        }
-                                                        s_save.confirm.set(Some(
-                                                            ConfirmAction::UnitSave {
-                                                                unit: u.unit,
-                                                                sha256: u.sha256,
-                                                            },
-                                                        ));
-                                                    }
-                                                },
-                                            )),
-                                    ),
+                                .text_size(px(11.0))
+                                .line_height(px(17.0))
+                                .text_color(move || theme().muted_foreground),
                             ),
-                    ),
+                        )
+                    },
+                ))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(180.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .overflow_hidden()
+                        .child(
+                            editor()
+                                .w_full()
+                                .h_full()
+                                .language("ini")
+                                .line_numbers(true)
+                                .soft_wrap(false)
+                                .value(move || SharedString::from(draft_ed.get()))
+                                .on_change(move |value: &SharedString| {
+                                    draft_ed.set(value.to_string());
+                                }),
+                        ),
+                );
+            let footer = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(move || match unit_open.get() {
+                        Some(u) if !u.editable => {
+                            nsh_core::t!("ops.unit_readonly_hint")
+                        }
+                        Some(u) if !u.backups.is_empty() => {
+                            nsh_core::t!("ops.unit_backups", n = u.backups.len())
+                        }
+                        _ => String::new(),
+                    })
+                    .text_size(px(11.0))
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(small_button(nsh_core::t!("ops.preview_diff"), move || {
+                            let cur = s_pv.unit_preview_diff.get_untracked();
+                            s_pv.unit_preview_diff.set(!cur);
+                        }))
+                        .child(small_button(nsh_core::t!("ops.unit_rollback"), move || {
+                            if let Some(u) = unit_open.get()
+                                && let Some(b) = u.backups.first()
+                            {
+                                s_roll.confirm.set(Some(ConfirmAction::UnitRollback {
+                                    unit: u.unit,
+                                    backup: b.clone(),
+                                }));
+                            }
+                        }))
+                        .child(button_secondary(nsh_core::t!("ops.close"), move || {
+                            s_close.unit_data.set(None);
+                        }))
+                        .child(button_primary(nsh_core::t!("ops.unit_save"), move || {
+                            if let Some(u) = unit_open.get() {
+                                if !u.editable {
+                                    return;
+                                }
+                                s_save.confirm.set(Some(ConfirmAction::UnitSave {
+                                    unit: u.unit,
+                                    sha256: u.sha256,
+                                }));
+                            }
+                        })),
+                );
+            crate::ui::modal_frame(
+                crate::ui::ModalFrame::new(title, 900.0, on_close, body)
+                    .height(640.0)
+                    .footer(footer),
             )
         },
     );
