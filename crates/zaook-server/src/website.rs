@@ -327,16 +327,17 @@ pub fn validate_input(input: &WebsiteInput) -> Result<Website, AppError> {
     }
     let now = now_unix();
     let mut settings = input.settings.clone().unwrap_or_default();
-    settings.validate()?;
-    if kind == "php" {
-        if settings.php_fpm.trim().is_empty() {
-            return Err(invalid(
-                "website_php_fpm_required",
-                "PHP 站点必须填写 PHP-FPM 地址（host:port 或 unix:/绝对路径.sock）",
-            ));
-        }
-    } else {
+    // Only PHP sites use PHP-FPM; clear stale/invalid values from other kinds
+    // before generic validation so switching kind never blocks saving.
+    if kind != "php" {
         settings.php_fpm.clear();
+    }
+    settings.validate()?;
+    if kind == "php" && settings.php_fpm.trim().is_empty() {
+        return Err(invalid(
+            "website_php_fpm_required",
+            "PHP 站点必须填写 PHP-FPM 地址（host:port 或 unix:/绝对路径.sock）",
+        ));
     }
     if app::is_runtime_kind(&kind) {
         settings.app.validate(listen_port)?;

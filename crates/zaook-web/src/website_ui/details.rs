@@ -5,21 +5,62 @@ use nsh_base::SelectItem;
 use nsh_core::t;
 use std::{collections::BTreeMap, time::Duration};
 
+fn auto_restart_default() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Settings {
-    template: String,
-    rewrite: String,
-    php_fpm: String,
-    proxies: Vec<Proxy>,
-    redirects: Vec<Redirect>,
-    hotlink: Hotlink,
-    access_log: bool,
-    error_log: bool,
-    extra: String,
+pub(crate) struct AppCfg {
+    #[serde(default)]
+    pub(super) runtime: String,
+    #[serde(default)]
+    pub(super) command: String,
+    #[serde(default)]
+    pub(super) port: u16,
+    #[serde(default)]
+    pub(super) env: String,
+    #[serde(default = "auto_restart_default")]
+    pub(super) auto_restart: bool,
+}
+
+impl Default for AppCfg {
+    fn default() -> Self {
+        Self {
+            runtime: String::new(),
+            command: String::new(),
+            port: 0,
+            env: String::new(),
+            auto_restart: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct Settings {
+    #[serde(default)]
+    pub(super) template: String,
+    #[serde(default)]
+    pub(super) rewrite: String,
+    #[serde(default)]
+    pub(super) php_fpm: String,
+    #[serde(default)]
+    pub(super) proxies: Vec<Proxy>,
+    #[serde(default)]
+    pub(super) redirects: Vec<Redirect>,
+    #[serde(default)]
+    pub(super) hotlink: Hotlink,
+    #[serde(default)]
+    pub(super) access_log: bool,
+    #[serde(default)]
+    pub(super) error_log: bool,
+    #[serde(default)]
+    pub(super) extra: String,
+    #[serde(default)]
+    pub(super) app: AppCfg,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-struct Proxy {
+pub(crate) struct Proxy {
     path: String,
     target: String,
     host: String,
@@ -27,14 +68,14 @@ struct Proxy {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-struct Redirect {
+pub(crate) struct Redirect {
     path: String,
     target: String,
     code: u16,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-struct Hotlink {
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(crate) struct Hotlink {
     enabled: bool,
     suffixes: Vec<String>,
     referers: Vec<String>,
@@ -81,9 +122,9 @@ impl From<Redirect> for RedirectDraft {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Draft {
     owner: Owner,
-    template: Signal<String>,
-    rewrite: Signal<String>,
-    php_fpm: Signal<String>,
+    pub(super) template: Signal<String>,
+    pub(super) rewrite: Signal<String>,
+    pub(super) php_fpm: Signal<String>,
     proxies: Signal<Vec<ProxyDraft>>,
     redirects: Signal<Vec<RedirectDraft>>,
     protect: Signal<bool>,
@@ -94,6 +135,11 @@ pub(super) struct Draft {
     access_log: Signal<bool>,
     error_log: Signal<bool>,
     extra: Signal<String>,
+    pub(super) app_runtime: Signal<String>,
+    pub(super) app_command: Signal<String>,
+    pub(super) app_port: Signal<String>,
+    pub(super) app_env: Signal<String>,
+    pub(super) app_auto_restart: Signal<bool>,
 }
 
 fn tokens(input: String) -> Vec<String> {
@@ -122,6 +168,7 @@ impl Draft {
             access_log: true,
             error_log: true,
             extra: String::new(),
+            app: AppCfg::default(),
         });
         Self {
             owner: Owner::current(),
@@ -138,6 +185,15 @@ impl Draft {
             access_log: signal(s.access_log),
             error_log: signal(s.error_log),
             extra: signal(s.extra),
+            app_runtime: signal(s.app.runtime),
+            app_command: signal(s.app.command),
+            app_port: signal(if s.app.port == 0 {
+                String::new()
+            } else {
+                s.app.port.to_string()
+            }),
+            app_env: signal(s.app.env),
+            app_auto_restart: signal(s.app.auto_restart),
         }
     }
 
@@ -160,10 +216,69 @@ impl Draft {
                 "code":self.deny_code.get_untracked()},
             "access_log":self.access_log.get_untracked(),"error_log":self.error_log.get_untracked(),
             "extra":self.extra.get_untracked(),
+            "app":{
+                "runtime":self.app_runtime.get_untracked().trim(),
+                "command":self.app_command.get_untracked().trim().to_string(),
+                "port":self.app_port.get_untracked().trim().parse::<u16>().unwrap_or(0),
+                "env":self.app_env.get_untracked(),
+                "auto_restart":self.app_auto_restart.get_untracked(),
+            },
         })
     }
 
-    fn rewrite_tab(self, kind: Signal<String>) -> View {
+    pub(super) fn php_fpm_value(self) -> String {
+        self.php_fpm.get_untracked().trim().to_string()
+    }
+
+    /// Client-side validation for runtime project settings; the server repeats
+    /// every check, this only keeps the form friendly.
+    pub(super) fn validate_runtime(self, listen_port: u16) -> Result<(), String> {
+        if self.app_command.get_untracked().trim().is_empty() {
+            return Err(t!("website.err_app_command"));
+        }
+        let port = self
+            .app_port
+            .get_untracked()
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| t!("website.err_app_port"))?;
+        if port == listen_port {
+            return Err(t!("website.err_app_port"));
+        }
+        for line in self
+            .app_env
+            .get_untracked()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            let Some((key, _)) = line.split_once('=') else {
+                return Err(t!("website.err_app_env"));
+            };
+            let mut chars = key.chars();
+            let valid = chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !valid {
+                return Err(t!("website.err_app_env"));
+            }
+        }
+        let runtime = self.app_runtime.get_untracked();
+        if !runtime.trim().is_empty()
+            && !runtime
+                .trim()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"./_+-".contains(&b))
+        {
+            return Err(t!("website.err_app_runtime"));
+        }
+        Ok(())
+    }
+
+    fn rewrite_tab(self) -> View {
         let templates = signal(Vec::<(String, String)>::new());
         let error = signal(None::<String>);
         spawn(async move {
@@ -216,18 +331,6 @@ impl Draft {
                 .multiline(true)
                 .h(px(140.0)),
                 Some(t!("website.rewrite_hint")),
-            ))
-            .child(when(
-                move || kind.get() == "static",
-                move || {
-                    field_group(
-                        t!("website.php_fpm"),
-                        text_field("127.0.0.1:9000".into(), self.php_fpm, move |v| {
-                            self.php_fpm.set(v)
-                        }),
-                        Some(t!("website.php_hint")),
-                    )
-                },
             ))
     }
 
@@ -384,6 +487,7 @@ fn rules<T: Copy + PartialEq + 'static>(
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tab {
     Basic,
+    App,
     Rewrite,
     Proxy,
     Redirect,
@@ -392,14 +496,13 @@ pub(super) enum Tab {
     Config,
 }
 
-pub(super) fn tabs(ed: WebsiteEditor) -> View {
+pub(super) fn tabs(state: WebsiteState, ed: WebsiteEditor) -> View {
     use Tab::*;
     let tab = signal(Basic);
     let draft = ed.draft;
-    let labels = [
-        (Basic, t!("website.basic")),
+    let fixed = [
         (Rewrite, t!("website.rewrite")),
-        (Proxy, t!("website.kind_proxy")),
+        (Proxy, t!("website.tab_proxy")),
         (Redirect, t!("website.redirect")),
         (Hotlink, t!("website.hotlink")),
         (Logs, t!("website.logs")),
@@ -407,18 +510,151 @@ pub(super) fn tabs(ed: WebsiteEditor) -> View {
     ];
     stack()
         .child(
-            chip_group().children(labels.into_iter().map(move |(key, label)| {
-                filter_chip(label, move || tab.get() == key, move || tab.set(key))
-            })),
+            chip_group()
+                .child(filter_chip(
+                    t!("website.basic"),
+                    move || tab.get() == Basic,
+                    move || tab.set(Basic),
+                ))
+                .child(when(
+                    move || is_runtime_kind(&ed.kind.get()),
+                    move || {
+                        filter_chip(
+                            t!("website.app_tab"),
+                            move || tab.get() == App,
+                            move || tab.set(App),
+                        )
+                        .into_element()
+                    },
+                ))
+                .children(fixed.into_iter().map(move |(key, label)| {
+                    filter_chip(label, move || tab.get() == key, move || tab.set(key))
+                })),
         )
         .child(dynamic(move || match tab.get() {
-            Basic => basic_tab(ed),
-            Rewrite => draft.rewrite_tab(ed.kind),
+            Basic => basic_tab(state, ed),
+            App if is_runtime_kind(&ed.kind.get()) => app_tab(state, ed),
+            App => basic_tab(state, ed),
+            Rewrite => draft.rewrite_tab(),
             Proxy => draft.proxy_tab(),
             Redirect => draft.redirect_tab(),
             Hotlink => draft.hotlink_tab(),
             Logs => logs_tab(ed),
             Config => config_tab(ed),
+        }))
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+struct AppLogs {
+    #[serde(default)]
+    unit: String,
+    #[serde(default)]
+    lines: Vec<String>,
+}
+
+fn app_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
+    let kind = ed.kind.get();
+    let Some(id) = ed.id else {
+        return stack().child(hint(t!("website.app_save_first")));
+    };
+    let current = state
+        .apps
+        .with(|map| map.get(&id).cloned())
+        .unwrap_or_else(|| "unknown".into());
+    let busy = state.app_busy.get() == id;
+    let unit = format!("zaook-app-{}.service", ed.name.get_untracked());
+    let action_btn = |label: String, action: &'static str| {
+        button_secondary_state(
+            label,
+            move || state.app_busy.get() == id,
+            move || state.app_action(id, action),
+        )
+    };
+    let logs = signal(AppLogs::default());
+    let owner = Owner::current();
+    let live = signal(true);
+    let loading = signal(false);
+    let failure = signal(None::<String>);
+    let fetch = move || {
+        if loading.get_untracked() {
+            return;
+        }
+        loading.set(true);
+        crate::spawn_root(owner, async move {
+            match crate::api_get_authed::<AppLogs>(&format!("/api/v1/website/{id}/app/logs")).await
+            {
+                Ok(data) => {
+                    logs.set(data);
+                    failure.set(None);
+                }
+                Err(e) => failure.set(Some(e)),
+            }
+            loading.set(false);
+        });
+    };
+    fetch();
+    set_interval(Duration::from_secs(3), move || {
+        if live.get_untracked() {
+            fetch();
+        }
+    });
+    stack()
+        .child(hint(t!("website.app_hint", kind = kind_label(&kind))))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child({
+                            let tone = app_state_tone(&current);
+                            status_badge(app_state_label(&current), move || tone)
+                        })
+                        .child(hint(t!("website.app_unit", unit = unit))),
+                )
+                .child(
+                    action_group()
+                        .child(action_btn(t!("website.app_restart"), "restart"))
+                        .child(action_btn(t!("website.app_start"), "start"))
+                        .child(action_btn(t!("website.app_stop"), "stop")),
+                ),
+        )
+        .child(dynamic(move || {
+            if busy {
+                hint(t!("website.app_busy")).into_element()
+            } else {
+                view().into_element()
+            }
+        }))
+        .child(toolbar(
+            th(t!("website.app_logs")),
+            action_group()
+                .child(toggle(t!("website.app_live"), live))
+                .child(button_secondary_state(
+                    t!("common.refresh"),
+                    move || loading.get(),
+                    fetch,
+                )),
+        ))
+        .child(hint(t!("website.app_logs_hint")))
+        .child(dynamic(move || failure.get().map(error_state)))
+        .child(code_block(move || {
+            logs.with(|data| {
+                if data.lines.is_empty() {
+                    t!("website.app_logs_empty")
+                } else {
+                    data.lines.join("\n")
+                }
+            })
         }))
 }
 
@@ -619,6 +855,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn runtime_draft_validation_matches_server_rules() {
+        crate::with_page_owner(|| {
+            let draft = Draft::new(None);
+            assert!(draft.validate_runtime(80).is_err(), "empty command");
+            draft.app_command.set("npm start".into());
+            assert!(draft.validate_runtime(80).is_err(), "missing port");
+            draft.app_port.set("80".into());
+            assert!(draft.validate_runtime(80).is_err(), "port equals listen");
+            draft.app_port.set("3000".into());
+            assert!(draft.validate_runtime(80).is_ok());
+            draft.app_env.set("NODE_ENV=production\nBROKEN".into());
+            assert!(draft.validate_runtime(80).is_err(), "bad env line");
+            draft
+                .app_env
+                .set("NODE_ENV=production\nDATABASE_URL=postgres://x?a=b".into());
+            assert!(draft.validate_runtime(80).is_ok());
+            draft.app_runtime.set("node 20".into());
+            assert!(draft.validate_runtime(80).is_err(), "space in runtime");
+            draft.app_runtime.set("/usr/local/bin/node".into());
+            assert!(draft.validate_runtime(80).is_ok());
+            let payload = draft.payload();
+            assert_eq!(payload["app"]["command"], "npm start");
+            assert_eq!(payload["app"]["port"], 3000);
+            assert_eq!(payload["app"]["auto_restart"], true);
+        });
+    }
+
+    #[test]
     fn log_filter_switches_streams_without_changing_statistics() {
         let logs: Logs = serde_json::from_value(json!({
             "access":["GET /blog","POST /form","GET /docs"],"error":["timeout"],
@@ -663,6 +927,8 @@ mod tests {
             assert_eq!(payload["proxies"][0]["websocket"], true);
             assert_eq!(payload["redirects"][0]["code"], 302);
             assert_eq!(payload["error_log"], false);
+            assert_eq!(payload["app"]["port"], 0);
+            assert_eq!(payload["app"]["auto_restart"], true);
             let settings = serde_json::from_value(payload.clone()).unwrap();
             assert_eq!(Draft::new(Some(&settings)).payload(), payload);
         });

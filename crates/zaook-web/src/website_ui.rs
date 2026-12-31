@@ -3,6 +3,7 @@
 //! 布局遵循 `docs/ui-spec.md`：`page_shell` + `toolbar` + `table_panel` 系列，
 //! 弹窗统一使用 `modal_frame`。
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use nsh_base::theme;
@@ -10,7 +11,7 @@ use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-mod details;
+pub(crate) mod details;
 
 use crate::ui::{
     ModalFrame, Tone, button_danger, button_primary_state, button_secondary,
@@ -59,11 +60,45 @@ pub struct NginxInfo {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct AppStateItem {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct RuntimeTool {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct RuntimeInventory {
+    #[serde(default)]
+    pub php_fpm: Vec<RuntimeTool>,
+    #[serde(default)]
+    pub node: Vec<RuntimeTool>,
+    #[serde(default)]
+    pub python: Vec<RuntimeTool>,
+    #[serde(default)]
+    pub go: Vec<RuntimeTool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct WebsiteListData {
     #[serde(default)]
     pub nginx: NginxInfo,
     #[serde(default)]
     pub items: Vec<WebsiteItem>,
+    #[serde(default)]
+    pub apps: Vec<AppStateItem>,
+}
+
+fn is_runtime_kind(kind: &str) -> bool {
+    matches!(kind, "node" | "python" | "go" | "other")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -168,11 +203,17 @@ impl WebsiteEditor {
         let kind = self.kind.get_untracked();
         let root = self.root_dir.get_untracked();
         let upstream = self.upstream.get_untracked();
-        if kind == "static" && !root.trim().starts_with('/') {
+        if kind != "proxy" && !root.trim().starts_with('/') {
             return Err(t!("website.err_root"));
         }
-        if kind == "proxy" && !upstream.contains(':') {
+        if kind == "proxy" && (!upstream.contains(':') || upstream.contains("://")) {
             return Err(t!("website.err_upstream"));
+        }
+        if kind == "php" && self.draft.php_fpm_value().is_empty() {
+            return Err(t!("website.err_php_fpm"));
+        }
+        if is_runtime_kind(&kind) {
+            self.draft.validate_runtime(port)?;
         }
         Ok(json!({
             "id":self.id.unwrap_or_default(),"name":name,"domains":domains,"kind":kind,
@@ -195,6 +236,9 @@ pub struct WebsiteState {
     editor: Signal<Option<Rc<WebsiteItem>>>,
     pub confirm: Signal<Option<Rc<DeleteTarget>>>,
     pub busy_id: Signal<i64>,
+    pub apps: Signal<BTreeMap<i64, String>>,
+    pub app_busy: Signal<i64>,
+    pub runtimes: Signal<RuntimeInventory>,
 }
 
 impl WebsiteState {
@@ -210,7 +254,49 @@ impl WebsiteState {
             editor: signal(None),
             confirm: signal(None),
             busy_id: signal(0),
+            apps: signal(BTreeMap::new()),
+            app_busy: signal(0),
+            runtimes: signal(RuntimeInventory::default()),
         }
+    }
+
+    fn load_runtimes(self) {
+        crate::spawn_root(self.owner, async move {
+            if let Ok(data) =
+                crate::api_get_authed::<RuntimeInventory>("/api/v1/website/runtimes").await
+            {
+                self.runtimes.set(data);
+            }
+        });
+    }
+
+    pub(super) fn app_action(self, id: i64, action: &'static str) {
+        if self.app_busy.get_untracked() != 0 {
+            return;
+        }
+        self.app_busy.set(id);
+        self.error.set(None);
+        self.notice.set(None);
+        crate::spawn_root(self.owner, async move {
+            let path = format!("/api/v1/websites/{id}/app/{action}");
+            let res: Result<AppStateItem, String> =
+                crate::api_post_authed::<AppStateItem>(&path, &json!({})).await;
+            self.app_busy.set(0);
+            match res {
+                Ok(item) => {
+                    self.apps.update(|map| {
+                        map.insert(id, item.state);
+                    });
+                    let key = match action {
+                        "start" => "website.app_started_toast",
+                        "stop" => "website.app_stopped_toast",
+                        _ => "website.app_restarted_toast",
+                    };
+                    self.notice.set(Some(SharedString::from(nsh_core::t!(key))));
+                }
+                Err(e) => self.error.set(Some(SharedString::from(e))),
+            }
+        });
     }
 
     pub fn load(self) {
@@ -221,6 +307,12 @@ impl WebsiteState {
                 Ok(data) => {
                     self.nginx.set(data.nginx);
                     self.items.set(data.items);
+                    self.apps.set(
+                        data.apps
+                            .into_iter()
+                            .map(|item| (item.id, item.state))
+                            .collect(),
+                    );
                     self.loaded.set(true);
                 }
                 Err(e) => self.error.set(Some(SharedString::from(e))),
@@ -231,11 +323,13 @@ impl WebsiteState {
 
     fn open_create(self) {
         self.notice.set(None);
+        self.load_runtimes();
         self.editor.set(Some(Rc::new(WebsiteItem::default())));
     }
 
     fn open_edit(self, item: Rc<WebsiteItem>) {
         self.notice.set(None);
+        self.load_runtimes();
         self.editor.set(Some(item));
     }
 
@@ -343,16 +437,121 @@ impl Default for WebsiteState {
 }
 
 fn kind_label(kind: &str) -> SharedString {
-    if kind == "proxy" {
-        SharedString::from(nsh_core::t!("website.kind_proxy"))
-    } else {
-        SharedString::from(nsh_core::t!("website.kind_static"))
+    let key = match kind {
+        "php" => "website.kind_php",
+        "proxy" => "website.kind_proxy",
+        "node" => "website.kind_node",
+        "python" => "website.kind_python",
+        "go" => "website.kind_go",
+        "other" => "website.kind_other",
+        _ => "website.kind_static",
+    };
+    SharedString::from(nsh_core::t!(key))
+}
+
+fn app_state_label(state: &str) -> SharedString {
+    let key = match state {
+        "active" => "website.app_state_active",
+        "inactive" => "website.app_state_inactive",
+        "failed" => "website.app_state_failed",
+        "activating" | "deactivating" | "reloading" => "website.app_state_pending",
+        "unavailable" => "website.app_state_unavailable",
+        _ => "website.app_state_unknown",
+    };
+    SharedString::from(nsh_core::t!(key))
+}
+
+fn app_state_tone(state: &str) -> Tone {
+    match state {
+        "active" => Tone::Success,
+        "failed" => Tone::Danger,
+        "inactive" => Tone::Muted,
+        "activating" | "deactivating" | "reloading" | "unavailable" => Tone::Warning,
+        _ => Tone::Muted,
     }
+}
+
+fn runtime_presets(kind: &str) -> Vec<(&'static str, &'static str)> {
+    match kind {
+        "node" => vec![
+            ("npm start", "npm start"),
+            ("npm run dev", "npm run dev"),
+            ("node server.js", "node server.js"),
+        ],
+        "python" => vec![
+            ("uvicorn", "uvicorn main:app --host 127.0.0.1 --port {port}"),
+            ("flask", "flask run --host 127.0.0.1 --port {port}"),
+            ("python3 app.py", "python3 app.py"),
+        ],
+        "go" => vec![("go run .", "go run ."), ("./main", "./main")],
+        _ => Vec::new(),
+    }
+}
+
+fn runtime_tools(state: WebsiteState, kind: &str) -> Vec<RuntimeTool> {
+    let inventory = state.runtimes.get();
+    match kind {
+        "node" => inventory.node,
+        "python" => inventory.python,
+        "go" => inventory.go,
+        "php" => inventory.php_fpm,
+        _ => Vec::new(),
+    }
+}
+
+fn text_input(label: String, placeholder: String, value: Signal<String>) -> View {
+    form_cell(field_group(
+        label,
+        text_field(placeholder, value, move |v| value.set(v)),
+        None,
+    ))
+}
+
+fn text_input_hint(
+    label: String,
+    placeholder: String,
+    value: Signal<String>,
+    hint: String,
+) -> View {
+    form_cell(field_group(
+        label,
+        text_field(placeholder, value, move |v| value.set(v)),
+        Some(hint),
+    ))
+}
+
+fn kind_chip(ed: WebsiteEditor, kind: &'static str) -> impl IntoElement {
+    filter_chip(
+        kind_label(kind).to_string(),
+        move || ed.kind.get() == kind,
+        move || ed.kind.set(kind.into()),
+    )
+}
+
+fn option_chip(label: String, value: String, target: Signal<String>) -> impl IntoElement {
+    dynamic(move || {
+        let active = target.get() == value;
+        let next = value.clone();
+        filter_chip(
+            label.clone(),
+            move || active,
+            move || target.set(next.clone()),
+        )
+    })
+}
+
+fn option_chips(options: Vec<RuntimeTool>, target: Signal<String>) -> impl IntoElement {
+    chip_group().children(
+        options
+            .into_iter()
+            .map(move |option| option_chip(option.label, option.value, target)),
+    )
 }
 
 pub fn website_page() -> impl IntoElement {
     let state = WebsiteState::new();
     state.load();
+    state.load_runtimes();
     page_view(state)
 }
 
@@ -452,13 +651,13 @@ fn body_view(state: WebsiteState) -> View {
                 )
                 .child(
                     view()
-                        .w(px(88.0))
+                        .w(px(116.0))
                         .flex_none()
                         .child(th(nsh_core::t!("website.col_status"))),
                 )
                 .child(
                     view()
-                        .w(px(196.0))
+                        .w(px(252.0))
                         .flex_none()
                         .child(th(nsh_core::t!("website.col_actions"))),
                 )
@@ -480,10 +679,15 @@ fn body_view(state: WebsiteState) -> View {
             }
             return view();
         }
-        view().w_full().min_w(px(0.0)).flex_col().children(
-            list.into_iter()
-                .map(|item| site_row(state, item, compact.get())),
-        )
+        let apps = state.apps.get();
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .children(list.into_iter().map(|item| {
+                let app_state = apps.get(&item.id).cloned();
+                site_row(state, item, compact.get(), app_state)
+            }))
     }));
 
     view()
@@ -520,25 +724,38 @@ fn body_view(state: WebsiteState) -> View {
         .child(table)
 }
 
-fn site_row(state: WebsiteState, item: WebsiteItem, compact: bool) -> View {
+fn site_row(
+    state: WebsiteState,
+    item: WebsiteItem,
+    compact: bool,
+    app_state: Option<String>,
+) -> View {
     let item = Rc::new(item);
     let id = item.id;
     let enabled = item.enabled;
+    let runtime = is_runtime_kind(&item.kind);
     let edit_item = item.clone();
     let delete_item = Rc::new(DeleteTarget {
         id,
         name: item.name.clone(),
     });
-    let actions = action_group()
-        .child(button_secondary_state(
-            if enabled {
-                t!("website.btn_disable")
-            } else {
-                t!("website.btn_enable")
-            },
-            move || state.busy_id.get() == id,
-            move || state.toggle(id, !enabled),
-        ))
+    let mut actions = action_group().child(button_secondary_state(
+        if enabled {
+            t!("website.btn_disable")
+        } else {
+            t!("website.btn_enable")
+        },
+        move || state.busy_id.get() == id,
+        move || state.toggle(id, !enabled),
+    ));
+    if runtime && enabled {
+        actions = actions.child(button_secondary_state(
+            t!("website.app_restart"),
+            move || state.app_busy.get() == id,
+            move || state.app_action(id, "restart"),
+        ));
+    }
+    let actions = actions
         .child(button_secondary(t!("website.btn_edit"), move || {
             state.open_edit(edit_item.clone())
         }))
@@ -553,22 +770,37 @@ fn site_row(state: WebsiteState, item: WebsiteItem, compact: bool) -> View {
         },
         move || if enabled { Tone::Success } else { Tone::Muted },
     );
+    let app_badge = app_state.as_deref().map(|st| {
+        let tone = app_state_tone(st);
+        status_badge(app_state_label(st), move || tone)
+    });
     let domains = if item.domains.is_empty() {
         "—".to_string()
     } else {
         item.domains.join(", ")
     };
-    let root_hint = if item.kind == "proxy" {
-        format!("→ {}", item.upstream)
-    } else {
-        item.root_dir.clone()
+    let root_hint = match item.kind.as_str() {
+        "proxy" => format!("→ {}", item.upstream),
+        kind if is_runtime_kind(kind) => format!(
+            "{} → 127.0.0.1:{}",
+            item.root_dir,
+            item.settings
+                .as_ref()
+                .map(|s| s.app.port)
+                .unwrap_or_default()
+        ),
+        _ => item.root_dir.clone(),
     };
     if compact {
+        let mut badges = action_group().child(status);
+        if let Some(badge) = app_badge.clone() {
+            badges = badges.child(badge);
+        }
         return table_row()
             .flex_col()
             .items_start()
             .gap(px(6.0))
-            .child(action_group().child(td(item.name.clone())).child(status))
+            .child(action_group().child(td(item.name.clone())).child(badges))
             .child(td_muted(format!(
                 "{} · {} :{}",
                 kind_label(&item.kind),
@@ -585,6 +817,15 @@ fn site_row(state: WebsiteState, item: WebsiteItem, compact: bool) -> View {
         .gap(px(2.0))
         .child(td(item.name.clone()))
         .child(td_muted(root_hint));
+    let mut status_col = view()
+        .w(px(116.0))
+        .flex_none()
+        .flex_col()
+        .gap(px(4.0))
+        .child(status);
+    if let Some(badge) = app_badge {
+        status_col = status_col.child(badge);
+    }
 
     table_row()
         .child(name_col)
@@ -601,8 +842,8 @@ fn site_row(state: WebsiteState, item: WebsiteItem, compact: bool) -> View {
                 .flex_none()
                 .child(td(format!(":{}", item.listen_port))),
         )
-        .child(view().w(px(88.0)).flex_none().child(status))
-        .child(view().w(px(196.0)).flex_none().child(actions))
+        .child(status_col)
+        .child(view().w(px(252.0)).flex_none().child(actions))
 }
 
 fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
@@ -657,44 +898,35 @@ fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
                 )),
         );
     modal_frame(
-        ModalFrame::new(title, 780.0, on_close, details::tabs(ed))
+        ModalFrame::new(title, 820.0, on_close, details::tabs(state, ed))
             .subtitle(t!("website.editor_hint"))
             .footer(footer),
     )
 }
 
-fn basic_tab(ed: WebsiteEditor) -> View {
-    let input = |label: String, placeholder: String, value: Signal<String>| {
-        form_cell(field_group(
-            label,
-            text_field(placeholder, value, move |v| value.set(v)),
-            None,
-        ))
-    };
+fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
+    let draft = ed.draft;
     let kinds = chip_group()
-        .child(filter_chip(
-            t!("website.kind_static"),
-            move || ed.kind.get() == "static",
-            move || ed.kind.set("static".into()),
-        ))
-        .child(filter_chip(
-            t!("website.kind_proxy"),
-            move || ed.kind.get() == "proxy",
-            move || ed.kind.set("proxy".into()),
-        ));
-    view()
+        .child(kind_chip(ed, "static"))
+        .child(kind_chip(ed, "php"))
+        .child(kind_chip(ed, "proxy"))
+        .child(kind_chip(ed, "node"))
+        .child(kind_chip(ed, "python"))
+        .child(kind_chip(ed, "go"))
+        .child(kind_chip(ed, "other"));
+    let mut form = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(12.0))
         .child(
             form_grid()
-                .child(input(
+                .child(text_input(
                     t!("website.field_name"),
                     t!("website.field_name_placeholder"),
                     ed.name,
                 ))
-                .child(input(
+                .child(text_input(
                     t!("website.field_port"),
                     t!("website.field_port_placeholder"),
                     ed.port,
@@ -710,39 +942,154 @@ fn basic_tab(ed: WebsiteEditor) -> View {
             Some(t!("website.field_domains_hint")),
         ))
         .child(field_group(t!("website.field_kind"), kinds, None))
-        .child(dynamic(move || {
-            form_grid().child(if ed.kind.get() == "static" {
-                input(
-                    t!("website.field_root"),
-                    t!("website.field_root_placeholder"),
-                    ed.root_dir,
-                )
-            } else {
-                input(
-                    t!("website.field_upstream"),
-                    t!("website.field_upstream_placeholder"),
-                    ed.upstream,
-                )
-            })
-        }))
+        .child(dynamic(move || match ed.kind.get().as_str() {
+            "proxy" => view().child(text_input(
+                t!("website.field_upstream"),
+                t!("website.field_upstream_placeholder"),
+                ed.upstream,
+            )),
+            "static" => view().child(text_input(
+                t!("website.field_root"),
+                t!("website.field_root_placeholder"),
+                ed.root_dir,
+            )),
+            "php" => {
+                let options = runtime_tools(state, "php");
+                let mut col = view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(text_input(
+                        t!("website.field_root"),
+                        t!("website.field_root_placeholder"),
+                        ed.root_dir,
+                    ))
+                    .child(field_group(
+                        t!("website.field_php_fpm"),
+                        text_field(
+                            "unix:/run/php/php8.3-fpm.sock".into(),
+                            draft.php_fpm,
+                            move |v| draft.php_fpm.set(v),
+                        ),
+                        Some(t!("website.field_php_fpm_hint")),
+                    ));
+                if !options.is_empty() {
+                    col = col.child(field_group(
+                        t!("website.php_fpm_detected"),
+                        option_chips(options, draft.php_fpm),
+                        None,
+                    ));
+                }
+                col
+            }
+            kind if is_runtime_kind(kind) => {
+                let tools = runtime_tools(state, kind);
+                let presets = runtime_presets(kind);
+                let mut col = view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        form_grid()
+                            .child(text_input(
+                                t!("website.field_project_dir"),
+                                t!("website.field_root_placeholder"),
+                                ed.root_dir,
+                            ))
+                            .child(text_input_hint(
+                                t!("website.field_app_port"),
+                                "3000".into(),
+                                draft.app_port,
+                                t!("website.field_app_port_hint"),
+                            )),
+                    );
+                if !tools.is_empty() {
+                    col = col.child(field_group(
+                        t!("website.runtime_detected"),
+                        option_chips(tools, draft.app_runtime),
+                        None,
+                    ));
+                }
+                col = col
+                    .child(text_input_hint(
+                        t!("website.field_app_runtime"),
+                        "/usr/bin/node".into(),
+                        draft.app_runtime,
+                        t!("website.field_app_runtime_hint"),
+                    ))
+                    .child(field_group(
+                        t!("website.field_app_command"),
+                        text_field("npm start".into(), draft.app_command, move |v| {
+                            draft.app_command.set(v)
+                        })
+                        .multiline(true)
+                        .h(px(64.0)),
+                        Some(t!("website.field_app_command_hint")),
+                    ));
+                if !presets.is_empty() {
+                    let port = draft.app_port.get_untracked();
+                    let port = if port.trim().is_empty() {
+                        "3000".to_string()
+                    } else {
+                        port.trim().to_string()
+                    };
+                    col = col.child(field_group(
+                        t!("website.app_presets"),
+                        chip_group().children(presets.into_iter().map(move |(label, template)| {
+                            let command = template.replace("{port}", &port);
+                            filter_chip(
+                                label.to_string(),
+                                || false,
+                                move || draft.app_command.set(command.clone()),
+                            )
+                        })),
+                        None,
+                    ));
+                }
+                col.child(field_group(
+                    t!("website.field_app_env"),
+                    text_field("NODE_ENV=production".into(), draft.app_env, move |v| {
+                        draft.app_env.set(v)
+                    })
+                    .multiline(true)
+                    .h(px(84.0)),
+                    Some(t!("website.field_app_env_hint")),
+                ))
+                .child(chip_group().child(filter_chip(
+                    t!("website.field_app_auto_restart"),
+                    move || draft.app_auto_restart.get(),
+                    move || draft.app_auto_restart.update(|v| *v = !*v),
+                )))
+            }
+            _ => view(),
+        }));
+    form = form
         .child(
             form_grid()
-                .child(input(
+                .child(text_input(
                     t!("website.field_ssl_cert"),
                     "/etc/ssl/fullchain.pem".into(),
                     ed.ssl_cert,
                 ))
-                .child(input(
+                .child(text_input(
                     t!("website.field_ssl_key"),
                     "/etc/ssl/privkey.pem".into(),
                     ed.ssl_key,
                 )),
         )
+        .child(
+            text(nsh_core::t!("website.ssl_hint"))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
         .child(chip_group().child(filter_chip(
             t!("website.field_enabled"),
             move || ed.enabled.get(),
             move || ed.enabled.update(|v| *v = !*v),
-        )))
+        )));
+    form
 }
 
 fn delete_modal(state: WebsiteState, target: Rc<DeleteTarget>) -> impl IntoElement {
@@ -795,15 +1142,34 @@ mod tests {
     #[component]
     fn WebsiteSurface() -> impl IntoElement {
         let state = WebsiteState::new();
-        state.items.set(vec![WebsiteItem {
-            id: 7,
-            name: "demo".into(),
-            domains: vec!["demo.test".into()],
-            root_dir: "/srv/www".into(),
-            listen_port: 80,
-            kind: "static".into(),
-            ..WebsiteItem::default()
-        }]);
+        state.items.set(vec![
+            WebsiteItem {
+                id: 7,
+                name: "demo".into(),
+                domains: vec!["demo.test".into()],
+                root_dir: "/srv/www".into(),
+                listen_port: 80,
+                kind: "static".into(),
+                ..WebsiteItem::default()
+            },
+            WebsiteItem {
+                id: 8,
+                name: "api".into(),
+                domains: vec!["api.test".into()],
+                root_dir: "/srv/api".into(),
+                listen_port: 80,
+                kind: "node".into(),
+                enabled: true,
+                settings: Some(
+                    serde_json::from_value(json!({
+                        "app":{"runtime":"node","command":"npm start","port":3000,"env":"","auto_restart":true}
+                    }))
+                    .unwrap(),
+                ),
+                ..WebsiteItem::default()
+            },
+        ]);
+        state.apps.set(BTreeMap::from([(8, "active".to_string())]));
         page_view(state)
     }
 
@@ -821,8 +1187,10 @@ mod tests {
             let mut mounted = core.commit().unwrap().items;
             for (button, expected) in [
                 ("website.btn_edit", "website.field_domains"),
+                ("website.kind_php", "website.field_php_fpm"),
+                ("website.kind_node", "website.field_app_command"),
                 ("website.rewrite", "website.rewrite_rule"),
-                ("website.kind_proxy", "website.proxy_add"),
+                ("website.tab_proxy", "website.proxy_add"),
                 ("website.proxy_add", "website.host"),
                 ("website.redirect", "website.redirect_add"),
                 ("website.redirect_add", "302"),
@@ -859,5 +1227,51 @@ mod tests {
                 mounted.extend(changes);
             }
         }
+    }
+
+    #[test]
+    fn runtime_payload_validation_matches_server_contract() {
+        crate::with_page_owner(|| {
+            let item = WebsiteItem {
+                id: 9,
+                name: "api".into(),
+                domains: vec!["api.test".into()],
+                kind: "node".into(),
+                root_dir: "/srv/api".into(),
+                listen_port: 80,
+                enabled: true,
+                ..WebsiteItem::default()
+            };
+            let ed = WebsiteEditor::new(Some(&item));
+            assert!(ed.payload().is_err(), "command required");
+            ed.draft.app_command.set("npm start".into());
+            ed.draft.app_port.set("80".into());
+            assert!(
+                ed.payload().is_err(),
+                "app port must differ from listen port"
+            );
+            ed.draft.app_port.set("3000".into());
+            let body = ed.payload().unwrap();
+            assert_eq!(body["kind"], "node");
+            assert_eq!(body["settings"]["app"]["command"], "npm start");
+            assert_eq!(body["settings"]["app"]["port"], 3000);
+            ed.draft.app_env.set("BAD LINE".into());
+            assert!(ed.payload().is_err(), "env must be KEY=VALUE");
+            ed.draft.app_env.set("NODE_ENV=production".into());
+            assert!(ed.payload().is_ok());
+            ed.kind.set("php".into());
+            assert!(ed.payload().is_err(), "php requires php_fpm");
+            ed.draft.php_fpm.set("unix:/run/php/php8.3-fpm.sock".into());
+            assert!(ed.payload().is_ok());
+            ed.kind.set("proxy".into());
+            assert!(ed.payload().is_err(), "proxy requires upstream");
+            ed.upstream.set("127.0.0.1:8080".into());
+            assert!(ed.payload().is_ok());
+            let kind = kind_label("node");
+            assert_eq!(
+                kind.to_string(),
+                nsh_core::t!("website.kind_node").to_string()
+            );
+        });
     }
 }
