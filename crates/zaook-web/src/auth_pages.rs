@@ -493,6 +493,16 @@ fn step_indicator(step: Signal<u8>) -> View {
         )
 }
 
+/// Mirrors the backend `validate_username`: ASCII letters, digits, `_` or `-`,
+/// 3-32 bytes. Byte length and char length agree for this character set.
+fn valid_onboarding_username(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (3..=32).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
 fn step_header(title: String, desc: String) -> View {
     view()
         .w_full()
@@ -777,10 +787,9 @@ fn step_admin(
                     || false,
                     move || {
                         let name = username.get_untracked();
-                        let name_len = name.trim().chars().count();
-                        if !(3..=32).contains(&name_len) {
+                        if !valid_onboarding_username(name.trim()) {
                             error.set(SharedString::from(nsh_core::t!(
-                                "auth.onboarding.admin.error_username"
+                                "settings.users_error_username"
                             )));
                             return;
                         }
@@ -982,4 +991,122 @@ fn step_confirm(
                     on_submit,
                 )),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+
+    #[test]
+    fn onboarding_username_matches_backend_validation() {
+        assert!(valid_onboarding_username("admin"));
+        assert!(valid_onboarding_username("a_1-b"));
+        assert!(valid_onboarding_username(&"a".repeat(32)));
+        assert!(!valid_onboarding_username("ab"));
+        assert!(!valid_onboarding_username(&"a".repeat(33)));
+        assert!(!valid_onboarding_username("中文名"));
+        assert!(!valid_onboarding_username("bad name"));
+        assert!(!valid_onboarding_username("user@example"));
+        assert!(!valid_onboarding_username(""));
+    }
+
+    thread_local! {
+        static ADMIN_STEP_LABELS: std::cell::RefCell<Option<(String, String)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[component]
+    fn AdminStepSurface() -> impl IntoElement {
+        let username = signal("中文名".to_string());
+        let password = signal("Str0ng-pass".to_string());
+        let confirm = signal("Str0ng-pass".to_string());
+        let error = signal(SharedString::from(""));
+        let step = signal(2_u8);
+        ADMIN_STEP_LABELS.with(|cell| {
+            *cell.borrow_mut() = Some((
+                nsh_core::t!("common.next").to_string(),
+                nsh_core::t!("settings.users_error_username").to_string(),
+            ))
+        });
+        step_admin(username, password, confirm, error, step)
+    }
+
+    fn node_for(items: &[MountItem], label: &str) -> nsh_core::NodeId {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == label => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text: {label}"))
+    }
+
+    fn press(
+        core: &mut Core<ApproxTextEngine>,
+        items: &[MountItem],
+        label: &str,
+    ) -> Vec<MountItem> {
+        let mut target = node_for(items, label);
+        while !core.listens(target, EventKind::Press) {
+            target = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == target => Some(*parent),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing press target: {label}"));
+        }
+        core.component_event(target, EventKind::Press, &EventPayload::None);
+        core.commit().map(|b| b.items).unwrap_or_default()
+    }
+
+    #[test]
+    fn onboarding_step_admin_rejects_username_backend_would_reject() {
+        let size = Size::new(Points(1280.), Points(800.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<AdminStepSurface>(|| ()));
+        let init = core.commit().unwrap().items;
+        let (next_label, error_label) =
+            ADMIN_STEP_LABELS.with(|cell| cell.borrow().clone().unwrap());
+        let has_text = |items: &[MountItem], needle: &str| {
+            items.iter().any(|item| match item {
+                MountItem::Text { text, .. } => text.text.contains(needle),
+                _ => false,
+            })
+        };
+        assert!(!has_text(&init, &error_label));
+
+        let after_invalid = press(&mut core, &init, &next_label);
+        assert!(has_text(&after_invalid, &error_label));
+
+        let username_input = init
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Create { id, .. } if core.listens(*id, EventKind::ChangeText) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("username input");
+        core.component_event(
+            username_input,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "admin".into(),
+                count: 1,
+            },
+        );
+        let mut mounted = init.clone();
+        mounted.extend(after_invalid.clone());
+        let after_valid = press(&mut core, &mounted, &next_label);
+        assert!(!has_text(&after_valid, &error_label));
+    }
 }

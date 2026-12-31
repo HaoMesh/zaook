@@ -39,41 +39,87 @@ struct Receipt {
 }
 
 #[derive(Clone, Copy)]
-struct Panel {
+pub(super) struct Panel {
     owner: Owner,
-    bot_id: i64,
+    pub(super) bot_id: Signal<i64>,
+    revision: Signal<u64>,
     items: Signal<Vec<Hook>>,
     can_run: Signal<bool>,
     can_manage: Signal<bool>,
     bot_enabled: Signal<bool>,
-    loaded: Signal<bool>,
-    busy: Signal<bool>,
+    pub(super) loaded: Signal<bool>,
+    pub(super) busy: Signal<bool>,
     message: Signal<Option<(String, bool)>>,
     editor: Signal<Option<Hook>>,
     deleting: Signal<Option<i64>>,
 }
 
 impl Panel {
+    pub(super) fn new() -> Self {
+        Self {
+            owner: Owner::current(),
+            bot_id: signal(0),
+            revision: signal(0),
+            items: signal(Vec::new()),
+            can_run: signal(false),
+            can_manage: signal(false),
+            bot_enabled: signal(false),
+            loaded: signal(false),
+            busy: signal(false),
+            message: signal(None),
+            editor: signal(None),
+            deleting: signal(None),
+        }
+    }
+
+    pub(super) fn switch_bot(self, bot_id: i64) {
+        self.revision.update(|r| *r = r.wrapping_add(1));
+        self.bot_id.set(bot_id);
+        self.items.set(Vec::new());
+        self.can_run.set(false);
+        self.can_manage.set(false);
+        self.bot_enabled.set(false);
+        self.loaded.set(false);
+        self.busy.set(false);
+        self.message.set(None);
+        self.editor.set(None);
+        self.deleting.set(None);
+    }
+
+    pub(super) fn refresh(self) {
+        self.request(self.load());
+    }
+
     fn base(self) -> String {
-        format!("{BOTS}/{}/hooks", self.bot_id)
+        format!("{BOTS}/{}/hooks", self.bot_id.get_untracked())
     }
 
     fn request(self, action: impl Future<Output = Result<(), String>> + 'static) {
         if self.busy.get_untracked() {
             return;
         }
+        let revision = self.revision.get_untracked();
         self.busy.set(true);
         self.message.set(None);
         crate::spawn_root(self.owner, async move {
-            if let Err(error) = action.await {
+            if let Err(error) = action.await
+                && revision == self.revision.get_untracked()
+            {
                 self.message.set(Some((error, false)));
             }
-            self.busy.set(false);
+            if revision == self.revision.get_untracked() {
+                self.busy.set(false);
+            }
         });
     }
 
     async fn load(self) -> Result<(), String> {
+        let revision = self.revision.get_untracked();
+        let bot_id = self.bot_id.get_untracked();
         let data: Hooks = crate::api_get_authed(&self.base()).await?;
+        if revision != self.revision.get_untracked() || bot_id != self.bot_id.get_untracked() {
+            return Ok(());
+        }
         self.can_manage.set(data.can_manage);
         self.can_run.set(data.can_run);
         self.bot_enabled.set(data.bot_enabled);
@@ -124,21 +170,7 @@ fn endpoint(id: i64) -> String {
     format!("{TRIGGERS}/hooks/{id}/run")
 }
 
-pub(super) fn panel(bot_id: i64, wide: Memo<bool>) -> View {
-    let st = Panel {
-        owner: Owner::current(),
-        bot_id,
-        items: signal(Vec::new()),
-        can_run: signal(false),
-        can_manage: signal(false),
-        bot_enabled: signal(false),
-        loaded: signal(false),
-        busy: signal(false),
-        message: signal(None),
-        editor: signal(None),
-        deleting: signal(None),
-    };
-    st.request(st.load());
+pub(super) fn panel(st: Panel, wide: Memo<bool>) -> View {
     let locked =
         move || st.busy.get() || st.editor.with(Option::is_some) || st.deleting.get().is_some();
     let controls = action_group()
@@ -192,6 +224,28 @@ pub(super) fn panel(bot_id: i64, wide: Memo<bool>) -> View {
     section("内部 Webhook", Some("仅运行此 Bot 已绑定、当前账号有权使用的只读工具。事件编号只用于去重，不进入任务或模型。".into()), body)
 }
 
+fn validate_hook_input(
+    name: &str,
+    task: &str,
+    cooldown: &str,
+) -> Result<(String, String, i64), String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(nsh_core::t!("bot_ui.hook_name_invalid").to_string());
+    }
+    let task = task.trim();
+    if task.chars().count() > 500 {
+        return Err(nsh_core::t!("bot_ui.hook_task_invalid").to_string());
+    }
+    let seconds = cooldown
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|n| (60..=86400).contains(n))
+        .ok_or_else(|| nsh_core::t!("bot_ui.hook_cooldown_invalid").to_string())?;
+    Ok((name.to_string(), task.to_string(), seconds))
+}
+
 fn editor(st: Panel, hook: Hook) -> View {
     let id = (hook.id != 0).then_some(hook.id);
     let name = signal(hook.name);
@@ -207,11 +261,19 @@ fn editor(st: Panel, hook: Hook) -> View {
         .child(check_row("启用 Webhook", move || enabled.get(), busy, move |on| enabled.set(on)))
         .child(action_group()
             .child(button_primary_state(if id.is_some() { "保存修改" } else { "创建 Webhook" }, move || busy() || name.with(|s| s.trim().is_empty()), move || {
-                let Some(seconds) = cooldown.with_untracked(|s| s.trim().parse::<i64>().ok()).filter(|n| (60..=86400).contains(n)) else {
-                    st.message.set(Some(("请填写 60–86400 之间的整数秒。".into(), false)));
-                    return;
+                let input = validate_hook_input(
+                    &name.get_untracked(),
+                    &task.get_untracked(),
+                    &cooldown.get_untracked(),
+                );
+                let (name, task, seconds) = match input {
+                    Ok(value) => value,
+                    Err(error) => {
+                        st.message.set(Some((error, false)));
+                        return;
+                    }
                 };
-                st.save(id, json!({"name": name.get_untracked(), "task": task.get_untracked(), "enabled": enabled.get_untracked(), "cooldown_secs": seconds}));
+                st.save(id, json!({"name": name, "task": task, "enabled": enabled.get_untracked(), "cooldown_secs": seconds}));
             }))
             .child(button_secondary_state("取消", busy, move || {
                 st.editor.set(None);
@@ -280,5 +342,35 @@ fn row(st: Panel, wide: Memo<bool>, hook: Hook) -> View {
         table_row().child(toolbar(info, actions))
     } else {
         table_row().child(column().gap(px(6.0)).child(info).child(actions))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_form_validates_name_task_and_cooldown_against_backend_limits() {
+        crate::with_page_owner(|| {
+            assert_eq!(
+                validate_hook_input(" 部署后巡检 ", " 总结健康状态 ", " 1800 "),
+                Ok(("部署后巡检".into(), "总结健康状态".into(), 1800))
+            );
+            assert_eq!(
+                validate_hook_input("ok", "", "60"),
+                Ok(("ok".into(), String::new(), 60))
+            );
+            assert_eq!(
+                validate_hook_input("ok", "", "86400"),
+                Ok(("ok".into(), String::new(), 86400))
+            );
+            assert!(validate_hook_input("", "", "60").is_err());
+            assert!(validate_hook_input(&"a".repeat(65), "", "60").is_err());
+            assert!(validate_hook_input("a\0b", "", "60").is_err());
+            assert!(validate_hook_input("ok", &"x".repeat(501), "60").is_err());
+            for bad in ["", "59", "86401", "-1", "1800.5", "1e3"] {
+                assert!(validate_hook_input("ok", "", bad).is_err(), "{bad:?}");
+            }
+        });
     }
 }

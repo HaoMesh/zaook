@@ -218,27 +218,6 @@ impl ModulesState {
         })
     }
 
-    pub fn request_install(&self, slug: &'static str) {
-        let app_id = match install_app_id(slug) {
-            Some(id) => id,
-            None => return,
-        };
-        let owner = self.inner.owner;
-        let token = crate::session_token();
-        let csrf = crate::session_csrf();
-        let body = json!({ "app_id": app_id, "action": "install" });
-        crate::spawn_root(owner, async move {
-            let _ = crate::api_send(
-                "POST",
-                "/api/v1/apps/plans",
-                Some(&body),
-                token.as_deref(),
-                csrf.as_deref(),
-            )
-            .await;
-        });
-    }
-
     pub fn confirm_install(&self, slug: &'static str, on_done: impl Fn(Option<String>) + 'static) {
         let app_id = match install_app_id(slug) {
             Some(id) => id,
@@ -255,7 +234,7 @@ impl ModulesState {
             let plan_res = crate::api_send(
                 "POST",
                 "/api/v1/apps/plans",
-                Some(&json!({ "app_id": app_id, "action": "install" })),
+                Some(&install_plan_payload(app_id)),
                 token.as_deref(),
                 csrf.as_deref(),
             )
@@ -275,7 +254,6 @@ impl ModulesState {
                         return;
                     }
                 };
-            let plan = plan.get("data").cloned().unwrap_or(plan);
             let plan_id = plan
                 .get("plan_id")
                 .and_then(|v| v.as_str())
@@ -438,6 +416,11 @@ impl ModulesState {
 // ---------------------------------------------------------------------------
 // 辅助函数
 // ---------------------------------------------------------------------------
+
+/// 内置面板应用在后端 `create_plan` 中仅接受 enable / disable，安装入口走 enable 计划。
+fn install_plan_payload(app_id: &str) -> Value {
+    json!({ "app_id": app_id, "action": "enable" })
+}
 
 fn encode_segment(raw: &str) -> String {
     use std::fmt::Write;
@@ -725,7 +708,8 @@ fn detail_modal(state: ModulesState, mod_id: String) -> impl IntoElement {
 
     let content = view()
         .flex_col()
-        .h(move || px((window().height.0 - 32.0).clamp(320.0, 760.0)))
+        .flex_1()
+        .min_h(px(0.0))
         .bg(move || theme().card)
         .rounded(move || theme().radius)
         .border_1()
@@ -776,139 +760,144 @@ fn detail_modal(state: ModulesState, mod_id: String) -> impl IntoElement {
                 .child(button_secondary(t!("modules_ui.close"), close_top)),
         )
         .child(
-            scroll().flex_1().w_full().min_w(px(0.0)).child(
-                view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_col()
-                    .gap(px(12.0))
-                    .p(px(20.0))
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                text(t!("modules_ui.section_meta"))
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().card_foreground),
-                            )
-                            .child(kv_row(t!("modules_ui.field_category"), move || {
-                                category_label(&current.get().category)
-                            }))
-                            .child(kv_row(t!("modules_ui.field_supported_os"), move || {
-                                join_or_unknown(&current.get().supported_os)
-                            }))
-                            .child(kv_row(t!("modules_ui.field_permissions"), move || {
-                                join_or_unknown(&current.get().permissions)
-                            }))
-                            .child(kv_row(t!("modules_ui.field_route_prefixes"), move || {
-                                join_or_unknown(&current.get().route_prefixes)
-                            }))
-                            .child(kv_row(t!("modules_ui.field_page_slugs"), move || {
-                                join_or_unknown(&current.get().page_slugs)
-                            }))
-                            .child(kv_row(t!("modules_ui.field_updated_at"), move || {
-                                format_ts(current.get().updated_at)
-                            })),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                text(t!("modules_ui.section_health"))
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().card_foreground),
-                            )
-                            .child(kv_row(t!("modules_ui.field_health_status"), move || {
-                                health_label(&current.get().health.status)
-                            }))
-                            .child(kv_row(t!("modules_ui.field_health_message"), move || {
-                                let msg = current.get().health.message;
-                                if msg.trim().is_empty() {
-                                    t!("common.unknown")
-                                } else {
-                                    msg
-                                }
-                            }))
-                            .child(kv_row(
-                                t!("modules_ui.field_health_checked_at"),
-                                move || format_ts(current.get().health.checked_at),
-                            )),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .w_full()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .child(
-                                        text(t!("modules_ui.section_config"))
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(move || theme().card_foreground),
-                                    )
-                                    .child(
-                                        text(t!("modules_ui.config_hint"))
-                                            .text_size(px(11.0))
-                                            .text_color(move || theme().muted_foreground),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .w_full()
-                                    .h(px(220.0))
-                                    .overflow_hidden()
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(move || theme().border)
-                                    .child(
-                                        editor()
-                                            .w_full()
-                                            .h_full()
-                                            .language("json")
-                                            .auto_focus(false)
-                                            .line_numbers(true)
-                                            .soft_wrap(false)
-                                            .read_only(move || busy.get())
-                                            .value(move || draft.get())
-                                            .on_change(move |v: &SharedString| {
-                                                draft.set(v.clone());
-                                                dirty.set(true);
-                                            }),
-                                    ),
-                            )
-                            .child(when(
-                                move || modal_error.with(Option::is_some),
-                                move || {
-                                    inline_alert(
-                                        move || modal_error.get().unwrap_or_default(),
-                                        || Tone::Danger,
-                                    )
-                                },
-                            ))
-                            .child(when(
-                                move || modal_notice.with(Option::is_some),
-                                move || {
-                                    inline_alert(
-                                        move || modal_notice.get().unwrap_or_default(),
-                                        || Tone::Success,
-                                    )
-                                },
-                            )),
-                    ),
-            ),
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .min_w(px(0.0))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(12.0))
+                        .p(px(20.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    text(t!("modules_ui.section_meta"))
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().card_foreground),
+                                )
+                                .child(kv_row(t!("modules_ui.field_category"), move || {
+                                    category_label(&current.get().category)
+                                }))
+                                .child(kv_row(t!("modules_ui.field_supported_os"), move || {
+                                    join_or_unknown(&current.get().supported_os)
+                                }))
+                                .child(kv_row(t!("modules_ui.field_permissions"), move || {
+                                    join_or_unknown(&current.get().permissions)
+                                }))
+                                .child(kv_row(t!("modules_ui.field_route_prefixes"), move || {
+                                    join_or_unknown(&current.get().route_prefixes)
+                                }))
+                                .child(kv_row(t!("modules_ui.field_page_slugs"), move || {
+                                    join_or_unknown(&current.get().page_slugs)
+                                }))
+                                .child(kv_row(t!("modules_ui.field_updated_at"), move || {
+                                    format_ts(current.get().updated_at)
+                                })),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    text(t!("modules_ui.section_health"))
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || theme().card_foreground),
+                                )
+                                .child(kv_row(t!("modules_ui.field_health_status"), move || {
+                                    health_label(&current.get().health.status)
+                                }))
+                                .child(kv_row(t!("modules_ui.field_health_message"), move || {
+                                    let msg = current.get().health.message;
+                                    if msg.trim().is_empty() {
+                                        t!("common.unknown")
+                                    } else {
+                                        msg
+                                    }
+                                }))
+                                .child(kv_row(
+                                    t!("modules_ui.field_health_checked_at"),
+                                    move || format_ts(current.get().health.checked_at),
+                                )),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .w_full()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .child(
+                                            text(t!("modules_ui.section_config"))
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().card_foreground),
+                                        )
+                                        .child(
+                                            text(t!("modules_ui.config_hint"))
+                                                .text_size(px(11.0))
+                                                .text_color(move || theme().muted_foreground),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .h(px(220.0))
+                                        .overflow_hidden()
+                                        .rounded(px(8.0))
+                                        .border_1()
+                                        .border_color(move || theme().border)
+                                        .child(
+                                            editor()
+                                                .w_full()
+                                                .h_full()
+                                                .language("json")
+                                                .auto_focus(false)
+                                                .line_numbers(true)
+                                                .soft_wrap(false)
+                                                .read_only(move || busy.get())
+                                                .value(move || draft.get())
+                                                .on_change(move |v: &SharedString| {
+                                                    draft.set(v.clone());
+                                                    dirty.set(true);
+                                                }),
+                                        ),
+                                )
+                                .child(when(
+                                    move || modal_error.with(Option::is_some),
+                                    move || {
+                                        inline_alert(
+                                            move || modal_error.get().unwrap_or_default(),
+                                            || Tone::Danger,
+                                        )
+                                    },
+                                ))
+                                .child(when(
+                                    move || modal_notice.with(Option::is_some),
+                                    move || {
+                                        inline_alert(
+                                            move || modal_notice.get().unwrap_or_default(),
+                                            || Tone::Success,
+                                        )
+                                    },
+                                )),
+                        ),
+                ),
         )
         .child(
             view()
@@ -1197,10 +1186,9 @@ pub fn module_disabled_card(
     let install_error: Signal<Option<String>> = signal(None);
 
     let name_state = state.clone();
-    let label_state = name_state.clone();
+    let label_state = state.clone();
     let enable_state = state.clone();
-    let install_state = state.clone();
-    let modal_state = install_state.clone();
+    let modal_state = state.clone();
     let has_module =
         move || items.with(|list| list.iter().any(|m| m.page_slugs.iter().any(|s| s == slug)));
 
@@ -1303,7 +1291,6 @@ pub fn module_disabled_card(
         .child(when(
             move || !has_module(),
             move || {
-                let open_state = install_state.clone();
                 let open_modal = install_open;
                 let label_state = label_state.clone();
                 view()
@@ -1329,12 +1316,7 @@ pub fn module_disabled_card(
                     )
                     .child(button_primary(
                         t!("modules_ui.btn_install_module"),
-                        move || {
-                            open_modal.set(true);
-                            let st = open_state.clone();
-                            let slug = slug;
-                            st.request_install(slug);
-                        },
+                        move || open_modal.set(true),
                     ))
             },
         ))
@@ -1372,7 +1354,11 @@ pub fn module_disabled_card(
                             install_error.set(None);
                             st.confirm_install(slug, move |err| {
                                 install_busy.set(false);
+                                let ok = err.is_none();
                                 install_error.set(err);
+                                if ok {
+                                    install_open.set(false);
+                                }
                             });
                         },
                     ));
@@ -1431,7 +1417,9 @@ pub fn modules_page(state: ModulesState) -> impl IntoElement {
     let category = state.inner.category;
     let detail_id = state.inner.detail_id;
 
-    state.load();
+    if !state.inner.loaded.get_untracked() && !state.inner.loading.get_untracked() {
+        state.load();
+    }
 
     let refresh_state = state.clone();
     let list_state = state.clone();
@@ -1547,4 +1535,179 @@ pub fn modules_page(state: ModulesState) -> impl IntoElement {
                 .get()
                 .map(|id| detail_modal(modal_state.clone(), id))
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+
+    fn has_text(items: &[MountItem], needle: &str) -> bool {
+        items.iter().any(|item| {
+            matches!(item, MountItem::Text { text, .. } if text.text == needle || text.text.ends_with(needle))
+        })
+    }
+
+    fn text_node(items: &[MountItem], label: &str) -> nsh_core::NodeId {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. }
+                    if text.text == label || text.text.ends_with(label) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text: {label}"))
+    }
+
+    fn press(
+        core: &mut Core<ApproxTextEngine>,
+        items: &[MountItem],
+        label: &str,
+    ) -> Vec<MountItem> {
+        let mut target = text_node(items, label);
+        while !core.listens(target, EventKind::Press) {
+            target = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == target => Some(*parent),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing press target: {label}"));
+        }
+        core.component_event(target, EventKind::Press, &EventPayload::None);
+        core.commit().map(|b| b.items).unwrap_or_default()
+    }
+
+    #[test]
+    fn install_entry_uses_supported_builtin_plan_action() {
+        assert_eq!(install_app_id("docker"), Some("panel.docker"));
+        assert_eq!(install_app_id("mail/inbox"), Some("panel.mail"));
+        assert_eq!(install_app_id("unknown"), None);
+        assert_eq!(
+            install_plan_payload("panel.docker"),
+            json!({ "app_id": "panel.docker", "action": "enable" })
+        );
+    }
+
+    #[test]
+    fn module_error_codes_map_to_readable_messages() {
+        crate::with_page_owner(|| {
+            let base = t!("modules_ui.err_core_locked").to_string();
+            assert_eq!(map_error_code("module_core_locked", ""), Some(base.clone()));
+            assert_eq!(
+                map_error_code("module_core_locked", &base),
+                Some(base.clone())
+            );
+            assert_eq!(
+                map_error_code("module_core_locked", "详情"),
+                Some(format!("{base}（详情）"))
+            );
+            assert_eq!(
+                map_error_code("module_not_found", ""),
+                Some(t!("modules_ui.err_not_found").to_string())
+            );
+            assert_eq!(map_error_code("other_code", "原始错误"), None);
+            assert_eq!(
+                decode_mapped_error(
+                    400,
+                    r#"{"error":{"code":"module_has_dependents","message":"存在依赖"}}"#
+                ),
+                format!("{}（存在依赖）", t!("modules_ui.err_has_dependents"))
+            );
+        });
+    }
+
+    #[component]
+    fn ModulesSurface() -> impl IntoElement {
+        let state = ModulesState::new();
+        state.inner.loaded.set(true);
+        state.inner.items.set(vec![
+            ModuleView {
+                id: "auth".into(),
+                name: "核心认证".into(),
+                core: true,
+                enabled: true,
+                version: "1.0".into(),
+                ..Default::default()
+            },
+            ModuleView {
+                id: "ops".into(),
+                name: "运维模块".into(),
+                category: "ops".into(),
+                enabled: false,
+                version: "1.0".into(),
+                ..Default::default()
+            },
+        ]);
+        view().flex_1().child(modules_page(state))
+    }
+
+    #[test]
+    fn modules_page_renders_actions_and_filters() {
+        let size = Size::new(Points(1280.), Points(800.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<ModulesSurface>(|| ()));
+        let init = core.commit().unwrap().items;
+        for label in [
+            "核心认证",
+            "运维模块",
+            "modules_ui.btn_enable",
+            "modules_ui.btn_disable",
+            "modules_ui.hint_core_locked",
+            "modules_ui.btn_check",
+            "modules_ui.btn_detail",
+        ] {
+            assert!(has_text(&init, label), "missing {label}");
+        }
+        let core_item = text_node(&init, "核心认证");
+        let ops_item = text_node(&init, "运维模块");
+        let mut mounted = init;
+        let changed = press(&mut core, &mounted, "modules_ui.cat_ops");
+        mounted.extend(changed);
+        assert!(core.measure(core_item).is_none());
+        assert!(core.measure(ops_item).is_some());
+        let changed = press(&mut core, &mounted, "modules_ui.cat_all");
+        assert!(has_text(&changed, "核心认证"));
+        assert!(core.measure(ops_item).is_some());
+    }
+
+    #[component]
+    fn DisabledCardSurface() -> impl IntoElement {
+        let state = ModulesState::new();
+        state.inner.loaded.set(true);
+        view()
+            .flex_1()
+            .child(module_disabled_card(state, "docker", || {}))
+    }
+
+    #[test]
+    fn disabled_card_install_requires_confirmation_and_can_cancel() {
+        let size = Size::new(Points(900.), Points(700.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<DisabledCardSurface>(|| ()));
+        let init = core.commit().unwrap().items;
+        assert!(has_text(&init, "modules_ui.btn_install_module"));
+        assert!(!has_text(&init, "modules_ui.install_confirm_title"));
+        let opened = press(&mut core, &init, "modules_ui.btn_install_module");
+        assert!(has_text(&opened, "modules_ui.install_confirm_title"));
+        assert!(has_text(&opened, "modules_ui.btn_confirm_install_module"));
+        let title = text_node(&opened, "modules_ui.install_confirm_title");
+        let _closed = press(&mut core, &opened, "modules_ui.close");
+        assert!(core.measure(title).is_none());
+    }
 }

@@ -195,3 +195,64 @@ async fn channel_manager_without_inbox_permission_cannot_preview_or_send() {
     assert_eq!(deleted["data"]["id"], id);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn readonly_viewer_cannot_discover_github_tools_or_replace_config() {
+    let dir = std::env::temp_dir().join(format!("zaook-channels-{}", random_hex(12)));
+    let db = Db::open(&dir.join("panel.db")).unwrap();
+    let now = now_unix();
+    db.create_role(
+        "channel-reader".into(),
+        String::new(),
+        r#"["connections.read"]"#.into(),
+        now,
+    )
+    .await
+    .unwrap();
+    let reader = db
+        .create_user_with_role("reader".into(), "!".into(), "channel-reader", now)
+        .await
+        .unwrap();
+    db.create_session(
+        reader,
+        sha256_hex("readonly-session"),
+        "csrf".into(),
+        "127.0.0.1".into(),
+        "channels-test".into(),
+        now,
+        now + 3600,
+    )
+    .await
+    .unwrap();
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let config: Input =
+        serde_json::from_value(json!({"kind":"github","name":"ci","token":token})).unwrap();
+    let id = save(&db, reader, None, config).await.unwrap();
+    let (_, addr) = spawn_test_app(db, "zaook.toml", dir.join("panel.db")).await;
+    let auth = "Cookie: zaook_session=readonly-session\r\nX-CSRF-Token: csrf\r\n";
+    let list = request_json(addr, "GET", "/connections/channels", auth, "", 200).await;
+    assert_eq!(list["data"]["can_manage"], false);
+    assert_eq!(list["data"]["items"][0]["kind"], "github");
+    assert!(!list.to_string().contains(token));
+    for (method, path, body) in [
+        (
+            "POST",
+            format!("/connections/channels/{id}/github-tools"),
+            "{}".to_string(),
+        ),
+        (
+            "PUT",
+            format!("/connections/channels/{id}"),
+            json!({"kind":"github","name":"hijack","token":token}).to_string(),
+        ),
+        (
+            "DELETE",
+            format!("/connections/channels/{id}"),
+            String::new(),
+        ),
+    ] {
+        let response = request_json(addr, method, &path, auth, &body, 403).await;
+        assert_eq!(response["error"]["code"], "forbidden");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

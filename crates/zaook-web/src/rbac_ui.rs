@@ -254,10 +254,15 @@ fn perm_group_label(group: &str) -> String {
         "database" => "rbac.group_database",
         "ssh" => "rbac.group_ssh",
         "syslog" => "rbac.group_syslog",
+        "servers" => "rbac.group_servers",
+        "agents" => "rbac.group_agents",
+        "bots" => "rbac.group_bots",
+        "connections" => "rbac.group_connections",
         "mail" => "rbac.group_mail",
         "ftp" => "rbac.group_ftp",
         "backup" => "rbac.group_backup",
         "tasks" => "rbac.group_tasks",
+        "toolbox" => "rbac.group_toolbox",
         _ => return group.to_string(),
     };
     nsh_core::t!(key).to_string()
@@ -304,15 +309,31 @@ fn perm_label(code: &str) -> String {
         "databases.manage" => "rbac.perm_databases_manage",
         "ssh.read" => "rbac.perm_ssh_read",
         "ssh.manage" => "rbac.perm_ssh_manage",
+        "servers.read" => "rbac.perm_servers_read",
+        "servers.manage" => "rbac.perm_servers_manage",
         "syslog.read" => "rbac.perm_syslog_read",
         "syslog.manage" => "rbac.perm_syslog_manage",
+        "agents.read" => "rbac.perm_agents_read",
+        "agents.run" => "rbac.perm_agents_run",
+        "agents.merge" => "rbac.perm_agents_merge",
+        "agents.manage" => "rbac.perm_agents_manage",
+        "bots.read" => "rbac.perm_bots_read",
+        "bots.manage" => "rbac.perm_bots_manage",
+        "bots.run" => "rbac.perm_bots_run",
+        "bots.approve" => "rbac.perm_bots_approve",
+        "connections.read" => "rbac.perm_connections_read",
+        "connections.manage" => "rbac.perm_connections_manage",
         "mail.read" => "rbac.perm_mail_read",
+        "mail.write" => "rbac.perm_mail_write",
+        "mail.send" => "rbac.perm_mail_send",
         "mail.manage" => "rbac.perm_mail_manage",
         "ftp.read" => "rbac.perm_ftp_read",
         "ftp.manage" => "rbac.perm_ftp_manage",
         "backups.read" => "rbac.perm_backups_read",
         "backups.manage" => "rbac.perm_backups_manage",
         "tasks.manage" => "rbac.perm_tasks_manage",
+        "toolbox.read" => "rbac.perm_toolbox_read",
+        "toolbox.manage" => "rbac.perm_toolbox_manage",
         other => return other.to_string(),
     };
     nsh_core::t!(key).to_string()
@@ -371,6 +392,70 @@ fn scopes_summary(scopes: &[String]) -> String {
         nsh_core::t!("rbac.api_key_scopes_inherit").to_string()
     } else {
         nsh_core::t!("rbac.api_key_scopes_count", count = scopes.len() as u64).to_string()
+    }
+}
+
+/// Permission codes granted to `role` among the catalog points. `None` means
+/// the role is unknown or has no matching catalog entry, so the UI leaves the
+/// choice to the backend's validation.
+fn scope_codes_for_role(
+    role: &str,
+    roles: &[RoleItem],
+    catalog: &[PermissionPoint],
+) -> Option<Vec<String>> {
+    let found = roles.iter().find(|item| item.name == role)?;
+    let codes: Vec<String> = catalog.iter().map(|point| point.code.clone()).collect();
+    if found.permissions.iter().any(|p| p == "*") {
+        return Some(codes);
+    }
+    Some(
+        codes
+            .into_iter()
+            .filter(|code| found.permissions.iter().any(|p| p == code))
+            .collect(),
+    )
+}
+
+/// Explicit confirmation gate for destructive or privilege-changing role actions.
+#[derive(Clone, Copy)]
+struct RoleConfirm {
+    delete_target: Signal<Option<RoleItem>>,
+    save_pending: Signal<bool>,
+}
+
+impl RoleConfirm {
+    fn new() -> Self {
+        Self {
+            delete_target: signal(None),
+            save_pending: signal(false),
+        }
+    }
+
+    fn request_delete(&self, role: RoleItem) {
+        self.save_pending.set(false);
+        self.delete_target.set(Some(role));
+    }
+
+    fn request_save(&self) {
+        self.delete_target.set(None);
+        self.save_pending.set(true);
+    }
+
+    fn cancel(&self) {
+        self.delete_target.set(None);
+        self.save_pending.set(false);
+    }
+
+    fn take_delete(&self) -> Option<RoleItem> {
+        let target = self.delete_target.get_untracked();
+        self.delete_target.set(None);
+        target
+    }
+
+    fn take_save(&self) -> bool {
+        let pending = self.save_pending.get_untracked();
+        self.save_pending.set(false);
+        pending
     }
 }
 
@@ -448,6 +533,8 @@ fn alert_view(
 fn permission_editor(
     catalog: Signal<Vec<PermissionPoint>>,
     selected: Signal<Vec<String>>,
+    scope_role: Option<Signal<String>>,
+    scope_roles: Option<Signal<Vec<RoleItem>>>,
     disabled: bool,
 ) -> impl IntoElement {
     dynamic(move || {
@@ -456,6 +543,9 @@ fn permission_editor(
         if items.is_empty() {
             return loading_state(nsh_core::t!("rbac.loading"));
         }
+        let allowed = scope_role
+            .zip(scope_roles)
+            .and_then(|(role, roles)| scope_codes_for_role(&role.get(), &roles.get(), &items));
         let mut groups: Vec<(String, Vec<PermissionPoint>)> = Vec::new();
         for item in items {
             if let Some((_, list)) = groups.iter_mut().find(|(group, _)| *group == item.group) {
@@ -475,6 +565,10 @@ fn permission_editor(
             for point in points {
                 let code = point.code.clone();
                 let is_checked = chosen.iter().any(|p| p == &code);
+                let enabled = !disabled
+                    && allowed
+                        .as_ref()
+                        .is_none_or(|codes| codes.iter().any(|c| c == &code));
                 let code_for_press = code.clone();
                 grid = grid.child(
                     button()
@@ -484,7 +578,9 @@ fn permission_editor(
                         .items_center()
                         .gap(px(6.0))
                         .rounded(px(6.0))
-                        .opacity(if disabled { 0.6 } else { 1.0 })
+                        .opacity(if enabled { 1.0 } else { 0.45 })
+                        .disabled(!enabled)
+                        .disabled_style(|s| s.opacity(0.45))
                         .bg(move || {
                             if is_checked {
                                 theme().primary.opacity(0.14)
@@ -502,7 +598,7 @@ fn permission_editor(
                         })
                         .hover(move |s| s.bg(move || theme().accent))
                         .on_press(move || {
-                            if disabled {
+                            if !enabled {
                                 return;
                             }
                             let code = code_for_press.clone();
@@ -575,8 +671,7 @@ fn permission_editor(
 // Roles
 // ---------------------------------------------------------------------------
 
-fn role_row(state: &RolesCardState, role: RoleItem) -> View {
-    let id = role.id;
+fn role_row(state: &RolesCardState, confirm: RoleConfirm, role: RoleItem) -> View {
     let name = role.name.clone();
     let description = if role.description.trim().is_empty() {
         nsh_core::t!("rbac.roles_no_desc").to_string()
@@ -590,9 +685,9 @@ fn role_row(state: &RolesCardState, role: RoleItem) -> View {
     let busy = state.busy;
     let on_edit = state.on_open_edit.clone();
     let on_copy = state.on_open_copy.clone();
-    let on_delete = state.on_delete.clone();
     let role_for_edit = role.clone();
-    let role_for_copy = role;
+    let role_for_copy = role.clone();
+    let role_for_delete = role;
 
     let perm_badge = if all_perms {
         nsh_core::t!("rbac.roles_all_perms").to_string()
@@ -623,10 +718,7 @@ fn role_row(state: &RolesCardState, role: RoleItem) -> View {
         actions = actions.child(button_danger_outline(
             nsh_core::t!("rbac.roles_delete"),
             move || busy.get(),
-            move || {
-                let f = on_delete.clone();
-                f(id);
-            },
+            move || confirm.request_delete(role_for_delete.clone()),
         ));
     }
 
@@ -680,7 +772,7 @@ fn role_row(state: &RolesCardState, role: RoleItem) -> View {
         )
 }
 
-fn role_modal(state: RolesCardState) -> impl IntoElement {
+fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
     let editing_id = state.editing_id;
     let title = if editing_id.get().is_some() {
         nsh_core::t!("rbac.roles_edit_title")
@@ -689,12 +781,16 @@ fn role_modal(state: RolesCardState) -> impl IntoElement {
     };
     let on_close = state.on_close_modal.clone();
     let cancel = on_close.clone();
+    let close_confirm = Rc::new(move || {
+        confirm.cancel();
+        cancel();
+    });
+    let cancel_btn = close_confirm.clone();
     let busy = state.busy;
     let name = state.form_name;
     let desc = state.form_desc;
     let perms = state.form_perms;
     let catalog = state.catalog;
-    let save = state.on_save.clone();
     let message = state.message;
     let is_error = state.is_error;
     let error = state.error;
@@ -748,7 +844,7 @@ fn role_modal(state: RolesCardState) -> impl IntoElement {
                         .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground),
                 )
-                .child(permission_editor(catalog, perms, false)),
+                .child(permission_editor(catalog, perms, None, None, false)),
         );
 
     let footer = action_group()
@@ -757,7 +853,7 @@ fn role_modal(state: RolesCardState) -> impl IntoElement {
         .child(button_secondary_state(
             nsh_core::t!("common.cancel"),
             move || busy.get(),
-            move || cancel(),
+            move || cancel_btn(),
         ))
         .child(button_primary_state(
             move || {
@@ -768,12 +864,100 @@ fn role_modal(state: RolesCardState) -> impl IntoElement {
                 }
             },
             move || busy.get(),
-            move || {
-                let f = save.clone();
-                f();
-            },
+            move || confirm.request_save(),
         ));
-    modal_frame(ModalFrame::new(title, 680.0, on_close, body).footer(footer))
+    modal_frame(ModalFrame::new(title, 680.0, close_confirm, body).footer(footer))
+}
+
+fn role_delete_confirm_modal(
+    role: RoleItem,
+    confirm: RoleConfirm,
+    busy: Signal<bool>,
+    on_delete: Rc<dyn Fn(i64)>,
+) -> impl IntoElement {
+    let id = role.id;
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(inline_alert(
+            SharedString::from(format!(
+                "{}：{}",
+                nsh_core::t!("rbac.roles_delete"),
+                role.name
+            )),
+            || Tone::Danger,
+        ));
+    let cancel = move || confirm.cancel();
+    let cancel_close = Rc::new(cancel);
+    let cancel_btn = cancel_close.clone();
+    let confirm_btn = move || {
+        if confirm.take_delete().is_some() {
+            on_delete(id);
+        }
+    };
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            move || busy.get(),
+            move || cancel_btn(),
+        ))
+        .child(button_primary_state(
+            nsh_core::t!("monitor.delete_confirm_btn"),
+            move || busy.get(),
+            confirm_btn,
+        ));
+    modal_frame(
+        ModalFrame::new(
+            nsh_core::t!("monitor.delete_confirm_title"),
+            420.0,
+            cancel_close,
+            body,
+        )
+        .footer(footer),
+    )
+}
+
+fn role_save_confirm_modal(
+    confirm: RoleConfirm,
+    busy: Signal<bool>,
+    on_save: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(inline_alert(nsh_core::t!("rbac.roles_edit_hint"), || {
+            Tone::Warning
+        }));
+    let cancel = move || confirm.cancel();
+    let cancel_close = Rc::new(cancel);
+    let cancel_btn = cancel_close.clone();
+    let confirm_btn = move || {
+        if confirm.take_save() {
+            on_save();
+        }
+    };
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            move || busy.get(),
+            move || cancel_btn(),
+        ))
+        .child(button_primary_state(
+            nsh_core::t!("rbac.save"),
+            move || busy.get(),
+            confirm_btn,
+        ));
+    modal_frame(
+        ModalFrame::new(nsh_core::t!("rbac.save"), 460.0, cancel_close, body).footer(footer),
+    )
 }
 
 pub fn roles_card(state: &RolesCardState) -> View {
@@ -785,8 +969,13 @@ pub fn roles_card(state: &RolesCardState) -> View {
     let busy = state.busy;
     let on_load = state.on_load.clone();
     let on_open_create = state.on_open_create.clone();
+    let on_save = state.on_save.clone();
+    let on_delete = state.on_delete.clone();
     let rows_state = state.clone();
     let modal_state = state.clone();
+    let confirm = RoleConfirm::new();
+    let row_confirm = confirm;
+    let modal_confirm = confirm;
 
     let card_view = card()
         .child(card_head(
@@ -819,7 +1008,7 @@ pub fn roles_card(state: &RolesCardState) -> View {
             }
             let mut col = view().w_full().min_w(px(0.0)).flex_col();
             for role in list {
-                col = col.child(role_row(&rows_state, role));
+                col = col.child(role_row(&rows_state, row_confirm, role));
             }
             col
         }));
@@ -831,10 +1020,14 @@ pub fn roles_card(state: &RolesCardState) -> View {
         .gap(px(10.0))
         .child(card_view)
         .child(dynamic(move || {
-            if modal_state.modal_open.get() {
-                Some(role_modal(modal_state.clone()).into_element())
+            if confirm.save_pending.get() {
+                Some(role_save_confirm_modal(confirm, busy, on_save.clone()).into_element())
+            } else if modal_state.modal_open.get() {
+                Some(role_modal(modal_state.clone(), modal_confirm).into_element())
             } else {
-                None
+                confirm.delete_target.get().map(|role| {
+                    role_delete_confirm_modal(role, confirm, busy, on_delete.clone()).into_element()
+                })
             }
         }))
 }
@@ -948,8 +1141,9 @@ fn api_key_create_modal(state: ApiKeysCardState) -> impl IntoElement {
     let scopes = state.form_scopes;
     let expiry_days = state.form_expiry_days;
     let catalog = state.catalog;
+    let roles_sig = state.roles;
     let submit = state.on_create.clone();
-    let role_items = role_select_items(state.roles);
+    let role_items = role_select_items(roles_sig);
     let message = state.message;
     let is_error = state.is_error;
     let error = state.error;
@@ -990,7 +1184,18 @@ fn api_key_create_modal(state: ApiKeysCardState) -> impl IntoElement {
             role,
             role_items,
             move || busy.get(),
-            |_| {},
+            move |next_role| {
+                let allowed = scope_codes_for_role(
+                    &next_role,
+                    &roles_sig.get_untracked(),
+                    &catalog.get_untracked(),
+                );
+                if let Some(allowed) = allowed {
+                    scopes.update(|list| {
+                        list.retain(|code| allowed.iter().any(|permitted| permitted == code));
+                    });
+                }
+            },
         ))))
         .child(
             view()
@@ -1009,7 +1214,13 @@ fn api_key_create_modal(state: ApiKeysCardState) -> impl IntoElement {
                         .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground),
                 )
-                .child(permission_editor(catalog, scopes, false)),
+                .child(permission_editor(
+                    catalog,
+                    scopes,
+                    Some(role),
+                    Some(roles_sig),
+                    false,
+                )),
         );
 
     let footer = action_group()
@@ -1438,11 +1649,19 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
                         .items_center()
                         .flex_wrap()
                         .gap(px(6.0))
-                        .child(view().w(px(180.0)).min_w(px(140.0)).child(text_field(
-                            nsh_core::t!("rbac.login_ip_placeholder"),
-                            ip,
-                            move |value| ip.set(value),
-                        )))
+                        .child(
+                            view().w(px(180.0)).min_w(px(140.0)).child(
+                                text_field(
+                                    nsh_core::t!("rbac.login_ip_placeholder"),
+                                    ip,
+                                    move |value| ip.set(value),
+                                )
+                                .on_submit({
+                                    let submit = search_loader.clone();
+                                    move |_: &str| submit()
+                                }),
+                            ),
+                        )
                         .child(button_secondary_state(
                             nsh_core::t!("rbac.login_search"),
                             move || loading.get(),
@@ -1497,4 +1716,292 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
                     )
                 }),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    use nsh_core::{ApproxTextEngine, Core, MountItem, NodeId, element::Root, platform::Os};
+
+    fn test_roles_state() -> (RolesCardState, Rc<Cell<Option<i64>>>, Rc<Cell<usize>>) {
+        let deleted = Rc::new(Cell::new(None));
+        let saved = Rc::new(Cell::new(0));
+        let deleted_cb = deleted.clone();
+        let saved_cb = saved.clone();
+        let state = RolesCardState {
+            items: signal(vec![RoleItem {
+                id: 42,
+                name: "dev-team".to_string(),
+                description: "Developers".to_string(),
+                permissions: vec!["system.read".to_string()],
+                builtin: false,
+                user_count: 2,
+            }]),
+            catalog: signal(vec![
+                PermissionPoint {
+                    code: "system.read".to_string(),
+                    group: "system".to_string(),
+                },
+                PermissionPoint {
+                    code: "agents.run".to_string(),
+                    group: "agents".to_string(),
+                },
+            ]),
+            loading: signal(false),
+            error: signal(None),
+            message: signal(SharedString::from("")),
+            is_error: signal(false),
+            busy: signal(false),
+            modal_open: signal(false),
+            editing_id: signal(None),
+            form_name: signal(String::new()),
+            form_desc: signal(String::new()),
+            form_perms: signal(Vec::new()),
+            on_load: Rc::new(|| {}),
+            on_open_create: Rc::new(|| {}),
+            on_open_edit: Rc::new(|_| {}),
+            on_open_copy: Rc::new(|_| {}),
+            on_close_modal: Rc::new(|| {}),
+            on_save: Rc::new(move || saved_cb.set(saved_cb.get() + 1)),
+            on_delete: Rc::new(move |id| deleted_cb.set(Some(id))),
+        };
+        (state, deleted, saved)
+    }
+
+    fn has_text(items: &[MountItem], needle: &str) -> bool {
+        items.iter().any(|item| match item {
+            MountItem::Text { text, .. } => text.text.contains(needle),
+            _ => false,
+        })
+    }
+
+    fn node_for(items: &[MountItem], label: &str) -> NodeId {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == label => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text: {label}"))
+    }
+
+    fn press(
+        core: &mut Core<ApproxTextEngine>,
+        items: &[MountItem],
+        label: &str,
+    ) -> Vec<MountItem> {
+        let mut target = node_for(items, label);
+        while !core.listens(target, EventKind::Press) {
+            target = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == target => Some(*parent),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing press target: {label}"));
+        }
+        core.component_event(target, EventKind::Press, &EventPayload::None);
+        core.commit().map(|b| b.items).unwrap_or_default()
+    }
+
+    thread_local! {
+        static ROLE_DELETED: std::cell::RefCell<Option<Rc<Cell<Option<i64>>>>> =
+            const { std::cell::RefCell::new(None) };
+        static ROLE_LABELS: std::cell::RefCell<Option<(String, String, String)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[component]
+    fn RoleCardSurface() -> impl IntoElement {
+        let (state, deleted, _saved) = test_roles_state();
+        ROLE_DELETED.with(|cell| *cell.borrow_mut() = Some(deleted));
+        ROLE_LABELS.with(|cell| {
+            *cell.borrow_mut() = Some((
+                nsh_core::t!("rbac.roles_delete").to_string(),
+                nsh_core::t!("monitor.delete_confirm_title").to_string(),
+                nsh_core::t!("monitor.delete_confirm_btn").to_string(),
+            ))
+        });
+        roles_card(&state)
+    }
+
+    #[test]
+    fn role_delete_requires_explicit_confirmation() {
+        let size = Size::new(Points(1280.), Points(800.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<RoleCardSurface>(|| ()));
+        let init = core.commit().unwrap().items;
+        let labels = || ROLE_LABELS.with(|cell| cell.borrow().clone().unwrap());
+        let (delete_label, confirm_title, confirm_btn) = labels();
+        assert!(has_text(&init, "dev-team"));
+        assert!(!has_text(&init, &confirm_title));
+
+        let deleted = || ROLE_DELETED.with(|cell| cell.borrow().clone().unwrap().get());
+        let after_click = press(&mut core, &init, &delete_label);
+        assert_eq!(deleted(), None, "delete must not fire before confirmation");
+        assert!(has_text(&after_click, &confirm_title));
+        assert!(has_text(&after_click, "dev-team"));
+
+        let _after_confirm = press(&mut core, &after_click, &confirm_btn);
+        assert_eq!(deleted(), Some(42));
+    }
+
+    #[test]
+    fn permission_labels_cover_new_backend_catalog() {
+        crate::with_page_owner(|| {
+            // Mirrors `auth::PERMISSION_CATALOG` in zaook-server.
+            for (code, group) in [
+                ("system.read", "system"),
+                ("audit.read", "audit"),
+                ("users.manage", "auth"),
+                ("sessions.manage", "auth"),
+                ("settings.manage", "settings"),
+                ("modules.manage", "settings"),
+                ("files.read", "files"),
+                ("files.write", "files"),
+                ("metrics.read", "monitor"),
+                ("monitor.read", "monitor"),
+                ("monitor.manage", "monitor"),
+                ("terminal.read", "terminal"),
+                ("terminal.execute", "terminal"),
+                ("recordings.manage", "terminal"),
+                ("network.read", "network"),
+                ("firewall.manage", "network"),
+                ("firewalls.read", "firewall"),
+                ("firewalls.manage", "firewall"),
+                ("docker.read", "docker"),
+                ("docker.manage", "docker"),
+                ("ops.read", "ops"),
+                ("processes.manage", "ops"),
+                ("ports.read", "ops"),
+                ("services.manage", "ops"),
+                ("cron.manage", "cron"),
+                ("cron.run", "cron"),
+                ("apps.read", "apps"),
+                ("apps.manage", "apps"),
+                ("apps.plugin.manage", "apps"),
+                ("websites.read", "website"),
+                ("websites.manage", "website"),
+                ("website.read", "website"),
+                ("website.manage", "website"),
+                ("certificates.read", "certificate"),
+                ("certificates.manage", "certificate"),
+                ("databases.read", "database"),
+                ("databases.manage", "database"),
+                ("ssh.read", "ssh"),
+                ("ssh.manage", "ssh"),
+                ("servers.read", "servers"),
+                ("servers.manage", "servers"),
+                ("syslog.read", "syslog"),
+                ("syslog.manage", "syslog"),
+                ("mail.read", "mail"),
+                ("mail.write", "mail"),
+                ("mail.send", "mail"),
+                ("mail.manage", "mail"),
+                ("agents.read", "agents"),
+                ("agents.run", "agents"),
+                ("agents.merge", "agents"),
+                ("agents.manage", "agents"),
+                ("bots.read", "bots"),
+                ("bots.manage", "bots"),
+                ("bots.run", "bots"),
+                ("bots.approve", "bots"),
+                ("connections.read", "connections"),
+                ("connections.manage", "connections"),
+                ("ftp.read", "ftp"),
+                ("ftp.manage", "ftp"),
+                ("backups.read", "backup"),
+                ("backups.manage", "backup"),
+                ("tasks.manage", "tasks"),
+                ("toolbox.read", "toolbox"),
+                ("toolbox.manage", "toolbox"),
+            ] {
+                let key = format!("rbac.perm_{}", code.replace('.', "_"));
+                let label = perm_label(code);
+                assert_eq!(label, nsh_core::t!(key.as_str()).to_string(), "{code}");
+                assert_ne!(label, code, "untranslated {code}");
+                assert_ne!(label, key, "missing locale key {key}");
+                let group_label = perm_group_label(group);
+                assert_eq!(
+                    group_label,
+                    nsh_core::t!(format!("rbac.group_{group}").as_str()).to_string(),
+                    "{group}"
+                );
+                assert_ne!(group_label, group, "untranslated group {group}");
+            }
+            assert_eq!(perm_group_label("custom"), "custom");
+        });
+    }
+
+    #[test]
+    fn role_confirm_gates_delete_and_save() {
+        crate::with_page_owner(|| {
+            let confirm = RoleConfirm::new();
+            let role = RoleItem {
+                id: 7,
+                name: "ops".to_string(),
+                ..Default::default()
+            };
+            confirm.request_delete(role.clone());
+            assert_eq!(confirm.take_delete().map(|r| r.id), Some(7));
+            assert_eq!(confirm.take_delete(), None);
+
+            confirm.request_save();
+            assert!(confirm.take_save());
+            assert!(!confirm.take_save());
+
+            confirm.request_delete(role);
+            confirm.request_save();
+            assert_eq!(confirm.delete_target.get_untracked(), None);
+            assert!(confirm.save_pending.get_untracked());
+            confirm.cancel();
+            assert_eq!(confirm.delete_target.get_untracked(), None);
+            assert!(!confirm.save_pending.get_untracked());
+
+            let scopes = signal(vec!["agents.run".to_string(), "system.read".to_string()]);
+            let roles = vec![
+                RoleItem {
+                    name: "admin".to_string(),
+                    permissions: vec!["*".to_string()],
+                    ..Default::default()
+                },
+                RoleItem {
+                    name: "viewer".to_string(),
+                    permissions: vec!["system.read".to_string()],
+                    ..Default::default()
+                },
+            ];
+            let catalog = vec![
+                PermissionPoint {
+                    code: "system.read".to_string(),
+                    group: "system".to_string(),
+                },
+                PermissionPoint {
+                    code: "agents.run".to_string(),
+                    group: "agents".to_string(),
+                },
+            ];
+            assert_eq!(
+                scope_codes_for_role("admin", &roles, &catalog),
+                Some(vec!["system.read".to_string(), "agents.run".to_string()])
+            );
+            assert_eq!(
+                scope_codes_for_role("viewer", &roles, &catalog),
+                Some(vec!["system.read".to_string()])
+            );
+            assert_eq!(scope_codes_for_role("missing", &roles, &catalog), None);
+            let allowed = scope_codes_for_role("viewer", &roles, &catalog).unwrap();
+            scopes.update(|list| list.retain(|code| allowed.contains(code)));
+            assert_eq!(scopes.get(), vec!["system.read".to_string()]);
+        });
+    }
 }

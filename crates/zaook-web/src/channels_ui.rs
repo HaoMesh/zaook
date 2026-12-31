@@ -324,8 +324,10 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
         .child(paragraph(item.label()))
         .child(td_muted(format!("配置于 {}", stamp(item.updated_at))));
     let mut actions = match item.kind.as_str() {
-        "github" => action_group()
-            .child(button_secondary_state(
+        "github" => {
+            // GitHub MCP discovery is a POST, so rbac_guard requires
+            // connections.manage in addition to the handler's connections.read.
+            let mut buttons = action_group().child(button_secondary_state(
                 "读取 GitHub 摘要",
                 busy,
                 move || {
@@ -334,19 +336,23 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
                         Ok(Dialog::Github(id, Rc::new(summary)))
                     })
                 },
-            ))
-            .child(button_secondary_state(
-                "读取 GitHub MCP 目录",
-                move || busy() || !can_manage,
-                move || {
-                    state.show(async move {
-                        let catalog =
-                            api_post_authed(&format!("{API}/{id}/github-tools"), &json!({}))
-                                .await?;
-                        Ok(Dialog::Mcp(id, Rc::new(catalog)))
-                    })
-                },
-            )),
+            ));
+            if can_manage {
+                buttons = buttons.child(button_secondary_state(
+                    "读取 GitHub MCP 目录",
+                    busy,
+                    move || {
+                        state.show(async move {
+                            let catalog =
+                                api_post_authed(&format!("{API}/{id}/github-tools"), &json!({}))
+                                    .await?;
+                            Ok(Dialog::Mcp(id, Rc::new(catalog)))
+                        })
+                    },
+                ));
+            }
+            buttons
+        }
         "mcp" => action_group().child(button_secondary_state(
             "查看工具描述",
             busy,
@@ -630,4 +636,81 @@ fn tools(channel: &Channel, catalog: &Catalog) -> View {
         }
         table_row().child(info)
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem,
+        element::{Environment, Root},
+        geometry::{Points, Size},
+        platform::Os,
+    };
+
+    fn github_row(can_manage: bool) -> View {
+        let state = State {
+            owner: Owner::current(),
+            data: signal(None),
+            dialog: signal(None),
+            busy: signal(false),
+            error: signal(String::new()),
+            notice: signal(String::new()),
+        };
+        let data = Data {
+            items: Vec::new(),
+            can_manage,
+            can_read_events: false,
+        };
+        let item = Channel {
+            id: 7,
+            kind: "github".into(),
+            name: "ci".into(),
+            updated_at: 0,
+        };
+        row(state, &data, &item, true)
+    }
+
+    #[component]
+    fn ManageGithubRow() -> impl IntoElement {
+        github_row(true)
+    }
+
+    #[component]
+    fn ReadOnlyGithubRow() -> impl IntoElement {
+        github_row(false)
+    }
+
+    fn render(root: Root) -> Vec<MountItem> {
+        let size = Size::new(Points(1280.0), Points(800.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&root);
+        core.commit().map(|b| b.items).unwrap_or_default()
+    }
+
+    fn has_text(items: &[MountItem], label: &str) -> bool {
+        items
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == label))
+    }
+
+    #[test]
+    fn github_mcp_directory_action_requires_manage_permission() {
+        let manage = render(Root::new::<ManageGithubRow>(|| ()));
+        assert!(has_text(&manage, "读取 GitHub 摘要"));
+        assert!(has_text(&manage, "读取 GitHub MCP 目录"));
+        assert!(has_text(&manage, "重新配置"));
+        assert!(has_text(&manage, "删除"));
+
+        let readonly = render(Root::new::<ReadOnlyGithubRow>(|| ()));
+        assert!(has_text(&readonly, "读取 GitHub 摘要"));
+        assert!(!has_text(&readonly, "读取 GitHub MCP 目录"));
+        assert!(!has_text(&readonly, "重新配置"));
+        assert!(!has_text(&readonly, "删除"));
+    }
 }
