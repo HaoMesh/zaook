@@ -749,6 +749,13 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
             Permission("backups.manage")
         };
     }
+    if path == "/backup-targets" || path.starts_with("/backup-targets/") {
+        return if read {
+            Permission("backups.read")
+        } else {
+            Permission("backups.manage")
+        };
+    }
     if path == "/website" || path.starts_with("/website/") {
         return if read {
             Permission("website.read")
@@ -1793,6 +1800,47 @@ mod tests {
         );
         assert!(has_permission("admin", "sessions.manage"));
         assert!(!has_permission("operator", "sessions.manage"));
+    }
+
+    #[test]
+    fn route_access_covers_backup_targets_endpoints() {
+        use RouteAccess::*;
+        let get = Method::GET;
+        let post = Method::POST;
+        let put = Method::PUT;
+        let del = Method::DELETE;
+        assert_eq!(
+            route_access("/backup-targets", &get),
+            Permission("backups.read")
+        );
+        assert_eq!(
+            route_access("/backup-targets", &post),
+            Permission("backups.manage")
+        );
+        assert_eq!(
+            route_access("/backup-targets/1", &put),
+            Permission("backups.manage")
+        );
+        assert_eq!(
+            route_access("/backup-targets/1", &del),
+            Permission("backups.manage")
+        );
+        assert_eq!(
+            route_access("/backup-targets/1/test", &post),
+            Permission("backups.manage")
+        );
+        assert_eq!(
+            route_access("/backup-targets/1/objects", &get),
+            Permission("backups.read")
+        );
+        assert_eq!(
+            route_access("/backup-targets/1/fetch", &post),
+            Permission("backups.manage")
+        );
+        assert_eq!(
+            route_access("/backups/1/remote-upload", &post),
+            Permission("backups.manage")
+        );
     }
 
     #[test]
