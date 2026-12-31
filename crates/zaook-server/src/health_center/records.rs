@@ -171,6 +171,37 @@ pub(super) fn apps(conn: &Connection, now: i64) -> Finding {
     (status, detail)
 }
 
+pub(super) fn remote_servers(conn: &Connection, user_id: i64) -> Result<Finding, AppError> {
+    let summary = crate::servers::load_summary(conn, user_id)?;
+    if summary.total == 0 {
+        return Ok(unknown("尚未添加远程服务器。"));
+    }
+    let mut detail = format!(
+        "共 {} 台，正常 {} 台，异常 {} 台，未知 {} 台。",
+        summary.total, summary.ok, summary.error, summary.unknown
+    );
+    let status = if summary.error > 0 {
+        let (id, time): (i64, Option<String>) = conn.query_row(
+            "SELECT id, datetime(last_check_at, 'unixepoch') FROM servers
+             WHERE user_id = ?1 AND last_status = 'error'
+             ORDER BY last_check_at DESC, id DESC LIMIT 1",
+            [user_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        detail.push_str(&format!("最近异常节点 #{id}"));
+        if let Some(time) = time {
+            detail.push_str(&format!("，检查时间 {time} UTC"));
+        }
+        detail.push('。');
+        "warning"
+    } else if summary.unknown > 0 {
+        "unknown"
+    } else {
+        "ok"
+    };
+    Ok((status, detail))
+}
+
 pub(super) fn connections(conn: &Connection, user_id: i64) -> Finding {
     use crate::connections::{ACCOUNT_TABLES, SUMMARY, account_health};
     let mut enabled = 0;

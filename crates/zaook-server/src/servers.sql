@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS servers (
     private_key_enc TEXT NOT NULL DEFAULT '',
     group_name      TEXT NOT NULL DEFAULT '',
     enabled         INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    inspect_interval_secs INTEGER NOT NULL DEFAULT 0 CHECK (inspect_interval_secs IN (0) OR (inspect_interval_secs BETWEEN 60 AND 86400)),
+    last_inspect_at INTEGER,
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL,
     last_check_at   INTEGER,

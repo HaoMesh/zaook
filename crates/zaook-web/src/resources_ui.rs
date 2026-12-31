@@ -1,6 +1,6 @@
 //! Local inventory, activity reports, and remote SSH servers share one page;
 //! only load the visible tab.
-use std::{collections::BTreeSet, rc::Rc};
+use std::{borrow::Cow, collections::BTreeSet, rc::Rc};
 
 use nsh_base::{checkbox, theme};
 use nsh_core::{prelude::*, t};
@@ -13,7 +13,7 @@ use crate::{
     ui::{
         ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
         field_group, filter_chip, icon_button, icon_button_danger, inline_alert, kv_row,
-        modal_frame, status_badge, text_field,
+        modal_frame, status_badge, text_field, tone_fg,
     },
     ui_layout::{
         PAGE_GAP, SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell,
@@ -26,6 +26,8 @@ const API: &str = "/api/v1/health-center";
 const SERVERS_API: &str = "/api/v1/servers";
 const PAGE_SIZE: usize = 24;
 const MAX_KEY_BYTES: usize = 16 * 1024;
+const INSPECT_INTERVALS: [i64; 5] = [0, 300, 900, 3600, 21_600];
+const TREND_POINTS: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
@@ -112,6 +114,35 @@ struct InspectionListData {
     items: Vec<InspectionItem>,
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+struct ServerSummary {
+    total: i64,
+    ok: i64,
+    error: i64,
+    unknown: i64,
+    last_inspect_at: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq)]
+struct MetricPoint {
+    created_at: i64,
+    mem_used_pct: Option<f64>,
+    disk_used_pct: Option<f64>,
+    load1: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct MetricsData {
+    items: Vec<MetricPoint>,
+}
+
+#[derive(PartialEq)]
+struct InspectionPanel {
+    history: Vec<InspectionItem>,
+    points: Vec<MetricPoint>,
+    error: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 struct ServerItem {
     id: i64,
@@ -130,7 +161,9 @@ struct ServerItem {
     created_at: i64,
     #[serde(default)]
     updated_at: i64,
-    last_check_at: Option<i64>,
+    #[serde(default)]
+    inspect_interval_secs: i64,
+    last_inspect_at: Option<i64>,
     #[serde(default)]
     last_status: String,
     #[serde(default)]
@@ -254,6 +287,69 @@ fn humanize_uptime(secs: u64) -> String {
     }
 }
 
+fn humanize_interval(secs: i64) -> String {
+    if secs == 0 {
+        "关闭".into()
+    } else if secs % 3600 == 0 {
+        format!("{} 小时", secs / 3600)
+    } else if secs % 60 == 0 {
+        format!("{} 分钟", secs / 60)
+    } else {
+        format!("{secs} 秒")
+    }
+}
+
+fn used_percent(total: Option<u64>, available: Option<u64>) -> Option<f64> {
+    let total = total.filter(|&n| n > 0)?;
+    Some(total.saturating_sub(available?) as f64 * 100.0 / total as f64)
+}
+
+fn history_point(item: &InspectionItem) -> MetricPoint {
+    let mut point = MetricPoint {
+        created_at: item.created_at,
+        ..MetricPoint::default()
+    };
+    if item.status == "ok"
+        && let Some(data) = parse_inspection_data(item)
+    {
+        point.mem_used_pct = used_percent(data.mem_total_bytes, data.mem_available_bytes);
+        point.disk_used_pct = used_percent(data.disk_total_bytes, data.disk_free_bytes);
+        point.load1 = data.load1;
+    }
+    point
+}
+
+// Metrics are chronological and limited to 24h. History is newest first and can
+// span weeks. Match the whole suffix so same-second runs keep their own slots.
+fn trend_points(history: &[InspectionItem], metrics: Vec<MetricPoint>) -> Vec<MetricPoint> {
+    let recent = &history[..history.len().min(TREND_POINTS)];
+    if recent.is_empty() {
+        return metrics;
+    }
+    if metrics.iter().rev().map(|p| p.created_at).eq(recent
+        .iter()
+        .take(metrics.len())
+        .map(|item| item.created_at))
+    {
+        if recent.len() == metrics.len() {
+            return metrics;
+        }
+        return recent[metrics.len()..]
+            .iter()
+            .rev()
+            .map(history_point)
+            .chain(metrics)
+            .collect();
+    }
+    // An inspection finished between requests. Keep the newer history snapshot.
+    recent.iter().rev().map(history_point).collect()
+}
+
+fn trend_height(value: Option<f64>, scale: f64) -> Option<f32> {
+    let v = value.filter(|v| v.is_finite() && *v >= 0.0)?;
+    Some(((v / scale).min(1.0) as f32 * 40.0).max(3.0))
+}
+
 fn collect_groups(servers: &[ServerItem]) -> Vec<String> {
     let set: BTreeSet<String> = servers
         .iter()
@@ -263,26 +359,31 @@ fn collect_groups(servers: &[ServerItem]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-fn filter_servers<'a>(servers: &'a [ServerItem], group: &str) -> Vec<&'a ServerItem> {
-    if group.is_empty() {
-        servers.iter().collect()
-    } else {
-        servers
-            .iter()
-            .filter(|s| s.group_name.trim() == group)
-            .collect()
-    }
+fn filter_servers<'a>(servers: &'a [ServerItem], group: &str, status: &str) -> Vec<&'a ServerItem> {
+    servers
+        .iter()
+        .filter(|s| {
+            let state = match s.last_status.as_str() {
+                known @ ("ok" | "error") => known,
+                _ => "unknown",
+            };
+            (group.is_empty() || s.group_name.trim() == group)
+                && (status.is_empty() || status == state)
+        })
+        .collect()
 }
 
-fn parse_inspection_data(item: &InspectionItem) -> Option<InspectionData> {
+fn parse_inspection_data(item: &InspectionItem) -> Option<Cow<'_, InspectionData>> {
     if let Some(data) = &item.data {
-        return Some(data.clone());
+        return Some(Cow::Borrowed(data));
     }
     let trimmed = item.data_json.trim();
     if trimmed.is_empty() || trimmed == "{}" {
         return None;
     }
-    serde_json::from_str::<InspectionData>(trimmed).ok()
+    serde_json::from_str::<InspectionData>(trimmed)
+        .ok()
+        .map(Cow::Owned)
 }
 
 fn validate_key_text(raw: &str) -> bool {
@@ -403,6 +504,91 @@ fn format_used_total(total: Option<u64>, avail: Option<u64>) -> String {
     }
 }
 
+fn trend_row(
+    label: String,
+    points: &[MetricPoint],
+    value: fn(&MetricPoint) -> Option<f64>,
+    percent: bool,
+) -> View {
+    let scale = if percent {
+        100.0
+    } else {
+        points.iter().filter_map(value).fold(1.0, f64::max)
+    };
+    let latest = match points.last().and_then(value) {
+        Some(v) if percent => format!("{v:.1}%"),
+        Some(v) => format!("{v:.2}"),
+        None => "—".into(),
+    };
+    let bars = points.iter().map(|p| {
+        let height = trend_height(value(p), scale);
+        view()
+            .flex_1()
+            .min_w(px(0.0))
+            .max_w(px(24.0))
+            .rounded(px(2.0))
+            .h(px(height.unwrap_or(2.0)))
+            .bg(move || {
+                if height.is_some() {
+                    theme().primary
+                } else {
+                    tone_fg(Tone::Muted)
+                }
+            })
+    });
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(4.0))
+        .child(toolbar(td(label), td_mono(latest)))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .h(px(40.0))
+                .flex_row()
+                .items_end()
+                .gap(px(3.0))
+                .children(bars),
+        )
+}
+
+fn trend_panel(points: &[MetricPoint], wide: bool) -> View {
+    let mut rows = if wide {
+        form_grid()
+    } else {
+        view().w_full().min_w(px(0.0)).flex_col().gap(px(10.0))
+    };
+    for row in [
+        trend_row(
+            t!("servers_ui.trend_memory"),
+            points,
+            |p| p.mem_used_pct,
+            true,
+        ),
+        trend_row(
+            t!("servers_ui.trend_disk"),
+            points,
+            |p| p.disk_used_pct,
+            true,
+        ),
+        trend_row(t!("servers_ui.trend_load"), points, |p| p.load1, false),
+    ] {
+        rows = rows.child(if wide { form_cell(row) } else { row });
+    }
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(muted_text(t!(
+            "servers_ui.trend_title",
+            count = points.len()
+        )))
+        .child(rows)
+}
+
 // ---------------------------------------------------------------------------
 // Shared inventory/report row helpers
 // ---------------------------------------------------------------------------
@@ -471,6 +657,7 @@ struct ServerForm {
     username: Signal<String>,
     group_name: Signal<String>,
     enabled: Signal<bool>,
+    inspect_interval_secs: Signal<i64>,
     private_key: Signal<String>,
 }
 
@@ -483,6 +670,7 @@ impl ServerForm {
             username: signal("root".into()),
             group_name: signal(String::new()),
             enabled: signal(true),
+            inspect_interval_secs: signal(0),
             private_key: signal(String::new()),
         }
     }
@@ -494,6 +682,7 @@ impl ServerForm {
         self.username.set("root".into());
         self.group_name.set(String::new());
         self.enabled.set(true);
+        self.inspect_interval_secs.set(0);
         self.private_key.set(String::new());
     }
 
@@ -504,7 +693,25 @@ impl ServerForm {
         self.username.set(item.username.clone());
         self.group_name.set(item.group_name.clone());
         self.enabled.set(item.enabled);
+        self.inspect_interval_secs.set(item.inspect_interval_secs);
         self.private_key.set(String::new());
+    }
+
+    fn interval_choices(self) -> View {
+        let current = self.inspect_interval_secs.get_untracked();
+        let custom = (!INSPECT_INTERVALS.contains(&current)).then_some(current);
+        chip_group().children(
+            INSPECT_INTERVALS
+                .into_iter()
+                .chain(custom)
+                .map(move |secs| {
+                    filter_chip(
+                        humanize_interval(secs),
+                        move || self.inspect_interval_secs.get() == secs,
+                        move || self.inspect_interval_secs.set(secs),
+                    )
+                }),
+        )
     }
 }
 
@@ -525,10 +732,12 @@ struct State {
     servers_loaded: Signal<bool>,
     can_manage_servers: Signal<bool>,
     group_filter: Signal<String>,
+    status_filter: Signal<&'static str>,
+    summary: Signal<Option<ServerSummary>>,
     notice: Signal<Option<(SharedString, Tone)>>,
     selected_server: Signal<Option<i64>>,
-    inspections: Signal<Vec<InspectionItem>>,
-    inspections_loading: Signal<bool>,
+    inspection_request: Signal<u64>,
+    inspections: Signal<Option<InspectionPanel>>,
     dialog: Signal<Option<ServerDialog>>,
     dialog_error: Signal<Option<SharedString>>,
     form: ServerForm,
@@ -575,6 +784,9 @@ impl State {
         self.tab.set(Tab::Servers);
         self.pending.set(true);
         self.error.set(None);
+        if let Some(id) = self.selected_server.get_untracked() {
+            self.load_inspections(id);
+        }
         crate::spawn_root(self.owner, async move {
             match crate::api_get_authed::<ServerListData>(SERVERS_API).await {
                 Ok(data) => {
@@ -584,10 +796,23 @@ impl State {
                         && !data.items.iter().any(|s| s.id == sid)
                     {
                         self.selected_server.set(None);
-                        self.inspections.set(Vec::new());
+                        self.inspections.set(None);
+                    }
+                    if self.group_filter.with_untracked(|group| {
+                        !group.is_empty()
+                            && !data.items.iter().any(|s| s.group_name.trim() == group)
+                    }) {
+                        self.group_filter.set(String::new());
                     }
                     self.servers.set(data.items);
                     self.servers_loaded.set(true);
+                    self.summary.set(None);
+                    match crate::api_get_authed::<ServerSummary>(&format!("{SERVERS_API}/summary"))
+                        .await
+                    {
+                        Ok(summary) => self.summary.set(Some(summary)),
+                        Err(err) => self.error.set(Some(err.into())),
+                    }
                 }
                 Err(err) => self.error.set(Some(err.into())),
             }
@@ -596,22 +821,42 @@ impl State {
     }
 
     fn load_inspections(self, server_id: i64) {
+        let request = self.inspection_request.get_untracked().wrapping_add(1);
+        self.inspection_request.set(request);
+        self.inspections.set(None);
         self.selected_server.set(Some(server_id));
-        self.inspections_loading.set(true);
         crate::spawn_root(self.owner, async move {
-            match crate::api_get_authed::<InspectionListData>(&format!(
+            let current = || {
+                self.inspection_request.get_untracked() == request
+                    && self.selected_server.get_untracked() == Some(server_id)
+                    && self.tab.get_untracked().is_servers()
+            };
+            let metrics = crate::api_get_authed::<MetricsData>(&format!(
+                "{SERVERS_API}/{server_id}/metrics?range=24h"
+            ))
+            .await;
+            if !current() {
+                return;
+            }
+            let history = crate::api_get_authed::<InspectionListData>(&format!(
                 "{SERVERS_API}/{server_id}/inspections"
             ))
-            .await
-            {
-                Ok(data) => {
-                    if self.selected_server.get_untracked() == Some(server_id) {
-                        self.inspections.set(data.items);
-                    }
-                }
-                Err(err) => self.error.set(Some(err.into())),
+            .await;
+            if !current() {
+                return;
             }
-            self.inspections_loading.set(false);
+            let error = history
+                .as_ref()
+                .err()
+                .or_else(|| metrics.as_ref().err())
+                .cloned();
+            let history = history.map(|data| data.items).unwrap_or_default();
+            let points = trend_points(&history, metrics.map(|data| data.items).unwrap_or_default());
+            self.inspections.set(Some(InspectionPanel {
+                history,
+                points,
+                error,
+            }));
         });
     }
 
@@ -685,6 +930,7 @@ impl State {
             "username": payload.username,
             "group_name": payload.group_name,
             "enabled": self.form.enabled.get_untracked(),
+            "inspect_interval_secs": self.form.inspect_interval_secs.get_untracked(),
         });
         if let Some(key) = payload.private_key {
             body["private_key"] = Value::String(key);
@@ -727,7 +973,7 @@ impl State {
                     self.dialog.set(None);
                     if self.selected_server.get_untracked() == Some(id) {
                         self.selected_server.set(None);
-                        self.inspections.set(Vec::new());
+                        self.inspections.set(None);
                     }
                     self.notice.set(Some((
                         t!("servers_ui.notice_deleted", name = name.as_str()).into(),
@@ -787,7 +1033,6 @@ impl State {
         self.pending.set(true);
         self.error.set(None);
         self.notice.set(None);
-        self.selected_server.set(Some(id));
         crate::spawn_root(self.owner, async move {
             let res = crate::api_post_authed::<InspectionItem>(
                 &format!("{SERVERS_API}/{id}/inspect"),
@@ -814,7 +1059,8 @@ impl State {
                         )
                     };
                     self.notice.set(Some(notice));
-                    self.load_inspections(id);
+                    self.inspections.set(None);
+                    self.selected_server.set(Some(id));
                     self.load_servers();
                 }
                 Err(err) => self.error.set(Some(err.into())),
@@ -853,9 +1099,6 @@ impl State {
                         .into(),
                         tone,
                     )));
-                    if let Some(sid) = self.selected_server.get_untracked() {
-                        self.load_inspections(sid);
-                    }
                     self.load_servers();
                 }
                 Err(err) => self.error.set(Some(err.into())),
@@ -995,39 +1238,45 @@ impl State {
             ))
     }
 
-    fn servers_panel(self, wide: bool) -> View {
-        let items = self.servers.get();
+    fn servers_panel(self, items: &[ServerItem], wide: bool) -> View {
         let active_group = self.group_filter.get();
-        let groups = collect_groups(&items);
-        let filtered = filter_servers(&items, &active_group);
+        let groups = collect_groups(items);
+        let filtered = filter_servers(items, &active_group, self.status_filter.get());
         let can_manage = self.can_manage_servers.get();
         let busy = move || self.pending.get();
-
-        let mut chips = chip_group().child(filter_chip(
-            format!("{} {}", t!("servers_ui.group_all"), items.len()),
-            move || self.group_filter.with(String::is_empty),
-            move || self.group_filter.set(String::new()),
-        ));
-        for group in groups {
-            let active = active_group == group;
-            let count = items
-                .iter()
-                .filter(|s| s.group_name.trim() == group)
-                .count();
-            let g_clone = group.clone();
-            chips = chips.child(filter_chip(
-                format!("{group} {count}"),
-                move || active,
-                move || self.group_filter.set(g_clone.clone()),
-            ));
-        }
 
         let mut panel = view()
             .w_full()
             .min_w(px(0.0))
             .flex_col()
-            .gap(px(SECTION_GAP))
-            .child(chips);
+            .gap(px(SECTION_GAP));
+        if let Some(summary) = self.summary.get() {
+            let badges = chip_group()
+                .child(status_badge(
+                    t!("servers_ui.summary_total", count = summary.total),
+                    || Tone::Info,
+                ))
+                .child(status_badge(
+                    t!("servers_ui.summary_ok", count = summary.ok),
+                    || Tone::Success,
+                ))
+                .child(status_badge(
+                    t!("servers_ui.summary_error", count = summary.error),
+                    || Tone::Danger,
+                ))
+                .child(status_badge(
+                    t!("servers_ui.summary_unknown", count = summary.unknown),
+                    || Tone::Muted,
+                ));
+            let last = summary
+                .last_inspect_at
+                .map(stamp)
+                .unwrap_or_else(|| t!("servers_ui.never_checked"));
+            panel = panel.child(toolbar(
+                badges,
+                muted_text(t!("servers_ui.summary_last", time = last.as_str())),
+            ));
+        }
 
         if let Some((msg, tone)) = self.notice.get() {
             panel = panel.child(inline_alert(msg, move || tone));
@@ -1048,6 +1297,42 @@ impl State {
             ));
         }
 
+        let mut statuses = chip_group();
+        for (status, label) in [
+            ("", t!("servers_ui.status_all")),
+            ("ok", t!("servers_ui.status_ok")),
+            ("error", t!("servers_ui.status_error")),
+            ("unknown", t!("servers_ui.status_unknown")),
+        ] {
+            statuses = statuses.child(filter_chip(
+                label,
+                move || self.status_filter.get() == status,
+                move || self.status_filter.set(status),
+            ));
+        }
+        if groups.is_empty() {
+            panel = panel.child(statuses);
+        } else {
+            let mut chips = chip_group().child(filter_chip(
+                format!("{} {}", t!("servers_ui.group_all"), items.len()),
+                move || self.group_filter.with(String::is_empty),
+                move || self.group_filter.set(String::new()),
+            ));
+            for group in groups {
+                let active = active_group == group;
+                let count = items
+                    .iter()
+                    .filter(|s| s.group_name.trim() == group)
+                    .count();
+                chips = chips.child(filter_chip(
+                    format!("{group} {count}"),
+                    move || active,
+                    move || self.group_filter.set(group.clone()),
+                ));
+            }
+            panel = panel.child(toolbar(statuses, chips));
+        }
+
         if filtered.is_empty() {
             return panel.child(empty_state(t!("servers_ui.filtered_empty"), None, None));
         }
@@ -1059,31 +1344,33 @@ impl State {
                     .child(
                         view()
                             .flex_1()
-                            .min_w(px(120.0))
+                            .min_w(px(0.0))
                             .child(th(t!("servers_ui.col_name"))),
                     )
                     .child(
                         view()
                             .flex_1()
-                            .min_w(px(140.0))
+                            .min_w(px(0.0))
                             .child(th(t!("servers_ui.col_host"))),
                     )
-                    .child(view().w(px(88.0)).child(th(t!("servers_ui.col_user"))))
-                    .child(view().w(px(108.0)).child(th(t!("servers_ui.col_group"))))
                     .child(view().w(px(76.0)).child(th(t!("servers_ui.col_status"))))
                     .child(
                         view()
-                            .w(px(140.0))
+                            .w(px(154.0))
                             .child(th(t!("servers_ui.col_last_check"))),
                     )
                     .child(view().w(px(164.0)).child(th(t!("servers_ui.col_actions")))),
             );
         }
 
+        let selected = self.selected_server.get();
+        let mut detail = None;
         for item in filtered {
+            if selected == Some(item.id) {
+                detail = Some(item);
+            }
             let id = item.id;
             let name_for_inspect = item.name.clone();
-            let item_for_edit = item.clone();
             let (status_text, status_tone) = server_status_tone(&item.last_status);
             let group_label = if item.group_name.trim().is_empty() {
                 t!("servers_ui.group_ungrouped")
@@ -1091,13 +1378,17 @@ impl State {
                 item.group_name.clone()
             };
             let last_check = item
-                .last_check_at
+                .last_inspect_at
                 .map(stamp)
                 .unwrap_or_else(|| t!("servers_ui.never_checked"));
+            let interval = humanize_interval(item.inspect_interval_secs);
+            let schedule = t!("servers_ui.schedule", interval = interval.as_str());
             let host_port = format!("{}:{}", item.host, item.port);
 
             let mut name_col = view()
+                .min_w(px(0.0))
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
                 .child(td(item.name.clone()));
@@ -1126,7 +1417,7 @@ impl State {
                     Icon::ChevronDown,
                     t!("servers_ui.detail"),
                     move || self.selected_server.get() == Some(id),
-                    || false,
+                    busy,
                     move || self.load_inspections(id),
                 ))
                 .child(icon_button(
@@ -1134,7 +1425,13 @@ impl State {
                     t!("servers_ui.edit"),
                     || false,
                     move || busy() || !can_manage,
-                    move || self.open_edit(&item_for_edit),
+                    move || {
+                        self.servers.with_untracked(|servers| {
+                            if let Some(server) = servers.iter().find(|s| s.id == id) {
+                                self.open_edit(server);
+                            }
+                        })
+                    },
                 ))
                 .child(icon_button_danger(
                     Icon::Trash2,
@@ -1148,134 +1445,182 @@ impl State {
 
             let row_el = if wide {
                 table_row()
-                    .child(view().flex_1().min_w(px(120.0)).child(name_col))
-                    .child(view().flex_1().min_w(px(140.0)).child(td_mono(host_port)))
-                    .child(view().w(px(88.0)).child(td_muted(item.username.clone())))
-                    .child(view().w(px(108.0)).child(td_muted(group_label)))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(name_col)
+                            .child(td_muted(group_label)),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(td_mono(host_port))
+                            .child(td_muted(item.username.clone())),
+                    )
                     .child(
                         view()
                             .w(px(76.0))
                             .child(status_badge(status_text, move || status_tone)),
                     )
-                    .child(view().w(px(140.0)).child(td_muted(last_check)))
-                    .child(view().w(px(164.0)).child(actions))
-            } else {
-                table_row()
-                    .flex_wrap()
                     .child(
                         view()
-                            .flex_1()
-                            .min_w(px(180.0))
+                            .w(px(154.0))
                             .flex_col()
                             .gap(px(3.0))
-                            .child(name_col)
-                            .child(muted_text(format!(
-                                "{}@{host_port} · {group_label} · {last_check}",
-                                item.username
-                            ))),
+                            .child(td_muted(last_check))
+                            .child(td_muted(schedule)),
                     )
-                    .child(status_badge(status_text, move || status_tone))
-                    .child(actions)
+                    .child(view().w(px(164.0)).child(actions))
+            } else {
+                table_row().child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(toolbar(
+                            name_col,
+                            status_badge(status_text, move || status_tone),
+                        ))
+                        .child(muted_text(format!(
+                            "{}@{host_port} · {group_label}",
+                            item.username
+                        )))
+                        .child(muted_text(format!(
+                            "{}：{last_check} · {schedule}",
+                            t!("servers_ui.col_last_check")
+                        )))
+                        .child(actions),
+                )
             };
             table = table.child(row_el);
         }
         panel = panel.child(table);
 
-        if let Some(selected_id) = self.selected_server.get()
-            && let Some(server) = items.iter().find(|s| s.id == selected_id)
-        {
-            panel = panel.child(self.inspection_card(server));
+        if let Some(server) = detail {
+            panel = panel.child(
+                self.inspections
+                    .with(|data| self.inspection_card(server, data.as_ref(), wide)),
+            );
         }
 
         panel
     }
 
-    fn inspection_card(self, server: &ServerItem) -> View {
-        let history = self.inspections.get();
-        let latest = history
-            .first()
-            .cloned()
-            .or_else(|| server.latest_inspection.clone());
+    fn inspection_card(
+        self,
+        server: &ServerItem,
+        panel: Option<&InspectionPanel>,
+        wide: bool,
+    ) -> View {
+        let history = panel
+            .map(|data| data.history.as_slice())
+            .unwrap_or_default();
+        let latest = history.first().or(server.latest_inspection.as_ref());
         let mut body = view()
             .w_full()
             .min_w(px(0.0))
             .flex_col()
             .gap(px(SECTION_GAP));
 
-        match latest {
-            None => {
+        if let Some(data) = panel {
+            if let Some(error) = &data.error {
+                body = body.child(error_state(error.clone()));
+            }
+            if !data.points.is_empty() {
+                body = body.child(trend_panel(&data.points, wide));
+            } else if latest.is_none() && data.error.is_none() {
                 body = body.child(muted_text(t!("servers_ui.inspect_empty")));
             }
-            Some(ins) => {
-                let (st_text, st_tone) = server_status_tone(&ins.status);
-                body = body.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .flex_wrap()
-                        .child(status_badge(st_text, move || st_tone))
-                        .child(td_muted(format!(
-                            "{}：{}",
-                            t!("servers_ui.inspect_time"),
-                            stamp(ins.created_at)
-                        ))),
+        } else {
+            body = body.child(loading_state(t!("common.loading")));
+        }
+
+        if let Some(ins) = latest {
+            let (st_text, st_tone) = server_status_tone(&ins.status);
+            body = body.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_wrap()
+                    .child(status_badge(st_text, move || st_tone))
+                    .child(td_muted(format!(
+                        "{}：{}",
+                        t!("servers_ui.inspect_time"),
+                        stamp(ins.created_at)
+                    ))),
+            );
+            if !ins.error.trim().is_empty() {
+                body = body.child(error_state(ins.error.clone()));
+            }
+            if let Some(data) = parse_inspection_data(ins) {
+                let data = data.into_owned();
+                let load = |value: Option<f64>| {
+                    value
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "—".into())
+                };
+                let load_text = format!(
+                    "{} / {} / {}",
+                    load(data.load1),
+                    load(data.load5),
+                    load(data.load15)
                 );
-                if !ins.error.trim().is_empty() {
-                    body = body.child(error_state(ins.error.clone()));
-                }
-                if let Some(data) = parse_inspection_data(&ins) {
-                    let load_text = match (data.load1, data.load5, data.load15) {
-                        (Some(a), Some(b), Some(c)) => format!("{a:.2} / {b:.2} / {c:.2}"),
-                        _ => "—".into(),
-                    };
-                    let grid = form_grid()
-                        .child(form_cell(kv_row(
-                            t!("servers_ui.inspect_hostname"),
-                            data.hostname.unwrap_or_else(|| "—".into()),
-                        )))
-                        .child(form_cell(kv_row(
-                            t!("servers_ui.inspect_kernel"),
-                            data.kernel.unwrap_or_else(|| "—".into()),
-                        )))
-                        .child(form_cell(kv_row(
-                            t!("servers_ui.inspect_uptime"),
-                            data.uptime_secs
-                                .map(humanize_uptime)
-                                .unwrap_or_else(|| "—".into()),
-                        )))
-                        .child(form_cell(kv_row(
-                            t!("servers_ui.inspect_cpus"),
-                            data.cpus
-                                .map(|n| n.to_string())
-                                .unwrap_or_else(|| "—".into()),
-                        )))
-                        .child(form_cell(kv_row(t!("servers_ui.inspect_load"), load_text)))
-                        .child(form_cell(kv_row(
-                            t!("servers_ui.inspect_memory"),
-                            format_used_total(data.mem_total_bytes, data.mem_available_bytes),
-                        )))
-                        .child(form_cell(kv_row(
-                            t!("servers_ui.inspect_disk"),
-                            format_used_total(data.disk_total_bytes, data.disk_free_bytes),
-                        )))
-                        .child(form_cell(kv_row(
-                            t!("servers_ui.inspect_systemd"),
-                            data.systemd_state.unwrap_or_else(|| "—".into()),
-                        )));
-                    body = body.child(grid);
-                }
+                let grid = form_grid()
+                    .child(form_cell(kv_row(
+                        t!("servers_ui.inspect_hostname"),
+                        data.hostname.unwrap_or_else(|| "—".into()),
+                    )))
+                    .child(form_cell(kv_row(
+                        t!("servers_ui.inspect_kernel"),
+                        data.kernel.unwrap_or_else(|| "—".into()),
+                    )))
+                    .child(form_cell(kv_row(
+                        t!("servers_ui.inspect_uptime"),
+                        data.uptime_secs
+                            .map(humanize_uptime)
+                            .unwrap_or_else(|| "—".into()),
+                    )))
+                    .child(form_cell(kv_row(
+                        t!("servers_ui.inspect_cpus"),
+                        data.cpus
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "—".into()),
+                    )))
+                    .child(form_cell(kv_row(t!("servers_ui.inspect_load"), load_text)))
+                    .child(form_cell(kv_row(
+                        t!("servers_ui.inspect_memory"),
+                        format_used_total(data.mem_total_bytes, data.mem_available_bytes),
+                    )))
+                    .child(form_cell(kv_row(
+                        t!("servers_ui.inspect_disk"),
+                        format_used_total(data.disk_total_bytes, data.disk_free_bytes),
+                    )))
+                    .child(form_cell(kv_row(
+                        t!("servers_ui.inspect_systemd"),
+                        data.systemd_state.unwrap_or_else(|| "—".into()),
+                    )));
+                body = body.child(grid);
             }
         }
 
-        if self.inspections_loading.get() {
-            body = body.child(loading_state(t!("common.loading")));
-        } else if !history.is_empty() {
-            let rows = history.iter().take(10).map(|item| {
+        if !history.is_empty() {
+            let rows = history.iter().take(TREND_POINTS).map(|item| {
                 let (st_text, st_tone) = server_status_tone(&item.status);
                 let summary = if item.status == "ok" {
                     parse_inspection_data(item)
-                        .and_then(|d| d.load1.map(|l| format!("负载 {l:.2}")).or(d.hostname))
+                        .and_then(|d| {
+                            d.load1
+                                .map(|l| format!("负载 {l:.2}"))
+                                .or_else(|| d.hostname.clone())
+                        })
                         .unwrap_or_else(|| "巡检完成".into())
                 } else {
                     item.error.clone()
@@ -1384,6 +1729,11 @@ impl State {
                             ),
                     )
                     .child(field_group(
+                        t!("servers_ui.field_interval"),
+                        form.interval_choices(),
+                        None,
+                    ))
+                    .child(field_group(
                         t!("servers_ui.field_key"),
                         text_field(key_ph, form.private_key, move |v| form.private_key.set(v))
                             .multiline(true)
@@ -1462,10 +1812,12 @@ pub(crate) fn page(wide: Memo<bool>) -> View {
         servers_loaded: signal(false),
         can_manage_servers: signal(false),
         group_filter: signal(String::new()),
+        status_filter: signal(""),
+        summary: signal(None),
         notice: signal(None),
         selected_server: signal(None),
-        inspections: signal(Vec::new()),
-        inspections_loading: signal(false),
+        inspection_request: signal(0),
+        inspections: signal(None),
         dialog: signal(None),
         dialog_error: signal(None),
         form: ServerForm::new(),
@@ -1580,7 +1932,7 @@ pub(crate) fn page(wide: Memo<bool>) -> View {
             .child(toolbar(tabs, actions))
             .child(dynamic(move || st.error.get().map(error_state)))
             .child(dynamic(move || match st.tab.get() {
-                Tab::Servers => st.servers_panel(wide.get()),
+                Tab::Servers => st.servers.with(|items| st.servers_panel(items, wide.get())),
                 Tab::Report => {
                     if let Some(panel) = st.digest.with(|d| d.as_ref().map(|d| st.report_panel(d)))
                     {
@@ -1625,7 +1977,8 @@ mod tests {
             has_key: true,
             created_at: 0,
             updated_at: 0,
-            last_check_at: None,
+            inspect_interval_secs: 0,
+            last_inspect_at: None,
             last_status: "unknown".into(),
             last_detail: String::new(),
             latest_inspection: None,
@@ -1647,6 +2000,92 @@ mod tests {
     }
 
     #[test]
+    fn humanizes_intervals_without_rounding_custom_values() {
+        assert_eq!(humanize_interval(0), "关闭");
+        assert_eq!(humanize_interval(300), "5 分钟");
+        assert_eq!(humanize_interval(21_600), "6 小时");
+        assert_eq!(humanize_interval(90), "90 秒");
+        assert_eq!(humanize_interval(5400), "90 分钟");
+        assert_eq!(humanize_interval(86_400), "24 小时");
+    }
+
+    fn sample_inspection(id: i64, created_at: i64, status: &str) -> InspectionItem {
+        InspectionItem {
+            id,
+            server_id: 1,
+            created_at,
+            status: status.into(),
+            data: Some(InspectionData {
+                mem_total_bytes: Some(8),
+                mem_available_bytes: Some(2),
+                disk_total_bytes: Some(20),
+                disk_free_bytes: Some(15),
+                load1: Some(id as f64),
+                ..InspectionData::default()
+            }),
+            data_json: String::new(),
+            error: String::new(),
+        }
+    }
+
+    #[test]
+    fn trend_preserves_older_history_gaps_and_same_second_samples() {
+        let history = [
+            sample_inspection(4, 200_000, "ok"),
+            sample_inspection(3, 200_000, "ok"),
+            sample_inspection(2, 90_000, "error"),
+            sample_inspection(1, 100, "ok"),
+        ];
+        let metrics = [0.25, 0.5].map(|load1| MetricPoint {
+            created_at: 200_000,
+            load1: Some(load1),
+            ..MetricPoint::default()
+        });
+        let points = trend_points(&history, metrics.into());
+        assert_eq!(points[0].mem_used_pct, Some(75.0));
+        assert_eq!(points[0].disk_used_pct, Some(25.0));
+        assert_eq!(
+            points[1],
+            MetricPoint {
+                created_at: 90_000,
+                ..MetricPoint::default()
+            }
+        );
+        assert_eq!(
+            points.iter().map(|p| p.load1).collect::<Vec<_>>(),
+            [Some(1.0), None, Some(0.25), Some(0.5)]
+        );
+    }
+
+    #[test]
+    fn trend_uses_latest_twenty_when_snapshots_differ() {
+        let history: Vec<_> = (1..=23)
+            .rev()
+            .map(|id| sample_inspection(id, id, "ok"))
+            .collect();
+        let points = trend_points(
+            &history,
+            vec![MetricPoint {
+                created_at: 22,
+                ..MetricPoint::default()
+            }],
+        );
+        assert_eq!(points.len(), 20);
+        assert_eq!(points[0].load1, Some(4.0));
+        assert_eq!(points[19].load1, Some(23.0));
+        assert_eq!(used_percent(Some(0), Some(0)), None);
+        assert_eq!(used_percent(Some(12), None), None);
+        assert_eq!(used_percent(Some(12), Some(13)), Some(0.0));
+        assert_eq!(trend_height(None, 100.0), None);
+        assert_eq!(trend_height(Some(0.0), 100.0), Some(3.0));
+        assert_eq!(
+            trend_height(Some(50.0), 100.0),
+            trend_height(Some(4.0), 8.0)
+        );
+        assert_eq!(trend_height(Some(140.0), 100.0), Some(40.0));
+    }
+
+    #[test]
     fn groups_filters_tabs_and_status_tone() {
         assert!(Tab::Inventory.is_inventory() && !Tab::Inventory.is_servers());
         assert!(Tab::Report.is_report() && !Tab::Report.is_inventory());
@@ -1657,15 +2096,20 @@ mod tests {
         assert!(server_status_tone("unknown") == ("未知", Tone::Muted));
         assert!(state_label("error") == ("异常", Tone::Danger));
 
-        let list = vec![
+        let mut list = vec![
             sample_server(1, "a", "prod"),
             sample_server(2, "b", ""),
             sample_server(3, "c", "edge"),
             sample_server(4, "d", "prod"),
         ];
         assert_eq!(collect_groups(&list), vec!["edge", "prod"]);
-        assert_eq!(filter_servers(&list, "").len(), 4);
-        let prod = filter_servers(&list, "prod");
+        list[0].last_status = "ok".into();
+        list[2].last_status = "error".into();
+        assert_eq!(filter_servers(&list, "", "").len(), 4);
+        assert_eq!(filter_servers(&list, "prod", "unknown"), [&list[3]]);
+        assert!(filter_servers(&list, "prod", "error").is_empty());
+        assert_eq!(filter_servers(&list, "", "error"), [&list[2]]);
+        let prod = filter_servers(&list, "prod", "");
         assert_eq!(prod.len(), 2);
         assert_eq!(prod[0].name, "a");
         assert_eq!(prod[1].name, "d");
