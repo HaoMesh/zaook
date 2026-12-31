@@ -61,6 +61,7 @@ pub struct AppState {
     pub modules: Arc<ModuleRegistry>,
     pub(crate) mail_worker: Arc<crate::mailagg::sync::MailWorker>,
     pub(crate) bot_tasks: Arc<crate::bots::Tasks>,
+    pub(crate) inspections: Arc<crate::servers::InspectionSlots>,
     pub started_at: Instant,
     pub login_limiter: LoginLimiter,
     pub(crate) panel_access: Arc<crate::panel_access::PanelAccess>,
@@ -113,6 +114,7 @@ impl AppState {
             modules,
             mail_worker,
             bot_tasks: Arc::default(),
+            inspections: Arc::default(),
             started_at: Instant::now(),
             login_limiter: LoginLimiter::new(),
             panel_access,
@@ -128,6 +130,7 @@ impl AppState {
         crate::backup_center::spawn_drills(state.clone());
         crate::diskscan::spawn_retention(state.clone());
         crate::resources::spawn_daily(state.clone());
+        crate::servers::spawn_inspection_scheduler(state.clone());
         Ok(state)
     }
 }

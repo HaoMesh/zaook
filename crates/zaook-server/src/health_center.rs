@@ -44,6 +44,7 @@ pub(crate) const CHECKS: &[(&str, &str, &str)] = &[
         "certificates.read",
     ),
     ("apps.status.read", "应用操作", "apps.read"),
+    ("remote_servers.read", "远程服务器", "servers.read"),
 ];
 
 // The panel can summarize all of the signed-in user's accounts. A Bot may only
@@ -175,6 +176,14 @@ async fn collect_one(access: &Access, check: Check, sample: Option<&Sample>) -> 
             .with_conn(|conn| Ok(records::apps(conn, now_unix())))
             .await
             .unwrap_or_else(|_| unknown("无法读取应用操作记录，请检查应用中心。")),
+        "remote_servers.read" => {
+            let user_id = access.user_id;
+            state
+                .db
+                .with_conn(move |conn| records::remote_servers(conn, user_id))
+                .await
+                .unwrap_or_else(|_| unknown("无法读取远程服务器状态，请检查服务器列表。"))
+        }
         _ => return runtime::inspect(access, check).await,
     };
     HealthCheck::new(check, finding)
@@ -236,10 +245,88 @@ mod tests {
             "firewall.status.read",
             "docker.usage.read",
             "website.health.read",
+            "remote_servers.read",
         ] {
             assert!(authorize(&["services.dependencies.read".into(), other.into()], ops).is_err());
         }
         assert!(authorize(&["service.logs.read".into()], |p| p == "syslog.read").is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_server_report_and_tool_respect_owner_and_role() {
+        use crate::{db::Db, hub::user_access, tooling};
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let now = now_unix();
+        for (role, permissions) in [
+            ("monitor", r#"["system.read","servers.read"]"#),
+            ("limited", r#"["system.read"]"#),
+        ] {
+            db.create_role(role.into(), String::new(), permissions.into(), now)
+                .await
+                .unwrap();
+        }
+        let owner = db
+            .create_user_with_role("owner".into(), "!".into(), "monitor", now)
+            .await
+            .unwrap();
+        let other = db
+            .create_user_with_role("other".into(), "!".into(), "limited", now)
+            .await
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("zaook-health-servers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (state, _) =
+            crate::hub_common::spawn_test_app(db, "zaook.toml", dir.join("zaook.db")).await;
+        let access = user_access(&state, owner).await.unwrap();
+        let denied = user_access(&state, other).await.unwrap();
+        let id = "remote_servers.read";
+        let ids = [id.to_string()];
+        assert_eq!(inspect(&access, &ids).await.unwrap()[0].status, "unknown");
+        state.db.with_conn(move |conn| {
+            for (node, user, status, at) in [
+                (1, owner, "ok", Some(100)),
+                (2, owner, "unknown", None),
+                (3, owner, "error", Some(300)),
+                (4, owner, "error", Some(200)),
+                (5, other, "error", Some(400)),
+            ] {
+                conn.execute("INSERT INTO servers(id,user_id,name,host,username,private_key_enc,created_at,updated_at,last_status,last_check_at,last_detail)
+                    VALUES (?1,?2,'private-name-'||?1,'private-host','private-user','private-key',1,1,?3,?4,'private-error')",
+                    rusqlite::params![node,user,status,at])?;
+            }
+            Ok(())
+        }).await.unwrap();
+        let report_items = report(access.clone()).await.unwrap().0.data.items;
+        let check = report_items.iter().find(|item| item.id == id).unwrap();
+        assert_eq!(check.status, "warning");
+        assert_eq!(
+            check.detail,
+            "共 4 台，正常 1 台，异常 2 台，未知 1 台。最近异常节点 #3，检查时间 1970-01-01 00:05:00 UTC。"
+        );
+        let params = serde_json::json!({});
+        let result = tooling::execute_read(&access, &state, id, &[], &params)
+            .await
+            .unwrap();
+        assert!(result.summary.contains(&check.detail));
+        assert!(
+            report(denied.clone())
+                .await
+                .unwrap()
+                .0
+                .data
+                .items
+                .iter()
+                .all(|item| item.id != id)
+        );
+        assert_eq!(
+            inspect(&denied, &ids).await.unwrap_err().code(),
+            "health_check_forbidden"
+        );
+        let err = tooling::execute_read(&denied, &state, id, &[], &params)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "tool_forbidden");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

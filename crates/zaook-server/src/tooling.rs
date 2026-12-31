@@ -91,7 +91,7 @@ const CONNECTORS: &[(&str, &str, &str, &str)] = &[
     (
         "zaook_ops",
         "运维检查",
-        "汇总资源、服务、网站与安全指标；逐次审批后可重启服务或续签证书。",
+        "汇总资源、远程服务器、服务、网站与安全指标；逐次审批后可重启服务或续签证书。",
         "运维",
     ),
     (
@@ -140,6 +140,7 @@ const CONNECTOR_TOOLS: &[(&str, &[&str])] = &[
             "ports.list",
             "process.detail.read",
             "processes.list",
+            "remote_servers.read",
             "service.logs.read",
             "service.restart",
             "services.dependencies.read",
@@ -172,7 +173,7 @@ const SKILLS: &[(&str, &str, &str, &[&str])] = &[
     (
         "full_inspection",
         "全面巡检",
-        "汇总面板、资源、服务、网站、安全策略、备份、证书与应用的只读状态。",
+        "汇总面板、资源、远程服务器、服务、网站、安全策略、备份、证书与应用的只读状态。",
         &[
             "system.health.read",
             "metrics.read",
@@ -190,6 +191,7 @@ const SKILLS: &[(&str, &str, &str, &[&str])] = &[
             "backup.status.read",
             "certificates.expiry.read",
             "apps.status.read",
+            "remote_servers.read",
         ],
     ),
     (
@@ -285,6 +287,9 @@ fn check_description(id: &str) -> &'static str {
         "backup.status.read" => "检查最近一次备份时间与执行结果。",
         "certificates.expiry.read" => "统计即将到期与已过期的证书数量。",
         "apps.status.read" => "读取应用操作与运行状态的汇总计数。",
+        "remote_servers.read" => {
+            "汇总本人远程服务器的已记录状态，仅显示计数、最近异常节点编号与检查时间。"
+        }
         _ => "读取只读运行指标。",
     }
 }

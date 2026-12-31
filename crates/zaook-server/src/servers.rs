@@ -1,8 +1,9 @@
 //! Multi-server SSH node registry, connectivity checks, and read-only inspection.
-//! Phase 1 supports SSH private key authentication only; credentials are encrypted
+//! SSH private key authentication only; credentials are encrypted
 //! at rest with `SecretStore` and never echoed in API responses or audit logs.
 
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs::{self, DirBuilder, OpenOptions},
     io::Write,
@@ -10,12 +11,13 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Mutex,
     time::Duration,
 };
 
 use axum::{
     Json, Router,
-    extract::{Path as AxumPath, rejection::JsonRejection},
+    extract::{Path as AxumPath, Query, rejection::JsonRejection},
     http::StatusCode,
     routing::{get, post, put},
 };
@@ -23,12 +25,18 @@ use futures_util::stream::{self, StreamExt};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    io::AsyncReadExt,
+    process::Command,
+    sync::{Semaphore, SemaphorePermit},
+    task::JoinSet,
+};
 
 use crate::{
     api::{ApiResponse, AppState, OkData, json_body},
     auth::random_hex,
     error::AppError,
+    events::{self, NewEvent},
     hub::Access,
     hub_common::{bad, clip, encode, not_found, now_unix, parse_id},
 };
@@ -47,6 +55,8 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/servers", get(list).post(create))
         .route("/servers/inspect-all", post(inspect_all))
+        .route("/servers/summary", get(summary))
+        .route("/servers/{id}/metrics", get(metrics))
         .route("/servers/{id}", put(update).delete(remove))
         .route("/servers/{id}/test", post(test_server))
         .route("/servers/{id}/inspect", post(inspect_one))
@@ -89,6 +99,34 @@ pub struct InspectionListData {
     pub items: Vec<InspectionView>,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct ServerSummary {
+    pub(crate) total: i64,
+    pub(crate) ok: i64,
+    pub(crate) error: i64,
+    pub(crate) unknown: i64,
+    pub(crate) last_inspect_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct MetricsQuery {
+    range: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MetricPoint {
+    created_at: i64,
+    mem_used_pct: Option<f64>,
+    disk_used_pct: Option<f64>,
+    load1: Option<f64>,
+    uptime_secs: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct MetricsData {
+    items: Vec<MetricPoint>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerView {
     pub id: i64,
@@ -103,6 +141,8 @@ pub struct ServerView {
     pub created_at: i64,
     pub updated_at: i64,
     pub last_check_at: Option<i64>,
+    pub inspect_interval_secs: i64,
+    pub last_inspect_at: Option<i64>,
     pub last_status: String,
     pub last_detail: String,
     pub latest_inspection: Option<InspectionView>,
@@ -159,6 +199,8 @@ struct ServerInput {
     #[serde(default = "default_enabled")]
     enabled: bool,
     private_key: Option<String>,
+    #[serde(default, deserialize_with = "optional_interval")]
+    inspect_interval_secs: Option<i64>,
 }
 
 fn default_enabled() -> bool {
@@ -183,6 +225,7 @@ struct ValidatedServerInput {
     auth_kind: &'static str,
     group_name: String,
     enabled: bool,
+    inspect_interval_secs: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -299,10 +342,7 @@ pub(crate) fn validate_auth_kind(raw: &str) -> Result<&'static str, AppError> {
     if kind.is_empty() || kind == "key" {
         Ok("key")
     } else {
-        Err(bad(
-            "invalid_auth_kind",
-            "第一阶段仅支持 SSH 私钥认证（key）",
-        ))
+        Err(bad("invalid_auth_kind", "仅支持 SSH 私钥认证（key）"))
     }
 }
 
@@ -362,6 +402,29 @@ pub(crate) fn validate_private_key(raw: &str) -> Result<String, AppError> {
     Ok(format!("{trimmed}\n"))
 }
 
+fn optional_interval<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) if s.trim().is_empty() => Ok(None),
+        value => value
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("巡检间隔必须为整数秒")),
+    }
+}
+
+fn validate_interval(seconds: i64) -> Result<i64, AppError> {
+    match seconds {
+        0 | 60..=86400 => Ok(seconds),
+        _ => Err(bad(
+            "invalid_inspect_interval",
+            "巡检间隔应为 0 或 60 至 86400 秒",
+        )),
+    }
+}
+
 fn validate_common(input: &ServerInput) -> Result<ValidatedServerInput, AppError> {
     Ok(ValidatedServerInput {
         name: validate_name(&input.name)?,
@@ -371,6 +434,10 @@ fn validate_common(input: &ServerInput) -> Result<ValidatedServerInput, AppError
         auth_kind: validate_auth_kind(&input.auth_kind)?,
         group_name: validate_group_name(&input.group_name)?,
         enabled: input.enabled,
+        inspect_interval_secs: input
+            .inspect_interval_secs
+            .map(validate_interval)
+            .transpose()?,
     })
 }
 
@@ -755,6 +822,80 @@ fn map_inspection_row(row: &Row<'_>) -> rusqlite::Result<InspectionView> {
     })
 }
 
+pub(crate) fn load_summary(conn: &Connection, user_id: i64) -> Result<ServerSummary, AppError> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE last_status = 'ok'),
+                COUNT(*) FILTER (WHERE last_status = 'error'),
+                COUNT(*) FILTER (WHERE last_status = 'unknown'), MAX(last_inspect_at)
+         FROM servers WHERE user_id = ?1",
+        [user_id],
+        |row| {
+            Ok(ServerSummary {
+                total: row.get(0)?,
+                ok: row.get(1)?,
+                error: row.get(2)?,
+                unknown: row.get(3)?,
+                last_inspect_at: row.get(4)?,
+            })
+        },
+    )?)
+}
+
+fn ensure_server(conn: &Connection, id: i64, uid: i64) -> Result<(), AppError> {
+    conn.query_row(
+        "SELECT 1 FROM servers WHERE id = ?1 AND user_id = ?2",
+        params![id, uid],
+        |_| Ok(()),
+    )
+    .optional()?
+    .ok_or_else(server_not_found)
+}
+
+fn used_pct(total: Option<u64>, available: Option<u64>) -> Option<f64> {
+    let total = total.filter(|&n| n > 0)?;
+    Some(total.checked_sub(available?)? as f64 * 100.0 / total as f64)
+}
+
+fn load_metrics(
+    conn: &Connection,
+    id: i64,
+    uid: i64,
+    now: i64,
+    range: &str,
+) -> Result<MetricsData, AppError> {
+    let hours = match range {
+        "1h" => 1,
+        "6h" => 6,
+        "24h" => 24,
+        _ => return Err(bad("invalid_metrics_range", "指标范围应为 1h、6h 或 24h")),
+    };
+    ensure_server(conn, id, uid)?;
+    let mut stmt = conn.prepare(
+        "SELECT created_at, data_json FROM server_inspections
+         WHERE server_id = ?1 AND user_id = ?2 AND created_at BETWEEN ?3 AND ?4
+         ORDER BY created_at DESC, id DESC LIMIT ?5",
+    )?;
+    let mut items = stmt
+        .query_map(
+            params![id, uid, now - hours * 3600, now, MAX_INSPECTIONS_PER_SERVER],
+            |row| {
+                // Keep gaps in the timeline when SSH failed or a measurement was absent.
+                let raw: String = row.get(1)?;
+                let data = serde_json::from_str::<InspectionData>(&raw).unwrap_or_default();
+                Ok(MetricPoint {
+                    created_at: row.get(0)?,
+                    mem_used_pct: used_pct(data.mem_total_bytes, data.mem_available_bytes),
+                    disk_used_pct: used_pct(data.disk_total_bytes, data.disk_free_bytes),
+                    load1: data.load1,
+                    uptime_secs: data.uptime_secs,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    items.reverse();
+    Ok(MetricsData { items })
+}
+
 fn load_latest_inspection(
     conn: &Connection,
     server_id: i64,
@@ -781,7 +922,8 @@ fn load_server_view(
         .query_row(
             "SELECT id, name, host, port, username, auth_kind, group_name, enabled,
                     CASE WHEN private_key_enc <> '' THEN 1 ELSE 0 END,
-                    created_at, updated_at, last_check_at, last_status, last_detail
+                    created_at, updated_at, last_check_at, last_status, last_detail,
+                    inspect_interval_secs, last_inspect_at
              FROM servers WHERE id = ?1 AND user_id = ?2",
             params![id, user_id],
             |r| {
@@ -800,6 +942,8 @@ fn load_server_view(
                     last_check_at: r.get(11)?,
                     last_status: r.get(12)?,
                     last_detail: r.get(13)?,
+                    inspect_interval_secs: r.get(14)?,
+                    last_inspect_at: r.get(15)?,
                     latest_inspection: None,
                 })
             },
@@ -812,6 +956,17 @@ fn load_server_view(
     Ok(Some(view))
 }
 
+fn map_server_record(r: &Row<'_>) -> rusqlite::Result<ServerRecord> {
+    Ok(ServerRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        host: r.get(2)?,
+        port: r.get::<_, i64>(3)? as u16,
+        username: r.get(4)?,
+        private_key_enc: r.get(5)?,
+    })
+}
+
 async fn load_server_record(
     state: &AppState,
     id: i64,
@@ -822,18 +977,9 @@ async fn load_server_record(
         .with_conn(move |conn| {
             conn.query_row(
                 "SELECT id, name, host, port, username, private_key_enc
-                 FROM servers WHERE id = ?1 AND user_id = ?2",
+             FROM servers WHERE id = ?1 AND user_id = ?2",
                 params![id, user_id],
-                |r| {
-                    Ok(ServerRecord {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        host: r.get(2)?,
-                        port: r.get::<_, i64>(3)? as u16,
-                        username: r.get(4)?,
-                        private_key_enc: r.get(5)?,
-                    })
-                },
+                map_server_record,
             )
             .optional()?
             .ok_or_else(server_not_found)
@@ -841,34 +987,166 @@ async fn load_server_record(
         .await
 }
 
-fn record_inspection(
+// Read the previous status under the same DB lock as the update. Connectivity
+// checks also change status, but must never postpone a scheduled inspection.
+fn update_status(
     conn: &Connection,
-    server_id: i64,
-    user_id: i64,
+    uid: i64,
+    id: i64,
     status: &str,
-    data_json: &str,
-    error: &str,
+    detail: &str,
     now: i64,
-) -> Result<i64, AppError> {
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "INSERT INTO server_inspections (server_id, user_id, status, data_json, error, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![server_id, user_id, status, data_json, error, now],
+    inspected: bool,
+) -> Result<Option<NewEvent>, AppError> {
+    let (previous, name): (String, String) = conn
+        .query_row(
+            "SELECT last_status, name FROM servers WHERE id = ?1 AND user_id = ?2",
+            params![id, uid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(server_not_found)?;
+    conn.execute(
+        "UPDATE servers SET last_check_at = ?1, last_status = ?2, last_detail = ?3,
+             last_inspect_at = CASE WHEN ?4 THEN ?1 ELSE last_inspect_at END
+         WHERE id = ?5 AND user_id = ?6",
+        params![now, status, detail, inspected, id, uid],
     )?;
-    let ins_id = tx.last_insert_rowid();
-    tx.execute(
-        "DELETE FROM server_inspections
-         WHERE server_id = ?1
-           AND id NOT IN (
-               SELECT id FROM server_inspections
-               WHERE server_id = ?1
-               ORDER BY id DESC LIMIT ?2
-           )",
-        params![server_id, MAX_INSPECTIONS_PER_SERVER],
+    let (text, level) = match (previous.as_str(), status) {
+        ("ok", "error") => ("状态异常", "error"),
+        ("error", "ok") => ("已恢复在线", "info"),
+        _ => return Ok(None),
+    };
+    let mut event = NewEvent::new(
+        uid,
+        "server.status",
+        format!("服务器「{name}」{text}"),
+        level,
+    );
+    event.dedupe_key = format!("server:{id}:{status}");
+    Ok(Some(event))
+}
+
+async fn notify_status(state: &AppState, event: Option<NewEvent>) {
+    if let Some(event) = event
+        && events::push(&state.db, event).await.is_err()
+    {
+        tracing::warn!("failed to persist server status notification");
+    }
+}
+
+pub(crate) struct InspectionSlots {
+    active: Mutex<BTreeSet<i64>>,
+    permits: Semaphore,
+}
+
+impl Default for InspectionSlots {
+    fn default() -> Self {
+        Self {
+            active: Mutex::default(),
+            permits: Semaphore::new(INSPECT_CONCURRENCY),
+        }
+    }
+}
+
+struct Reservation<'a> {
+    slots: &'a InspectionSlots,
+    id: i64,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.slots.active.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl InspectionSlots {
+    // Reserve before waiting for a permit. Cancellation releases both resources.
+    async fn enter(&self, id: i64) -> Option<(Reservation<'_>, SemaphorePermit<'_>)> {
+        if !self.active.lock().unwrap().insert(id) {
+            return None;
+        }
+        let reservation = Reservation { slots: self, id };
+        let permit = self
+            .permits
+            .acquire()
+            .await
+            .expect("inspection semaphore remains open");
+        Some((reservation, permit))
+    }
+}
+
+fn due_servers(conn: &Connection, now: i64) -> Result<Vec<(i64, i64)>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT user_id, id FROM servers
+         WHERE enabled = 1 AND inspect_interval_secs > 0
+           AND (last_inspect_at IS NULL OR ?1 - last_inspect_at >= inspect_interval_secs)
+         ORDER BY last_inspect_at, id",
     )?;
-    tx.commit()?;
-    Ok(ins_id)
+    Ok(stmt
+        .query_map([now], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+async fn inspect_due(state: &AppState, uid: i64, id: i64) -> Result<(), AppError> {
+    let Some(_slot) = state.inspections.enter(id).await else {
+        return Ok(());
+    };
+    // The node may have been disabled, edited or inspected while queued.
+    let record = state
+        .db
+        .with_conn(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, name, host, port, username, private_key_enc FROM servers
+             WHERE id = ?1 AND user_id = ?2 AND enabled = 1 AND inspect_interval_secs > 0
+               AND (last_inspect_at IS NULL OR ?3 - last_inspect_at >= inspect_interval_secs)",
+                    params![id, uid, now_unix()],
+                    map_server_record,
+                )
+                .optional()?)
+        })
+        .await?;
+    if let Some(record) = record {
+        run_inspection(state, uid, record).await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn spawn_inspection_scheduler(state: AppState) {
+    tokio::spawn(async move {
+        let period = Duration::from_secs(30);
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut jobs = JoinSet::new();
+        let mut pending = Vec::new().into_iter();
+        loop {
+            tokio::select! {
+                _ = ticks.tick() => {
+                    match state.db.with_conn(|conn| due_servers(conn, now_unix())).await {
+                        Ok(due) => pending = due.into_iter(),
+                        Err(_) => tracing::warn!("failed to load scheduled server inspections"),
+                    }
+                }
+                Some(result) = jobs.join_next(), if !jobs.is_empty() => {
+                    if result.is_err() {
+                        tracing::warn!("scheduled server inspection task aborted");
+                    }
+                }
+            }
+            while jobs.len() < INSPECT_CONCURRENCY {
+                let Some((uid, id)) = pending.next() else {
+                    break;
+                };
+                let state = state.clone();
+                jobs.spawn(async move {
+                    if inspect_due(&state, uid, id).await.is_err() {
+                        tracing::warn!(server_id = id, "failed to run scheduled server inspection");
+                    }
+                });
+            }
+        }
+    });
 }
 
 async fn execute_inspection(
@@ -876,7 +1154,21 @@ async fn execute_inspection(
     user_id: i64,
     record: ServerRecord,
 ) -> Result<InspectionView, AppError> {
-    let now = now_unix();
+    let _slot = state.inspections.enter(record.id).await.ok_or_else(|| {
+        AppError::api(
+            StatusCode::CONFLICT,
+            "inspection_in_progress",
+            "该节点正在巡检",
+        )
+    })?;
+    run_inspection(state, user_id, record).await
+}
+
+async fn run_inspection(
+    state: &AppState,
+    user_id: i64,
+    record: ServerRecord,
+) -> Result<InspectionView, AppError> {
     let data_dir = state_data_dir(state);
     let decrypt_res = state
         .db
@@ -917,45 +1209,66 @@ async fn execute_inspection(
     };
 
     let sid = record.id;
-    let status_owned = status.to_string();
-    let data_json_owned = data_json.clone();
-    let error_owned = error.clone();
-    let detail_owned = detail.clone();
-    let ins_id = state
-        .db
-        .with_conn(move |conn| {
-            let ins_id = record_inspection(
-                conn,
-                sid,
-                user_id,
-                &status_owned,
-                &data_json_owned,
-                &error_owned,
-                now,
-            )?;
-            conn.execute(
-                "UPDATE servers SET last_check_at = ?1, last_status = ?2, last_detail = ?3
-                 WHERE id = ?4 AND user_id = ?5",
-                params![now, status_owned, detail_owned, sid, user_id],
-            )?;
-            Ok(ins_id)
-        })
-        .await?;
-
-    Ok(InspectionView {
-        id: ins_id,
-        server_id: sid,
-        status: status.to_string(),
-        data: parsed,
-        data_json,
-        error,
-        created_at: now,
-    })
+    let (view, event) = state.db.with_conn(move |conn| {
+        let now = now_unix();
+        let tx = conn.unchecked_transaction()?;
+        let event = update_status(&tx, user_id, sid, status, &detail, now, true)?;
+        tx.execute(
+            "INSERT INTO server_inspections (server_id, user_id, status, data_json, error, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![sid, user_id, status, data_json, error, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "DELETE FROM server_inspections WHERE server_id = ?1 AND id <= (
+                SELECT id FROM server_inspections WHERE server_id = ?1
+                ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+            params![sid, MAX_INSPECTIONS_PER_SERVER],
+        )?;
+        tx.commit()?;
+        Ok((InspectionView { id, server_id: sid, status: status.into(), data: parsed,
+            data_json, error, created_at: now }, event))
+    }).await?;
+    notify_status(state, event).await;
+    Ok(view)
 }
 
 // ---------------------------------------------------------------------------
 // Route handlers
 // ---------------------------------------------------------------------------
+
+async fn summary(access: Access) -> Result<Json<ApiResponse<ServerSummary>>, AppError> {
+    let uid = access.user_id;
+    let data = access
+        .state
+        .db
+        .with_conn(move |conn| load_summary(conn, uid))
+        .await?;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn metrics(
+    access: Access,
+    AxumPath(raw_id): AxumPath<String>,
+    Query(query): Query<MetricsQuery>,
+) -> Result<Json<ApiResponse<MetricsData>>, AppError> {
+    let id = parse_id(&raw_id)?;
+    let uid = access.user_id;
+    let data = access
+        .state
+        .db
+        .with_conn(move |conn| {
+            load_metrics(
+                conn,
+                id,
+                uid,
+                now_unix(),
+                query.range.as_deref().unwrap_or("24h"),
+            )
+        })
+        .await?;
+    Ok(Json(ApiResponse { data }))
+}
 
 async fn list(access: Access) -> Result<Json<ApiResponse<ServerListData>>, AppError> {
     let uid = access.user_id;
@@ -1009,8 +1322,8 @@ async fn create(
         .with_conn(move |conn| {
             conn.execute(
                 "INSERT INTO servers
-                 (user_id, name, host, port, username, auth_kind, private_key_enc, group_name, enabled, created_at, updated_at, last_status, last_detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, 'unknown', '')",
+                 (user_id, name, host, port, username, auth_kind, private_key_enc, group_name, enabled, created_at, updated_at, inspect_interval_secs)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
                 params![
                     uid,
                     valid.name,
@@ -1022,6 +1335,7 @@ async fn create(
                     valid.group_name,
                     i64::from(valid.enabled),
                     now,
+                    valid.inspect_interval_secs.unwrap_or_default(),
                 ],
             )
             .map_err(map_db_err)?;
@@ -1073,47 +1387,30 @@ async fn update(
         .state
         .db
         .with_conn(move |conn| {
-            let changed = if let Some(key_enc) = new_key_enc {
-                conn.execute(
+            let changed = conn
+                .execute(
                     "UPDATE servers
-                     SET name = ?1, host = ?2, port = ?3, username = ?4, auth_kind = ?5,
-                         private_key_enc = ?6, group_name = ?7, enabled = ?8, updated_at = ?9
-                     WHERE id = ?10 AND user_id = ?11",
+                 SET name = ?1, host = ?2, port = ?3, username = ?4, auth_kind = ?5,
+                     private_key_enc = COALESCE(?6, private_key_enc), group_name = ?7,
+                     enabled = ?8, updated_at = ?9,
+                     inspect_interval_secs = COALESCE(?10, inspect_interval_secs)
+                 WHERE id = ?11 AND user_id = ?12",
                     params![
                         valid.name,
                         valid.host,
                         i64::from(valid.port),
                         valid.username,
                         valid.auth_kind,
-                        key_enc,
+                        new_key_enc,
                         valid.group_name,
                         i64::from(valid.enabled),
                         now,
+                        valid.inspect_interval_secs,
                         id,
-                        uid,
+                        uid
                     ],
                 )
-            } else {
-                conn.execute(
-                    "UPDATE servers
-                     SET name = ?1, host = ?2, port = ?3, username = ?4, auth_kind = ?5,
-                         group_name = ?6, enabled = ?7, updated_at = ?8
-                     WHERE id = ?9 AND user_id = ?10",
-                    params![
-                        valid.name,
-                        valid.host,
-                        i64::from(valid.port),
-                        valid.username,
-                        valid.auth_kind,
-                        valid.group_name,
-                        i64::from(valid.enabled),
-                        now,
-                        id,
-                        uid,
-                    ],
-                )
-            }
-            .map_err(map_db_err)?;
+                .map_err(map_db_err)?;
             if changed == 0 {
                 return Err(server_not_found());
             }
@@ -1182,7 +1479,6 @@ async fn test_server(
     let uid = access.user_id;
     let record = load_server_record(&access.state, id, uid).await?;
     let data_dir = state_data_dir(&access.state);
-    let now = now_unix();
 
     let res = match access
         .state
@@ -1219,19 +1515,16 @@ async fn test_server(
         Err(e) => (false, "error", clip(&e.to_string(), 300)),
     };
 
-    let detail_owned = detail.clone();
-    access
+    let (now, detail, event) = access
         .state
         .db
         .with_conn(move |conn| {
-            conn.execute(
-                "UPDATE servers SET last_check_at = ?1, last_status = ?2, last_detail = ?3
-                 WHERE id = ?4 AND user_id = ?5",
-                params![now, status, detail_owned, id, uid],
-            )?;
-            Ok(())
+            let now = now_unix();
+            let event = update_status(conn, uid, id, status, &detail, now, false)?;
+            Ok((now, detail, event))
         })
         .await?;
+    notify_status(&access.state, event).await;
 
     access
         .audit(
@@ -1288,16 +1581,7 @@ async fn list_inspections(
         .state
         .db
         .with_conn(move |conn| {
-            let exists: Option<i64> = conn
-                .query_row(
-                    "SELECT id FROM servers WHERE id = ?1 AND user_id = ?2",
-                    params![id, uid],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if exists.is_none() {
-                return Err(server_not_found());
-            }
+            ensure_server(conn, id, uid)?;
             let mut stmt = conn.prepare(
                 "SELECT id, server_id, status, data_json, error, created_at
                  FROM server_inspections
@@ -1326,16 +1610,7 @@ async fn inspect_all(access: Access) -> Result<Json<ApiResponse<InspectAllResult
                 "SELECT id, name, host, port, username, private_key_enc
                  FROM servers WHERE user_id = ?1 AND enabled = 1 ORDER BY id DESC",
             )?;
-            let rows = stmt.query_map([uid], |r| {
-                Ok(ServerRecord {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    host: r.get(2)?,
-                    port: r.get::<_, i64>(3)? as u16,
-                    username: r.get(4)?,
-                    private_key_enc: r.get(5)?,
-                })
-            })?;
+            let rows = stmt.query_map([uid], map_server_record)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?;
@@ -1579,6 +1854,240 @@ esac\n",
             "Cookie: zaook_session=tok-op2\r\nX-CSRF-Token: csrf\r\n".into(),
             "Cookie: zaook_session=tok-v1\r\nX-CSRF-Token: csrf\r\n".into(),
         )
+    }
+
+    fn monitoring_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users(id INTEGER PRIMARY KEY); INSERT INTO users VALUES (1),(2);",
+        )
+        .unwrap();
+        conn.execute_batch(include_str!("servers.sql")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO servers(user_id, name, host, username, enabled, inspect_interval_secs, last_inspect_at, created_at, updated_at)
+             VALUES (1, 'new', 'a', 'root', 1, 60, NULL, 0, 0),
+                    (1, 'disabled', 'b', 'root', 0, 60, NULL, 0, 0),
+                    (1, 'manual', 'c', 'root', 1, 0, NULL, 0, 0),
+                    (2, 'due', 'd', 'root', 1, 300, 700, 0, 0),
+                    (2, 'early', 'e', 'root', 1, 300, 701, 0, 0);"
+        ).unwrap();
+        conn
+    }
+
+    #[test]
+    fn intervals_and_due_boundaries_match_schema() {
+        let conn = monitoring_db();
+        assert_eq!(due_servers(&conn, 1000).unwrap(), [(1, 1), (2, 4)]);
+        assert_eq!(due_servers(&conn, 1001).unwrap(), [(1, 1), (2, 4), (2, 5)]);
+        for seconds in [-1, 1, 59, 86401, i64::MAX] {
+            assert!(validate_interval(seconds).is_err());
+            assert!(
+                conn.execute(
+                    "UPDATE servers SET inspect_interval_secs = ?1 WHERE id = 1",
+                    [seconds]
+                )
+                .is_err()
+            );
+        }
+        for seconds in [0, 60, 300, 900, 3600, 21600, 86400] {
+            assert_eq!(validate_interval(seconds).unwrap(), seconds);
+            assert_eq!(
+                conn.execute(
+                    "UPDATE servers SET inspect_interval_secs = ?1 WHERE id = 1",
+                    [seconds]
+                )
+                .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_slots_limit_concurrency_and_release_cancelled_reservations() {
+        let slots = InspectionSlots::default();
+        let mut active = Vec::new();
+        for id in 1..=4 {
+            active.push(slots.enter(id).await.unwrap());
+        }
+        assert!(slots.enter(1).await.is_none());
+        {
+            let waiting = slots.enter(5);
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            assert!(slots.enter(5).await.is_none());
+        }
+        drop(active.pop());
+        let fifth = slots.enter(5).await.unwrap();
+        assert!(slots.enter(5).await.is_none());
+        drop(fifth);
+        assert!(slots.enter(4).await.is_some());
+    }
+
+    #[test]
+    fn metrics_respect_windows_gaps_order_and_owner() {
+        let conn = monitoring_db();
+        let now = 100000;
+        let points = |range| load_metrics(&conn, 1, 1, now, range).unwrap().items;
+        assert!(points("24h").is_empty());
+        assert!(load_metrics(&conn, 1, 2, now, "1h").is_err());
+        let sample = json!({"mem_total_bytes": 800, "mem_available_bytes": 100,
+            "disk_total_bytes": 1000, "disk_free_bytes": 625, "load1": 2.5, "uptime_secs": 55})
+        .to_string();
+        let insert = |age: i64, uid: i64, raw: &str| {
+            conn.execute(
+                "INSERT INTO server_inspections(server_id,user_id,status,data_json,created_at)
+                          VALUES(1,?1,'ok',?2,?3)",
+                params![uid, raw, now - age],
+            )
+            .unwrap();
+        };
+        for age in [0, 86401, 21600, 86400, 3600, -1] {
+            insert(age, 1, &sample);
+        }
+        insert(10, 2, &sample);
+        insert(30, 1, "{}");
+        let hour = points("1h");
+        assert_eq!(
+            hour.iter().map(|p| p.created_at).collect::<Vec<_>>(),
+            [96400, 99970, 100000]
+        );
+        assert_eq!(hour[0].mem_used_pct, Some(87.5));
+        assert_eq!(hour[0].disk_used_pct, Some(37.5));
+        assert_eq!(hour[0].load1, Some(2.5));
+        assert_eq!(hour[0].uptime_secs, Some(55));
+        assert!(hour[1].load1.is_none() && hour[1].mem_used_pct.is_none());
+        assert_eq!(points("6h").len(), 4);
+        assert_eq!(points("24h").len(), 5);
+        assert_eq!(used_pct(Some(0), Some(0)), None);
+        assert_eq!(used_pct(Some(1), Some(2)), None);
+        for age in 1..=21 {
+            insert(age, 1, &sample);
+        }
+        let latest = points("24h");
+        assert_eq!(latest.len(), 20);
+        assert_eq!(
+            (latest[0].created_at, latest[19].created_at),
+            (now - 19, now)
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_checks_and_status_events_are_isolated_and_deduplicated() {
+        let _lock = ENV_LOCK.lock().await;
+        let (state, addr, dir, op1, op2, _) = setup_app().await;
+        let fake_ssh = write_fake_ssh(&dir, &dir.join("argv.log"));
+        let _guard = EnvGuard::set("ZAOOK_SSH_BIN", &fake_ssh);
+        for blank in [json!(null), json!(""), json!(" ")] {
+            let input: ServerInput =
+                serde_json::from_value(json!({"inspect_interval_secs":blank})).unwrap();
+            assert_eq!(input.inspect_interval_secs, None);
+        }
+        let mut body = json!({"name":"edge", "host":"ok.example", "username":"deploy",
+            "private_key":SAMPLE_KEY, "inspect_interval_secs":59});
+        request_json(addr, "POST", "/servers", &op1, &body.to_string(), 400).await;
+        body["inspect_interval_secs"] = json!(300);
+        let created = request_json(addr, "POST", "/servers", &op1, &body.to_string(), 200).await;
+        let id = created["data"]["id"].as_i64().unwrap();
+        let path = format!("/servers/{id}");
+        body.as_object_mut().unwrap().remove("private_key");
+        body.as_object_mut()
+            .unwrap()
+            .remove("inspect_interval_secs");
+        request_json(addr, "POST", &format!("{path}/test"), &op1, "{}", 200).await;
+        let before = request_json(addr, "GET", "/servers/summary", &op1, "", 200).await;
+        assert_eq!(
+            before["data"],
+            json!({"total":1,"ok":1,"error":0,"unknown":0,"last_inspect_at":null})
+        );
+        let inbox = request_json(addr, "GET", "/events", &op1, "", 200).await;
+        assert!(inbox["data"]["items"].as_array().unwrap().is_empty());
+        for (host, expected) in [
+            ("fail.example", "error"),
+            ("ok.example", "ok"),
+            ("fail.example", "error"),
+        ] {
+            body["host"] = json!(host);
+            let updated = request_json(addr, "PUT", &path, &op1, &body.to_string(), 200).await;
+            assert_eq!(updated["data"]["inspect_interval_secs"], 300);
+            state
+                .db
+                .with_conn(move |c| {
+                    c.execute("UPDATE servers SET last_inspect_at = 0 WHERE id = ?1", [id])?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            inspect_due(&state, 1, id).await.unwrap();
+            inspect_due(&state, 1, id).await.unwrap();
+            let list = request_json(addr, "GET", "/servers", &op1, "", 200).await;
+            let node = &list["data"]["items"][0];
+            assert_eq!(node["last_status"], expected);
+            assert_eq!(
+                node["last_inspect_at"],
+                node["latest_inspection"]["created_at"]
+            );
+            assert_eq!(node["last_check_at"], node["last_inspect_at"]);
+        }
+        let metrics = request_json(
+            addr,
+            "GET",
+            &format!("{path}/metrics?range=1h"),
+            &op1,
+            "",
+            200,
+        )
+        .await;
+        let items = metrics["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items[0]["mem_used_pct"].is_null() && items[2]["load1"].is_null());
+        assert_eq!(items[1]["mem_used_pct"], 50.0);
+        assert_eq!(items[1]["disk_used_pct"], 25.0);
+        request_json(
+            addr,
+            "GET",
+            &format!("{path}/metrics?range=7d"),
+            &op1,
+            "",
+            400,
+        )
+        .await;
+        request_json(
+            addr,
+            "GET",
+            &format!("{path}/metrics?range=6h"),
+            &op2,
+            "",
+            404,
+        )
+        .await;
+        let summary = request_json(addr, "GET", "/servers/summary", &op1, "", 200).await;
+        assert_eq!(summary["data"]["last_inspect_at"], items[2]["created_at"]);
+        assert_eq!(summary["data"]["error"], 1);
+        let other = request_json(addr, "GET", "/servers/summary", &op2, "", 200).await;
+        assert_eq!(other["data"]["total"], 0);
+        let inbox = request_json(addr, "GET", "/events", &op1, "", 200).await;
+        let events = inbox["data"]["items"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["level"], "info");
+        assert_eq!(events[1]["level"], "error");
+        for event in events {
+            assert_eq!(event["kind"], "server.status");
+            assert!(event["title"].as_str().unwrap().contains("edge"));
+            for private in ["Permission denied", "example", "PRIVATE KEY", "deploy"] {
+                assert!(!event.to_string().contains(private));
+            }
+        }
+        let other = request_json(addr, "GET", "/events", &op2, "", 200).await;
+        assert!(other["data"]["items"].as_array().unwrap().is_empty());
+        body["inspect_interval_secs"] = json!(86401);
+        request_json(addr, "PUT", &path, &op1, &body.to_string(), 400).await;
+        body["inspect_interval_secs"] = json!("");
+        let kept = request_json(addr, "PUT", &path, &op1, &body.to_string(), 200).await;
+        assert_eq!(kept["data"]["inspect_interval_secs"], 300);
+        body["inspect_interval_secs"] = json!(0);
+        let manual = request_json(addr, "PUT", &path, &op1, &body.to_string(), 200).await;
+        assert_eq!(manual["data"]["inspect_interval_secs"], 0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

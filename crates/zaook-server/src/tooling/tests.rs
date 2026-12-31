@@ -57,6 +57,14 @@ fn catalog_has_unique_ids_and_stable_grouped_order() {
         "sensitive_write"
     );
     assert_eq!(find("backup.create").unwrap().classification, "write");
+    let remote = find("remote_servers.read").unwrap();
+    assert_eq!(remote.connector, "zaook_ops");
+    assert_eq!(remote.permission, "servers.read");
+    assert!(
+        order
+            .windows(3)
+            .any(|ids| ids == ["processes.list", "remote_servers.read", "service.logs.read"])
+    );
     assert!(find("nonexistent.tool").is_none());
     for &(id, _, permission) in crate::health_center::CHECKS {
         assert!(ids.contains(id), "检查未加入连接器：{id}");
