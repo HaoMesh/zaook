@@ -12,8 +12,9 @@ use nsh_core::prelude::*;
 use serde::Deserialize;
 
 use crate::ui::{
-    Tone, button_danger_outline, button_primary_state, button_secondary_state, card, field_group,
-    filter_chip, inline_alert, password_field, status_badge, text_field, tone_fg,
+    ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state,
+    button_secondary_state, card, field_group, filter_chip, inline_alert, modal_frame,
+    password_field, status_badge, text_field, tone_fg,
 };
 use crate::ui_layout;
 use serde_json::json;
@@ -590,6 +591,14 @@ pub struct Inner {
     pub snapshots: Signal<Vec<SnapshotGroup>>,
     pub snapshots_loading: Signal<bool>,
     pub snapshots_error: Signal<Option<SharedString>>,
+    pub delete_confirm: Signal<Option<DeleteTarget>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteTarget {
+    Rule(i64),
+    Channel(i64),
+    Event(i64),
 }
 
 #[derive(Clone)]
@@ -704,6 +713,7 @@ impl MonitorState {
                 events_notice: signal::<Option<SharedString>>(None),
                 events_status: signal::<SharedString>(SharedString::from("all")),
                 events_level: signal::<SharedString>(SharedString::from("all")),
+                delete_confirm: signal::<Option<DeleteTarget>>(None),
                 events_metric: signal::<SharedString>(SharedString::from("all")),
                 snapshots: signal::<Vec<SnapshotGroup>>(Vec::new()),
                 snapshots_loading: signal::<bool>(false),
@@ -1748,16 +1758,48 @@ impl MonitorState {
     }
 
     pub fn delete_rule(&self, id: i64) {
+        self.delete_confirm.set(Some(DeleteTarget::Rule(id)));
+    }
+
+    pub fn execute_delete(&self) {
+        let Some(target) = self.delete_confirm.get_untracked() else {
+            return;
+        };
+        self.delete_confirm.set(None);
         let st = self.clone();
+        let path = match target {
+            DeleteTarget::Rule(id) => format!("/api/v1/alerts/rules/{id}"),
+            DeleteTarget::Channel(id) => format!("/api/v1/alerts/channels/{id}"),
+            DeleteTarget::Event(id) => format!("/api/v1/alerts/events/{id}"),
+        };
         crate::spawn_root(self.owner, async move {
-            match crate::api_delete_ok_authed(&format!("/api/v1/alerts/rules/{id}")).await {
-                Ok(()) => {
-                    st.rules_notice.set(Some(SharedString::from(
-                        t!("monitor.rules_deleted").to_string(),
-                    )));
-                    st.refresh_rules();
-                }
-                Err(e) => st.rules_error.set(Some(SharedString::from(e))),
+            match crate::api_delete_ok_authed(&path).await {
+                Ok(()) => match target {
+                    DeleteTarget::Rule(_) => {
+                        st.rules_notice.set(Some(SharedString::from(
+                            t!("monitor.rules_deleted").to_string(),
+                        )));
+                        st.refresh_rules();
+                    }
+                    DeleteTarget::Channel(_) => {
+                        st.channels_notice.set(Some(SharedString::from(
+                            t!("monitor.channels_deleted").to_string(),
+                        )));
+                        st.refresh_channels();
+                        st.refresh_rules();
+                    }
+                    DeleteTarget::Event(_) => {
+                        st.events_notice.set(Some(SharedString::from(
+                            t!("monitor.events_deleted").to_string(),
+                        )));
+                        st.refresh_events();
+                    }
+                },
+                Err(e) => match target {
+                    DeleteTarget::Rule(_) => st.rules_error.set(Some(SharedString::from(e))),
+                    DeleteTarget::Channel(_) => st.channels_error.set(Some(SharedString::from(e))),
+                    DeleteTarget::Event(_) => st.events_error.set(Some(SharedString::from(e))),
+                },
             }
         });
     }
@@ -1945,19 +1987,7 @@ impl MonitorState {
     }
 
     pub fn delete_channel(&self, id: i64) {
-        let st = self.clone();
-        crate::spawn_root(self.owner, async move {
-            match crate::api_delete_ok_authed(&format!("/api/v1/alerts/channels/{id}")).await {
-                Ok(()) => {
-                    st.channels_notice.set(Some(SharedString::from(
-                        t!("monitor.channels_deleted").to_string(),
-                    )));
-                    st.refresh_channels();
-                    st.refresh_rules();
-                }
-                Err(e) => st.channels_error.set(Some(SharedString::from(e))),
-            }
-        });
+        self.delete_confirm.set(Some(DeleteTarget::Channel(id)));
     }
 
     pub fn test_channel(&self, id: i64) {
@@ -2039,18 +2069,7 @@ impl MonitorState {
     }
 
     pub fn delete_event(&self, id: i64) {
-        let st = self.clone();
-        crate::spawn_root(self.owner, async move {
-            match crate::api_delete_ok_authed(&format!("/api/v1/alerts/events/{id}")).await {
-                Ok(()) => {
-                    st.events_notice.set(Some(SharedString::from(
-                        t!("monitor.events_deleted").to_string(),
-                    )));
-                    st.refresh_events();
-                }
-                Err(e) => st.events_error.set(Some(SharedString::from(e))),
-            }
-        });
+        self.delete_confirm.set(Some(DeleteTarget::Event(id)));
     }
 }
 
@@ -5536,6 +5555,8 @@ pub fn monitor_page_with_history(
     let history_cfg_state = state.clone();
     let rule_modal_state = state.clone();
     let channel_modal_state = state.clone();
+    let delete_confirm_state = state.clone();
+    let delete_confirm_open = state.clone();
     let tab_state = state.clone();
     let live_state = state.clone();
     let rules_state = state.clone();
@@ -5728,6 +5749,39 @@ pub fn monitor_page_with_history(
             move || channel_open.get(),
             move || channel_modal(channel_modal_state.clone()),
         ))
+        .child(when(
+            move || delete_confirm_state.delete_confirm.get().is_some(),
+            move || delete_confirm_modal(delete_confirm_open.clone()),
+        ))
+}
+
+fn delete_confirm_modal(state: MonitorState) -> impl IntoElement {
+    let st_close = state.clone();
+    let on_close: Rc<dyn Fn()> = Rc::new(move || st_close.delete_confirm.set(None));
+    let cancel = on_close.clone();
+    let st_exec = state.clone();
+    let body = view()
+        .w_full()
+        .flex_col()
+        .gap(px(8.0))
+        .child(text(t!("monitor.delete_confirm_desc")).text_size(px(13.0)))
+        .child(inline_alert(t!("monitor.delete_confirm_warning"), || {
+            Tone::Danger
+        }));
+    let footer = crate::ui_layout::action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            t!("common.cancel"),
+            || false,
+            move || cancel(),
+        ))
+        .child(button_danger(t!("monitor.delete_confirm_btn"), move || {
+            st_exec.execute_delete()
+        }));
+    modal_frame(
+        ModalFrame::new(t!("monitor.delete_confirm_title"), 440.0, on_close, body).footer(footer),
+    )
 }
 
 #[cfg(test)]
@@ -5979,6 +6033,29 @@ mod tests {
             assert_eq!(
                 level_label("critical"),
                 nsh_core::t!("monitor.level_critical").to_string()
+            );
+        });
+    }
+
+    #[test]
+    fn destructive_actions_require_explicit_confirmation() {
+        crate::with_page_owner(|| {
+            let state = MonitorState::new();
+            assert_eq!(state.delete_confirm.get_untracked(), None);
+            state.delete_rule(7);
+            assert_eq!(
+                state.delete_confirm.get_untracked(),
+                Some(DeleteTarget::Rule(7))
+            );
+            state.delete_channel(3);
+            assert_eq!(
+                state.delete_confirm.get_untracked(),
+                Some(DeleteTarget::Channel(3))
+            );
+            state.delete_event(9);
+            assert_eq!(
+                state.delete_confirm.get_untracked(),
+                Some(DeleteTarget::Event(9))
             );
         });
     }
