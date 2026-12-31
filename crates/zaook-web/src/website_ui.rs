@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use nsh_base::theme;
-use nsh_core::{prelude::*, t};
+use nsh_core::{prelude::*, t, url_scheme::HistoryBehavior};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -97,8 +97,27 @@ pub struct WebsiteListData {
     pub apps: Vec<AppStateItem>,
 }
 
+/// Ordered website categories shown as page-level tabs. Each category is a
+/// dedicated view with its own list, count, create action and editor defaults.
+pub(crate) const WEBSITE_KINDS: [&str; 7] =
+    ["static", "php", "node", "python", "go", "other", "proxy"];
+
 fn is_runtime_kind(kind: &str) -> bool {
     matches!(kind, "node" | "python" | "go" | "other")
+}
+
+fn normalize_kind(kind: &str) -> &'static str {
+    WEBSITE_KINDS
+        .iter()
+        .copied()
+        .find(|k| *k == kind)
+        .unwrap_or("static")
+}
+
+pub(crate) fn kind_from_url(url: &str) -> Option<&'static str> {
+    let fragment = url.split('#').nth(1)?.trim_start_matches('/');
+    let kind = fragment.strip_prefix("website/")?;
+    WEBSITE_KINDS.iter().copied().find(|k| *k == kind)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -125,7 +144,7 @@ struct WebsiteEditor {
 }
 
 impl WebsiteEditor {
-    fn new(item: Option<&WebsiteItem>) -> Self {
+    fn new(item: Option<&WebsiteItem>, create_kind: &str) -> Self {
         let (id, name, domains, kind, root, upstream, port, cert, key, enabled) = match item {
             Some(it) => (
                 Some(it.id),
@@ -143,7 +162,7 @@ impl WebsiteEditor {
                 None,
                 String::new(),
                 String::new(),
-                "static".to_string(),
+                normalize_kind(create_kind).to_string(),
                 String::new(),
                 String::new(),
                 "80".to_string(),
@@ -239,6 +258,7 @@ pub struct WebsiteState {
     pub apps: Signal<BTreeMap<i64, String>>,
     pub app_busy: Signal<i64>,
     pub runtimes: Signal<RuntimeInventory>,
+    pub kind_filter: Signal<String>,
 }
 
 impl WebsiteState {
@@ -257,7 +277,18 @@ impl WebsiteState {
             apps: signal(BTreeMap::new()),
             app_busy: signal(0),
             runtimes: signal(RuntimeInventory::default()),
+            kind_filter: signal("static".to_string()),
         }
+    }
+
+    fn select_kind(self, kind: &'static str) {
+        if self.kind_filter.get_untracked() == kind {
+            return;
+        }
+        self.kind_filter.set(kind.to_string());
+        self.notice.set(None);
+        self.error.set(None);
+        let _ = set_app_url_with(format!("#/website/{kind}"), HistoryBehavior::Replace);
     }
 
     fn load_runtimes(self) {
@@ -324,7 +355,11 @@ impl WebsiteState {
     fn open_create(self) {
         self.notice.set(None);
         self.load_runtimes();
-        self.editor.set(Some(Rc::new(WebsiteItem::default())));
+        let kind = normalize_kind(&self.kind_filter.get_untracked()).to_string();
+        self.editor.set(Some(Rc::new(WebsiteItem {
+            kind,
+            ..WebsiteItem::default()
+        })));
     }
 
     fn open_edit(self, item: Rc<WebsiteItem>) {
@@ -449,6 +484,50 @@ fn kind_label(kind: &str) -> SharedString {
     SharedString::from(nsh_core::t!(key))
 }
 
+fn kind_description(kind: &str) -> SharedString {
+    let key = match normalize_kind(kind) {
+        "php" => "website.kind_desc_php",
+        "proxy" => "website.kind_desc_proxy",
+        "node" => "website.kind_desc_node",
+        "python" => "website.kind_desc_python",
+        "go" => "website.kind_desc_go",
+        "other" => "website.kind_desc_other",
+        _ => "website.kind_desc_static",
+    };
+    SharedString::from(nsh_core::t!(key))
+}
+
+fn kind_tabs(state: WebsiteState) -> View {
+    let active = state.kind_filter;
+    let items = state.items;
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(dynamic(move || {
+            let current = active.get();
+            let list = items.get();
+            chip_group().children(WEBSITE_KINDS.iter().map(move |kind| {
+                let kind = *kind;
+                let count = list.iter().filter(|item| item.kind == kind).count();
+                let label = if count > 0 {
+                    format!("{} ({count})", kind_label(kind))
+                } else {
+                    kind_label(kind).to_string()
+                };
+                let selected = current == kind;
+                filter_chip(label, move || selected, move || state.select_kind(kind))
+            }))
+        }))
+        .child(dynamic(move || {
+            text(kind_description(&active.get()))
+                .w_full()
+                .text_size(px(12.0))
+                .text_color(|| theme().muted_foreground)
+        }))
+}
+
 fn app_state_label(state: &str) -> SharedString {
     let key = match state {
         "active" => "website.app_state_active",
@@ -539,14 +618,6 @@ fn text_input_hint(
     ))
 }
 
-fn kind_chip(ed: WebsiteEditor, kind: &'static str) -> impl IntoElement {
-    filter_chip(
-        kind_label(kind).to_string(),
-        move || ed.kind.get() == kind,
-        move || ed.kind.set(kind.into()),
-    )
-}
-
 fn option_chip(label: String, value: String, target: Signal<String>) -> impl IntoElement {
     dynamic(move || {
         let active = target.get() == value;
@@ -569,6 +640,11 @@ fn option_chips(options: Vec<RuntimeTool>, target: Signal<String>) -> impl IntoE
 
 pub fn website_page() -> impl IntoElement {
     let state = WebsiteState::new();
+    crate::spawn_root(state.owner, async move {
+        if let Some(kind) = app_url().await.as_deref().and_then(kind_from_url) {
+            state.kind_filter.set(kind.to_string());
+        }
+    });
     state.load();
     state.load_runtimes();
     page_view(state)
@@ -585,7 +661,7 @@ fn page_view(state: WebsiteState) -> impl IntoElement {
         .child(page_shell(body_view(state)))
         .child(dynamic(move || {
             state.editor.get().map(|item| {
-                let ed = WebsiteEditor::new((item.id != 0).then_some(item.as_ref()));
+                let ed = WebsiteEditor::new((item.id != 0).then_some(item.as_ref()), &item.kind);
                 editor_modal(state, ed)
             })
         }))
@@ -646,7 +722,7 @@ fn body_view(state: WebsiteState) -> View {
             table_head()
                 .child(
                     view()
-                        .w(px(180.0))
+                        .w(px(200.0))
                         .flex_none()
                         .child(th(nsh_core::t!("website.col_name"))),
                 )
@@ -660,17 +736,11 @@ fn body_view(state: WebsiteState) -> View {
                     view()
                         .w(px(96.0))
                         .flex_none()
-                        .child(th(nsh_core::t!("website.col_kind"))),
-                )
-                .child(
-                    view()
-                        .w(px(96.0))
-                        .flex_none()
                         .child(th(nsh_core::t!("website.col_listen"))),
                 )
                 .child(
                     view()
-                        .w(px(116.0))
+                        .w(px(124.0))
                         .flex_none()
                         .child(th(nsh_core::t!("website.col_status"))),
                 )
@@ -684,15 +754,20 @@ fn body_view(state: WebsiteState) -> View {
     );
 
     let table = table_panel().child(header).child(dynamic(move || {
-        let list = items.get();
+        let kind = state.kind_filter.get();
+        let all = items.get();
+        let list: Vec<WebsiteItem> = all
+            .into_iter()
+            .filter(|item| normalize_kind(&item.kind) == kind)
+            .collect();
         if list.is_empty() {
             if loading.get() {
                 return loading_state(nsh_core::t!("website.loading"));
             }
             if loaded.get() {
                 return empty_state(
-                    nsh_core::t!("website.empty_title"),
-                    Some(nsh_core::t!("website.empty_desc").to_string()),
+                    nsh_core::t!("website.empty_title_kind", kind = kind_label(&kind)),
+                    Some(nsh_core::t!("website.empty_desc_kind").to_string()),
                     None,
                 );
             }
@@ -714,6 +789,7 @@ fn body_view(state: WebsiteState) -> View {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(12.0))
+        .child(kind_tabs(state))
         .child(toolbar(
             nginx_strip,
             action_group()
@@ -722,10 +798,14 @@ fn body_view(state: WebsiteState) -> View {
                     move || loading.get(),
                     move || state.load(),
                 ))
-                .child(button_secondary(
-                    nsh_core::t!("website.create"),
-                    move || state.open_create(),
-                )),
+                .child(dynamic(move || {
+                    let kind = state.kind_filter.get();
+                    button_secondary(
+                        nsh_core::t!("website.create_for_kind", kind = kind_label(&kind)),
+                        move || state.open_create(),
+                    )
+                    .into_element()
+                })),
         ))
         .child(when(
             move || error.get().is_some(),
@@ -820,24 +900,19 @@ fn site_row(
             .items_start()
             .gap(px(6.0))
             .child(action_group().child(td(item.name.clone())).child(badges))
-            .child(td_muted(format!(
-                "{} · {} :{}",
-                kind_label(&item.kind),
-                domains,
-                item.listen_port
-            )))
+            .child(td_muted(format!("{} :{}", domains, item.listen_port)))
             .child(td_muted(root_hint))
             .child(actions);
     }
     let name_col = view()
-        .w(px(180.0))
+        .w(px(200.0))
         .flex_none()
         .flex_col()
         .gap(px(2.0))
         .child(td(item.name.clone()))
         .child(td_muted(root_hint));
     let mut status_col = view()
-        .w(px(116.0))
+        .w(px(124.0))
         .flex_none()
         .flex_col()
         .gap(px(4.0))
@@ -849,12 +924,6 @@ fn site_row(
     table_row()
         .child(name_col)
         .child(view().flex_1().min_w(px(160.0)).child(td(domains)))
-        .child(
-            view()
-                .w(px(96.0))
-                .flex_none()
-                .child(td(kind_label(&item.kind))),
-        )
         .child(
             view()
                 .w(px(96.0))
@@ -873,14 +942,16 @@ fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
         }
     });
     let cancel_btn = on_close.clone();
+    let kind = kind_label(&ed.kind.get_untracked());
     let title = if ed.id.is_some() {
-        format!(
-            "{} · {}",
-            t!("website.editor_edit"),
-            ed.name.get_untracked()
+        t!(
+            "website.editor_edit_title",
+            kind = kind,
+            name = ed.name.get_untracked()
         )
+        .to_string()
     } else {
-        t!("website.editor_create")
+        t!("website.editor_create_title", kind = kind).to_string()
     };
 
     let footer = view()
@@ -925,19 +996,33 @@ fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
 
 fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
     let draft = ed.draft;
-    let kinds = chip_group()
-        .child(kind_chip(ed, "static"))
-        .child(kind_chip(ed, "php"))
-        .child(kind_chip(ed, "proxy"))
-        .child(kind_chip(ed, "node"))
-        .child(kind_chip(ed, "python"))
-        .child(kind_chip(ed, "go"))
-        .child(kind_chip(ed, "other"));
+    let kind = ed.kind.get_untracked();
     let mut form = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(12.0))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(nsh_core::t!("website.field_kind"))
+                        .text_size(px(12.0))
+                        .text_color(|| theme().muted_foreground),
+                )
+                .child(status_badge(kind_label(&kind), || Tone::Info))
+                .child(
+                    text(kind_description(&kind))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .text_color(|| theme().muted_foreground),
+                ),
+        )
         .child(
             form_grid()
                 .child(text_input(
@@ -960,7 +1045,6 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
             ),
             Some(t!("website.field_domains_hint")),
         ))
-        .child(field_group(t!("website.field_kind"), kinds, None))
         .child(dynamic(move || match ed.kind.get().as_str() {
             "proxy" => view().child(text_input(
                 t!("website.field_upstream"),
@@ -1207,9 +1291,9 @@ mod tests {
             core.mount_root(&Root::new::<WebsiteSurface>(|| ()));
             let mut mounted = core.commit().unwrap().items;
             for (button, expected) in [
+                ("website.kind_node", "website.kind_desc_node"),
                 ("website.btn_edit", "website.field_domains"),
-                ("website.kind_php", "website.field_php_fpm"),
-                ("website.kind_node", "website.field_app_command"),
+                ("website.app_tab", "website.app_restart"),
                 ("website.rewrite", "website.rewrite_rule"),
                 ("website.tab_proxy", "website.proxy_add"),
                 ("website.proxy_add", "website.host"),
@@ -1217,16 +1301,14 @@ mod tests {
                 ("website.redirect_add", "302"),
                 ("website.hotlink", "website.deny_code"),
                 ("website.logs", "website.access_switch"),
-                ("website.config", "website.extra"),
+                ("website.config", "website.opt_gzip"),
                 ("website.basic", "website.field_ssl_cert"),
             ] {
                 let mut node = mounted
                     .iter()
                     .rev()
                     .find_map(|item| match item {
-                        MountItem::Text { id, text, .. } if text.text.ends_with(button) => {
-                            Some(*id)
-                        }
+                        MountItem::Text { id, text, .. } if text.text.contains(button) => Some(*id),
                         _ => None,
                     })
                     .unwrap_or_else(|| panic!("missing {button} at {width}"));
@@ -1240,10 +1322,13 @@ mod tests {
                             }
                             _ => None,
                         })
-                        .unwrap();
+                        .unwrap_or_else(|| panic!("no parent for {button} at {width}"));
                 }
                 core.component_event(node, EventKind::Press, &EventPayload::None);
-                let changes = core.commit().unwrap().items;
+                let changes = core
+                    .commit()
+                    .unwrap_or_else(|| panic!("no changes after {button} at {width}"))
+                    .items;
                 assert!(changes.iter().any(|item|matches!(item,MountItem::Text{text,..} if text.text.contains(expected))),"{button} -> {expected} at {width}");
                 mounted.extend(changes);
             }
@@ -1263,7 +1348,7 @@ mod tests {
                 enabled: true,
                 ..WebsiteItem::default()
             };
-            let ed = WebsiteEditor::new(Some(&item));
+            let ed = WebsiteEditor::new(Some(&item), "node");
             assert!(ed.payload().is_err(), "command required");
             ed.draft.app_command.set("npm start".into());
             ed.draft.app_port.set("80".into());
@@ -1293,6 +1378,48 @@ mod tests {
                 kind.to_string(),
                 nsh_core::t!("website.kind_node").to_string()
             );
+        });
+    }
+
+    #[test]
+    fn kind_routes_and_create_defaults_are_scoped_per_category() {
+        assert_eq!(kind_from_url("#/website/php"), Some("php"));
+        assert_eq!(kind_from_url("#/website/python"), Some("python"));
+        assert_eq!(kind_from_url("#/website/proxy"), Some("proxy"));
+        assert_eq!(kind_from_url("#/website/all"), None);
+        assert_eq!(kind_from_url("#/overview"), None);
+        crate::with_page_owner(|| {
+            let state = WebsiteState::new();
+            state.items.set(vec![
+                WebsiteItem {
+                    id: 1,
+                    name: "site".into(),
+                    kind: "static".into(),
+                    ..WebsiteItem::default()
+                },
+                WebsiteItem {
+                    id: 2,
+                    name: "api".into(),
+                    kind: "node".into(),
+                    ..WebsiteItem::default()
+                },
+            ]);
+            state.kind_filter.set("python".into());
+            state.open_create();
+            let item = state.editor.get_untracked().unwrap();
+            assert_eq!(item.kind, "python");
+            let ed = WebsiteEditor::new(None, &item.kind);
+            assert_eq!(ed.kind.get_untracked(), "python");
+            let body = ed.payload();
+            assert!(body.is_err(), "python needs command and app port");
+            ed.name.set("worker".into());
+            ed.domains.set("worker.test".into());
+            ed.root_dir.set("/srv/worker".into());
+            ed.draft.app_command.set("uvicorn main:app".into());
+            ed.draft.app_port.set("8000".into());
+            let body = ed.payload().unwrap();
+            assert_eq!(body["kind"], "python");
+            assert_eq!(body["settings"]["app"]["port"], 8000);
         });
     }
 }

@@ -1317,6 +1317,53 @@ mod tests {
     }
 
     #[test]
+    fn optimization_settings_render_and_validate() {
+        let mut input = sample_input();
+        input.settings = Some(Settings {
+            gzip: true,
+            cache_days: 30,
+            client_max_body_mb: 128,
+            autoindex: true,
+            index_files: " home.html   index.html ".into(),
+            ..Default::default()
+        });
+        let site = validate_input(&input).unwrap();
+        assert_eq!(site.settings.index_files, "home.html index.html");
+        let cfg = render_config(&site);
+        assert!(cfg.contains("gzip on;"));
+        assert!(cfg.contains("gzip_types text/plain text/css"));
+        assert!(cfg.contains("location ~* \\.(?:css|js|mjs|png"));
+        assert!(cfg.contains("expires 30d;"));
+        assert!(cfg.contains("client_max_body_size 128m;"));
+        assert!(cfg.contains("autoindex on;"));
+        assert!(cfg.contains("index home.html index.html;"));
+        assert!(!cfg.contains("index index.html index.htm;"));
+
+        for bad in [
+            Settings {
+                cache_days: 366,
+                ..Default::default()
+            },
+            Settings {
+                client_max_body_mb: 4097,
+                ..Default::default()
+            },
+            Settings {
+                index_files: "../index.html".into(),
+                ..Default::default()
+            },
+            Settings {
+                index_files: "a b c d e f g h i".into(),
+                ..Default::default()
+            },
+        ] {
+            let mut input = sample_input();
+            input.settings = Some(bad);
+            assert!(validate_input(&input).is_err());
+        }
+    }
+
+    #[test]
     fn templates_custom_rules_and_routing_render_together() {
         let mut input = sample_input();
         for (template, expected) in [

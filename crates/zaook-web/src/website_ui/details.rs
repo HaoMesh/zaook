@@ -56,6 +56,16 @@ pub(crate) struct Settings {
     #[serde(default)]
     pub(super) extra: String,
     #[serde(default)]
+    pub(super) gzip: bool,
+    #[serde(default)]
+    pub(super) cache_days: u16,
+    #[serde(default)]
+    pub(super) client_max_body_mb: u32,
+    #[serde(default)]
+    pub(super) autoindex: bool,
+    #[serde(default)]
+    pub(super) index_files: String,
+    #[serde(default)]
     pub(super) app: AppCfg,
 }
 
@@ -135,6 +145,11 @@ pub(super) struct Draft {
     access_log: Signal<bool>,
     error_log: Signal<bool>,
     extra: Signal<String>,
+    gzip: Signal<bool>,
+    cache_days: Signal<u16>,
+    client_max_body_mb: Signal<u32>,
+    autoindex: Signal<bool>,
+    index_files: Signal<String>,
     pub(super) app_runtime: Signal<String>,
     pub(super) app_command: Signal<String>,
     pub(super) app_port: Signal<String>,
@@ -168,6 +183,11 @@ impl Draft {
             access_log: true,
             error_log: true,
             extra: String::new(),
+            gzip: false,
+            cache_days: 0,
+            client_max_body_mb: 0,
+            autoindex: false,
+            index_files: String::new(),
             app: AppCfg::default(),
         });
         Self {
@@ -185,6 +205,11 @@ impl Draft {
             access_log: signal(s.access_log),
             error_log: signal(s.error_log),
             extra: signal(s.extra),
+            gzip: signal(s.gzip),
+            cache_days: signal(s.cache_days),
+            client_max_body_mb: signal(s.client_max_body_mb),
+            autoindex: signal(s.autoindex),
+            index_files: signal(s.index_files),
             app_runtime: signal(s.app.runtime),
             app_command: signal(s.app.command),
             app_port: signal(if s.app.port == 0 {
@@ -216,6 +241,11 @@ impl Draft {
                 "code":self.deny_code.get_untracked()},
             "access_log":self.access_log.get_untracked(),"error_log":self.error_log.get_untracked(),
             "extra":self.extra.get_untracked(),
+            "gzip":self.gzip.get_untracked(),
+            "cache_days":self.cache_days.get_untracked(),
+            "client_max_body_mb":self.client_max_body_mb.get_untracked(),
+            "autoindex":self.autoindex.get_untracked(),
+            "index_files":self.index_files.get_untracked().trim(),
             "app":{
                 "runtime":self.app_runtime.get_untracked().trim(),
                 "command":self.app_command.get_untracked().trim().to_string(),
@@ -676,7 +706,8 @@ fn code_block(content: impl IntoReactive<SharedString> + 'static) -> impl IntoEl
 }
 
 fn config_tab(ed: WebsiteEditor) -> View {
-    let extra = ed.draft.extra;
+    let draft = ed.draft;
+    let extra = draft.extra;
     let preview = signal(String::new());
     let loading = signal(false);
     let owner = Owner::current();
@@ -696,7 +727,72 @@ fn config_tab(ed: WebsiteEditor) -> View {
         });
     };
     refresh();
+    let perf = stack()
+        .child(
+            text(nsh_core::t!("website.field_optimize"))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .child(
+            chip_group()
+                .child(filter_chip(
+                    t!("website.opt_gzip"),
+                    move || draft.gzip.get(),
+                    move || draft.gzip.update(|v| *v = !*v),
+                ))
+                .child(filter_chip(
+                    t!("website.opt_autoindex"),
+                    move || draft.autoindex.get(),
+                    move || draft.autoindex.update(|v| *v = !*v),
+                )),
+        )
+        .child(field_group(
+            t!("website.opt_cache"),
+            chip_group().children([0u16, 7, 30, 90].into_iter().map(move |days| {
+                let label = if days == 0 {
+                    nsh_core::t!("website.cache_off").to_string()
+                } else {
+                    nsh_core::t!("website.cache_days", days = days)
+                };
+                filter_chip(
+                    label,
+                    move || draft.cache_days.get() == days,
+                    move || draft.cache_days.set(days),
+                )
+            })),
+            None,
+        ))
+        .child(field_group(
+            t!("website.opt_body_limit"),
+            chip_group().children([0u32, 16, 64, 256, 1024].into_iter().map(move |mb| {
+                let label = if mb == 0 {
+                    nsh_core::t!("website.body_default").to_string()
+                } else {
+                    nsh_core::t!("website.body_mb", mb = mb)
+                };
+                filter_chip(
+                    label,
+                    move || draft.client_max_body_mb.get() == mb,
+                    move || draft.client_max_body_mb.set(mb),
+                )
+            })),
+            None,
+        ))
+        .child(field_group(
+            t!("website.field_index_files"),
+            text_field("index.html index.htm".into(), draft.index_files, move |v| {
+                draft.index_files.set(v)
+            }),
+            Some(t!("website.field_index_files_hint")),
+        ))
+        .child(
+            text(nsh_core::t!("website.optimize_hint"))
+                .w_full()
+                .text_size(px(12.0))
+                .text_color(|| theme().muted_foreground),
+        );
     stack()
+        .child(perf)
         .child(field_group(
             t!("website.extra"),
             text_field("client_max_body_size 64m;".into(), extra, move |v| {

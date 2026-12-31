@@ -11,7 +11,21 @@
 | `proxy` | 反向代理 | 需要 `upstream`（`host:port`） | `proxy_pass http://<upstream>`，无 `root` |
 | `node` / `python` / `go` / `other` | 面板托管应用进程 + 反向代理 | 需要 `root_dir` 与 `settings.app` | 默认 `location /` 代理到 `http://127.0.0.1:<app.port>`，开启 WebSocket 头；无 `root` |
 
+网页端将 7 种类型拆分为独立分类页（页面顶部切换）：`HTML 静态`、`PHP 项目`、`Node.js 项目`、`Python 项目`、`Go 项目`、`通用进程`、`反向代理`。每个分类只展示本类型站点与数量，右上角「新建」自动锁定当前类型；`#/website/<kind>` 可直接定位分类，编辑对话框内不再切换类型。
+
 自定义 `proxies`（含 `path == "/"` 覆盖默认根代理）、`redirects`、`hotlink`、`extra`、日志开关对全部类型继续生效。
+
+## 性能与上传优化
+
+`settings` 额外提供以下结构化选项（网页端位于「配置」标签，均写入生成的 Nginx 配置）：
+
+| 字段 | 类型 | 默认 | 行为 / 校验 |
+| --- | --- | --- | --- |
+| `gzip` | bool | `false` | 开启后注入 `gzip on`、`gzip_vary`、`gzip_comp_level 5`、`gzip_min_length 1024` 与常用文本/JSON/JS/SVG 类型 |
+| `cache_days` | u16 | `0` | `0` 关闭；`1-365` 时对静态资源正则 location 设置 `expires <N>d;` 并关闭访问日志 |
+| `client_max_body_mb` | u32 | `0` | `0` 沿用默认 64m（或 `extra` 显式值）；`1-4096` 渲染 `client_max_body_size <N>m;` |
+| `autoindex` | bool | `false` | 本地站点（static/php）开启目录浏览 |
+| `index_files` | string | `""` | 最多 8 个、每个 ≤64 字节，仅 `[A-Za-z0-9._-]` 且不得为 `..`；留空按类型使用默认 `index` 指令 |
 
 `settings.php_fpm` 接受 `host:port` 或 `unix:/绝对路径.sock`（路径不含 `..`、空白与控制字符，最长 200 字节）；非 `php` 类型保存时自动清空 `php_fpm`，非运行时类型自动清空 `app`。伪静态模板新增 `SPA`（`try_files $uri $uri/ /index.html;`），共 6 项。
 
@@ -83,6 +97,9 @@ export KEY='VALUE'
 | `website_app_port` | 应用端口为 0 或与站点监听端口相同 |
 | `website_app_env` | 环境变量超长、超行或格式不合法 |
 | `website_app_runtime` | 运行时标识超长或含非法字符 |
+| `website_cache_days` | 静态缓存天数超过 365 |
+| `website_body_limit` | 上传大小限制超过 4096 MB |
+| `website_index_files` | 默认文档超过 8 个、超长或含非法字符 |
 | `website_root_unavailable` | 站点根目录存在但不是目录 |
 | `app_invalid_action` | 应用操作不是 start/stop/restart |
 | `website_not_runtime` | 对非托管应用站点执行应用操作或读取应用日志 |

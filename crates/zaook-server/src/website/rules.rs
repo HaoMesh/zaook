@@ -165,6 +165,21 @@ pub struct Settings {
     pub access_log: bool,
     pub error_log: bool,
     pub extra: String,
+    /// `gzip on` preset for this site's text/json/js assets.
+    #[serde(default)]
+    pub gzip: bool,
+    /// Cache static assets for N days (0 disables the expires location).
+    #[serde(default)]
+    pub cache_days: u16,
+    /// `client_max_body_size` in MiB (0 keeps the 64m default).
+    #[serde(default)]
+    pub client_max_body_mb: u32,
+    /// Directory listing for local static/PHP sites.
+    #[serde(default)]
+    pub autoindex: bool,
+    /// Space-separated default documents; empty uses the kind default.
+    #[serde(default)]
+    pub index_files: String,
     #[serde(default)]
     pub app: App,
 }
@@ -181,6 +196,11 @@ impl Default for Settings {
             access_log: true,
             error_log: true,
             extra: String::new(),
+            gzip: false,
+            cache_days: 0,
+            client_max_body_mb: 0,
+            autoindex: false,
+            index_files: String::new(),
             app: App::default(),
         }
     }
@@ -316,6 +336,35 @@ impl Settings {
             }
         }
         directives(&self.extra, false)?;
+        if self.cache_days > 365 {
+            return Err(invalid("website_cache_days", "静态缓存天数需在 0-365 之间"));
+        }
+        if self.client_max_body_mb > 4096 {
+            return Err(invalid(
+                "website_body_limit",
+                "上传大小限制需在 0-4096 MB 之间",
+            ));
+        }
+        self.index_files = self.index_files.trim().to_string();
+        if !self.index_files.is_empty() {
+            let entries: Vec<&str> = self.index_files.split_ascii_whitespace().collect();
+            if entries.len() > 8
+                || entries.iter().any(|name| {
+                    name.is_empty()
+                        || name.len() > 64
+                        || *name == ".."
+                        || !name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+            {
+                return Err(invalid(
+                    "website_index_files",
+                    "默认文档最多 8 个，每个仅允许字母、数字及 . _ - 字符",
+                ));
+            }
+            self.index_files = entries.join(" ");
+        }
         if !self.php_fpm.is_empty() && !valid_php_fpm(&self.php_fpm) {
             return Err(invalid(
                 "website_fpm",
@@ -419,8 +468,15 @@ pub(super) fn render(out: &mut String, site: &Website) {
             .lines()
             .any(|l| l.split_ascii_whitespace().next() == Some(name))
     };
-    if !has("client_max_body_size") {
+    if s.client_max_body_mb > 0 {
+        writeln!(out, "    client_max_body_size {}m;", s.client_max_body_mb).unwrap();
+    } else if !has("client_max_body_size") {
         out.push_str("    client_max_body_size 64m;\n");
+    }
+    if s.gzip {
+        out.push_str(
+            "    gzip on;\n    gzip_vary on;\n    gzip_comp_level 5;\n    gzip_min_length 1024;\n    gzip_types text/plain text/css text/xml application/json application/javascript application/xml image/svg+xml;\n",
+        );
     }
     snippet(out, &s.extra, "    ");
 
@@ -458,12 +514,27 @@ pub(super) fn render(out: &mut String, site: &Website) {
     let local = (site.kind == "static" || is_php) && root_proxy.is_none();
     if local {
         writeln!(out, "    root {};", site.root_dir).unwrap();
+        if s.autoindex {
+            out.push_str("    autoindex on;\n");
+        }
         if !has("index") {
-            out.push_str(if is_php {
-                "    index index.php index.html index.htm;\n"
+            if s.index_files.is_empty() {
+                out.push_str(if is_php {
+                    "    index index.php index.html index.htm;\n"
+                } else {
+                    "    index index.html index.htm;\n"
+                });
             } else {
-                "    index index.html index.htm;\n"
-            });
+                writeln!(out, "    index {};", s.index_files).unwrap();
+            }
+        }
+        if s.cache_days > 0 {
+            writeln!(
+                out,
+                "    location ~* \\.(?:css|js|mjs|png|jpg|jpeg|gif|ico|svg|webp|avif|woff2?|ttf|eot)$ {{\n        try_files $uri =404;\n        expires {}d;\n        access_log off;\n    }}",
+                s.cache_days
+            )
+            .unwrap();
         }
         if is_php && !s.php_fpm.is_empty() {
             writeln!(out,"    location ~ \\.php(/|$) {{\n        fastcgi_split_path_info ^(.+?\\.php)(/.*)$;\n        set $zaook_info $fastcgi_path_info;\n        try_files $fastcgi_script_name =404;\n        include fastcgi_params;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_param PATH_INFO $zaook_info;\n        fastcgi_pass {};\n    }}",s.php_fpm).unwrap();

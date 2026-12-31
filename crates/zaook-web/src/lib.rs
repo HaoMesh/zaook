@@ -851,6 +851,7 @@ impl Page {
             "network" | "firewall" => Self::Firewall,
             "docker" => Self::Docker,
             "website" => Self::Website,
+            frag if frag.starts_with("website/") => Self::Website,
             "certificate" => Self::Certificate,
             "database" => Self::Database,
             "ssh" => Self::Ssh,
@@ -3869,6 +3870,15 @@ mod nav_tests {
         for page in nav_all_pages() {
             assert_eq!(Page::from_url(&format!("#/{}", page.slug())), page);
         }
+        for kind in crate::website_ui::WEBSITE_KINDS {
+            assert_eq!(Page::from_url(&format!("#/website/{kind}")), Page::Website);
+            assert_eq!(
+                crate::website_ui::kind_from_url(&format!("#/website/{kind}")),
+                Some(kind)
+            );
+        }
+        assert_eq!(Page::from_url("#/website/unknown"), Page::Website);
+        assert_eq!(crate::website_ui::kind_from_url("#/website/unknown"), None);
     }
 }
 
