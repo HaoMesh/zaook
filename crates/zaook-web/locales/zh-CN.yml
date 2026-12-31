@@ -4058,3 +4058,4 @@ system3_terminal_history_empty: "在当前窗格执行命令后，这里会记�
 system3_terminal_history_no_match: "没有匹配当前过滤关键字的命令，清空过滤后可查看全部历史。"
 system3_net_fw_form_subtitle: "填写端口、协议与可选来源后提交，规则会立即写入当前防火墙区域。"
 system3_net_fw_confirm_subtitle: "确认后将立即生效，请核对目标与影响范围。"
+chrome4_auth_login_badge: "管理员入口"

@@ -15,6 +15,7 @@ use crate::Page;
 use crate::icons::{Icon, icon, icon_sized};
 use crate::modules_ui::ModulesState;
 use crate::ui::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, Tone, status_badge};
+use crate::ui_layout::text_tooltip;
 
 // ---------------------------------------------------------------------------
 // 菜单声明模型（单一数据源）
@@ -52,14 +53,12 @@ pub(crate) enum NavEntry {
 #[derive(Clone, Copy)]
 pub(crate) struct NavSection {
     pub label_key: &'static str,
-    pub tone: Tone,
     pub entries: &'static [NavEntry],
 }
 
 pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
     NavSection {
         label_key: "nav.section_core",
-        tone: Tone::Info,
         entries: &[
             NavEntry::Leaf(Page::Overview),
             NavEntry::Leaf(Page::Monitor),
@@ -70,7 +69,6 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
     },
     NavSection {
         label_key: "nav.section_workspace",
-        tone: Tone::Info,
         entries: &[
             NavEntry::Leaf(Page::Connections),
             NavEntry::Leaf(Page::Bots),
@@ -103,7 +101,6 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
     },
     NavSection {
         label_key: "nav.section_system",
-        tone: Tone::Info,
         entries: &[
             NavEntry::Leaf(Page::Terminal),
             NavEntry::Leaf(Page::Files),
@@ -114,7 +111,6 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
     },
     NavSection {
         label_key: "nav.section_apps",
-        tone: Tone::Success,
         entries: &[
             NavEntry::Leaf(Page::Docker),
             NavEntry::Leaf(Page::Website),
@@ -125,12 +121,10 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
     },
     NavSection {
         label_key: "nav.section_security",
-        tone: Tone::Warning,
         entries: &[NavEntry::Leaf(Page::Firewall), NavEntry::Leaf(Page::Ssh)],
     },
     NavSection {
         label_key: "nav.section_maint",
-        tone: Tone::Muted,
         entries: &[
             NavEntry::Leaf(Page::Logs),
             NavEntry::Leaf(Page::Backups),
@@ -139,7 +133,6 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
     },
     NavSection {
         label_key: "nav.section_platform",
-        tone: Tone::Info,
         entries: &[
             NavEntry::Leaf(Page::Connectors),
             NavEntry::Leaf(Page::Channels),
@@ -248,11 +241,12 @@ fn brand_logo() -> View {
 
 fn section_heading(
     label: String,
-    tone: Tone,
     count: usize,
     is_rail: impl Fn() -> bool + Copy + 'static,
 ) -> View {
+    let tooltip_label = SharedString::from(label.clone());
     view()
+        .tooltip(text_tooltip(tooltip_label))
         .h(move || px(if is_rail() { 0.0 } else { 30.0 }))
         .mt(px(6.0))
         .overflow_hidden()
@@ -280,7 +274,7 @@ fn section_heading(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(move || theme().muted_foreground),
                     )
-                    .child(status_badge(count.to_string(), move || tone).flex_none())
+                    .child(status_badge(count.to_string(), || Tone::Info).flex_none())
             },
         ))
 }
@@ -293,6 +287,7 @@ fn leaf_item(
     on_press: impl Fn() + 'static,
 ) -> View {
     let long = label.clone();
+    let tooltip_label = SharedString::from(label.clone());
     let text_color = move || {
         if active() {
             theme().sidebar_accent_foreground
@@ -327,6 +322,7 @@ fn leaf_item(
             .hover(move |s| s.bg(move || theme().sidebar_accent.opacity(0.55)))
             .active(|s| s.opacity(0.85))
             .accessibility_label(label)
+            .tooltip(text_tooltip(tooltip_label))
             .on_press(on_press)
             .child(when(active, move || {
                 view()
@@ -358,6 +354,9 @@ fn leaf_item(
                         .child(icon(item_icon).text_color(icon_color))
                         .child(
                             text(move || l.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
                                 .text_size(px(13.0))
                                 .style_with(move |s| {
                                     s.font_weight(if active() {
@@ -382,6 +381,7 @@ fn group_trigger(
     on_press: impl Fn() + 'static,
 ) -> View {
     let long = label.clone();
+    let tooltip_label = SharedString::from(label.clone());
     let text_color = move || {
         if active() {
             theme().sidebar_accent_foreground
@@ -418,6 +418,7 @@ fn group_trigger(
             .hover(move |s| s.bg(move || theme().sidebar_accent.opacity(0.55)))
             .active(|s| s.opacity(0.85))
             .accessibility_label(label)
+            .tooltip(text_tooltip(tooltip_label))
             .accessibility_state(move || AccessibilityState {
                 expanded: Some(expanded()),
                 ..AccessibilityState::default()
@@ -464,6 +465,9 @@ fn group_trigger(
                                 .child(icon(item_icon).text_color(icon_color))
                                 .child(
                                     text(move || l.clone())
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
                                         .text_size(px(13.0))
                                         .style_with(move |s| {
                                             s.font_weight(if active() {
@@ -494,6 +498,7 @@ fn sub_item(
     on_press: impl Fn() + 'static,
 ) -> View {
     let long = label.clone();
+    let tooltip_label = SharedString::from(label.clone());
     let text_color = move || {
         if active() {
             theme().sidebar_accent_foreground
@@ -521,6 +526,8 @@ fn sub_item(
             })
             .hover(move |s| s.bg(move || theme().sidebar_accent.opacity(0.55)))
             .active(|s| s.opacity(0.85))
+            .accessibility_label(label)
+            .tooltip(text_tooltip(tooltip_label))
             .on_press(on_press)
             .child(when(active, move || {
                 view()
@@ -534,6 +541,9 @@ fn sub_item(
             }))
             .child(
                 text(move || long.clone())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
                     .text_size(px(12.5))
                     .style_with(move |s| {
                         s.font_weight(if active() {
@@ -657,13 +667,8 @@ pub(crate) fn sidebar_panel(
                 })
                 .sum();
             nav_children.push(
-                section_heading(
-                    nsh_core::t!(section.label_key),
-                    section.tone,
-                    visible_count,
-                    is_rail,
-                )
-                .into_element(),
+                section_heading(nsh_core::t!(section.label_key), visible_count, is_rail)
+                    .into_element(),
             );
             for entry in visible_entries {
                 match entry {

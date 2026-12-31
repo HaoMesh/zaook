@@ -44,7 +44,7 @@ use crate::{
     desktop_ui::{load_flag, save_flag},
     icons::{Icon, icon, icon_sized},
     ui::{Tone, filter_chip, status_badge, tone_fg},
-    ui_layout::chip_group,
+    ui_layout::{chip_group, text_tooltip},
 };
 
 const SPLIT_KEY: &str = "zaook.workspace.split";
@@ -385,6 +385,8 @@ fn tab_drag_preview(tab: Tab) -> View {
         )
         .child(
             text(SharedString::from(tab.page.title()))
+                .max_w(px(140.0))
+                .truncate()
                 .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().foreground),
@@ -393,7 +395,7 @@ fn tab_drag_preview(tab: Tab) -> View {
 
 /// 工作区顶部标签栏：标签切换、拖动排序与新建标签（外框由合并顶栏提供）。
 pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 'static) -> View {
-    let row = view()
+    let tabs_row = view()
         .flex_none()
         .flex_row()
         .items_center()
@@ -436,6 +438,9 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                             0
                         }
                     })
+                    .tooltip(text_tooltip(move || {
+                        SharedString::from(tab_sig.get().page.title())
+                    }))
                     .opacity(move || {
                         if state.dragging_tab.get() == Some(tab_id) {
                             0.45_f32
@@ -593,6 +598,7 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                                 .cursor_pointer()
                                 .hover(|s| s.bg(move || theme().accent))
                                 .accessibility_label(nsh_core::t!("workspace_ui.close_tab"))
+                                .tooltip(text_tooltip(nsh_core::t!("workspace_ui.close_tab")))
                                 .on_press(move || {
                                     if let Some(page) = close.close(close_id) {
                                         open(page);
@@ -608,28 +614,42 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
             },
         ));
     let new_tab = state;
-    row.child(
-        button()
-            .ml(px(2.0))
-            .h(px(26.0))
-            .w(px(26.0))
-            .flex_none()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.0))
-            .hover(|s| s.bg(move || theme().accent))
-            .accessibility_label(nsh_core::t!("workspace_ui.new_tab"))
-            .on_press(move || {
-                new_tab.new_tab();
-                on_select(Page::Overview);
-            })
-            .child(
-                text("+")
-                    .text_size(px(15.0))
-                    .text_color(move || theme().foreground),
-            ),
-    )
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(TAB_GAP))
+        .child(
+            scroll()
+                .horizontal()
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(28.0))
+                .child(tabs_row),
+        )
+        .child(
+            button()
+                .h(px(26.0))
+                .w(px(26.0))
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .hover(|s| s.bg(move || theme().accent))
+                .accessibility_label(nsh_core::t!("workspace_ui.new_tab"))
+                .tooltip(text_tooltip(nsh_core::t!("workspace_ui.new_tab")))
+                .on_press(move || {
+                    new_tab.new_tab();
+                    on_select(Page::Overview);
+                })
+                .child(
+                    text("+")
+                        .text_size(px(15.0))
+                        .text_color(move || theme().foreground),
+                ),
+        )
 }
 
 /// 合并顶栏右侧的分屏开关（图标按钮，激活时高亮并显示语义状态标签）。
@@ -666,6 +686,7 @@ pub(super) fn split_toggle(state: WorkspaceState) -> impl IntoElement {
                 })
                 .hover(move |s| s.bg(move || theme().accent))
                 .accessibility_label(nsh_core::t!("workspace_ui.split"))
+                .tooltip(text_tooltip(nsh_core::t!("workspace_ui.split")))
                 .on_press(move || state.toggle_split())
                 .child(
                     icon(Icon::Columns)
@@ -696,16 +717,17 @@ fn secondary_bar(state: WorkspaceState) -> View {
         )
     }));
     view()
-        .h(px(32.0))
+        .w_full()
+        .min_h(px(34.0))
         .flex_none()
         .flex_row()
         .items_center()
         .gap(px(6.0))
         .px(px(12.0))
+        .py(px(4.0))
         .border_b_1()
         .border_color(move || theme().border)
-        .child(chips)
-        .child(view().flex_1().min_w(px(0.0)))
+        .child(view().flex_1().min_w(px(0.0)).child(chips))
         .child(
             button()
                 .h(px(24.0))
@@ -714,6 +736,7 @@ fn secondary_bar(state: WorkspaceState) -> View {
                 .hover(move |s| s.bg(move || theme().accent.opacity(0.6)))
                 .active(|s| s.opacity(0.85))
                 .accessibility_label(nsh_core::t!("workspace_ui.close_split"))
+                .tooltip(text_tooltip(nsh_core::t!("workspace_ui.close_split")))
                 .on_press(move || state.toggle_split())
                 .child(
                     text("×")

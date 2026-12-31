@@ -7,6 +7,7 @@ use crate::ui::{
     Tone, button_primary_state, button_secondary_state, field_group, inline_alert, kv_row,
     password_field, status_badge, text_field, theme_option, tone_fg,
 };
+use crate::ui_layout::error_state;
 use crate::{HealthData, ThemeMode};
 
 #[derive(Clone, Copy)]
@@ -48,23 +49,6 @@ fn auth_logo(size: f32) -> View {
                 .font_weight(FontWeight::BOLD)
                 .text_color(move || theme().primary_foreground),
         )
-}
-
-/// 错误提示：语义标签在上，详情在下，形成清晰层级。
-fn auth_error_block(message: impl IntoReactive<SharedString> + 'static) -> View {
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .child(status_badge(nsh_core::t!("chrome2_error"), || Tone::Danger)),
-        )
-        .child(inline_alert(message, || Tone::Danger))
 }
 
 /// Shown while `/api/v1/auth/status` is being checked on startup.
@@ -193,6 +177,13 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                 .text_color(move || theme().muted_foreground),
                                         )
                                         .child(
+                                            status_badge(
+                                                nsh_core::t!("chrome4_auth_login_badge"),
+                                                || Tone::Info,
+                                            )
+                                            .flex_none(),
+                                        )
+                                        .child(
                                             text(nsh_core::t!("auth.login.title"))
                                                 .text_size(px(15.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -221,6 +212,8 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                     username.set(value);
                                                 },
                                             )
+                                            .disabled(move || busy.get())
+                                            .disabled_style(|s| s.opacity(0.6))
                                             .on_submit(move |_: &str| on_submit()),
                                             None,
                                         ))
@@ -236,6 +229,8 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                     password.set(value);
                                                 },
                                             )
+                                            .disabled(move || busy.get())
+                                            .disabled_style(|s| s.opacity(0.6))
                                             .on_submit(move |_: &str| on_submit()),
                                             None,
                                         ))
@@ -256,6 +251,8 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                             ctx.totp_code.set(value);
                                                         },
                                                     )
+                                                    .disabled(move || busy.get())
+                                                    .disabled_style(|s| s.opacity(0.6))
                                                     .on_submit(move |_: &str| on_submit()),
                                                     Some(nsh_core::t!("auth.login.totp_hint")),
                                                 )
@@ -263,7 +260,7 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                         ))
                                         .child(when(
                                             move || !error.get().is_empty(),
-                                            move || auth_error_block(move || error.get()),
+                                            move || error_state(move || error.get()),
                                         ))
                                         .child(
                                             button_primary_state(
@@ -671,7 +668,7 @@ fn step_check(
         .child(when(
             move || health_error.get().is_some(),
             move || {
-                auth_error_block(move || {
+                error_state(move || {
                     nsh_core::t!(
                         "auth.onboarding.check.failed",
                         detail = health_error
@@ -786,7 +783,7 @@ fn step_admin(
         ))
         .child(when(
             move || !error.get().is_empty(),
-            move || auth_error_block(move || error.get()),
+            move || error_state(move || error.get()),
         ))
         .child(
             view()
@@ -985,7 +982,7 @@ fn step_confirm(
         )
         .child(when(
             move || !error.get().is_empty(),
-            move || auth_error_block(move || error.get()),
+            move || error_state(move || error.get()),
         ))
         .child(
             view()

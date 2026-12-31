@@ -10,6 +10,7 @@ use crate::{
     monitor::{MonitorState, Sample, fmt_bytes},
     now_ms,
     ui::{metrics_tone, status_badge},
+    ui_layout::text_tooltip,
 };
 
 fn rate(values: impl Iterator<Item = f64>) -> String {
@@ -76,6 +77,7 @@ fn clock() -> impl IntoElement {
 }
 
 fn tool(label: String, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
+    let tooltip_label = SharedString::from(label.clone());
     button()
         .flex_none()
         .h(px(25.0))
@@ -87,6 +89,7 @@ fn tool(label: String, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
         .accessibility_label(label)
+        .tooltip(text_tooltip(tooltip_label))
         .on_press(press)
 }
 
@@ -149,7 +152,13 @@ pub(super) fn topbar(
             .truncate()
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(move || theme().foreground),
+            .text_color(move || theme().foreground)
+            .tooltip(text_tooltip(move || {
+                desk.active.get().map_or_else(
+                    || t!("desktop_ui.desktop_title"),
+                    |app| app.to_page().title(),
+                )
+            })),
         )
         .child({
             let switch_label = SharedString::from(switch.clone());
@@ -197,6 +206,11 @@ pub(super) fn topbar(
                     .truncate()
                     .text_size(px(12.0))
                     .text_color(move || theme().muted_foreground)
+                    .tooltip(text_tooltip(move || {
+                        username
+                            .get()
+                            .unwrap_or_else(|| SharedString::from(t!("common.unknown")))
+                    }))
             },
         ))
         .child(
