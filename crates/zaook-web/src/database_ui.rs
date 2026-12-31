@@ -101,6 +101,13 @@ struct EntryList {
     items: Vec<Entry>,
 }
 
+#[derive(Clone, Default, Deserialize, PartialEq)]
+struct TestResult {
+    ok: bool,
+    latency_ms: u64,
+    message: String,
+}
+
 type Message = Signal<Option<SharedString>>;
 
 fn valid_name(name: &str, extra: &[u8]) -> bool {
@@ -312,6 +319,7 @@ struct DatabaseState {
     error: Message,
     notice: Message,
     dialog: Signal<Option<Dialog>>,
+    testing: Signal<Option<i64>>,
 }
 
 impl DatabaseState {
@@ -324,6 +332,7 @@ impl DatabaseState {
             error: signal(None),
             notice: signal(None),
             dialog: signal(None),
+            testing: signal(None),
         }
     }
 
@@ -385,6 +394,34 @@ impl DatabaseState {
                     self.load();
                 }
                 Err(e) => ed.error.set(Some(e.into())),
+            }
+        });
+    }
+
+    fn test(self, id: i64) {
+        if self.busy.get_untracked() || self.testing.get_untracked().is_some() || read_only() {
+            return;
+        }
+        self.testing.set(Some(id));
+        self.error.set(None);
+        self.notice.set(None);
+        spawn(async move {
+            let result =
+                crate::api_post_authed::<TestResult>(&format!("{API}/{id}/test"), &json!({})).await;
+            self.testing.set(None);
+            match result {
+                Ok(res) if res.ok => self.notice.set(Some(SharedString::from(nsh_core::t!(
+                    "database.test_ok",
+                    latency_ms = res.latency_ms,
+                    message = res.message
+                )))),
+                Ok(_) => self
+                    .error
+                    .set(Some(nsh_core::t!("database.test_failed").into())),
+                Err(e) => self.error.set(Some(SharedString::from(format!(
+                    "{}：{e}",
+                    nsh_core::t!("database.test_failed")
+                )))),
             }
         });
     }
@@ -495,7 +532,11 @@ fn col() -> View {
 }
 
 fn actions() -> View {
-    action_group().w(px(150.0)).flex_none().justify_end()
+    action_group().w(px(225.0)).flex_none().justify_end()
+}
+
+fn test_disabled(state: DatabaseState, id: i64) -> impl Fn() -> bool + Copy + 'static {
+    move || state.testing.get() == Some(id) || state.busy.get() || read_only()
 }
 
 fn body_view(state: DatabaseState) -> View {
@@ -576,10 +617,22 @@ fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> View {
     let name = item.name.clone();
     let data = Rc::new(item.clone());
     let edit = data.clone();
+    let disabled_test = test_disabled(state, id);
     let controls = actions()
         .child(button_secondary(
             nsh_core::t!("database.databases"),
             move || state.browse(&data),
+        ))
+        .child(button_secondary_state(
+            move || {
+                if state.testing.get() == Some(id) {
+                    nsh_core::t!("database.testing")
+                } else {
+                    nsh_core::t!("database.test")
+                }
+            },
+            disabled_test,
+            move || state.test(id),
         ))
         .child(icon_button(
             Icon::Pencil,
@@ -959,7 +1012,11 @@ mod tests {
                 |item| matches!(item, MountItem::Text { text, .. } if text.text.ends_with(key)),
             )
         };
-        assert!(has(&mounted, "local_test") && has(&mounted, "/var/data"));
+        assert!(
+            has(&mounted, "local_test")
+                && has(&mounted, "/var/data")
+                && has(&mounted, "database.test")
+        );
         for (button, expected) in [
             ("database.create", "database.directory"),
             ("database.mysql", "database.password"),
@@ -988,5 +1045,20 @@ mod tests {
             assert!(has(&changes, expected), "missing {expected}");
             mounted.extend(changes);
         }
+    }
+
+    #[test]
+    fn test_action_busy_state_is_scoped_to_instance_row() {
+        crate::with_page_owner(|| {
+            let state = DatabaseState::new();
+            let disabled = test_disabled(state, 7);
+            assert!(!disabled());
+            state.testing.set(Some(8));
+            assert!(!disabled());
+            state.testing.set(Some(7));
+            assert!(disabled());
+            state.testing.set(None);
+            assert!(!disabled());
+        });
     }
 }

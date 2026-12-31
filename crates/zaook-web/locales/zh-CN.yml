@@ -2574,6 +2574,10 @@ database:
   err_pg_name: "PostgreSQL 库名不能超过 63 位"
   database_created: "数据库已创建"
   database_dropped: "数据库已删除"
+  test: "测试连接"
+  testing: "正在测试…"
+  test_ok: "%{message}（%{latency_ms} ms）"
+  test_failed: "连接测试失败"
 
 mail:
   available: "%{name} 可用"

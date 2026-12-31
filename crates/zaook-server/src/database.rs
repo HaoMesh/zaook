@@ -15,7 +15,7 @@ use axum::{
     Json, Router,
     extract::{Path as AxumPath, rejection::JsonRejection},
     http::StatusCode,
-    routing::{delete, get, put},
+    routing::{delete, get, post, put},
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/databases", get(list).post(create))
         .route("/databases/{id}", put(update).delete(remove))
+        .route("/databases/{id}/test", post(test_connection))
         .route(
             "/databases/{id}/databases",
             get(list_databases).post(create_database),
@@ -89,6 +90,51 @@ fn invalid_path() -> AppError {
 
 fn protected() -> AppError {
     invalid("protected_database", "不能删除系统数据库")
+}
+
+fn test_error(message: impl Into<String>) -> AppError {
+    let message: String = message.into().chars().take(300).collect();
+    AppError::api(StatusCode::BAD_REQUEST, "database_test_failed", message)
+}
+
+/// 客户端 stderr 可能回显密码或完整命令行；逐词清理敏感值后再截断为单行摘要。
+fn clean_client_error(raw: &str, password: &str) -> String {
+    let mut text = raw.trim().to_string();
+    if !password.is_empty() {
+        text = text.replace(password, "***");
+    }
+    let text = text
+        .split_whitespace()
+        .map(|word| {
+            let upper = word.to_ascii_uppercase();
+            if upper.starts_with("MYSQL_PWD=")
+                || upper.starts_with("PGPASSWORD=")
+                || upper.starts_with("PASSWORD=")
+                || upper.starts_with("PASSWORD:")
+            {
+                "***".to_string()
+            } else {
+                word.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = sanitize_text(&text);
+    let text = if !password.is_empty() {
+        text.replace(password, "***")
+    } else {
+        text
+    };
+    text.chars().take(300).collect()
+}
+
+fn driver_name(driver: &str) -> &'static str {
+    match driver {
+        "mysql" => "MySQL",
+        "postgresql" => "PostgreSQL",
+        "sqlite" => "SQLite",
+        _ => "数据库",
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -181,6 +227,13 @@ struct DatabaseEntry {
 #[derive(Serialize)]
 struct EntryList {
     items: Vec<DatabaseEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct TestResult {
+    ok: bool,
+    latency_ms: u64,
+    message: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +349,7 @@ fn validate_input(
 
 enum Operation {
     List,
+    Test,
     Create(String),
     Drop(String),
 }
@@ -303,7 +357,7 @@ enum Operation {
 impl Operation {
     fn validate(&self, driver: &str) -> Result<(), AppError> {
         let name = match self {
-            Self::List => return Ok(()),
+            Self::List | Self::Test => return Ok(()),
             Self::Create(name) | Self::Drop(name) => name,
         };
         if !valid_name(name, b"") {
@@ -395,6 +449,7 @@ fn database_command(
         "mysql" => {
             let sql = match op {
                 Operation::List => "SHOW DATABASES".to_string(),
+                Operation::Test => "SELECT 1".to_string(),
                 Operation::Create(name) => format!("CREATE DATABASE `{name}`"),
                 Operation::Drop(name) => format!("DROP DATABASE `{name}`"),
             };
@@ -421,6 +476,7 @@ fn database_command(
                     "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname"
                         .to_string()
                 }
+                Operation::Test => "SELECT 1".to_string(),
                 Operation::Create(name) => format!(r#"CREATE DATABASE "{name}""#),
                 Operation::Drop(name) => format!(r#"DROP DATABASE "{name}""#),
             };
@@ -469,12 +525,7 @@ async fn run_command(cmd: Command, password: &str, limit: Duration) -> Result<St
         })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = if password.is_empty() {
-            sanitize_text(stderr.trim())
-        } else {
-            sanitize_text(&stderr.trim().replace(password, "***"))
-        };
-        let detail: String = detail.chars().take(300).collect();
+        let detail = clean_client_error(&stderr, password);
         return Err(AppError::api(
             StatusCode::CONFLICT,
             "database_command_failed",
@@ -547,7 +598,7 @@ fn sqlite_operation(
         };
     };
     let name = match &op {
-        Operation::List => return sqlite_entries(&dir),
+        Operation::List | Operation::Test => return sqlite_entries(&dir),
         Operation::Create(name) | Operation::Drop(name) => name,
     };
     let mut found = None;
@@ -592,6 +643,23 @@ fn sqlite_operation(
         fs::remove_file(found.ok_or_else(missing)?)?;
     }
     Ok(Vec::new())
+}
+
+/// 测试 SQLite 目录是否存在、为目录且可读；列出一次目录即完成探测，不创建任何文件。
+fn sqlite_test(path: &str) -> Result<(), AppError> {
+    let dir = match sqlite_directory(path, false) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return Err(test_error(format!("SQLite 目录不存在：{path}"))),
+        Err(err) => {
+            let detail = clean_client_error(&err.to_string(), "");
+            return Err(test_error(format!("SQLite 目录不可访问：{detail}")));
+        }
+    };
+    if let Err(err) = sqlite_entries(&dir) {
+        let detail = clean_client_error(&err.to_string(), "");
+        return Err(test_error(format!("SQLite 目录不可读：{detail}")));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -933,6 +1001,74 @@ async fn change_database(
     Ok(Json(ApiResponse {
         data: json!({"ok": true}),
     }))
+}
+
+async fn run_test(
+    instance: &DatabaseInstance,
+    paths: &DatabasePaths,
+    limit: Duration,
+) -> Result<String, AppError> {
+    let label = driver_name(&instance.driver);
+    if instance.driver == "sqlite" {
+        let path = instance.database_path.clone();
+        return tokio::task::spawn_blocking(move || {
+            sqlite_test(&path)?;
+            Ok(format!("SQLite 目录可访问（{path}）"))
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("database.sqlite: {e}")))?;
+    }
+    let cmd = database_command(paths, instance, &Operation::Test)?;
+    let password = instance.password.clone();
+    let output = match run_command(cmd, &password, limit).await {
+        Ok(output) => output,
+        Err(err) => {
+            let detail = clean_client_error(&err.public_message(), &password);
+            return Err(test_error(format!("{label} 连接失败：{detail}")));
+        }
+    };
+    if output.lines().next().unwrap_or_default().trim() != "1" {
+        return Err(test_error(format!("{label} 连接测试返回了意外结果")));
+    }
+    Ok(format!(
+        "{label} 连接成功（{}:{}，用户 {}）",
+        instance.host, instance.port, instance.username
+    ))
+}
+
+async fn test_instance(
+    db: &Db,
+    id: i64,
+    secrets: &SecretStore,
+    paths: &DatabasePaths,
+) -> Result<TestResult, AppError> {
+    let started = Instant::now();
+    let instance = get_instance(db, id, secrets).await?;
+    let message = run_test(&instance, paths, Duration::from_secs(10)).await?;
+    Ok(TestResult {
+        ok: true,
+        latency_ms: started.elapsed().as_millis().max(1) as u64,
+        message,
+    })
+}
+
+async fn test_connection(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<TestResult> {
+    let started = Instant::now();
+    let result = async {
+        let secrets = secret_store(&access.state)?;
+        test_instance(&access.state.db, id, &secrets, &DatabasePaths::from_env()).await
+    }
+    .await;
+    let data = access
+        .audited(
+            "database.test",
+            &format!("database#{id}"),
+            json!({"id": id}),
+            started,
+            result,
+        )
+        .await?;
+    Ok(Json(ApiResponse { data }))
 }
 
 #[cfg(test)]
@@ -1412,6 +1548,197 @@ esac
                 .code(),
             "database_timeout"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn fake_client(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let script = dir.join(name);
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        script
+    }
+
+    fn test_secrets() -> SecretStore {
+        SecretStore::from_hex(&hex::encode([5u8; 32])).unwrap()
+    }
+
+    #[test]
+    fn test_operation_builds_select_one_with_password_only_in_env() {
+        for (driver, bin, env) in [
+            ("mysql", paths().mysql_bin, "MYSQL_PWD"),
+            ("postgresql", paths().psql_bin, "PGPASSWORD"),
+        ] {
+            let db = validate_input(input(driver), &paths()).unwrap();
+            let cmd = database_command(&paths(), &db, &Operation::Test).unwrap();
+            assert_eq!(cmd.get_program(), bin.as_os_str());
+            let argv: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+            assert_eq!(argv.last(), Some(&"SELECT 1"));
+            assert!(argv.iter().all(|s| !s.contains(&db.password)));
+            assert_eq!(
+                cmd.get_envs().collect::<Vec<_>>(),
+                [(env.as_ref(), Some(db.password.as_ref()))]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_connection_succeeds_for_mysql_and_postgresql() {
+        let dir = temp_dir();
+        let paths = DatabasePaths {
+            mysql_bin: fake_client(&dir, "mysql", "#!/bin/sh\necho 1\n"),
+            psql_bin: fake_client(&dir, "psql", "#!/bin/sh\necho 1\n"),
+            ..paths()
+        };
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let secrets = test_secrets();
+        for driver in ["mysql", "postgresql"] {
+            let mut data = input(driver);
+            data.name = format!("Test_{driver}");
+            data.password = "s3cret!".into();
+            let instance =
+                save_instance(&db, None, validate_input(data, &paths).unwrap(), &secrets)
+                    .await
+                    .unwrap();
+            let result = test_instance(&db, instance.id, &secrets, &paths)
+                .await
+                .unwrap();
+            let value = serde_json::to_value(&result).unwrap();
+            assert_eq!(value["ok"], true);
+            assert!(value["latency_ms"].as_u64().unwrap() >= 1);
+            assert!(
+                result.message.contains("连接成功")
+                    && result
+                        .message
+                        .contains(&format!("{}:{}", instance.host, instance.port))
+                    && result.message.contains(&instance.username)
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_connection_failure_redacts_password_and_maps_timeout() {
+        let dir = temp_dir();
+        let secret = "sup3r-secret-pw";
+        let failing = fake_client(
+            &dir,
+            "mysql",
+            r#"#!/bin/sh
+echo "mysql: access denied for user 'u' (using password: YES) password=sup3r-secret-pw MYSQL_PWD=sup3r-secret-pw --protocol=TCP" >&2
+exit 1
+"#,
+        );
+        let slow = fake_client(&dir, "psql", "#!/bin/sh\nsleep 3\n");
+        let paths = DatabasePaths {
+            mysql_bin: failing,
+            psql_bin: slow,
+            ..paths()
+        };
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let secrets = test_secrets();
+        let mut failing_input = input("mysql");
+        failing_input.name = "Failing_MySQL".into();
+        failing_input.password = secret.into();
+        let failing_instance = save_instance(
+            &db,
+            None,
+            validate_input(failing_input, &paths).unwrap(),
+            &secrets,
+        )
+        .await
+        .unwrap();
+        let err = test_instance(&db, failing_instance.id, &secrets, &paths)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "database_test_failed");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        let message = err.to_string();
+        assert!(!message.contains(secret));
+        assert!(message.contains("***"));
+        assert!(!message.contains('\n'));
+        assert!(message.chars().count() <= 300);
+
+        let mut slow_input = input("postgresql");
+        slow_input.name = "Slow_Pg".into();
+        let slow_instance = save_instance(
+            &db,
+            None,
+            validate_input(slow_input, &paths).unwrap(),
+            &secrets,
+        )
+        .await
+        .unwrap();
+        let err = run_test(&slow_instance, &paths, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "database_test_failed");
+        assert!(err.to_string().contains("超时"));
+
+        let mut missing_input = input("postgresql");
+        missing_input.name = "Missing_Pg".into();
+        let missing = save_instance(
+            &db,
+            None,
+            validate_input(missing_input, &paths).unwrap(),
+            &secrets,
+        )
+        .await
+        .unwrap();
+        let missing_paths = DatabasePaths {
+            psql_bin: dir.join("missing"),
+            ..paths
+        };
+        let err = test_instance(&db, missing.id, &secrets, &missing_paths)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "database_test_failed");
+        assert!(err.to_string().contains("客户端"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_connection_checks_sqlite_directory_and_unknown_id() {
+        let dir = temp_dir();
+        let existing = dir.join("sqlite_data");
+        fs::create_dir(&existing).unwrap();
+        let file = dir.join("plain.txt");
+        fs::write(&file, b"not a directory").unwrap();
+        let missing = dir.join("absent");
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let secrets = test_secrets();
+        let save_path = |name: &str, path: &Path| {
+            let mut data = input("sqlite");
+            data.name = name.into();
+            data.database_path = path.to_str().unwrap().into();
+            save_instance(&db, None, validate_input(data, &paths()).unwrap(), &secrets)
+        };
+        let ok_instance = save_path("Sqlite_Ok", &existing).await.unwrap();
+        let result = test_instance(&db, ok_instance.id, &secrets, &paths())
+            .await
+            .unwrap();
+        assert!(result.ok && result.latency_ms >= 1);
+        assert!(result.message.contains("可访问") && result.message.contains("SQLite"));
+        assert!(fs::read_dir(&existing).unwrap().next().is_none());
+
+        let missing_instance = save_path("Sqlite_Missing", &missing).await.unwrap();
+        let err = test_instance(&db, missing_instance.id, &secrets, &paths())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "database_test_failed");
+        assert!(err.to_string().contains("不存在"));
+        assert!(!missing.exists());
+
+        let file_instance = save_path("Sqlite_File", &file).await.unwrap();
+        let err = test_instance(&db, file_instance.id, &secrets, &paths())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "database_test_failed");
+
+        let err = test_instance(&db, missing_instance.id + 1000, &secrets, &paths())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "not_found");
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
         fs::remove_dir_all(dir).unwrap();
     }
 }
