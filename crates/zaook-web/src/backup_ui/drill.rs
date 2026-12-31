@@ -48,13 +48,13 @@ fn verdict(status: &str) -> (String, Tone) {
     }
 }
 
-async fn load(state: BackupState, selected: Option<i64>) {
+async fn load(state: BackupState, selected: Option<i64>, error: Message) {
     match crate::api_get_authed::<History>(&format!("{API}/drills")).await {
         Ok(history) => state.dialog.set(Some(Dialog::Drills {
             selected,
             history: Rc::new(history),
         })),
-        Err(e) => state.error.set(Some(e.into())),
+        Err(e) => error.set(Some(e.into())),
     }
     state.busy.set(false);
 }
@@ -63,9 +63,15 @@ pub(super) fn open(state: BackupState, selected: Option<i64>) {
     if state.busy.get_untracked() {
         return;
     }
-    state.error.set(None);
+    let error = if state.dialog.with_untracked(Option::is_some) {
+        state.dialog_error
+    } else {
+        state.error
+    };
+    error.set(None);
+    state.dialog_notice.set(None);
     state.busy.set(true);
-    spawn(load(state, selected));
+    spawn(load(state, selected, error));
 }
 
 fn run(state: BackupState, id: i64) {
@@ -73,11 +79,12 @@ fn run(state: BackupState, id: i64) {
         return;
     }
     state.busy.set(true);
-    state.error.set(None);
+    state.dialog_error.set(None);
+    state.dialog_notice.set(None);
     spawn(async move {
         match crate::api_post_authed::<Report>(&format!("{API}/{id}/drill"), &json!({})).await {
-            Ok(report) => state.dialog.set(Some(Dialog::Report(Rc::new(report)))),
-            Err(e) => state.error.set(Some(e.into())),
+            Ok(report) => state.open(Dialog::Report(Rc::new(report))),
+            Err(e) => state.dialog_error.set(Some(e.into())),
         }
         state.busy.set(false);
     });
@@ -88,7 +95,8 @@ fn set_period(state: BackupState, id: i64, days: i64, selected: Option<i64>) {
         return;
     }
     state.busy.set(true);
-    state.error.set(None);
+    state.dialog_error.set(None);
+    state.dialog_notice.set(None);
     spawn(async move {
         match crate::api_post_ok_authed(
             &format!("{API}/{id}/drill-schedule"),
@@ -97,7 +105,7 @@ fn set_period(state: BackupState, id: i64, days: i64, selected: Option<i64>) {
         .await
         {
             Ok(()) => {
-                state.notice.set(Some(
+                state.dialog_notice.set(Some(
                     if days == 0 {
                         t!("infra3_backup_drill_schedule_disabled")
                     } else {
@@ -105,10 +113,10 @@ fn set_period(state: BackupState, id: i64, days: i64, selected: Option<i64>) {
                     }
                     .into(),
                 ));
-                load(state, selected).await;
+                load(state, selected, state.dialog_error).await;
             }
             Err(e) => {
-                state.error.set(Some(e.into()));
+                state.dialog_error.set(Some(e.into()));
                 state.busy.set(false);
             }
         }
@@ -192,7 +200,7 @@ pub(super) fn modal(
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(muted_text(t!("infra3_backup_drill_intro")))
-        .child(dynamic(move || state.error.get().map(error_state)))
+        .child(alerts(state.dialog_error, state.dialog_notice))
         .child(dynamic(move || {
             state
                 .busy
@@ -306,7 +314,13 @@ pub(super) fn modal(
         .w_full()
         .justify_end()
         .child(button_secondary_state(
-            t!("infra3_backup_drill_refresh"),
+            move || {
+                if busy() {
+                    t!("infra4_processing")
+                } else {
+                    t!("infra3_backup_drill_refresh")
+                }
+            },
             busy,
             move || open(state, selected),
         ));
@@ -352,7 +366,7 @@ pub(super) fn report_modal(state: BackupState, report: Rc<Report>) -> impl IntoE
             start = stamp(report.started_at),
             end = stamp(report.finished_at)
         )))
-        .child(dynamic(move || state.error.get().map(error_state)));
+        .child(alerts(state.dialog_error, state.dialog_notice));
     if let Some(reason) = &report.failure {
         body = body.child(inline_alert(reason.clone(), || Tone::Danger));
     }
@@ -363,10 +377,11 @@ pub(super) fn report_modal(state: BackupState, report: Rc<Report>) -> impl IntoE
                 entries = report.entries,
                 size = format_size(report.unpacked_bytes)
             )))
-            .child(muted_text(t!(
-                "infra3_backup_drill_report_sha",
-                sha = report.sha256
-            )));
+            .child(copyable(
+                td_muted(t!("infra3_backup_drill_report_sha", sha = report.sha256)),
+                "SHA-256".to_string(),
+                report.sha256.clone(),
+            ));
     }
     for check in &report.checks {
         body = body.child(paragraph(check.clone()));
@@ -393,7 +408,7 @@ pub(super) fn report_modal(state: BackupState, report: Rc<Report>) -> impl IntoE
         .child(button_primary_state(
             t!("infra3_backup_drill_download"),
             move || state.busy.get(),
-            move || open_url(&url),
+            move || download(&url, state.dialog_error, state.dialog_notice),
         ));
     modal_frame(
         ModalFrame::new(

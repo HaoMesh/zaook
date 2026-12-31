@@ -10,14 +10,15 @@ use serde_json::{Value, json};
 use crate::icons::Icon;
 use crate::ui::choice_field;
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_primary_state, button_secondary_state, card,
-    field_group, filter_chip, icon_button, icon_button_danger, inline_alert, modal_frame,
-    status_badge, text_field,
+    ModalFrame, Tone, button_primary_state, button_secondary_state, card, field_group, filter_chip,
+    icon_button, icon_button_danger, inline_alert, modal_frame, status_badge, text_field,
 };
 use crate::ui_layout::{
     SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
     loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
 };
+
+use crate::website_ui::feedback::{copyable, danger_confirm, tip, with_tip};
 
 mod drill;
 mod targets;
@@ -26,34 +27,6 @@ const API: &str = "/api/v1/backups";
 const KINDS: [&str; 3] = ["system", "website", "database"];
 
 type Message = Signal<Option<SharedString>>;
-
-/// 截断的备份名称、目标地址与条目路径通过悬停提示保留完整内容。
-fn with_tip(content: impl IntoElement, tip: String) -> View {
-    view()
-        .min_w(px(0.0))
-        .max_w_full()
-        .child(
-            view()
-                .min_w(px(0.0))
-                .max_w_full()
-                .overflow_hidden()
-                .child(content),
-        )
-        .tooltip(
-            view()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().card)
-                .child(
-                    text(tip)
-                        .text_size(px(11.5))
-                        .text_color(move || theme().foreground),
-                ),
-        )
-}
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -219,13 +192,20 @@ struct BackupState {
     tab: Signal<Tab>,
     items: Signal<Vec<BackupJob>>,
     remote_targets: Signal<Vec<targets::RemoteTarget>>,
+    remote_loading: Signal<bool>,
+    remote_error: Message,
     targets: Signal<Targets>,
+    targets_loading: Signal<bool>,
+    website_target_error: Message,
+    database_target_error: Message,
     filter: Signal<String>,
     loading: Signal<bool>,
     busy: Signal<bool>,
     error: Message,
     notice: Message,
     dialog: Signal<Option<Dialog>>,
+    dialog_error: Message,
+    dialog_notice: Message,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -247,7 +227,7 @@ fn read_only() -> bool {
     })
 }
 
-fn format_size(bytes: u64) -> String {
+pub(super) fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -262,11 +242,11 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-fn format_time(secs: i64) -> String {
+pub(super) fn format_time(secs: i64) -> String {
     if secs <= 0 {
         return nsh_core::t!("common.unknown").to_string();
     }
-    crate::pages::format_datetime_utc8(secs as u64 * 1000)
+    crate::pages::format_datetime_utc8((secs as u64).saturating_mul(1000))
 }
 
 fn kind_label(kind: &str) -> String {
@@ -307,33 +287,47 @@ impl BackupState {
             tab: signal(Tab::Backups),
             items: signal(Vec::new()),
             remote_targets: signal(Vec::new()),
+            remote_loading: signal(false),
+            remote_error: signal(None),
             targets: signal(Targets::default()),
+            targets_loading: signal(false),
+            website_target_error: signal(None),
+            database_target_error: signal(None),
             filter: signal(String::new()),
             loading: signal(false),
             busy: signal(false),
             error: signal(None),
             notice: signal(None),
             dialog: signal(None),
+            dialog_error: signal(None),
+            dialog_notice: signal(None),
         }
     }
 
     fn load_remote_targets(self) {
+        if self.remote_loading.get_untracked() {
+            return;
+        }
+        self.remote_loading.set(true);
+        self.remote_error.set(None);
         spawn(async move {
             match targets::fetch_targets().await {
                 Ok(list) => self.remote_targets.set(list),
-                Err(e) => self.error.set(Some(e.into())),
+                Err(e) => self.remote_error.set(Some(e.into())),
             }
+            self.remote_loading.set(false);
         });
     }
 
     fn load(self) {
+        if self.loading.get_untracked() {
+            return;
+        }
         self.loading.set(true);
+        self.error.set(None);
         spawn(async move {
             match crate::api_get_authed::<BackupList>(API).await {
-                Ok(data) => {
-                    self.items.set(data.items);
-                    self.error.set(None);
-                }
+                Ok(data) => self.items.set(data.items),
                 Err(e) => self.error.set(Some(e.into())),
             }
             self.loading.set(false);
@@ -341,50 +335,69 @@ impl BackupState {
     }
 
     fn load_targets(self) {
+        if self.targets_loading.get_untracked() {
+            return;
+        }
+        self.targets_loading.set(true);
+        self.website_target_error.set(None);
+        self.database_target_error.set(None);
         spawn(async move {
-            let websites =
-                crate::api_get_authed::<crate::website_ui::WebsiteListData>("/api/v1/websites")
-                    .await
-                    .ok()
-                    .map(|data| data.items)
-                    .unwrap_or_default();
-            let databases = crate::api_get_authed::<DatabaseTargetList>("/api/v1/databases")
+            match crate::api_get_authed::<crate::website_ui::WebsiteListData>("/api/v1/websites")
                 .await
-                .ok()
-                .map(|data| data.items)
-                .unwrap_or_default();
-            self.targets.set(Targets {
-                websites: websites
-                    .into_iter()
-                    .map(|site| TargetItem {
-                        id: site.id,
-                        name: site.name,
-                        driver: String::new(),
-                    })
-                    .collect(),
-                databases: databases
-                    .into_iter()
-                    .map(|db| TargetItem {
-                        id: db.id,
-                        name: db.name,
-                        driver: db.driver,
-                    })
-                    .collect(),
-            });
+            {
+                Ok(data) => self.targets.update(|targets| {
+                    targets.websites = data
+                        .items
+                        .into_iter()
+                        .map(|site| TargetItem {
+                            id: site.id,
+                            name: site.name,
+                            driver: String::new(),
+                        })
+                        .collect();
+                }),
+                Err(e) => self.website_target_error.set(Some(e.into())),
+            }
+            match crate::api_get_authed::<DatabaseTargetList>("/api/v1/databases").await {
+                Ok(data) => self
+                    .targets
+                    .update(|targets| targets.databases = data.items),
+                Err(e) => self.database_target_error.set(Some(e.into())),
+            }
+            self.targets_loading.set(false);
         });
     }
 
+    fn open(self, dialog: Dialog) {
+        self.dialog_error.set(None);
+        self.dialog_notice.set(None);
+        self.dialog.set(Some(dialog));
+    }
+
     fn create(self, form: CreateForm) {
-        let payload = match form.payload(&self.targets.get_untracked()) {
+        if self.busy.get_untracked() || read_only() {
+            return;
+        }
+        let target_error = form.kind.with_untracked(|kind| match kind.as_str() {
+            "website" => self.website_target_error.get_untracked(),
+            "database" => self.database_target_error.get_untracked(),
+            _ => None,
+        });
+        if let Some(error) = target_error {
+            form.error.set(Some(error));
+            return;
+        }
+        if self.targets_loading.get_untracked() && form.kind.with_untracked(|kind| kind != "system")
+        {
+            return;
+        }
+        let payload = match self.targets.with_untracked(|targets| form.payload(targets)) {
             Ok(value) => value,
             Err(e) => {
                 form.error.set(Some(e.into()));
                 return;
             }
         };
-        if self.busy.get_untracked() {
-            return;
-        }
         self.busy.set(true);
         form.error.set(None);
         spawn(async move {
@@ -404,11 +417,11 @@ impl BackupState {
     }
 
     fn remove(self, job: BackupJob) {
-        if self.busy.get_untracked() {
+        if self.busy.get_untracked() || read_only() {
             return;
         }
         self.busy.set(true);
-        self.error.set(None);
+        self.dialog_error.set(None);
         spawn(async move {
             match crate::api_delete_ok_authed(&format!("{API}/{}", job.id)).await {
                 Ok(()) => {
@@ -419,7 +432,7 @@ impl BackupState {
                     ))));
                     self.load();
                 }
-                Err(e) => self.error.set(Some(e.into())),
+                Err(e) => self.dialog_error.set(Some(e.into())),
             }
             self.busy.set(false);
         });
@@ -433,11 +446,11 @@ impl BackupState {
         self.error.set(None);
         spawn(async move {
             match crate::api_get_authed::<BackupDetail>(&format!("{API}/{}", job.id)).await {
-                Ok(detail) => self.dialog.set(Some(Dialog::Inspect {
+                Ok(detail) => self.open(Dialog::Inspect {
                     job,
                     detail: Rc::new(detail),
                     restore,
-                })),
+                }),
                 Err(err) => self.error.set(Some(err.into())),
             }
             self.busy.set(false);
@@ -450,7 +463,7 @@ impl BackupState {
             return;
         }
         self.busy.set(true);
-        self.error.set(None);
+        self.dialog_error.set(None);
         // Send only the digest actually reviewed. Never refresh it after the user's confirmation.
         let body = json!({ "confirm": true, "digest": detail.sha256 });
         spawn(async move {
@@ -461,7 +474,7 @@ impl BackupState {
                         .set(Some(SharedString::from(nsh_core::t!("backups.restored"))));
                     self.load();
                 }
-                Err(e) => self.error.set(Some(e.into())),
+                Err(e) => self.dialog_error.set(Some(e.into())),
             }
             self.busy.set(false);
         });
@@ -624,6 +637,9 @@ fn body_view(state: BackupState) -> View {
                 .collect();
             if rows.is_empty() {
                 if state.items.with(Vec::is_empty) {
+                    if state.error.with(Option::is_some) {
+                        return view().into_element();
+                    }
                     return empty_state(
                         nsh_core::t!("infra3_backup_empty_title"),
                         Some(nsh_core::t!("backups.empty_desc")),
@@ -667,10 +683,14 @@ fn body_view(state: BackupState) -> View {
         .child(toolbar(
             filter_bar,
             action_group()
-                .child(icon_button(
-                    Icon::Refresh,
-                    nsh_core::t!("common.refresh"),
-                    || false,
+                .child(button_secondary_state(
+                    move || {
+                        if state.loading.get() {
+                            nsh_core::t!("infra3_backups_loading")
+                        } else {
+                            nsh_core::t!("common.refresh")
+                        }
+                    },
                     move || state.loading.get() || state.busy.get(),
                     move || state.load(),
                 ))
@@ -754,11 +774,15 @@ fn body_view(state: BackupState) -> View {
             dynamic(move || {
                 (state.tab.get() == Tab::Targets).then(|| {
                     action_group()
-                        .child(icon_button(
-                            Icon::Refresh,
-                            nsh_core::t!("common.refresh"),
-                            || false,
-                            move || state.loading.get() || state.busy.get(),
+                        .child(button_secondary_state(
+                            move || {
+                                if state.remote_loading.get() {
+                                    nsh_core::t!("infra3_targets_loading")
+                                } else {
+                                    nsh_core::t!("common.refresh")
+                                }
+                            },
+                            move || state.remote_loading.get() || state.busy.get(),
                             move || state.load_remote_targets(),
                         ))
                         .child(button_primary_state(
@@ -772,6 +796,10 @@ fn body_view(state: BackupState) -> View {
                         ))
                 })
             }),
+        ))
+        .child(when(
+            move || state.busy.get() && state.dialog.with(Option::is_none),
+            || loading_state(nsh_core::t!("infra4_processing")),
         ))
         .child(dynamic(move || {
             if state.tab.get() == Tab::Targets {
@@ -810,7 +838,11 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
                     .flex_col()
                     .gap(px(2.0))
                     .child(with_tip(td(name.clone()), name))
-                    .child(with_tip(td_muted(filename.clone()), filename)),
+                    .child(copyable(
+                        td_muted(filename.clone()),
+                        nsh_core::t!("infra5_backup_filename"),
+                        filename,
+                    )),
             ),
         )
         .child(
@@ -836,27 +868,39 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
         .child(col().child(with_tip(td_muted(note.clone()), note)))
         .child(
             actions()
-                .child(icon_button(
-                    Icon::List,
-                    nsh_core::t!("backups.details"),
-                    || false,
-                    move || state.busy.get(),
-                    move || state.inspect(detail_job.clone(), false),
-                ))
-                .child(icon_button(
-                    Icon::Download,
-                    nsh_core::t!("backups.download"),
-                    || false,
-                    move || state.busy.get() || read_only(),
-                    move || open_url(&download_url),
-                ))
-                .child(icon_button(
-                    Icon::Upload,
-                    nsh_core::t!("backups.upload_action"),
-                    || false,
-                    move || state.busy.get() || read_only(),
-                    move || targets::open_upload(state, upload_job.clone()),
-                ))
+                .child(
+                    icon_button(
+                        Icon::List,
+                        nsh_core::t!("backups.details"),
+                        || false,
+                        move || state.busy.get(),
+                        move || state.inspect(detail_job.clone(), false),
+                    )
+                    .disabled(move || state.busy.get())
+                    .tooltip(tip(nsh_core::t!("backups.details"))),
+                )
+                .child(
+                    icon_button(
+                        Icon::Download,
+                        nsh_core::t!("backups.download"),
+                        || false,
+                        move || state.busy.get() || read_only(),
+                        move || download(&download_url, state.error, state.notice),
+                    )
+                    .disabled(move || state.busy.get() || read_only())
+                    .tooltip(tip(nsh_core::t!("backups.download"))),
+                )
+                .child(
+                    icon_button(
+                        Icon::Upload,
+                        nsh_core::t!("backups.upload_action"),
+                        || false,
+                        move || state.busy.get() || read_only(),
+                        move || targets::open_upload(state, upload_job.clone()),
+                    )
+                    .disabled(move || state.busy.get() || read_only())
+                    .tooltip(tip(nsh_core::t!("backups.upload_action"))),
+                )
                 .child(button_secondary_state(
                     nsh_core::t!("infra3_backup_drill_action"),
                     move || state.busy.get(),
@@ -867,26 +911,30 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
                     move || state.busy.get() || read_only(),
                     move || state.inspect(restore_job.clone(), true),
                 ))
-                .child(icon_button_danger(
-                    Icon::Trash2,
-                    nsh_core::t!("backups.delete"),
-                    move || state.busy.get() || read_only(),
-                    move || state.dialog.set(Some(Dialog::Delete(job.clone()))),
-                )),
+                .child(
+                    icon_button_danger(
+                        Icon::Trash2,
+                        nsh_core::t!("backups.delete"),
+                        move || state.busy.get() || read_only(),
+                        move || state.open(Dialog::Delete(job.clone())),
+                    )
+                    .disabled(move || state.busy.get() || read_only())
+                    .tooltip(tip(nsh_core::t!("backups.delete"))),
+                ),
         )
 }
 
-fn open_url(url: &str) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        if let Some(win) = web_sys::window() {
-            let _ = win.open_with_url_and_target(url, "_blank");
+fn download(url: &str, error: Message, notice: Message) {
+    let request = nsh_core::element::open_url(url.to_owned());
+    error.set(None);
+    notice.set(None);
+    spawn(async move {
+        if request.await {
+            notice.set(Some(nsh_core::t!("infra5_download_opened").into()));
+        } else {
+            error.set(Some(nsh_core::t!("infra5_download_failed").into()));
         }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = url;
-    }
+    });
 }
 
 fn close_handler(state: BackupState) -> Rc<dyn Fn()> {
@@ -928,6 +976,28 @@ fn create_modal(state: BackupState, form: CreateForm) -> impl IntoElement {
             if kind == "system" {
                 return None;
             }
+            if target_state.targets_loading.get() {
+                return Some(loading_state(nsh_core::t!("infra5_backup_target_lookup")));
+            }
+            let load_error = if kind == "website" {
+                target_state.website_target_error
+            } else {
+                target_state.database_target_error
+            };
+            if let Some(error) = load_error.get() {
+                return Some(
+                    view()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(error_state(error))
+                        .child(button_secondary_state(
+                            nsh_core::t!("common.refresh"),
+                            busy,
+                            move || target_state.load_targets(),
+                        )),
+                );
+            }
             let items: Vec<SelectItem> = target_state.targets.with(|targets| {
                 let source = if kind == "website" {
                     &targets.websites
@@ -962,26 +1032,37 @@ fn create_modal(state: BackupState, form: CreateForm) -> impl IntoElement {
                     .min_w(px(0.0))
                     .flex_col()
                     .gap(px(8.0))
-                    .child(select)
                     .child(if missing {
-                        inline_alert(nsh_core::t!("infra3_backup_targets_none_kind"), || {
-                            Tone::Warning
-                        })
-                        .into_element()
+                        empty_state(
+                            nsh_core::t!("infra3_backup_targets_none_kind"),
+                            None,
+                            Some(
+                                button_secondary_state(
+                                    nsh_core::t!("common.refresh"),
+                                    busy,
+                                    move || target_state.load_targets(),
+                                )
+                                .into_element(),
+                            ),
+                        )
                     } else {
-                        view().into_element()
+                        select
                     }),
             )
         }))
-        .child(form_grid().child(form_cell(field_group(
-            nsh_core::t!("backups.field_name"),
-            text_field(
-                nsh_core::t!("backups.field_name_hint"),
-                form.name,
-                move |v| form.name.set(v),
-            ),
-            Some(nsh_core::t!("backups.field_name_help")),
-        ))))
+        .child(
+            form_grid().child(form_cell(field_group(
+                nsh_core::t!("backups.field_name"),
+                text_field(
+                    nsh_core::t!("backups.field_name_hint"),
+                    form.name,
+                    move |v| form.name.set(v),
+                )
+                .readonly(busy)
+                .on_submit(move |_: &str| state.create(form)),
+                Some(nsh_core::t!("backups.field_name_help")),
+            ))),
+        )
         .child(form_grid().child(form_cell(field_group(
             nsh_core::t!("backups.field_note"),
             text_field(
@@ -1017,7 +1098,21 @@ fn create_modal(state: BackupState, form: CreateForm) -> impl IntoElement {
                     nsh_core::t!("backups.create")
                 }
             },
-            move || state.busy.get() || read_only(),
+            move || {
+                state.busy.get()
+                    || read_only()
+                    || form.kind.with(|kind| match kind.as_str() {
+                        "website" => {
+                            state.targets_loading.get()
+                                || state.website_target_error.with(Option::is_some)
+                        }
+                        "database" => {
+                            state.targets_loading.get()
+                                || state.database_target_error.with(Option::is_some)
+                        }
+                        _ => false,
+                    })
+            },
             move || submit_state.create(form),
         ));
     modal_frame(
@@ -1043,7 +1138,7 @@ fn delete_modal(state: BackupState, job: BackupJob) -> impl IntoElement {
                 .text_size(px(13.0))
                 .text_color(move || theme().foreground),
         )
-        .child(dynamic(move || state.error.get().map(error_state)));
+        .child(dynamic(move || state.dialog_error.get().map(error_state)));
     let delete_label = title.clone();
     let footer = action_group()
         .w_full()
@@ -1053,24 +1148,17 @@ fn delete_modal(state: BackupState, job: BackupJob) -> impl IntoElement {
             move || state.busy.get(),
             move || cancel(),
         ))
-        .child(
-            view()
-                .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
-                .child(button_danger(
-                    move || {
-                        if state.busy.get() {
-                            nsh_core::t!("infra4_deleting")
-                        } else {
-                            delete_label.clone()
-                        }
-                    },
-                    move || {
-                        if !state.busy.get_untracked() {
-                            state.remove(job.clone());
-                        }
-                    },
-                )),
-        );
+        .child(danger_confirm(
+            move || {
+                if state.busy.get() {
+                    nsh_core::t!("infra4_deleting")
+                } else {
+                    delete_label.clone()
+                }
+            },
+            move || state.busy.get() || read_only(),
+            move || state.remove(job.clone()),
+        ));
     modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
 }
 
@@ -1101,13 +1189,23 @@ fn inspect_modal(
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            with_tip(td(job.filename.clone()), job.filename.clone()),
+            copyable(
+                td(job.filename.clone()),
+                nsh_core::t!("infra5_backup_filename"),
+                job.filename.clone(),
+            ),
             action_group()
                 .child(status_badge(job_kind_label, move || job_kind_tone))
                 .child(status_badge(job_status_label, move || job_status_tone)),
         ))
-        .child(with_tip(
+        .child(copyable(
+            td_muted(format!("#{}", job.id)),
+            nsh_core::t!("infra5_id"),
+            job.id.to_string(),
+        ))
+        .child(copyable(
             td_muted(format!("SHA-256  {}", detail.sha256)),
+            "SHA-256".to_string(),
             detail.sha256.clone(),
         ));
     if job.kind == "system" {
@@ -1118,10 +1216,12 @@ fn inspect_modal(
         };
         body = body.child(inline_alert(nsh_core::t!(key), move || tone));
         if let Some(fp) = &detail.key_fingerprint {
-            body = body.child(td_muted(nsh_core::t!(
-                "backups.key_id",
-                id = fp.chars().take(16).collect::<String>()
-            )));
+            let prefix: String = fp.chars().take(16).collect();
+            body = body.child(copyable(
+                td_muted(nsh_core::t!("backups.key_id", id = prefix)),
+                nsh_core::t!("infra5_fingerprint_prefix"),
+                prefix,
+            ));
         }
     }
     body = body
@@ -1173,7 +1273,11 @@ fn inspect_modal(
                 let size = format_size(entry.size_bytes);
                 table = table.child(
                     table_row()
-                        .child(col().child(with_tip(td(entry.name.clone()), entry.name.clone())))
+                        .child(col().child(copyable(
+                            td(entry.name.clone()),
+                            nsh_core::t!("infra5_path"),
+                            entry.name.clone(),
+                        )))
                         .child(view().w(px(88.0)).flex_none().child(td_muted(size))),
                 );
             }
@@ -1197,9 +1301,11 @@ fn inspect_modal(
                 .text_size(px(13.0))
                 .text_color(move || theme().foreground),
             )
-            .child(dynamic(move || state.error.get().map(error_state)))
+            .child(dynamic(move || state.dialog_error.get().map(error_state)))
             .child(
                 nsh_base::checkbox()
+                    .accessibility_label(nsh_core::t!("backups.restore_ack"))
+                    .disabled(move || state.busy.get() || !can_restore)
                     .checked(move || ack.get())
                     .on_change(move |checked: &bool| ack.set(*checked))
                     .flex_row()
@@ -1211,6 +1317,9 @@ fn inspect_modal(
                             .text_color(move || theme().foreground),
                     ),
             );
+    }
+    if restore && !can_restore && detail.key_compatible != Some(false) {
+        body = body.child(error_state(nsh_core::t!("infra5_restore_invalid_digest")));
     }
     let mut frame = ModalFrame::new(title, 580.0, close.clone(), body);
     if restore {
@@ -1234,15 +1343,9 @@ fn inspect_modal(
                     move || state.busy.get(),
                     move || close(),
                 ))
-                .child(
-                    view()
-                        .opacity(move || if restore_disabled() { 0.5_f32 } else { 1.0_f32 })
-                        .child(button_danger(restore_label, move || {
-                            if !restore_disabled() {
-                                state.restore(job_id, &restore_detail, ack);
-                            }
-                        })),
-                ),
+                .child(danger_confirm(restore_label, restore_disabled, move || {
+                    state.restore(job_id, &restore_detail, ack);
+                })),
         );
     } else {
         let upload_job = job.clone();

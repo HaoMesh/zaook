@@ -44,46 +44,87 @@ fn ban_payload(jail: &str, ip: &str) -> Result<Value, String> {
     Ok(json!({"jail": jail, "ip": ip}))
 }
 
+#[derive(PartialEq)]
+struct Confirmation {
+    path: &'static str,
+    body: Value,
+    title: String,
+    scope: String,
+    notice: String,
+}
+
 #[derive(Clone, Copy)]
 struct F2b {
     status: Signal<Option<Result<Rc<F2bStatus>, SharedString>>>,
     busy: Signal<bool>,
     notice: Signal<Option<SharedString>>,
     error: Signal<Option<SharedString>>,
+    confirm: Signal<Option<Rc<Confirmation>>>,
     jail: Signal<String>,
     ip: Signal<String>,
 }
 
 impl F2b {
     fn load(self) {
-        spawn(async move {
-            let result = crate::api_get_authed::<F2bStatus>(F2B_API).await;
-            self.status
-                .set(Some(result.map(Rc::new).map_err(Into::into)));
-        });
+        load_resource(self.status, F2B_API.to_owned());
     }
 
-    fn action(self, path: &'static str, body: Result<Value, String>, notice: String) {
-        if self.busy.get_untracked() {
-            return;
-        }
-        let body = match body {
+    fn ask(self, target: Confirmation) {
+        self.error.set(None);
+        self.notice.set(None);
+        self.confirm.set(Some(Rc::new(target)));
+    }
+
+    fn ask_ban(self, jail: &str, ip: &str, ban: bool) {
+        self.notice.set(None);
+        let body = match ban_payload(jail, ip) {
             Ok(body) => body,
             Err(e) => {
                 self.error.set(Some(e.into()));
                 return;
             }
         };
+        let jail = jail.trim();
+        let ip = ip.trim();
+        let (path, title, scope, notice) = if ban {
+            (
+                "/ban",
+                t!("firewall.f2b_ban"),
+                t!("infra5_f2b_ban_scope", ip = ip, jail = jail),
+                t!("firewall.f2b_banned"),
+            )
+        } else {
+            (
+                "/unban",
+                t!("firewall.f2b_unban"),
+                t!("infra5_f2b_unban_scope", ip = ip, jail = jail),
+                t!("firewall.f2b_unbanned"),
+            )
+        };
+        self.ask(Confirmation {
+            path,
+            body,
+            title,
+            scope,
+            notice,
+        });
+    }
+
+    fn submit(self, target: Rc<Confirmation>) {
+        if self.busy.get_untracked() || read_only() {
+            return;
+        }
         self.busy.set(true);
         self.error.set(None);
         self.notice.set(None);
         spawn(async move {
-            let url = format!("{F2B_API}{path}");
-            let result = crate::api_post_ok_authed(&url, &body).await;
+            let url = format!("{F2B_API}{}", target.path);
+            let result = crate::api_post_ok_authed(&url, &target.body).await;
             self.busy.set(false);
             match result {
                 Ok(()) => {
-                    self.notice.set(Some(notice.into()));
+                    self.confirm.set(None);
+                    self.notice.set(Some(target.notice.clone().into()));
                     self.load();
                 }
                 Err(e) => self.error.set(Some(e.into())),
@@ -98,6 +139,7 @@ pub(super) fn fail2ban_tab(can_manage: impl Fn() -> bool + Copy + 'static) -> Vi
         busy: signal(false),
         notice: signal(None),
         error: signal(None),
+        confirm: signal(None),
         jail: signal(String::new()),
         ip: signal(String::new()),
     };
@@ -111,11 +153,59 @@ pub(super) fn fail2ban_tab(can_manage: impl Fn() -> bool + Copy + 'static) -> Vi
         .child(dynamic(move || {
             let data = match st.status.get() {
                 None => return loading_state(t!("firewall.loading")),
-                Some(Err(e)) => return error_state(e),
+                Some(Err(e)) => return retry_error(e, move || st.load()),
                 Some(Ok(d)) => d,
             };
             f2b_body(st, data, disabled)
         }))
+        .child(dynamic(move || {
+            st.confirm
+                .get()
+                .map(|target| confirm_modal(st, target, disabled))
+        }))
+}
+
+fn confirm_modal(
+    st: F2b,
+    target: Rc<Confirmation>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    let close: Rc<dyn Fn()> = Rc::new(move || {
+        if !st.busy.get_untracked() {
+            st.confirm.set(None);
+            st.error.set(None);
+        }
+    });
+    let cancel = close.clone();
+    let title = target.title.clone();
+    let label = title.clone();
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(inline_alert(target.scope.clone(), || Tone::Warning))
+        .child(dynamic(move || st.error.get().map(error_state)));
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            t!("common.cancel"),
+            move || st.busy.get(),
+            move || cancel(),
+        ))
+        .child(danger_confirm(
+            move || {
+                if st.busy.get() {
+                    t!("infra4_processing")
+                } else {
+                    label.clone()
+                }
+            },
+            disabled,
+            move || st.submit(target.clone()),
+        ));
+    modal_frame(ModalFrame::new(title, 480.0, close, body).footer(footer))
 }
 
 fn f2b_body(st: F2b, data: Rc<F2bStatus>, disabled: impl Fn() -> bool + Copy + 'static) -> View {
@@ -147,7 +237,15 @@ fn f2b_body(st: F2b, data: Rc<F2bStatus>, disabled: impl Fn() -> bool + Copy + '
                 }
             },
             disabled,
-            move || st.action("/reload", Ok(json!({})), t!("firewall.f2b_reloaded")),
+            move || {
+                st.ask(Confirmation {
+                    path: "/reload",
+                    body: json!({}),
+                    title: t!("firewall.f2b_reload"),
+                    scope: t!("infra5_f2b_reload_scope"),
+                    notice: t!("firewall.f2b_reloaded"),
+                })
+            },
         ));
     }
     let mut panel = view()
@@ -202,8 +300,8 @@ fn f2b_body(st: F2b, data: Rc<F2bStatus>, disabled: impl Fn() -> bool + Copy + '
         },
         disabled,
         move || {
-            let body = ban_payload(&st.jail.get_untracked(), &st.ip.get_untracked());
-            st.action("/ban", body, t!("firewall.f2b_banned"));
+            st.jail
+                .with_untracked(|jail| st.ip.with_untracked(|ip| st.ask_ban(jail, ip, true)));
         },
     );
     panel = panel.child(section(
@@ -273,20 +371,24 @@ fn jail_view(st: F2b, jail: &Jail, disabled: impl Fn() -> bool + Copy + 'static)
         let rows = jail.banned_ips.iter().map(|ip| {
             let name = jail.name.clone();
             let target = ip.clone();
-            table_row().child(col().child(td_mono(ip.clone()))).child(
-                fixed(80.0).justify_end().child(icon_button_danger(
-                    Icon::Trash2,
-                    t!("firewall.f2b_unban"),
-                    disabled,
-                    move || {
-                        st.action(
-                            "/unban",
-                            ban_payload(&name, &target),
-                            t!("firewall.f2b_unbanned"),
+            table_row()
+                .child(col().child(copyable(
+                    td_mono(ip.clone()),
+                    t!("firewall.f2b_ip"),
+                    ip.clone(),
+                )))
+                .child(
+                    fixed(80.0).justify_end().child(
+                        icon_button_danger(
+                            Icon::Trash2,
+                            t!("firewall.f2b_unban"),
+                            disabled,
+                            move || st.ask_ban(&name, &target, false),
                         )
-                    },
-                )),
-            )
+                        .disabled(disabled)
+                        .tooltip(tip(t!("firewall.f2b_unban"))),
+                    ),
+                )
         });
         body = body.child(
             table_panel()

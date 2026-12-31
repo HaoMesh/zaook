@@ -152,6 +152,7 @@ impl Geo {
     }
 
     fn load(self) {
+        self.status.set(None);
         spawn(async move {
             let result = crate::api_get_authed::<GeoStatus>(GEOIP_API).await;
             if let Ok(s) = &result {
@@ -253,7 +254,7 @@ pub(super) fn geoip_tab(can_manage: impl Fn() -> bool + Copy + 'static) -> View 
         .child(dynamic(move || {
             let data = match st.status.get() {
                 None => return loading_state(t!("firewall.loading")),
-                Some(Err(e)) => return error_state(e),
+                Some(Err(e)) => return retry_error(e, move || st.load()),
                 Some(Ok(d)) => d,
             };
             geo_body(st, data, disabled)
@@ -273,7 +274,7 @@ fn geo_body(st: Geo, data: Rc<GeoStatus>, disabled: impl Fn() -> bool + Copy + '
         .child(status_badge(label, move || tone));
     if let Some(at) = data.updated_at.filter(|&a| a > 0) {
         head = head.child(status_badge(
-            t!("firewall.geoip_updated", time = format_ts(at)),
+            t!("firewall.geoip_updated", time = format_time(at)),
             || Tone::Muted,
         ));
     }
@@ -343,6 +344,8 @@ fn geo_body(st: Geo, data: Rc<GeoStatus>, disabled: impl Fn() -> bool + Copy + '
             move || st.mode.set("allow".into()),
         ));
     let confirm = checkbox()
+        .accessibility_label(t!("firewall.geoip_confirm"))
+        .disabled(disabled)
         .checked(move || st.confirm.get())
         .on_change(move |c: &bool| st.confirm.set(*c))
         .flex_row()
@@ -371,7 +374,7 @@ fn geo_body(st: Geo, data: Rc<GeoStatus>, disabled: impl Fn() -> bool + Copy + '
         ))
         .child(inline_alert(t!("firewall.geoip_warning"), || Tone::Warning))
         .child(confirm)
-        .child(action_group().child(button_primary_state(
+        .child(action_group().child(danger_confirm(
             move || {
                 if st.busy.get() {
                     t!("common.saving")
