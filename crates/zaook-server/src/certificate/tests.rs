@@ -34,6 +34,9 @@ fn nginx(dir: &Path, fail: &str) -> WebsitePaths {
         nginx_bin: script,
         conf_dir: dir.join("conf.d"),
         pid_file: dir.join("nginx.pid"),
+        app_unit_dir: dir.join("units"),
+        systemctl_bin: "/bin/true".into(),
+        journalctl_bin: "/bin/true".into(),
     }
 }
 

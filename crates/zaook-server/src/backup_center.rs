@@ -1899,6 +1899,9 @@ mod tests {
                 conf_dir: app.root.join("nginx"),
                 nginx_bin: "/bin/true".into(),
                 pid_file: app.root.join("nginx.pid"),
+                app_unit_dir: app.root.join("units"),
+                systemctl_bin: "/bin/true".into(),
+                journalctl_bin: "/bin/true".into(),
             },
         )
         .await

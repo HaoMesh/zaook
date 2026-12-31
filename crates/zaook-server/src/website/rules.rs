@@ -3,7 +3,7 @@ use std::{collections::HashSet, fmt::Write};
 use super::{AppError, Website, invalid, valid_domain, valid_upstream};
 use serde::{Deserialize, Serialize};
 
-pub(super) const TEMPLATES: [(&str, &str); 5] = [
+pub(super) const TEMPLATES: [(&str, &str); 6] = [
     ("WordPress", "try_files $uri $uri/ /index.php?$args;"),
     (
         "Halo",
@@ -16,7 +16,101 @@ rewrite ^/categories/([^/]+)\.html$ /categories/$1 permanent;",
     ),
     ("ThinkPHP", "try_files $uri $uri/ /index.php?s=$uri&$args;"),
     ("Laravel", "try_files $uri $uri/ /index.php?$query_string;"),
+    ("SPA", "try_files $uri $uri/ /index.html;"),
 ];
+
+/// Managed application runtime settings (stored in `settings.app`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct App {
+    pub runtime: String,
+    pub command: String,
+    pub port: u16,
+    pub env: String,
+    pub auto_restart: bool,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            runtime: String::new(),
+            command: String::new(),
+            port: 0,
+            env: String::new(),
+            auto_restart: true,
+        }
+    }
+}
+
+impl App {
+    /// Validate and normalize application settings for runtime site kinds.
+    pub(super) fn validate(&mut self, listen_port: u16) -> Result<(), AppError> {
+        self.runtime = self.runtime.trim().to_string();
+        if !self.runtime.is_empty()
+            && (self.runtime.len() > 128
+                || !self
+                    .runtime
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_./+-".contains(&b)))
+        {
+            return Err(invalid(
+                "website_app_runtime",
+                "运行时标识最多 128 字节，仅允许字母、数字及 _./+- 字符",
+            ));
+        }
+        self.command = self.command.trim().to_string();
+        if self.command.is_empty()
+            || self.command.len() > 1024
+            || self.command.chars().any(char::is_control)
+            || self.command.starts_with('#')
+        {
+            return Err(invalid(
+                "website_app_command",
+                "应用启动命令不能为空、不能超过 1024 字节，且不得包含换行、控制字符或以 # 开头",
+            ));
+        }
+        if self.port == 0 || self.port == listen_port {
+            return Err(invalid(
+                "website_app_port",
+                "应用内部端口需在 1-65535 之间且不能与站点监听端口相同",
+            ));
+        }
+        if self.env.len() > 4096 {
+            return Err(invalid("website_app_env", "环境变量最多 4096 字节"));
+        }
+        let mut count = 0usize;
+        for raw in self.env.split('\n') {
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            if line.trim().is_empty() {
+                continue;
+            }
+            count += 1;
+            if count > 64 {
+                return Err(invalid("website_app_env", "环境变量最多 64 行"));
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(invalid(
+                    "website_app_env",
+                    "环境变量每行须为 KEY=VALUE 形式",
+                ));
+            };
+            let bytes = key.as_bytes();
+            let key_ok = bytes
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                && bytes[1..]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            if !key_ok || value.chars().any(char::is_control) {
+                return Err(invalid(
+                    "website_app_env",
+                    "环境变量名需匹配 [A-Za-z_][A-Za-z0-9_]*，值不得包含控制字符",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Proxy {
@@ -71,6 +165,8 @@ pub struct Settings {
     pub access_log: bool,
     pub error_log: bool,
     pub extra: String,
+    #[serde(default)]
+    pub app: App,
 }
 
 impl Default for Settings {
@@ -85,8 +181,28 @@ impl Default for Settings {
             access_log: true,
             error_log: true,
             extra: String::new(),
+            app: App::default(),
         }
     }
+}
+
+/// PHP-FPM upstream: `host:port` or `unix:/absolute/path.sock`.
+pub fn valid_php_fpm(value: &str) -> bool {
+    if valid_upstream(value) {
+        return true;
+    }
+    let Some(path) = value.strip_prefix("unix:") else {
+        return false;
+    };
+    path.starts_with('/')
+        && path.ends_with(".sock")
+        && path.len() <= 200
+        && !path.contains("..")
+        && !path.contains("//")
+        && !path.chars().any(|c| c.is_control() || c.is_whitespace())
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-~".contains(&b))
 }
 
 fn safe_path(s: &str) -> bool {
@@ -200,8 +316,11 @@ impl Settings {
             }
         }
         directives(&self.extra, false)?;
-        if !self.php_fpm.is_empty() && !valid_upstream(&self.php_fpm) {
-            return Err(invalid("website_fpm", "PHP-FPM 地址需为 host:port"));
+        if !self.php_fpm.is_empty() && !valid_php_fpm(&self.php_fpm) {
+            return Err(invalid(
+                "website_fpm",
+                "PHP-FPM 地址需为 host:port 或 unix:/绝对路径.sock",
+            ));
         }
         if self.proxies.len() > 64 || self.redirects.len() > 64 {
             return Err(invalid("website_rule_count", "代理、重定向各最多 64 条"));
@@ -335,19 +454,20 @@ pub(super) fn render(out: &mut String, site: &Website) {
         }
     }
     let root_proxy = s.proxies.iter().find(|p| p.path == "/");
-    let local = site.kind == "static" && root_proxy.is_none();
+    let is_php = site.kind == "php";
+    let local = (site.kind == "static" || is_php) && root_proxy.is_none();
     if local {
         writeln!(out, "    root {};", site.root_dir).unwrap();
         if !has("index") {
-            out.push_str(if s.php_fpm.is_empty() {
-                "    index index.html index.htm;\n"
-            } else {
+            out.push_str(if is_php {
                 "    index index.php index.html index.htm;\n"
+            } else {
+                "    index index.html index.htm;\n"
             });
         }
-        if !s.php_fpm.is_empty() {
+        if is_php && !s.php_fpm.is_empty() {
             writeln!(out,"    location ~ \\.php(/|$) {{\n        fastcgi_split_path_info ^(.+?\\.php)(/.*)$;\n        set $zaook_info $fastcgi_path_info;\n        try_files $fastcgi_script_name =404;\n        include fastcgi_params;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_param PATH_INFO $zaook_info;\n        fastcgi_pass {};\n    }}",s.php_fpm).unwrap();
-        } else if !s.rewrite.is_empty() {
+        } else if !is_php && !s.rewrite.is_empty() {
             out.push_str("    location ~* \\.php(/|$) { return 404; }\n");
         }
     }
@@ -355,6 +475,8 @@ pub(super) fn render(out: &mut String, site: &Website) {
     snippet(out, &s.rewrite, "        ");
     if let Some(p) = root_proxy {
         proxy(out, &p.target, &p.host, p.websocket);
+    } else if super::app::is_runtime_kind(&site.kind) {
+        proxy(out, &format!("http://127.0.0.1:{}", s.app.port), "", true);
     } else if !local {
         proxy(out, &format!("http://{}", site.upstream), "", false);
     } else if s.rewrite.is_empty() {
