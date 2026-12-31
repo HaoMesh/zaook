@@ -512,6 +512,7 @@ fn compose_status_tone(status: &str) -> Tone {
     match status.trim().to_ascii_lowercase().as_str() {
         "running" => Tone::Success,
         "partial" => Tone::Warning,
+        "stopped" => Tone::Danger,
         _ => Tone::Muted,
     }
 }
@@ -634,10 +635,10 @@ fn project_card(state: DockerState, p: ComposeProject) -> View {
                 .text_color(move || theme().muted_foreground),
         );
     if p.services.is_empty() {
-        services_row = services_row.child(pill(t!("common.unknown")));
+        services_row = services_row.child(status_badge(t!("common.unknown"), || Tone::Muted));
     } else {
         for svc in &p.services {
-            services_row = services_row.child(pill(svc.clone()));
+            services_row = services_row.child(status_badge(svc.clone(), || Tone::Info));
         }
     }
 
@@ -673,10 +674,13 @@ fn project_card(state: DockerState, p: ComposeProject) -> View {
                                 .text_color(move || theme().card_foreground),
                         )
                         .child(status_badge(badge, move || tone))
-                        .child(pill(t!(
-                            "docker_ui.compose_containers_count",
-                            count = p.containers.len()
-                        ))),
+                        .child(status_badge(
+                            t!(
+                                "docker_ui.compose_containers_count",
+                                count = p.containers.len()
+                            ),
+                            || Tone::Info,
+                        )),
                 )
                 .child(actions),
         )
@@ -700,6 +704,22 @@ pub(super) fn tab_view(state: DockerState) -> View {
     let st_refresh = state.clone();
     let st_list = state.clone();
     let st_create = state.clone();
+    let status_counts = move || {
+        let mut running = 0usize;
+        let mut partial = 0usize;
+        let mut stopped = 0usize;
+        projects.with(|items| {
+            for project in items {
+                match project.status.trim().to_ascii_lowercase().as_str() {
+                    "running" => running += 1,
+                    "partial" => partial += 1,
+                    "stopped" => stopped += 1,
+                    _ => {}
+                }
+            }
+        });
+        (running, partial, stopped)
+    };
 
     view()
         .w_full()
@@ -710,19 +730,81 @@ pub(super) fn tab_view(state: DockerState) -> View {
                 .w_full()
                 .flex_row()
                 .items_center()
-                .justify_end()
+                .justify_between()
                 .flex_wrap()
                 .gap(px(8.0))
-                .child(small_btn(
-                    t!("docker_ui.compose_create"),
-                    move || busy.get(),
-                    move || st_create.open_create_compose(),
-                ))
-                .child(small_btn(
-                    t!("docker_ui.refresh"),
-                    move || loading.get() || busy.get(),
-                    move || st_refresh.load_tab(DockerTab::Compose, false),
-                )),
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(status_badge(
+                            move || {
+                                format!(
+                                    "{} {}",
+                                    t!("docker_ui.compose_status_running"),
+                                    status_counts().0
+                                )
+                            },
+                            move || {
+                                if status_counts().0 > 0 {
+                                    Tone::Success
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        ))
+                        .child(status_badge(
+                            move || {
+                                format!(
+                                    "{} {}",
+                                    t!("docker_ui.compose_status_partial"),
+                                    status_counts().1
+                                )
+                            },
+                            move || {
+                                if status_counts().1 > 0 {
+                                    Tone::Warning
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        ))
+                        .child(status_badge(
+                            move || {
+                                format!(
+                                    "{} {}",
+                                    t!("docker_ui.compose_status_stopped"),
+                                    status_counts().2
+                                )
+                            },
+                            move || {
+                                if status_counts().2 > 0 {
+                                    Tone::Danger
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(small_btn(
+                            t!("docker_ui.compose_create"),
+                            move || busy.get(),
+                            move || st_create.open_create_compose(),
+                        ))
+                        .child(small_btn(
+                            t!("docker_ui.refresh"),
+                            move || loading.get() || busy.get(),
+                            move || st_refresh.load_tab(DockerTab::Compose, false),
+                        )),
+                ),
         )
         .child(dynamic(move || {
             let list = projects.get();

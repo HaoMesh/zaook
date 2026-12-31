@@ -1084,6 +1084,19 @@ fn display_name(name: &str, kind: &str, show_ext: bool) -> String {
     }
 }
 
+fn permission_tone(mode: &str) -> Tone {
+    let Some(bits) = u32::from_str_radix(mode.trim(), 8).ok() else {
+        return Tone::Muted;
+    };
+    if bits & 0o002 != 0 {
+        Tone::Danger
+    } else if bits & 0o020 != 0 || bits & 0o6000 != 0 {
+        Tone::Warning
+    } else {
+        Tone::Info
+    }
+}
+
 fn row_height(density: usize) -> f32 {
     match density {
         0 => 28.0,
@@ -1414,10 +1427,27 @@ fn entry_row(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> View {
                         if !visible.get() {
                             continue;
                         }
-                        let (value, width) = match kind {
-                            1 => (mtime_text.clone(), w_mtime),
-                            2 => (type_text.clone(), w_type),
-                            _ => (size_text.clone(), w_size),
+                        let width = match kind {
+                            1 => w_mtime,
+                            2 => w_type,
+                            _ => w_size,
+                        };
+                        if kind == 2 {
+                            let label = type_text.clone();
+                            cells.push(
+                                view()
+                                    .w(move || px(width.get()))
+                                    .flex_none()
+                                    .flex_row()
+                                    .items_center()
+                                    .child(status_badge(label, || Tone::Info))
+                                    .into_element(),
+                            );
+                            continue;
+                        }
+                        let value = match kind {
+                            1 => mtime_text.clone(),
+                            _ => size_text.clone(),
                         };
                         cells.push(
                             text(value)
@@ -1504,11 +1534,7 @@ fn entry_card_sized(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>, mode: u8
                 move || p.toggle_mark(path.clone())
             },
         ))
-        .child(
-            text(kind_label.clone())
-                .text_size(px(10.0))
-                .text_color(move || theme().muted_foreground),
-        );
+        .child(status_badge(kind_label.clone(), || Tone::Info));
     let click_area = view()
         .w_full()
         .flex_col()
@@ -2021,6 +2047,20 @@ fn meta_row(label: String, value: String) -> View {
         )
 }
 
+fn meta_badge_row(label: String, badge: View) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            text(label)
+                .text_size(px(10.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(view().w_full().flex_row().items_center().child(badge))
+}
+
 fn preview_panel(state: Files) -> View {
     let preview_text = state.preview_text;
     let preview_error = state.preview_error;
@@ -2181,12 +2221,7 @@ fn preview_panel(state: Files) -> View {
                             .py(px(18.0))
                             .gap(px(8.0))
                             .child(file_icon(&entry.name, &entry.kind, 56.0))
-                            .child(
-                                text(kind_label.clone())
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || theme().card_foreground),
-                            )
+                            .child(status_badge(kind_label.clone(), || Tone::Info))
                             .child(
                                 text(nsh_core::t!("files_ui.preview_unsupported"))
                                     .text_size(px(11.0))
@@ -2195,15 +2230,23 @@ fn preview_panel(state: Files) -> View {
                     );
                 }
             }
+            let mode_label = entry.mode.clone();
+            let mode_tone = permission_tone(&mode_label);
             col = col
                 .child(meta_row(nsh_core::t!("files_ui.name"), entry.name.clone()))
-                .child(meta_row(nsh_core::t!("files_ui.type_col"), kind_label))
+                .child(meta_badge_row(
+                    nsh_core::t!("files_ui.type_col"),
+                    status_badge(kind_label.clone(), || Tone::Info),
+                ))
                 .child(meta_row(nsh_core::t!("files_ui.size"), size_label))
                 .child(meta_row(
                     nsh_core::t!("files_ui.mtime"),
                     local_time(entry.mtime_ms),
                 ))
-                .child(meta_row(nsh_core::t!("files_ui.mode"), entry.mode.clone()))
+                .child(meta_badge_row(
+                    nsh_core::t!("files_ui.mode"),
+                    status_badge(mode_label, move || mode_tone),
+                ))
                 .child(meta_row(
                     nsh_core::t!("files_ui.preview_path"),
                     entry.path.clone(),
@@ -2391,6 +2434,16 @@ fn tabs_bar(state: Files, open_terminal: Rc<dyn Fn(String)>) -> View {
     let tabs = state.tabs;
     let tab = state.tab;
     let pane = state.panes[0];
+    let summary_focus = state.focus;
+    let summary_panes = state.panes;
+    let summary_total = move || {
+        let f = summary_focus.get().min(1);
+        summary_panes[f].total.get()
+    };
+    let summary_marked = move || {
+        let f = summary_focus.get().min(1);
+        summary_panes[f].marked.with(Vec::len)
+    };
     let tab_analysis = state.analysis;
     let analysis_tab_state = state.clone();
     let actions_analysis = state.analysis;
@@ -2591,6 +2644,30 @@ fn tabs_bar(state: Files, open_terminal: Rc<dyn Fn(String)>) -> View {
                     .flex_none()
                     .items_center()
                     .gap(px(2.0))
+                    .child(status_badge(
+                        move || nsh_core::t!("files_ui.total_items", total = summary_total()),
+                        move || {
+                            if summary_total() > 0 {
+                                Tone::Info
+                            } else {
+                                Tone::Muted
+                            }
+                        },
+                    ))
+                    .child(when(
+                        move || summary_marked() > 0,
+                        move || {
+                            status_badge(
+                                move || {
+                                    nsh_core::t!(
+                                        "files_ui.selected_count",
+                                        count = summary_marked()
+                                    )
+                                },
+                                || Tone::Warning,
+                            )
+                        },
+                    ))
                     .child(icon_button(
                         Icon::Terminal,
                         nsh_core::t!("terminal_ui.open_terminal"),
@@ -2703,6 +2780,7 @@ fn quicklook_panel(state: Files) -> AnyElement {
         return view().into_element();
     };
     let fk = file_kind(&entry.name, &entry.kind);
+    let kind_label = fk.label();
     let ql_error = state.ql_error;
     let ql_text = state.ql_text;
     let close = state.clone();
@@ -2723,6 +2801,7 @@ fn quicklook_panel(state: Files) -> AnyElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
         )
+        .child(status_badge(kind_label.clone(), || Tone::Info))
         .child(
             button_secondary_state(
                 nsh_core::t!("files_ui.close"),
@@ -2786,12 +2865,7 @@ fn quicklook_panel(state: Files) -> AnyElement {
             .justify_center()
             .gap(px(10.0))
             .child(file_icon(&entry.name, &entry.kind, 72.0))
-            .child(
-                text(fk.label())
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().card_foreground),
-            )
+            .child(status_badge(kind_label.clone(), || Tone::Info))
             .child(
                 text(nsh_core::t!("files_ui.preview_unsupported"))
                     .text_size(px(12.0))
@@ -2808,11 +2882,7 @@ fn quicklook_panel(state: Files) -> AnyElement {
         .py(px(8.0))
         .border_t_1()
         .border_color(move || theme().border)
-        .child(
-            text(fk.label())
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
-        )
+        .child(status_badge(kind_label.clone(), || Tone::Info))
         .child(
             text(if entry.kind == "dir" {
                 nsh_core::t!("files_ui.dash").to_string()

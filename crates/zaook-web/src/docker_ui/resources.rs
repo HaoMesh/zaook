@@ -35,10 +35,10 @@ fn image_row(state: DockerState, img: ImageView) -> View {
         }));
     }
     if img.tags.is_empty() {
-        tags_row = tags_row.child(pill(t!("docker_ui.image_no_tag")));
+        tags_row = tags_row.child(status_badge(t!("docker_ui.image_no_tag"), || Tone::Muted));
     } else {
         for tag in &img.tags {
-            tags_row = tags_row.child(pill(tag.clone()));
+            tags_row = tags_row.child(status_badge(tag.clone(), || Tone::Info));
         }
     }
 
@@ -109,6 +109,7 @@ pub(super) fn images_view(state: DockerState) -> View {
     let st_prune = state.clone();
     let st_list = state.clone();
     let st_pull = state.clone();
+    let dangling_count = move || images.with(|list| list.iter().filter(|img| img.dangling).count());
 
     card()
         .w_full()
@@ -123,10 +124,34 @@ pub(super) fn images_view(state: DockerState) -> View {
                 .flex_wrap()
                 .gap(px(8.0))
                 .child(
-                    text(move || t!("docker_ui.images_total", total = images.with(Vec::len)))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text(move || {
+                                t!("docker_ui.images_total", total = images.with(Vec::len))
+                            })
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().card_foreground),
+                        )
+                        .child(when(
+                            move || dangling_count() > 0,
+                            move || {
+                                status_badge(
+                                    move || {
+                                        format!(
+                                            "{} {}",
+                                            t!("docker_ui.badge_dangling"),
+                                            dangling_count()
+                                        )
+                                    },
+                                    || Tone::Warning,
+                                )
+                            },
+                        )),
                 )
                 .child(
                     view()
@@ -211,7 +236,7 @@ fn network_row(state: DockerState, net: NetworkView) -> View {
         title_row = title_row.child(status_badge(t!("docker_ui.badge_internal"), || Tone::Info));
     }
     if net.ipv6 {
-        title_row = title_row.child(pill(t!("docker_ui.badge_ipv6")));
+        title_row = title_row.child(status_badge(t!("docker_ui.badge_ipv6"), || Tone::Info));
     }
 
     view()
@@ -238,15 +263,14 @@ fn network_row(state: DockerState, net: NetworkView) -> View {
                         .items_center()
                         .flex_wrap()
                         .gap(px(12.0))
-                        .child(
-                            text(t!(
+                        .child(status_badge(
+                            t!(
                                 "docker_ui.network_driver_scope",
                                 driver = net.driver.clone(),
                                 scope = net.scope.clone()
-                            ))
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                        )
+                            ),
+                            || Tone::Info,
+                        ))
                         .child(
                             text(t!("docker_ui.network_containers", count = net.containers))
                                 .text_size(px(12.0))
@@ -273,6 +297,9 @@ pub(super) fn networks_view(state: DockerState) -> View {
     let busy = state.busy;
     let st_refresh = state.clone();
     let st_list = state.clone();
+    let internal_count =
+        move || networks.with(|list| list.iter().filter(|net| net.internal).count());
+    let ipv6_count = move || networks.with(|list| list.iter().filter(|net| net.ipv6).count());
 
     card()
         .w_full()
@@ -287,10 +314,45 @@ pub(super) fn networks_view(state: DockerState) -> View {
                 .flex_wrap()
                 .gap(px(8.0))
                 .child(
-                    text(move || t!("docker_ui.networks_total", total = networks.with(Vec::len)))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text(move || {
+                                t!("docker_ui.networks_total", total = networks.with(Vec::len))
+                            })
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().card_foreground),
+                        )
+                        .child(when(
+                            move || internal_count() > 0,
+                            move || {
+                                status_badge(
+                                    move || {
+                                        format!(
+                                            "{} {}",
+                                            t!("docker_ui.badge_internal"),
+                                            internal_count()
+                                        )
+                                    },
+                                    || Tone::Info,
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || ipv6_count() > 0,
+                            move || {
+                                status_badge(
+                                    move || {
+                                        format!("{} {}", t!("docker_ui.badge_ipv6"), ipv6_count())
+                                    },
+                                    || Tone::Info,
+                                )
+                            },
+                        )),
                 )
                 .child(small_btn(
                     t!("docker_ui.refresh"),
@@ -342,10 +404,10 @@ fn volume_row(state: DockerState, vol: VolumeView) -> View {
                 .font_weight(FontWeight::BOLD)
                 .text_color(move || theme().foreground),
         )
-        .child(pill(t!(
-            "docker_ui.volume_driver",
-            driver = vol.driver.clone()
-        )));
+        .child(status_badge(
+            t!("docker_ui.volume_driver", driver = vol.driver.clone()),
+            || Tone::Info,
+        ));
     if vol.dangling {
         title_row = title_row.child(status_badge(t!("docker_ui.badge_unused"), || Tone::Warning));
     }
@@ -415,6 +477,7 @@ pub(super) fn volumes_view(state: DockerState) -> View {
     let st_refresh = state.clone();
     let st_prune = state.clone();
     let st_list = state.clone();
+    let unused_count = move || volumes.with(|list| list.iter().filter(|vol| vol.dangling).count());
 
     card()
         .w_full()
@@ -429,10 +492,34 @@ pub(super) fn volumes_view(state: DockerState) -> View {
                 .flex_wrap()
                 .gap(px(8.0))
                 .child(
-                    text(move || t!("docker_ui.volumes_total", total = volumes.with(Vec::len)))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text(move || {
+                                t!("docker_ui.volumes_total", total = volumes.with(Vec::len))
+                            })
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().card_foreground),
+                        )
+                        .child(when(
+                            move || unused_count() > 0,
+                            move || {
+                                status_badge(
+                                    move || {
+                                        format!(
+                                            "{} {}",
+                                            t!("docker_ui.badge_unused"),
+                                            unused_count()
+                                        )
+                                    },
+                                    || Tone::Warning,
+                                )
+                            },
+                        )),
                 )
                 .child(
                     view()

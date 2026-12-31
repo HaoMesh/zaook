@@ -1080,7 +1080,12 @@ fn interfaces_view(state: NetState) -> View {
                         let name = iface.name.clone();
                         let iface_name = iface.name.clone();
                         let state_text = iface.state.clone();
-                        let state_up = state_text == "up";
+                        let state_tone = match state_text.trim().to_ascii_lowercase().as_str() {
+                            "up" => Tone::Success,
+                            "down" => Tone::Warning,
+                            "unknown" | "" => Tone::Muted,
+                            _ => Tone::Info,
+                        };
                         let mac = iface.mac.clone();
                         let mtu = iface.mtu;
                         let loopback = iface.is_loopback;
@@ -1109,16 +1114,10 @@ fn interfaces_view(state: NetState) -> View {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(move || theme().card_foreground),
                                     )
-                                    .child(status_badge(state_text, move || {
-                                        if state_up { Tone::Success } else { Tone::Muted }
-                                    }))
+                                    .child(status_badge(state_text, move || state_tone))
                                     .child(when(
                                         move || loopback,
-                                        || {
-                                            text("loopback")
-                                                .text_size(px(11.0))
-                                                .text_color(move || theme().muted_foreground)
-                                        },
+                                        || status_badge("loopback", || Tone::Info),
                                     ))
                                     .child(
                                         text(format!("MTU {mtu}"))
@@ -1345,6 +1344,17 @@ fn routes_view(state: NetState) -> View {
 // 连接
 // ---------------------------------------------------------------------------
 
+fn conn_state_tone(state: &str) -> Tone {
+    match state.trim().to_ascii_uppercase().as_str() {
+        "LISTEN" | "UNCONN" => Tone::Success,
+        "ESTABLISHED" => Tone::Info,
+        "TIME_WAIT" | "CLOSE_WAIT" | "SYN_SENT" | "FIN_WAIT_1" | "FIN_WAIT_2" | "LAST_ACK"
+        | "CLOSING" => Tone::Warning,
+        "CLOSED" => Tone::Danger,
+        _ => Tone::Muted,
+    }
+}
+
 fn connection_matches_query(c: &ConnectionView, query_lower: &str) -> bool {
     if query_lower.is_empty() {
         return true;
@@ -1514,17 +1524,17 @@ fn connections_view(state: NetState) -> View {
                     (
                         "network_ui.count_listen",
                         counts.with(|c| c.listen),
-                        Tone::Info,
+                        Tone::Success,
                     ),
                     (
                         "network_ui.count_established",
                         counts.with(|c| c.established),
-                        Tone::Success,
+                        Tone::Info,
                     ),
                     (
                         "network_ui.count_total",
                         counts.with(|c| c.total),
-                        Tone::Muted,
+                        Tone::Info,
                     ),
                 ]
                 .into_iter()
@@ -1602,11 +1612,7 @@ fn connections_view(state: NetState) -> View {
                                         let remote =
                                             format!("{}:{}", c.remote_address, c.remote_port);
                                         let state_label = c.state.clone();
-                                        let state_tone = match c.state.as_str() {
-                                            "LISTEN" | "UNCONN" => Tone::Info,
-                                            "ESTABLISHED" => Tone::Success,
-                                            _ => Tone::Muted,
-                                        };
+                                        let state_tone = conn_state_tone(&state_label);
                                         let proc_label = match (c.process.clone(), c.pid) {
                                             (Some(name), Some(pid)) => format!("{name} ({pid})"),
                                             (Some(name), None) => name,
@@ -1621,10 +1627,9 @@ fn connections_view(state: NetState) -> View {
                                             .border_b_1()
                                             .border_color(move || theme().border.opacity(0.5))
                                             .child(
-                                                text(c.protocol.clone())
-                                                    .w(px(70.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground),
+                                                view().w(px(70.0)).flex_row().items_center().child(
+                                                    status_badge(c.protocol.clone(), || Tone::Info),
+                                                ),
                                             )
                                             .child(
                                                 text(local)
@@ -1994,6 +1999,14 @@ fn firewall_view(state: NetState) -> View {
             if !rules.is_empty() {
                 let chain_options = collect_chain_options(&rules);
                 let rules_rc = Rc::new(rules);
+                let allow_count = rules_rc
+                    .iter()
+                    .filter(|rule| action_tone(&rule.action) == Tone::Success)
+                    .count();
+                let deny_count = rules_rc
+                    .iter()
+                    .filter(|rule| action_tone(&rule.action) == Tone::Danger)
+                    .count();
                 let rules_for_count = rules_rc.clone();
                 let rules_for_rows = rules_rc.clone();
                 let st_rm = st_del.clone();
@@ -2035,7 +2048,27 @@ fn firewall_view(state: NetState) -> View {
                                     })
                                     .text_size(px(12.0))
                                     .text_color(move || theme().muted_foreground),
-                                ),
+                                )
+                                .child(status_badge(
+                                    format!("{} {}", t!("network_ui.rule_allow"), allow_count),
+                                    move || {
+                                        if allow_count > 0 {
+                                            Tone::Success
+                                        } else {
+                                            Tone::Muted
+                                        }
+                                    },
+                                ))
+                                .child(status_badge(
+                                    format!("{} {}", t!("network_ui.rule_deny"), deny_count),
+                                    move || {
+                                        if deny_count > 0 {
+                                            Tone::Danger
+                                        } else {
+                                            Tone::Muted
+                                        }
+                                    },
+                                )),
                         )
                         .child(
                             view()
@@ -2632,13 +2665,81 @@ pub(crate) fn page_with_state(state: NetState) -> View {
                                                             })
                                                             .unwrap_or_else(|| "—".to_string())
                                                     });
+                                                    view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
                                                     text(format!(
                                                         "{} {gw} · {} {iface}",
                                                         t!("network_ui.default_gateway"),
                                                         t!("network_ui.default_interface"),
                                                     ))
                                                     .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground)
+                                                    .text_color(move || theme().muted_foreground),
+                                                )
+                                                .child(status_badge(
+                                                    move || {
+                                                        format!(
+                                                            "{} {}",
+                                                            t!("network_ui.card_interfaces"),
+                                                            summary.with(|s| {
+                                                                s.as_ref().map_or(0, |v| {
+                                                                    v.interface_count
+                                                                })
+                                                            })
+                                                        )
+                                                    },
+                                                    || Tone::Info,
+                                                ))
+                                                .child(status_badge(
+                                                    move || {
+                                                        format!(
+                                                            "{} {}",
+                                                            t!("network_ui.card_listen"),
+                                                            summary.with(|s| {
+                                                                s.as_ref()
+                                                                    .map_or(0, |v| v.listen_count)
+                                                            })
+                                                        )
+                                                    },
+                                                    move || {
+                                                        if summary.with(|s| {
+                                                            s.as_ref().is_some_and(|v| {
+                                                                v.listen_count > 0
+                                                            })
+                                                        }) {
+                                                            Tone::Success
+                                                        } else {
+                                                            Tone::Muted
+                                                        }
+                                                    },
+                                                ))
+                                                .child(status_badge(
+                                                    move || {
+                                                        format!(
+                                                            "{} {}",
+                                                            t!("network_ui.card_established"),
+                                                            summary.with(|s| {
+                                                                s.as_ref().map_or(0, |v| {
+                                                                    v.established_count
+                                                                })
+                                                            })
+                                                        )
+                                                    },
+                                                    move || {
+                                                        if summary.with(|s| {
+                                                            s.as_ref().is_some_and(|v| {
+                                                                v.established_count > 0
+                                                            })
+                                                        }) {
+                                                            Tone::Info
+                                                        } else {
+                                                            Tone::Muted
+                                                        }
+                                                    },
+                                                ))
                                                 },
                                             )),
                                     )

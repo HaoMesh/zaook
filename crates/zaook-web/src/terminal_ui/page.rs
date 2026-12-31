@@ -32,7 +32,7 @@ fn capacity(state: State) -> impl IntoElement {
         items: Vec<serde::de::IgnoredAny>,
         max: usize,
     }
-    let usage = signal(String::new());
+    let usage = signal(Option::<(usize, usize)>::None);
     // 也计入其他浏览器占用的会话，不尝试重复附着它们的 WebSocket。
     let live = computed(move || {
         state.revision.get();
@@ -52,15 +52,37 @@ fn capacity(state: State) -> impl IntoElement {
         live.get();
         spawn(async move {
             if let Ok(sessions) = api::<Sessions>("GET", "sessions", None).await {
-                usage.set(t!(
-                    "terminal_ui.sessions",
-                    used = sessions.items.len(),
-                    max = sessions.max
-                ));
+                usage.set(Some((sessions.items.len(), sessions.max)));
             }
         });
     });
-    hint(move || usage.get())
+    when(
+        move || usage.with(Option::is_some),
+        move || {
+            status_badge(
+                move || {
+                    usage.with(|u| {
+                        u.map(|(used, max)| t!("terminal_ui.sessions", used = used, max = max))
+                            .unwrap_or_default()
+                    })
+                },
+                move || {
+                    usage.with(|u| {
+                        u.map(|(used, max)| {
+                            if used == 0 {
+                                Tone::Muted
+                            } else if max > 0 && used >= max {
+                                Tone::Warning
+                            } else {
+                                Tone::Success
+                            }
+                        })
+                        .unwrap_or(Tone::Muted)
+                    })
+                },
+            )
+        },
+    )
 }
 
 fn toolbar(state: State) -> View {
@@ -71,6 +93,29 @@ fn toolbar(state: State) -> View {
         pending,
         ..
     } = *state;
+    let stats_state = state.clone();
+    let stats = computed(move || {
+        stats_state.revision.get();
+        let mut ready = 0usize;
+        let mut connecting = 0usize;
+        let mut abnormal = 0usize;
+        for tab in stats_state.tabs.borrow().iter() {
+            for pane in tab.panes.values() {
+                match pane.status.get() {
+                    Status::Ready => ready += 1,
+                    Status::Connecting => connecting += 1,
+                    #[cfg(target_arch = "wasm32")]
+                    Status::Exited(code) => {
+                        if code != 0 {
+                            abnormal += 1;
+                        }
+                    }
+                    Status::Error(_) => abnormal += 1,
+                }
+            }
+        }
+        (ready, connecting, abnormal)
+    });
     let count = state.clone();
     let new_tab = state.clone();
     let tools = |label, item| {
@@ -89,9 +134,39 @@ fn toolbar(state: State) -> View {
         .child(heading(t!("terminal_ui.title")))
         .child(hint(t!("terminal_ui.subtitle")))
         .child(capacity(state))
+        .child(status_badge(
+            move || format!("{} {}", t!("system2_ready"), stats.get().0),
+            move || {
+                if stats.get().0 > 0 {
+                    Tone::Success
+                } else {
+                    Tone::Muted
+                }
+            },
+        ))
+        .child(status_badge(
+            move || format!("{} {}", t!("system2_connecting"), stats.get().1),
+            move || {
+                if stats.get().1 > 0 {
+                    Tone::Warning
+                } else {
+                    Tone::Muted
+                }
+            },
+        ))
+        .child(status_badge(
+            move || format!("{} {}", t!("system2_abnormal"), stats.get().2),
+            move || {
+                if stats.get().2 > 0 {
+                    Tone::Danger
+                } else {
+                    Tone::Muted
+                }
+            },
+        ))
         .child(when(
             move || pending.get() > 0,
-            || hint(t!("terminal_ui.creating")),
+            || status_badge(t!("terminal_ui.creating"), || Tone::Warning),
         ))
         .child(view().flex_1())
         .child(button_primary(t!("terminal_ui.new_tab"), move || {

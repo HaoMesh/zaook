@@ -1055,6 +1055,23 @@ fn section_heading(title_key: &'static str, desc_key: &'static str) -> View {
         )
 }
 
+fn kv_badge_row(label: String, badge: View) -> View {
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(px(8.0))
+        .py(px(4.0))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(badge)
+}
+
 // ---------------------------------------------------------------------------
 // 网络检测
 // ---------------------------------------------------------------------------
@@ -1343,11 +1360,12 @@ fn record_line(label: String, values: Vec<String>) -> View {
         .gap(px(10.0))
         .py(px(3.0))
         .child(
-            text(label)
-                .w(px(92.0))
+            view()
+                .w(px(104.0))
                 .flex_none()
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
+                .flex_row()
+                .items_center()
+                .child(status_badge(label, || Tone::Info)),
         )
         .child(
             text(joined)
@@ -1430,6 +1448,22 @@ fn trace_result_view(result: TraceResult) -> View {
             || Tone::Warning,
         );
     }
+    let timed_out = result.timed_out;
+    let empty = result.hops.is_empty();
+    let trace_label = if timed_out {
+        nsh_core::t!("toolbox.trace_timed_out")
+    } else if empty {
+        nsh_core::t!("toolbox.trace_empty")
+    } else {
+        nsh_core::t!("system2_trace_done")
+    };
+    let trace_tone = if timed_out {
+        Tone::Warning
+    } else if empty {
+        Tone::Muted
+    } else {
+        Tone::Success
+    };
     let mut col = view()
         .w_full()
         .min_w(px(0.0))
@@ -1438,20 +1472,24 @@ fn trace_result_view(result: TraceResult) -> View {
         .p(px(10.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(move || theme().border);
-    if result.timed_out {
-        col = col.child(inline_alert(
-            nsh_core::t!("toolbox.trace_timed_out"),
-            || Tone::Warning,
-        ));
-    }
-    if result.hops.is_empty() {
-        col = col.child(
-            text(nsh_core::t!("toolbox.trace_empty"))
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(status_badge(trace_label, move || trace_tone))
+                .child(
+                    text(result.target.clone())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                ),
         );
-    } else {
+    if !result.hops.is_empty() {
         col = col.child(
             view()
                 .w_full()
@@ -1593,7 +1631,51 @@ fn cleanup_view(state: ToolboxState, narrow: Memo<bool>) -> View {
                             })
                             .text_size(px(11.0))
                             .text_color(move || theme().muted_foreground),
-                        ),
+                        )
+                        .child(when(
+                            move || state.preview.with(Option::is_some),
+                            move || {
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(status_badge(
+                                        move || {
+                                            format!(
+                                                "{} {}",
+                                                nsh_core::t!("toolbox.cleanup_available"),
+                                                state.preview.with(|preview| {
+                                                    preview.as_ref().map_or(0, |p| {
+                                                        p.items
+                                                            .iter()
+                                                            .filter(|item| item.available)
+                                                            .count()
+                                                    })
+                                                })
+                                            )
+                                        },
+                                        || Tone::Success,
+                                    ))
+                                    .child(status_badge(
+                                        move || {
+                                            format!(
+                                                "{} {}",
+                                                nsh_core::t!("toolbox.cleanup_unavailable"),
+                                                state.preview.with(|preview| {
+                                                    preview.as_ref().map_or(0, |p| {
+                                                        p.items
+                                                            .iter()
+                                                            .filter(|item| !item.available)
+                                                            .count()
+                                                    })
+                                                })
+                                            )
+                                        },
+                                        || Tone::Muted,
+                                    ))
+                            },
+                        )),
                 )
                 .child(
                     action_group()
@@ -1842,7 +1924,7 @@ fn cleanup_result_view(result: CleanupRunResult) -> View {
                     } else {
                         nsh_core::t!("toolbox.cleanup_result_failed").to_string()
                     },
-                    move || if ok { Tone::Success } else { Tone::Warning },
+                    move || if ok { Tone::Success } else { Tone::Danger },
                 )),
         )
         .child(
@@ -2051,9 +2133,8 @@ fn program_state_tone(state: &str) -> Tone {
     match state.to_ascii_uppercase().as_str() {
         "RUNNING" => Tone::Success,
         "STARTING" | "STOPPING" | "BACKOFF" => Tone::Warning,
-        "FATAL" => Tone::Danger,
-        "STOPPED" | "EXITED" => Tone::Muted,
-        _ => Tone::Info,
+        "FATAL" | "STOPPED" | "EXITED" => Tone::Danger,
+        _ => Tone::Muted,
     }
 }
 
@@ -2146,13 +2227,28 @@ fn supervisor_status_card(status: SupervisorStatus) -> View {
             } else {
                 nsh_core::t!("toolbox.supervisor_service_inactive").to_string()
             },
-            move || if active { Tone::Success } else { Tone::Muted },
+            move || if active { Tone::Success } else { Tone::Danger },
         ));
     }
-    let service_state = if status.service_state.is_empty() || status.service_state == "unknown" {
-        nsh_core::t!("toolbox.supervisor_state_unknown").to_string()
-    } else {
-        status.service_state.clone()
+    let raw_service_state = status.service_state.trim().to_ascii_lowercase();
+    let (service_state_label, service_state_tone) = match raw_service_state.as_str() {
+        "" | "unknown" => (
+            nsh_core::t!("toolbox.supervisor_state_unknown").to_string(),
+            Tone::Muted,
+        ),
+        "active" => (
+            nsh_core::t!("toolbox.supervisor_service_active").to_string(),
+            Tone::Success,
+        ),
+        "inactive" => (
+            nsh_core::t!("toolbox.supervisor_service_inactive").to_string(),
+            Tone::Danger,
+        ),
+        "failed" | "dead" => (
+            nsh_core::t!("toolbox.supervisor_state_fatal").to_string(),
+            Tone::Danger,
+        ),
+        other => (other.to_string(), Tone::Info),
     };
     let mut col = card().w_full().gap(px(8.0)).child(badges).child(
         text(if status.message.is_empty() {
@@ -2169,9 +2265,9 @@ fn supervisor_status_card(status: SupervisorStatus) -> View {
             status.version.clone(),
         ));
     }
-    col.child(kv_row(
+    col.child(kv_badge_row(
         nsh_core::t!("toolbox.supervisor_service_state").to_string(),
-        service_state,
+        status_badge(service_state_label, move || service_state_tone),
     ))
     .child(kv_row(
         nsh_core::t!("toolbox.supervisorctl_path").to_string(),
@@ -2224,12 +2320,59 @@ fn install_plan_card(state: ToolboxState, plan: InstallPlan) -> View {
 fn supervisor_programs_card(state: ToolboxState, narrow: Memo<bool>) -> View {
     let programs = state.programs.get();
     let message = state.programs_message.get();
-    let mut col = card().w_full().gap(px(8.0)).child(
-        text(nsh_core::t!("toolbox.supervisor_programs"))
-            .text_size(px(13.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(move || theme().foreground),
-    );
+    let running = programs
+        .iter()
+        .filter(|program| program.state.eq_ignore_ascii_case("RUNNING"))
+        .count();
+    let abnormal = programs
+        .iter()
+        .filter(|program| {
+            matches!(
+                program.state.to_ascii_uppercase().as_str(),
+                "FATAL" | "EXITED" | "BACKOFF"
+            )
+        })
+        .count();
+    let mut header = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            text(nsh_core::t!("toolbox.supervisor_programs"))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        );
+    if !programs.is_empty() {
+        header = header
+            .child(status_badge(
+                format!(
+                    "{} {}",
+                    nsh_core::t!("toolbox.supervisor_state_running"),
+                    running
+                ),
+                move || {
+                    if running > 0 {
+                        Tone::Success
+                    } else {
+                        Tone::Muted
+                    }
+                },
+            ))
+            .child(status_badge(
+                format!("{} {}", nsh_core::t!("system2_abnormal"), abnormal),
+                move || {
+                    if abnormal > 0 {
+                        Tone::Danger
+                    } else {
+                        Tone::Muted
+                    }
+                },
+            ));
+    }
+    let mut col = card().w_full().gap(px(8.0)).child(header);
     if let Some(message) = message {
         col = col.child(inline_alert(message, || Tone::Warning));
     }
@@ -2437,7 +2580,13 @@ fn hosts_card(state: ToolboxState) -> View {
                 )
                 .child(status_badge(
                     move || nsh_core::t!("toolbox.hosts_entries", n = entries_count()).to_string(),
-                    || Tone::Muted,
+                    move || {
+                        if entries_count() > 0 {
+                            Tone::Info
+                        } else {
+                            Tone::Muted
+                        }
+                    },
                 )),
         )
         .child(
@@ -2690,7 +2839,7 @@ fn swap_devices_view(devices: &[SwapDevice]) -> View {
             let priority = device.priority.to_string();
             table_row()
                 .child(grow_cell(td_mono(path)))
-                .child(fixed_cell(td_muted(kind), 90.0))
+                .child(fixed_cell(status_badge(kind, || Tone::Info), 90.0))
                 .child(fixed_cell(td(size), 100.0))
                 .child(fixed_cell(td(used), 100.0))
                 .child(fixed_cell(td_muted(priority), 70.0))

@@ -164,10 +164,24 @@ fn status_label(status: Option<&str>) -> String {
 
 fn status_tone(status: Option<&str>) -> Tone {
     match status {
-        Some("success") => Tone::Success,
+        Some("success") | Some("running") => Tone::Success,
         Some("failed") | Some("timeout") => Tone::Danger,
-        Some("running") => Tone::Info,
         _ => Tone::Muted,
+    }
+}
+
+fn next_run_tone(enabled: bool, next_run: Option<i64>) -> Tone {
+    let Some(ts) = next_run.filter(|ts| *ts > 0) else {
+        return Tone::Muted;
+    };
+    if !enabled {
+        return Tone::Muted;
+    }
+    let now = (crate::now_ms() / 1000) as i64;
+    if ts.saturating_sub(now) <= 300 {
+        Tone::Warning
+    } else {
+        Tone::Info
     }
 }
 
@@ -808,13 +822,31 @@ fn cron_row(st: CronState, job: ManagedJob) -> View {
                 .child(td(name.clone()))
                 .child(td_muted(summary)),
         )
-        .child(view().w(px(92.0)).flex_none().child(td(kind_label(&kind))))
-        .child(view().w(px(140.0)).flex_none().child(td_mono(schedule)))
+        .child(
+            view()
+                .w(px(92.0))
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .child(status_badge(kind_label(&kind), || Tone::Info)),
+        )
+        .child(
+            view()
+                .w(px(140.0))
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .child(status_badge(schedule, || Tone::Info)),
+        )
         .child(
             view()
                 .w(px(135.0))
                 .flex_none()
-                .child(td_muted(format_time(next_run))),
+                .flex_row()
+                .items_center()
+                .child(status_badge(format_time(next_run), move || {
+                    next_run_tone(enabled, next_run)
+                })),
         )
         .child(view().w(px(110.0)).flex_none().child(status_badge(
             move || status_label(last_status),
@@ -940,14 +972,30 @@ fn crontab_card(st: CronState) -> View {
                         crontab_jobs,
                         |job: &CrontabJob| job.line_no,
                         move |item: ReadSignal<CrontabJob>, _| {
-                            td_mono(move || {
-                                let job = item.get();
-                                format!(
-                                    "{} {} {}",
-                                    if job.enabled { "" } else { "#zaook-off# " },
-                                    job.schedule,
-                                    job.command
-                                )
+                            dynamic(move || {
+                                let enabled = item.get().enabled;
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .child(status_badge(
+                                        if enabled {
+                                            nsh_core::t!("cron.enabled")
+                                        } else {
+                                            nsh_core::t!("cron.disabled")
+                                        },
+                                        move || if enabled { Tone::Success } else { Tone::Muted },
+                                    ))
+                                    .child(td_mono(move || {
+                                        let job = item.get();
+                                        format!(
+                                            "{} {} {}",
+                                            if job.enabled { "" } else { "#zaook-off# " },
+                                            job.schedule,
+                                            job.command
+                                        )
+                                    }))
                             })
                         },
                     ))
@@ -1080,6 +1128,17 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
     let loaded = state.loaded;
     let error = state.error;
     let jobs = state.jobs;
+    let enabled_count = move || jobs.with(|items| items.iter().filter(|job| job.enabled).count());
+    let abnormal_count = move || {
+        jobs.with(|items| {
+            items
+                .iter()
+                .filter(|job| {
+                    matches!(job.last_status.as_deref(), Some("failed") | Some("timeout"))
+                })
+                .count()
+        })
+    };
     let busy = state.busy;
     let toast = state.toast;
 
@@ -1124,7 +1183,40 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
-                            .child(filter_bar)
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(filter_bar)
+                                    .child(status_badge(
+                                        move || {
+                                            format!(
+                                                "{} {}",
+                                                nsh_core::t!("cron.enabled"),
+                                                enabled_count()
+                                            )
+                                        },
+                                        || Tone::Success,
+                                    ))
+                                    .child(status_badge(
+                                        move || {
+                                            format!(
+                                                "{} {}",
+                                                nsh_core::t!("system2_abnormal"),
+                                                abnormal_count()
+                                            )
+                                        },
+                                        move || {
+                                            if abnormal_count() > 0 {
+                                                Tone::Danger
+                                            } else {
+                                                Tone::Muted
+                                            }
+                                        },
+                                    )),
+                            )
                             .child(when(
                                 move || busy.get(),
                                 move || td_muted(nsh_core::t!("cron.loading_action")),
@@ -1523,74 +1615,83 @@ fn logs_dialog(
         ))
         .child(dynamic(move || match selected_log.get() {
             None => None,
-            Some(log) => Some(
-                view()
-                    .w_full()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(12.0))
-                            .child(td_muted(nsh_core::t!("cron.log_run_id", id = log.id)))
-                            .child(td_muted(nsh_core::t!(
-                                "cron.log_exit_code",
-                                code = log
-                                    .exit_code
-                                    .map(|c| c.to_string())
-                                    .unwrap_or_else(|| "-".into())
-                            )))
-                            .child(td_muted(nsh_core::t!(
-                                "cron.log_duration",
-                                duration = duration_label(log.duration_ms)
-                            )))
-                            .child(td_muted(nsh_core::t!(
-                                "cron.log_trigger",
-                                trigger = trigger_label(&log.triggered_by)
-                            ))),
-                    )
-                    .child(field_group(
-                        nsh_core::t!("cron.log_stdout").to_string(),
-                        scroll()
-                            .w_full()
-                            .h(px(130.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .bg(move || theme().background)
-                            .child(
-                                scroll().horizontal().w_full().child(
-                                    text(log.stdout.clone())
-                                        .text_size(px(11.0))
-                                        .line_height(px(17.0))
-                                        .text_color(move || theme().foreground),
+            Some(log) => {
+                let exit_label = nsh_core::t!(
+                    "cron.log_exit_code",
+                    code = log
+                        .exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "-".into())
+                );
+                let exit_tone = match log.exit_code {
+                    Some(0) => Tone::Success,
+                    Some(_) => Tone::Danger,
+                    None => Tone::Muted,
+                };
+                Some(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(td_muted(nsh_core::t!("cron.log_run_id", id = log.id)))
+                                .child(status_badge(exit_label, move || exit_tone))
+                                .child(td_muted(nsh_core::t!(
+                                    "cron.log_duration",
+                                    duration = duration_label(log.duration_ms)
+                                )))
+                                .child(td_muted(nsh_core::t!(
+                                    "cron.log_trigger",
+                                    trigger = trigger_label(&log.triggered_by)
+                                ))),
+                        )
+                        .child(field_group(
+                            nsh_core::t!("cron.log_stdout").to_string(),
+                            scroll()
+                                .w_full()
+                                .h(px(130.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().background)
+                                .child(
+                                    scroll().horizontal().w_full().child(
+                                        text(log.stdout.clone())
+                                            .text_size(px(11.0))
+                                            .line_height(px(17.0))
+                                            .text_color(move || theme().foreground),
+                                    ),
                                 ),
-                            ),
-                        None,
-                    ))
-                    .child(field_group(
-                        nsh_core::t!("cron.log_stderr").to_string(),
-                        scroll()
-                            .w_full()
-                            .h(px(100.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .bg(move || theme().background)
-                            .child(
-                                scroll().horizontal().w_full().child(
-                                    text(log.stderr.clone())
-                                        .text_size(px(11.0))
-                                        .line_height(px(17.0))
-                                        .text_color(move || tone_fg(Tone::Danger)),
+                            None,
+                        ))
+                        .child(field_group(
+                            nsh_core::t!("cron.log_stderr").to_string(),
+                            scroll()
+                                .w_full()
+                                .h(px(100.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().background)
+                                .child(
+                                    scroll().horizontal().w_full().child(
+                                        text(log.stderr.clone())
+                                            .text_size(px(11.0))
+                                            .line_height(px(17.0))
+                                            .text_color(move || tone_fg(Tone::Danger)),
+                                    ),
                                 ),
-                            ),
-                        None,
-                    ))
-                    .into_element(),
-            ),
+                            None,
+                        ))
+                        .into_element(),
+                )
+            }
         }));
     let footer = actions()
         .child(button_secondary(
@@ -1758,24 +1859,23 @@ mod tests {
                 .any(|item| matches!(item, MountItem::Text { text, .. } if text.text.contains(key)))
         };
         let press = |core: &mut Core<ApproxTextEngine>, items: &[MountItem], key: &str| {
-            let mut node = items
-                .iter()
-                .rev()
-                .find_map(|item| match item {
-                    MountItem::Text { id, text, .. } if text.text.ends_with(key) => Some(*id),
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("missing pressable label: {key}"));
-            while !core.listens(node, nsh_core::EventKind::Press) {
-                node = items
-                    .iter()
-                    .rev()
-                    .find_map(|item| match item {
+            let pressable = items.iter().rev().find_map(|item| {
+                let MountItem::Text { id, text, .. } = item else {
+                    return None;
+                };
+                if !text.text.ends_with(key) {
+                    return None;
+                }
+                let mut node = *id;
+                while !core.listens(node, nsh_core::EventKind::Press) {
+                    node = items.iter().rev().find_map(|item| match item {
                         MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
                         _ => None,
-                    })
-                    .unwrap();
-            }
+                    })?;
+                }
+                Some(node)
+            });
+            let node = pressable.unwrap_or_else(|| panic!("missing pressable label: {key}"));
             core.component_event(
                 node,
                 nsh_core::EventKind::Press,

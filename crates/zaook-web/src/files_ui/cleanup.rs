@@ -200,16 +200,7 @@ fn group_card(pending: Signal<BTreeMap<String, u64>>, group: CleanupGroup) -> Vi
                                         },
                                         move || {
                                             let reason = reason.clone();
-                                            nsh_core::prelude::view()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
-                                                .rounded(px(999.0))
-                                                .bg(move || theme().muted)
-                                                .child(
-                                                    text(reason).text_size(px(10.5)).text_color(
-                                                        move || theme().muted_foreground,
-                                                    ),
-                                                )
+                                            status_badge(reason, || Tone::Info)
                                         },
                                     )),
                             )
@@ -462,6 +453,15 @@ impl BinItem {
             _ => "操作中或已中断，请刷新核对",
         }
     }
+
+    fn tone(&self) -> Tone {
+        match self.status.as_str() {
+            "stored" => Tone::Success,
+            "restored" | "purged" => Tone::Info,
+            "expired" | "failed" => Tone::Danger,
+            _ => Tone::Warning,
+        }
+    }
 }
 
 fn verification(before: Option<u64>, after: Option<u64>) -> String {
@@ -577,10 +577,12 @@ pub(super) fn submit(state: Files, op: &Operation) {
 
 fn bin_row(state: &Files, item: &BinItem, can_write: bool) -> View {
     use crate::hub_ui::{muted_text, paragraph, stamp};
+    let status_label = item.label();
+    let status_tone = item.tone();
     let mut line = row()
         .w_full()
         .flex_wrap()
-        .child(heading(item.label()))
+        .child(status_badge(status_label, move || status_tone))
         .child(hint(fmt_bytes(item.allocated)));
     if can_write && item.active() {
         let action = state.action;

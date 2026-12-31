@@ -152,10 +152,18 @@ impl Library {
             .border_b_1()
             .border_color(move || theme().border)
             .child(
-                text(name.clone())
-                    .max_w_full()
-                    .truncate()
-                    .text_size(px(13.0)),
+                row()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(
+                        text(name.clone())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .max_w_full()
+                            .truncate()
+                            .text_size(px(13.0)),
+                    )
+                    .child(status_badge(t!("terminal_ui.record"), || Tone::Info)),
             )
             .child(hint(format!(
                 "{} · {}",
@@ -423,6 +431,30 @@ fn player(cast: Rc<Cast>, selected: Signal<Option<Rc<Cast>>>) -> impl IntoElemen
                         .flex_1()
                         .truncate(),
                 )
+                .child(status_badge(
+                    move || {
+                        if playing.get() {
+                            t!("system2_playing")
+                        } else if duration > 0.0 && position.get() >= duration {
+                            t!("system2_finished")
+                        } else if position.get() > 0.0 {
+                            t!("system2_paused")
+                        } else {
+                            t!("system2_ready")
+                        }
+                    },
+                    move || {
+                        if playing.get() {
+                            Tone::Success
+                        } else if duration > 0.0 && position.get() >= duration {
+                            Tone::Muted
+                        } else if position.get() > 0.0 {
+                            Tone::Warning
+                        } else {
+                            Tone::Info
+                        }
+                    },
+                ))
                 .child(action(t!("terminal_ui.close"), close)),
         )
         .child(
