@@ -1193,13 +1193,14 @@ async fn create(
                 ));
             }
         }
-        if input.seed_index {
-            let _ = seed_index_file(&site);
-        }
         let db = access.state.db.clone();
         let paths = WebsitePaths::from_env();
         let _guard = SITE_CHANGES.lock().await;
-        create_site(&db, &paths, &site).await
+        let created = create_site(&db, &paths, &site).await?;
+        if input.seed_index {
+            let _ = seed_index_file(&created);
+        }
+        Ok(created)
     }
     .await;
     let data = access
@@ -2444,6 +2445,22 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "website_root_unavailable");
         assert!(list_sites(&db).await.unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn seed_index_after_create_site_uses_created_root() {
+        let dir = temp_dir("seed-after-create");
+        let db = Db::open_async(dir.join("test.db")).await.unwrap();
+        let p = paths(&dir, 0, 0);
+        let root = dir.join("www").join("seed");
+        let mut input = sample_input();
+        input.root_dir = root.to_string_lossy().into_owned();
+        let created = create_site(&db, &p, &validate_input(&input).unwrap())
+            .await
+            .unwrap();
+        assert!(seed_index_file(&created).is_ok());
+        assert!(root.join("index.html").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 
