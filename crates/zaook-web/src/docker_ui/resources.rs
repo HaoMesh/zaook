@@ -70,11 +70,13 @@ fn image_row(state: DockerState, img: ImageView) -> View {
                         .flex_wrap()
                         .gap(px(12.0))
                         .child(
-                            text(img.short_id.clone())
+                            text(img.short_id)
+                                .tooltip(text_tooltip(img.id.clone()))
                                 .text_size(px(12.0))
                                 .font_family(mono_font)
                                 .text_color(move || theme().muted_foreground),
                         )
+                        .child(state.copy_resource(t!("system5_copy_id"), img.id))
                         .child(
                             text(img.size.clone())
                                 .text_size(px(12.0))
@@ -234,11 +236,13 @@ fn network_row(state: DockerState, net: NetworkView) -> View {
                 .text_color(move || theme().foreground),
         )
         .child(
-            text(net.short_id.clone())
+            text(net.short_id)
+                .tooltip(text_tooltip(net.id.clone()))
                 .text_size(px(12.0))
                 .font_family(mono_font)
                 .text_color(move || theme().muted_foreground),
-        );
+        )
+        .child(state.copy_resource(t!("system5_copy_id"), net.id));
     if net.internal {
         title_row = title_row.child(status_badge(t!("docker_ui.badge_internal"), || Tone::Info));
     }
@@ -429,15 +433,26 @@ fn volume_row(state: DockerState, vol: VolumeView) -> View {
     let mut detail_col = view().w_full().flex_col().gap(px(4.0));
     if !vol.mountpoint.trim().is_empty() {
         detail_col = detail_col.child(
-            text(t!(
-                "docker_ui.volume_mountpoint",
-                path = vol.mountpoint.clone()
-            ))
-            .w_full()
-            .truncate()
-            .text_size(px(12.0))
-            .font_family(mono_font)
-            .text_color(move || theme().muted_foreground),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(t!(
+                        "docker_ui.volume_mountpoint",
+                        path = vol.mountpoint.clone()
+                    ))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .tooltip(text_tooltip(vol.mountpoint.clone()))
+                    .text_size(px(12.0))
+                    .font_family(mono_font)
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(state.copy_resource(t!("files_ui.copy_path"), vol.mountpoint)),
         );
     }
     if !vol.created_at.trim().is_empty() {
@@ -643,7 +658,13 @@ pub(super) fn pull_overlay(state: DockerState) -> impl IntoElement {
                                 move || st_cancel_btn.close_pull_image(),
                             ))
                             .child(button_primary_state(
-                                t!("docker_ui.pull_submit"),
+                                move || {
+                                    if busy.get() {
+                                        t!("infra4_processing")
+                                    } else {
+                                        t!("docker_ui.pull_submit")
+                                    }
+                                },
                                 move || busy.get(),
                                 move || st_submit.submit_pull_image(),
                             )),

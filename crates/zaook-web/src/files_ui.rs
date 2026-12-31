@@ -19,12 +19,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::icons::Icon;
 use crate::monitor::fmt_bytes;
 use crate::ui::{
     Tone, button_danger, button_danger_outline, button_primary_state, button_secondary,
     button_secondary_state, card, filter_chip, icon_button, icon_button_danger, inline_alert,
     label_button, modal, status_badge, text_field,
 };
+use crate::ui_layout::text_tooltip;
 
 use actions::Action;
 use panes::Pane;
@@ -326,16 +328,63 @@ impl FilesState {
     }
 }
 
-pub(super) fn copy_text(text: &str) -> Result<(), String> {
+pub(super) fn copy_text(owner: Owner, text: &str, report: impl FnOnce(Tone, String) + 'static) {
+    let done = move |result: Result<(), String>| match result {
+        Ok(()) => report(Tone::Success, nsh_core::t!("system5_copy_done")),
+        Err(reason) => report(
+            Tone::Danger,
+            nsh_core::t!("system5_copy_failed", reason = reason),
+        ),
+    };
     #[cfg(target_arch = "wasm32")]
-    {
-        browser::copy_text(text)
+    match browser::copy_text(text) {
+        Ok(write) => crate::spawn_root(owner, async move {
+            done(write.await.map(|_| ()).map_err(browser::clipboard_error));
+        }),
+        Err(error) => done(Err(error)),
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = text;
-        Err(nsh_core::t!("files_ui.copy_browser_only"))
+        let _ = (owner, text);
+        done(Err(nsh_core::t!("system5_copy_browser_only")));
     }
+}
+
+pub(super) fn copy_button(
+    label: String,
+    value: impl Fn() -> String + 'static,
+    report: impl Fn(Tone, String) + Clone + 'static,
+) -> nsh_base::ButtonElement {
+    let owner = Owner::current();
+    icon_button(
+        Icon::Copy,
+        label.clone(),
+        || false,
+        || false,
+        move || {
+            copy_text(owner, &value(), report.clone());
+        },
+    )
+    .tooltip(text_tooltip(label))
+}
+
+pub(super) fn inline_feedback(notice: Signal<Option<(Tone, String)>>) -> impl IntoElement {
+    when(
+        move || notice.with(Option::is_some),
+        move || {
+            inline_alert(
+                move || {
+                    notice.with(|entry| {
+                        entry
+                            .as_ref()
+                            .map(|(_, msg)| msg.clone())
+                            .unwrap_or_default()
+                    })
+                },
+                move || notice.with(|entry| entry.as_ref().map_or(Tone::Muted, |(tone, _)| *tone)),
+            )
+        },
+    )
 }
 
 fn encode(input: &str) -> String {
@@ -440,7 +489,12 @@ pub(super) fn files_page(
     } else {
         state.refresh();
     }
-    let FilesState { notice, .. } = *state;
+    let FilesState {
+        notice,
+        busy,
+        action,
+        ..
+    } = *state;
     let panes = state.clone();
     let resize_move = state.clone();
     let resize_up = state.clone();
@@ -460,6 +514,10 @@ pub(super) fn files_page(
                 if kb.quicklook.get_untracked()
                     || kb.ctx.with(Option::is_some)
                     || kb.analysis.get_untracked()
+                    || kb.action.with_untracked(Option::is_some)
+                    || kb.batch_rename.with_untracked(Option::is_some)
+                    || kb.editor.is_open()
+                    || kb.search.is_open()
                 {
                     return;
                 }
@@ -529,6 +587,10 @@ pub(super) fn files_page(
                         notice.set(None)
                     }))
             },
+        ))
+        .child(when(
+            move || busy.get() && action.with(Option::is_none),
+            || crate::ui_layout::loading_state(nsh_core::t!("infra4_processing")),
         ))
         .child(panes::manager(panes.clone(), open_for_manager.clone()))
         .on_mouse_move(move |e: &MouseEvent| {

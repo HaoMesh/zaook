@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui_layout::{empty_state, loading_state, text_tooltip};
 
 pub(super) fn row() -> View {
     view().flex_row().items_center().gap(px(6.0))
@@ -169,9 +170,17 @@ fn toolbar(state: State) -> View {
             || status_badge(t!("terminal_ui.creating"), || Tone::Warning),
         ))
         .child(view().flex_1())
-        .child(button_primary(t!("terminal_ui.new_tab"), move || {
-            new_tab.new_tab()
-        }))
+        .child(button_primary_state(
+            move || {
+                if pending.get() > 0 {
+                    t!("terminal_ui.creating")
+                } else {
+                    t!("terminal_ui.new_tab")
+                }
+            },
+            move || pending.get() > 0,
+            move || new_tab.new_tab(),
+        ))
         .child(
             button()
                 .h(px(30.0))
@@ -247,6 +256,7 @@ pub(super) fn short_path(path: &str) -> String {
 
 fn tabs(state: State) -> AnyElement {
     let active = state.active;
+    let pending = state.pending;
     dynamic(move || {
         state.revision.get();
         if state.tabs.borrow().is_empty() {
@@ -258,7 +268,7 @@ fn tabs(state: State) -> AnyElement {
             let label = state.clone();
             let select = state.clone();
             let close = state.clone();
-            let count = tab.panes.len();
+            let close_label = t!("system5_terminal_close_tab_label", id = id);
             strip = strip.child(
                 row()
                     .gap(px(0.0))
@@ -311,12 +321,12 @@ fn tabs(state: State) -> AnyElement {
                             .h(px(30.0))
                             .justify_center()
                             .hover(|s| s.bg(move || theme().destructive.opacity(0.14)))
+                            .accessibility_label(close_label.clone())
+                            .tooltip(text_tooltip(close_label))
+                            .disabled(move || pending.get() > 0)
+                            .disabled_style(|s| s.opacity(0.5))
                             .on_press(move || {
-                                if count > 1 {
-                                    close.confirm.set(Some(Rc::new(Confirm::Close(id, count))));
-                                } else {
-                                    close.close_tab(id);
-                                }
+                                close.request_close(id, None);
                             })
                             .child(text("×").text_size(px(16.0))),
                     ),
@@ -382,6 +392,7 @@ pub(crate) fn terminal_page(
         confirm,
         notice,
         keyboard_enabled,
+        pending,
         ..
     } = *state;
     let open_files: OpenFiles = Rc::new(open_files);
@@ -425,17 +436,23 @@ pub(crate) fn terminal_page(
                     let tabs = workspace.tabs.borrow();
                     if let Some(tab) = tabs.iter().find(|t| t.id == id) {
                         panes::workspace(workspace.clone(), tab, open_files.clone())
+                    } else if pending.get() > 0 {
+                        loading_state(t!("terminal_ui.creating")).flex_1()
                     } else {
                         let add = workspace.clone();
-                        card()
-                            .flex_1()
-                            .items_center()
-                            .justify_center()
-                            .child(heading(t!("terminal_ui.empty")))
-                            .child(hint(t!("terminal_ui.empty_hint")))
-                            .child(button_primary(t!("terminal_ui.new_tab"), move || {
-                                add.new_tab()
-                            }))
+                        empty_state(
+                            t!("terminal_ui.empty"),
+                            Some(t!("terminal_ui.empty_hint")),
+                            Some(
+                                button_primary_state(
+                                    t!("terminal_ui.new_tab"),
+                                    move || pending.get() > 0,
+                                    move || add.new_tab(),
+                                )
+                                .into_element(),
+                            ),
+                        )
+                        .flex_1()
                     }
                 }))
                 .child(dynamic(move || {

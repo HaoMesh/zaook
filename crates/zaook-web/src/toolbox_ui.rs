@@ -8,14 +8,17 @@ use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::files_ui::{copy_button, inline_feedback};
 use crate::monitor::fmt_bytes;
+use crate::process_ui::danger_confirm_button;
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state, card,
     field_group, filter_chip, inline_alert, kv_row, modal_frame, status_badge, text_field,
 };
 use crate::ui_layout::{
     SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
-    loading_state, page_shell, table_head, table_panel, table_row, td, td_mono, td_muted, th,
+    loading_state, page_shell, table_head, table_panel, table_row, td, td_mono, td_muted,
+    text_tooltip, th,
 };
 
 const API: &str = "/api/v1/toolbox";
@@ -485,7 +488,7 @@ impl ToolboxState {
         self.cleanup_busy.set(true);
         self.cleanup_error.set(None);
         self.cleanup_notice.set(None);
-        self.confirm_open.set(false);
+        self.cleanup_result.set(None);
         spawn(async move {
             let result = crate::api_post_authed::<CleanupRunResult>(
                 &format!("{API}/cleanup"),
@@ -495,14 +498,33 @@ impl ToolboxState {
             self.cleanup_busy.set(false);
             match result {
                 Ok(data) => {
-                    let total = data.total_freed_bytes;
-                    self.cleanup_result.set(Some(data));
-                    self.cleanup_notice
-                        .set(Some(SharedString::from(nsh_core::t!(
-                            "toolbox.cleanup_done",
-                            bytes = fmt_bytes(total)
-                        ))));
-                    self.load_preview();
+                    if data.ok {
+                        self.cleanup_notice
+                            .set(Some(SharedString::from(nsh_core::t!(
+                                "toolbox.cleanup_done",
+                                bytes = fmt_bytes(data.total_freed_bytes)
+                            ))));
+                    }
+                    if data.ok || data.results.iter().any(|item| item.ok) {
+                        self.confirm_open.set(false);
+                        self.cleanup_result.set(Some(data));
+                        self.load_preview();
+                    } else {
+                        let reasons = data
+                            .results
+                            .iter()
+                            .map(|item| {
+                                format!("{}：{}", cleanup_item_label(&item.id), item.message)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.cleanup_error
+                            .set(Some(SharedString::from(if reasons.is_empty() {
+                                nsh_core::t!("toolbox.cleanup_result_failed")
+                            } else {
+                                reasons
+                            })));
+                    }
                 }
                 Err(error) => self.cleanup_error.set(Some(SharedString::from(error))),
             }
@@ -716,6 +738,7 @@ impl ToolboxState {
             return;
         }
         if action != "start" {
+            self.sup_error.set(None);
             self.sup_confirm.set(Some((name, action)));
             return;
         }
@@ -723,6 +746,9 @@ impl ToolboxState {
     }
 
     fn execute_program_action(self, name: String, action: &'static str) {
+        if self.sup_busy.get_untracked() || read_only() {
+            return;
+        }
         self.sup_busy.set(true);
         self.sup_error.set(None);
         self.sup_notice.set(None);
@@ -745,6 +771,7 @@ impl ToolboxState {
                     } else {
                         data.message
                     };
+                    self.sup_confirm.set(None);
                     self.sup_notice.set(Some(SharedString::from(message)));
                     self.load_programs();
                 }
@@ -914,6 +941,7 @@ impl ToolboxState {
         if self.swap_busy.get_untracked() || read_only() {
             return;
         }
+        self.swap_error.set(None);
         self.swap_confirm.set(true);
     }
 
@@ -921,7 +949,6 @@ impl ToolboxState {
         if self.swap_busy.get_untracked() || read_only() {
             return;
         }
-        self.swap_confirm.set(false);
         self.swap_error.set(None);
         self.swap_notice.set(None);
         self.swap_busy.set(true);
@@ -930,6 +957,7 @@ impl ToolboxState {
             self.swap_busy.set(false);
             match result {
                 Ok(()) => {
+                    self.swap_confirm.set(false);
                     self.swap_notice.set(Some(SharedString::from(nsh_core::t!(
                         "toolbox.swap_removed"
                     ))));
@@ -1154,6 +1182,8 @@ fn port_card(state: ToolboxState) -> View {
 
 fn port_result_view(result: PortResult) -> View {
     let reachable = result.reachable;
+    let copied = signal(None);
+    let resolved_address = result.resolved_address;
     view()
         .w_full()
         .min_w(px(0.0))
@@ -1192,14 +1222,32 @@ fn port_result_view(result: PortResult) -> View {
                         .text_color(move || theme().foreground),
                 ),
         )
-        .child(kv_row(
-            nsh_core::t!("toolbox.resolved_address").to_string(),
-            if result.resolved_address.is_empty() {
-                nsh_core::t!("common.unknown").to_string()
-            } else {
-                result.resolved_address.clone()
-            },
-        ))
+        .child(if resolved_address.is_empty() {
+            kv_row(
+                nsh_core::t!("toolbox.resolved_address"),
+                nsh_core::t!("common.unknown"),
+            )
+        } else {
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    kv_row(
+                        nsh_core::t!("toolbox.resolved_address"),
+                        resolved_address.clone(),
+                    )
+                    .flex_1(),
+                )
+                .child(copy_button(
+                    nsh_core::t!("system5_copy_address"),
+                    move || resolved_address.clone(),
+                    move |tone, msg| copied.set(Some((tone, msg))),
+                ))
+        })
+        .child(inline_feedback(copied))
         .child(kv_row(
             nsh_core::t!("toolbox.latency").to_string(),
             format!("{:.2} ms", result.latency_ms),
@@ -1264,6 +1312,7 @@ fn dns_card(state: ToolboxState) -> View {
 
 fn dns_result_view(result: DnsResult) -> View {
     let resolved = result.resolved;
+    let copied = signal(None);
     let mut col = view()
         .w_full()
         .min_w(px(0.0))
@@ -1297,10 +1346,18 @@ fn dns_result_view(result: DnsResult) -> View {
                 ))
                 .child(
                     text(result.domain.clone())
+                        .max_w_full()
+                        .truncate()
+                        .tooltip(text_tooltip(result.domain.clone()))
                         .text_size(px(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().foreground),
                 )
+                .child(copy_button(
+                    nsh_core::t!("system5_copy_domain"),
+                    move || result.domain.clone(),
+                    move |tone, msg| copied.set(Some((tone, msg))),
+                ))
                 .child(
                     text(format!(
                         "{}: {}",
@@ -1325,34 +1382,39 @@ fn dns_result_view(result: DnsResult) -> View {
                 ),
         )
         .child(record_line(
-            nsh_core::t!("toolbox.record_a").to_string(),
-            result.a.clone(),
+            nsh_core::t!("toolbox.record_a"),
+            result.a,
+            copied,
         ))
         .child(record_line(
-            nsh_core::t!("toolbox.record_aaaa").to_string(),
-            result.aaaa.clone(),
+            nsh_core::t!("toolbox.record_aaaa"),
+            result.aaaa,
+            copied,
         ))
         .child(record_line(
-            nsh_core::t!("toolbox.record_cname").to_string(),
-            result.cname.clone(),
+            nsh_core::t!("toolbox.record_cname"),
+            result.cname,
+            copied,
         ))
         .child(record_line(
-            nsh_core::t!("toolbox.record_txt").to_string(),
-            result.txt.clone(),
-        ));
+            nsh_core::t!("toolbox.record_txt"),
+            result.txt,
+            copied,
+        ))
+        .child(inline_feedback(copied));
     if !result.errors.is_empty() {
         col = col.child(inline_alert(result.errors.join("；"), || Tone::Warning));
     }
     col
 }
 
-fn record_line(label: String, values: Vec<String>) -> View {
+fn record_line(label: String, values: Vec<String>, copied: Signal<Option<(Tone, String)>>) -> View {
     let joined = if values.is_empty() {
-        nsh_core::t!("common.unknown").to_string()
+        nsh_core::t!("common.unknown")
     } else {
         values.join("  ·  ")
     };
-    view()
+    let mut row = view()
         .w_full()
         .min_w(px(0.0))
         .flex_row()
@@ -1368,12 +1430,22 @@ fn record_line(label: String, values: Vec<String>) -> View {
                 .child(status_badge(label, || Tone::Info)),
         )
         .child(
-            text(joined)
+            text(joined.clone())
                 .flex_1()
                 .min_w(px(0.0))
+                .truncate()
+                .tooltip(text_tooltip(joined))
                 .text_size(px(12.0))
                 .text_color(move || theme().foreground),
-        )
+        );
+    if !values.is_empty() {
+        row = row.child(copy_button(
+            nsh_core::t!("system5_copy_dns_records"),
+            move || values.join("\n"),
+            move |tone, msg| copied.set(Some((tone, msg))),
+        ));
+    }
+    row
 }
 
 fn trace_card(state: ToolboxState) -> View {
@@ -1984,6 +2056,14 @@ fn cleanup_result_view(result: CleanupRunResult) -> View {
         )
 }
 
+fn modal_error(error: Message) -> impl IntoElement {
+    dynamic(move || {
+        error
+            .get()
+            .map(|reason| inline_alert(reason, || Tone::Danger))
+    })
+}
+
 fn supervisor_confirm_modal(state: ToolboxState) -> AnyElement {
     let Some((name, action)) = state.sup_confirm.get_untracked() else {
         return view().into_element();
@@ -2012,7 +2092,8 @@ fn supervisor_confirm_modal(state: ToolboxState) -> AnyElement {
         .child(inline_alert(
             nsh_core::t!("toolbox.supervisor_confirm_warning"),
             || Tone::Danger,
-        ));
+        ))
+        .child(modal_error(state.sup_error));
     let footer = action_group()
         .w_full()
         .justify_end()
@@ -2021,12 +2102,15 @@ fn supervisor_confirm_modal(state: ToolboxState) -> AnyElement {
             move || state.sup_busy.get(),
             move || cancel(),
         ))
-        .child(button_danger_outline(
-            nsh_core::t!("toolbox.supervisor_confirm_btn"),
-            move || state.sup_busy.get() || read_only(),
+        .child(when(
+            || !read_only(),
             move || {
-                state.sup_confirm.set(None);
-                st_exec.execute_program_action(name.clone(), action);
+                let name = name.clone();
+                danger_confirm_button(
+                    nsh_core::t!("toolbox.supervisor_confirm_btn"),
+                    state.sup_busy,
+                    move || st_exec.execute_program_action(name.clone(), action),
+                )
             },
         ));
     modal_frame(
@@ -2087,7 +2171,8 @@ fn cleanup_confirm_modal(state: ToolboxState) -> impl IntoElement {
         .child(inline_alert(
             nsh_core::t!("toolbox.cleanup_confirm_warning"),
             || Tone::Danger,
-        ));
+        ))
+        .child(modal_error(state.cleanup_error));
     let footer = action_group()
         .w_full()
         .justify_end()
@@ -2096,10 +2181,15 @@ fn cleanup_confirm_modal(state: ToolboxState) -> impl IntoElement {
             move || state.cleanup_busy.get(),
             move || cancel(),
         ))
-        .child(button_danger_outline(
-            nsh_core::t!("toolbox.cleanup_confirm_btn"),
-            move || state.cleanup_busy.get() || read_only(),
-            move || state.run_cleanup(),
+        .child(when(
+            || !read_only(),
+            move || {
+                danger_confirm_button(
+                    nsh_core::t!("toolbox.cleanup_confirm_btn"),
+                    state.cleanup_busy,
+                    move || state.run_cleanup(),
+                )
+            },
         ));
     modal_frame(
         ModalFrame::new(
@@ -2879,7 +2969,8 @@ fn swap_remove_confirm_modal(state: ToolboxState) -> impl IntoElement {
         .child(inline_alert(
             nsh_core::t!("toolbox.swap_confirm_warning"),
             || Tone::Danger,
-        ));
+        ))
+        .child(modal_error(state.swap_error));
     let footer = action_group()
         .w_full()
         .justify_end()
@@ -2888,10 +2979,15 @@ fn swap_remove_confirm_modal(state: ToolboxState) -> impl IntoElement {
             move || state.swap_busy.get(),
             move || cancel(),
         ))
-        .child(button_danger_outline(
-            nsh_core::t!("toolbox.swap_confirm_btn"),
-            move || state.swap_busy.get() || read_only(),
-            move || state.remove_swap(),
+        .child(when(
+            || !read_only(),
+            move || {
+                danger_confirm_button(
+                    nsh_core::t!("toolbox.swap_confirm_btn"),
+                    state.swap_busy,
+                    move || state.remove_swap(),
+                )
+            },
         ));
     modal_frame(
         ModalFrame::new(

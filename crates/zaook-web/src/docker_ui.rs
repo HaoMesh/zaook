@@ -18,11 +18,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::encode_segment;
+use crate::files_ui::copy_button;
+use crate::process_ui::danger_confirm_button;
 use crate::ui::mono_font;
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_danger_outline, button_primary, button_secondary,
-    button_secondary_state, card, filter_chip, inline_alert, modal, modal_frame, status_badge,
+    ModalFrame, Tone, button_danger_outline, button_primary, button_secondary_state, card,
+    filter_chip, inline_alert, modal, modal_frame, status_badge,
 };
+use crate::ui_layout::text_tooltip;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(8);
 const NOTICE_TTL: Duration = Duration::from_secs(4);
@@ -347,21 +350,82 @@ pub(super) enum DockerTab {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(super) enum Disruption {
+    Stop,
+    Restart,
+    Pause,
+}
+
+impl Disruption {
+    fn api_value(&self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+            Self::Pause => "pause",
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Stop => t!("docker_ui.btn_stop"),
+            Self::Restart => t!("docker_ui.btn_restart"),
+            Self::Pause => t!("docker_ui.btn_pause"),
+        }
+    }
+
+    fn impact(&self, name: &str) -> String {
+        match self {
+            Self::Stop => t!("system5_docker_stop_impact", name = name),
+            Self::Restart => t!("system5_docker_restart_impact", name = name),
+            Self::Pause => t!("system5_docker_pause_impact", name = name),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum ConfirmModal {
-    ContainerRemove { id: String, name: String },
-    ImageRemove { id: String, label: String },
+    ContainerRemove {
+        id: String,
+        name: String,
+    },
+    ContainerDisruption {
+        id: String,
+        name: String,
+        action: Disruption,
+    },
+    ComposeDisruption {
+        project: String,
+        action: Disruption,
+    },
+    ImageRemove {
+        id: String,
+        label: String,
+    },
     PruneImages,
-    NetworkRemove { id: String, name: String },
-    VolumeRemove { name: String },
+    NetworkRemove {
+        id: String,
+        name: String,
+    },
+    VolumeRemove {
+        name: String,
+    },
     PruneVolumes,
-    ComposeDown { project: String },
-    ComposeRollback { path: String, backup: String },
+    ComposeDown {
+        project: String,
+    },
+    ComposeRollback {
+        path: String,
+        backup: String,
+    },
 }
 
 impl ConfirmModal {
     fn title(&self) -> String {
         match self {
             Self::ContainerRemove { .. } => t!("docker_ui.confirm_container_remove_title"),
+            Self::ContainerDisruption { action, .. } | Self::ComposeDisruption { action, .. } => {
+                action.label()
+            }
             Self::ImageRemove { .. } => t!("docker_ui.confirm_image_remove_title"),
             Self::PruneImages => t!("docker_ui.confirm_prune_images_title"),
             Self::NetworkRemove { .. } => t!("docker_ui.confirm_network_remove_title"),
@@ -380,12 +444,14 @@ impl ConfirmModal {
                     name = name.clone()
                 )
             }
+            Self::ContainerDisruption { name, action, .. } => action.impact(name),
+            Self::ComposeDisruption { project, action } => action.impact(project),
             Self::ImageRemove { label, .. } => {
                 t!("docker_ui.confirm_image_remove_body", name = label.clone())
             }
             Self::PruneImages => t!("docker_ui.confirm_prune_images_body"),
             Self::NetworkRemove { name, .. } => {
-                t!("docker_ui.confirm_network_remove_body", name = name.clone())
+                t!("system5_docker_remove_network_impact", name = name)
             }
             Self::VolumeRemove { name } => {
                 t!("docker_ui.confirm_volume_remove_body", name = name.clone())
@@ -412,6 +478,9 @@ impl ConfirmModal {
             | Self::ImageRemove { .. }
             | Self::NetworkRemove { .. }
             | Self::VolumeRemove { .. } => t!("docker_ui.delete"),
+            Self::ContainerDisruption { action, .. } | Self::ComposeDisruption { action, .. } => {
+                action.label()
+            }
             _ => t!("docker_ui.confirm"),
         }
     }
@@ -461,6 +530,7 @@ pub(crate) struct DockerInner {
     compose_projects: Signal<Vec<ComposeProject>>,
     compose_loaded: Signal<bool>,
     confirm: Signal<Option<ConfirmModal>>,
+    confirm_error: Signal<Option<SharedString>>,
     logs: logs::LogModalState,
     editor: compose::ComposeEditorState,
     pub(super) create_open: Signal<bool>,
@@ -517,6 +587,7 @@ impl DockerState {
                 compose_projects: signal(Vec::new()),
                 compose_loaded: signal(false),
                 confirm: signal(None),
+                confirm_error: signal(None),
                 logs: logs::LogModalState::new(owner),
                 editor: compose::ComposeEditorState::new(owner),
                 create_open: signal(false),
@@ -580,6 +651,18 @@ impl DockerState {
                 }
             });
         });
+    }
+
+    fn copy_resource(&self, label: String, value: String) -> nsh_base::ButtonElement {
+        let st = self.clone();
+        copy_button(
+            label,
+            move || value.clone(),
+            move |tone, msg| match tone {
+                Tone::Danger => st.set_error(msg),
+                _ => st.set_notice(msg),
+            },
+        )
     }
 
     pub(super) fn load_summary(&self, silent: bool, load_active_tab: bool) {
@@ -806,7 +889,10 @@ impl DockerState {
     }
 
     pub(super) fn open_confirm(&self, modal: ConfirmModal) {
-        self.confirm.set(Some(modal));
+        if !self.busy.get_untracked() {
+            self.confirm_error.set(None);
+            self.confirm.set(Some(modal));
+        }
     }
 
     pub(super) fn open_logs(&self, id: String, short_id: String, name: String) {
@@ -940,9 +1026,9 @@ impl DockerState {
         let Some(action) = self.confirm.get_untracked() else {
             return;
         };
+        self.confirm_error.set(None);
         if let ConfirmModal::ComposeRollback { path, backup } = action {
-            self.confirm.set(None);
-            self.editor.execute_rollback(path, backup);
+            self.editor.execute_rollback(self.clone(), path, backup);
             return;
         }
         self.busy.set(true);
@@ -956,6 +1042,24 @@ impl DockerState {
                         "POST",
                         &ep,
                         Some(&json!({ "force": false, "volumes": false, "confirm": true })),
+                    )
+                    .await
+                }
+                ConfirmModal::ContainerDisruption { id, action, .. } => {
+                    let ep = format!("containers/{}/action", encode_segment(&id));
+                    api_req::<ActionMessageData>(
+                        "POST",
+                        &ep,
+                        Some(&json!({"action": action.api_value()})),
+                    )
+                    .await
+                }
+                ConfirmModal::ComposeDisruption { project, action } => {
+                    let ep = format!("compose/{}/action", encode_segment(&project));
+                    api_req::<ActionMessageData>(
+                        "POST",
+                        &ep,
+                        Some(&json!({"action": action.api_value(), "confirm": false})),
                     )
                     .await
                 }
@@ -1009,9 +1113,9 @@ impl DockerState {
                 return;
             }
             st.busy.set(false);
-            st.confirm.set(None);
             match res {
                 Ok(data) => {
+                    st.confirm.set(None);
                     let msg = if data.message.trim().is_empty() {
                         t!("docker_ui.action_done")
                     } else {
@@ -1020,7 +1124,7 @@ impl DockerState {
                     st.set_notice(msg);
                     st.refresh_all(true);
                 }
-                Err(e) => st.set_error(e.message),
+                Err(e) => st.confirm_error.set(Some(SharedString::from(e.message))),
             }
         });
     }
@@ -1180,6 +1284,9 @@ fn status_bar(state: DockerState) -> View {
                     move || refresh_st.refresh_all(false),
                 )),
         )
+        .child(when(busy, || {
+            crate::ui_layout::loading_state(t!("infra4_processing"))
+        }))
         .child(tab_chips(state))
 }
 
@@ -1333,6 +1440,7 @@ fn banners(state: DockerState) -> View {
 
 fn confirm_overlay(state: DockerState) -> AnyElement {
     let confirm = state.confirm;
+    let error = state.confirm_error;
     let busy = state.busy;
     when(
         move || confirm.with(Option::is_some),
@@ -1344,7 +1452,12 @@ fn confirm_overlay(state: DockerState) -> AnyElement {
                     st_close.confirm.set(None);
                 }
             });
-            let title = confirm.get().map(|c| c.title()).unwrap_or_default();
+            let action = confirm.get();
+            let title = action.as_ref().map(ConfirmModal::title).unwrap_or_default();
+            let label = action
+                .as_ref()
+                .map(ConfirmModal::confirm_label)
+                .unwrap_or_else(|| t!("docker_ui.confirm"));
             let body = view()
                 .w_full()
                 .min_w(px(0.0))
@@ -1352,11 +1465,20 @@ fn confirm_overlay(state: DockerState) -> AnyElement {
                 .gap(px(10.0))
                 .child(status_badge(t!("chrome2_command_danger"), || Tone::Danger))
                 .child(
-                    text(move || confirm.get().map(|c| c.body()).unwrap_or_default())
+                    text(action.as_ref().map(ConfirmModal::body).unwrap_or_default())
                         .text_size(px(13.0))
                         .line_height(px(20.0))
                         .text_color(move || theme().muted_foreground),
-                );
+                )
+                .child(when(
+                    move || error.with(Option::is_some),
+                    move || {
+                        inline_alert(
+                            move || error.get().map(|msg| msg.to_string()).unwrap_or_default(),
+                            || Tone::Danger,
+                        )
+                    },
+                ));
             let footer = view()
                 .w_full()
                 .flex_row()
@@ -1364,25 +1486,17 @@ fn confirm_overlay(state: DockerState) -> AnyElement {
                 .justify_end()
                 .flex_wrap()
                 .gap(px(8.0))
-                .child(button_secondary(t!("docker_ui.cancel"), move || {
-                    if !busy.get_untracked() {
-                        confirm.set(None);
-                    }
-                }))
-                .child(button_danger(
+                .child(button_secondary_state(
+                    t!("docker_ui.cancel"),
+                    move || busy.get(),
                     move || {
-                        confirm
-                            .get()
-                            .map(|c| c.confirm_label())
-                            .unwrap_or_else(|| t!("docker_ui.confirm"))
+                        confirm.set(None);
                     },
-                    move || st_exec.execute_confirm(),
-                ));
-            modal_frame(
-                ModalFrame::new(title, 460.0, on_close, body)
-                    .subtitle(t!("system3_docker_confirm_warning"))
-                    .footer(footer),
-            )
+                ))
+                .child(danger_confirm_button(label, busy, move || {
+                    st_exec.execute_confirm()
+                }));
+            modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
         },
     )
     .into_element()
@@ -1484,11 +1598,11 @@ pub(crate) fn page_with_state(state: DockerState) -> View {
                     })),
             ),
         )
-        .child(confirm_overlay(st_confirm))
         .child(compose::editor_overlay(st_editor))
         .child(logs::overlay(st_logs))
         .child(compose::create_overlay(st_create))
         .child(resources::pull_overlay(st_pull))
+        .child(confirm_overlay(st_confirm))
 }
 
 #[cfg(test)]

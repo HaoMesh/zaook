@@ -241,6 +241,15 @@ impl Layout<'_> {
             ..
         } = *pane;
         let broadcast = self.state.broadcast;
+        let pending = self.state.pending;
+        let notice = self.state.notice;
+        let full_path = pane.container.as_ref().unwrap_or(&pane.cwd).clone();
+        let copy_label = if pane.container.is_some() {
+            t!("system5_copy_id")
+        } else {
+            t!("files_ui.copy_path")
+        };
+        let tab = self.tab.id;
         let path = match &pane.container {
             Some(c) => format!("exec:{}", short_container_label(c)),
             None => page::short_path(&pane.cwd),
@@ -250,14 +259,20 @@ impl Layout<'_> {
         let split = |label, dir| {
             let state = self.state.clone();
             let p = pane.clone();
-            action(label, move || {
-                state.create(
-                    p.cwd.clone(),
-                    p.container.clone(),
-                    p.dims.get(),
-                    Destination::Split(id, dir),
-                )
-            })
+            button_secondary_state(
+                label,
+                move || pending.get() > 0,
+                move || {
+                    state.create(
+                        p.cwd.clone(),
+                        p.container.clone(),
+                        p.dims.get(),
+                        Destination::Split(id, dir),
+                    )
+                },
+            )
+            .h(px(26.0))
+            .px(px(7.0))
         };
         let mut tools = row()
             .gap(px(4.0))
@@ -272,7 +287,8 @@ impl Layout<'_> {
                 status_badge(t!("terminal_ui.broadcast_mark"), || Tone::Warning)
             }))
             .child(
-                view()
+                button()
+                    .tooltip(crate::ui_layout::text_tooltip(full_path.clone()))
                     .on_press(move || {
                         focus.focus(id);
                         selected.focus();
@@ -284,6 +300,11 @@ impl Layout<'_> {
                             .text_size(px(12.0)),
                     ),
             )
+            .child(crate::files_ui::copy_button(
+                copy_label,
+                move || full_path.clone(),
+                move |tone, msg| notice.set(Some((tone, msg))),
+            ))
             .child(split(t!("terminal_ui.horizontal"), Direction::Horizontal))
             .child(split(t!("terminal_ui.vertical"), Direction::Vertical));
         let single = self.tab.panes.len() == 1;
@@ -346,7 +367,9 @@ impl Layout<'_> {
             .child(
                 button_secondary_state(
                     move || {
-                        if recording.get() {
+                        if record_busy.get() {
+                            t!("infra4_processing")
+                        } else if recording.get() {
                             t!("terminal_ui.stop")
                         } else {
                             t!("terminal_ui.record")
@@ -361,8 +384,12 @@ impl Layout<'_> {
             .child(action(t!("terminal_ui.save_screen"), move || {
                 if let Some(api) = capture.term.api::<TerminalApi>() {
                     let name = format!("terminal-{}.txt", crate::now_ms());
-                    if let Err(e) = browser::download(&name, &api.text()) {
-                        save.error(e);
+                    match browser::download(&name, &api.text()) {
+                        Ok(()) => save.notice.set(Some((
+                            Tone::Success,
+                            t!("system5_terminal_download", name = name),
+                        ))),
+                        Err(reason) => save.error(reason),
                     }
                 }
             }))
@@ -372,8 +399,8 @@ impl Layout<'_> {
             .child(
                 button_danger_outline(
                     t!("terminal_ui.close_pane"),
-                    move || single,
-                    move || close.close_pane(id),
+                    move || single || pending.get() > 0,
+                    move || close.request_close(tab, Some(id)),
                 )
                 .h(px(26.0))
                 .px(px(7.0)),

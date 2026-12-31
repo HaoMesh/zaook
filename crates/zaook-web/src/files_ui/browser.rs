@@ -312,15 +312,24 @@ pub(super) async fn download(path: &str, body: Option<String>, name: &str) -> Re
     })
 }
 
-pub(super) fn copy_text(text: &str) -> Result<(), String> {
-    let navigator = Reflect::get(&js_sys::global(), &"navigator".into()).map_err(js_error)?;
-    let clipboard = Reflect::get(&navigator, &"clipboard".into()).map_err(js_error)?;
-    let write = Reflect::get(&clipboard, &"writeText".into()).map_err(js_error)?;
-    let function: js_sys::Function = write.dyn_into().map_err(js_error)?;
+pub(super) fn clipboard_error(error: JsValue) -> String {
+    error
+        .as_string()
+        .or_else(|| Reflect::get(&error, &"message".into()).ok()?.as_string())
+        .unwrap_or_else(|| nsh_core::t!("system5_copy_unavailable"))
+}
+
+pub(super) fn copy_text(text: &str) -> Result<Promise, String> {
+    let navigator =
+        Reflect::get(&js_sys::global(), &"navigator".into()).map_err(clipboard_error)?;
+    let clipboard = Reflect::get(&navigator, &"clipboard".into()).map_err(clipboard_error)?;
+    let write = Reflect::get(&clipboard, &"writeText".into()).map_err(clipboard_error)?;
+    let function: js_sys::Function = write.dyn_into().map_err(clipboard_error)?;
     function
         .call1(&clipboard, &JsValue::from_str(text))
-        .map_err(js_error)?;
-    Ok(())
+        .map_err(clipboard_error)?
+        .dyn_into()
+        .map_err(clipboard_error)
 }
 
 const LAYOUT_KEY: &str = "zaook.files.layout";

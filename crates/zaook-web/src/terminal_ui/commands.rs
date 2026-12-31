@@ -158,7 +158,7 @@ fn reader(state: State) -> View {
     let add_state = state.clone();
     let add_input = input;
     let add_custom = custom;
-    let copy_state = state.clone();
+    let notice = state.notice;
 
     view()
         .w_full()
@@ -319,9 +319,7 @@ fn reader(state: State) -> View {
                 move |item, _| {
                     let link = item.get_untracked();
                     let label = link_label(link.kind);
-                    let copy_text = link.text.clone();
                     let copy_value = link.text.clone();
-                    let copy = copy_state.clone();
                     row()
                         .w_full()
                         .min_w(px(0.0))
@@ -332,19 +330,15 @@ fn reader(state: State) -> View {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .truncate()
+                                .tooltip(crate::ui_layout::text_tooltip(link.text))
                                 .text_size(px(11.0))
                                 .text_color(move || theme().foreground),
                         )
-                        .child(action(t!("terminal_ui.copy"), move || {
-                            if browser::copy(&copy_value) {
-                                copy.notice.set(Some((
-                                    Tone::Success,
-                                    t!("terminal_ui.copy_ok", text = copy_text.clone()).to_string(),
-                                )));
-                            } else {
-                                copy.error(t!("terminal_ui.copy_failed").to_string());
-                            }
-                        }))
+                        .child(crate::files_ui::copy_button(
+                            t!("terminal_ui.copy"),
+                            move || copy_value.clone(),
+                            move |tone, msg| notice.set(Some((tone, msg))),
+                        ))
                 },
             )),
         ))

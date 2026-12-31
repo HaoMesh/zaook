@@ -12,10 +12,13 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::files_ui::copy_button;
+use crate::process_ui::danger_confirm_button;
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_primary_state, button_secondary_state, card,
-    filter_chip, inline_alert, modal_frame, status_badge, text_field, tone_fg,
+    ModalFrame, Tone, button_primary_state, button_secondary_state, card, filter_chip,
+    inline_alert, modal_frame, status_badge, text_field, tone_fg,
 };
+use crate::ui_layout::{loading_state, text_tooltip};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 const NOTICE_TTL: Duration = Duration::from_secs(4);
@@ -699,9 +702,11 @@ impl NetState {
                     } else {
                         st.set_firewall(data.firewall);
                     }
-                    if !data.message.is_empty() {
-                        st.set_notice(data.message);
-                    }
+                    st.set_notice(if data.message.trim().is_empty() {
+                        t!("system5_network_updated")
+                    } else {
+                        data.message
+                    });
                 }
                 Err(msg) => {
                     if st.modal_kind.with(|k| !k.is_empty()) {
@@ -1047,11 +1052,55 @@ fn kv_row(label: String, value: String) -> View {
 // 网卡
 // ---------------------------------------------------------------------------
 
+pub(super) fn format_endpoint(address: &str, port: u16) -> String {
+    if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]:{port}")
+    } else {
+        format!("{address}:{port}")
+    }
+}
+
+fn copy_address(state: &NetState, value: String) -> nsh_base::ButtonElement {
+    let st = state.clone();
+    copy_button(
+        t!("system5_copy_address"),
+        move || value.clone(),
+        move |tone, msg| {
+            if tone == Tone::Danger {
+                st.set_error(msg);
+            } else {
+                st.set_notice(msg);
+            }
+        },
+    )
+}
+
+fn address_cell(state: &NetState, value: String, width: f32) -> View {
+    view()
+        .w(px(width))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .pr(px(8.0))
+        .child(
+            text(value.clone())
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .tooltip(text_tooltip(value.clone()))
+                .text_size(px(12.0))
+                .text_color(move || theme().foreground),
+        )
+        .child(copy_address(state, value))
+}
+
 fn interfaces_view(state: NetState) -> View {
     let interfaces = state.interfaces;
     let traffic = state.traffic;
     let loading = state.tab_loading;
     let st_empty = state.clone();
+    let st_copy = state.clone();
     view()
         .w_full()
         .min_w(px(0.0))
@@ -1146,13 +1195,23 @@ fn interfaces_view(state: NetState) -> View {
                                     .flex_wrap()
                                     .gap(px(6.0))
                                     .children(addrs.into_iter().map(|addr| {
-                                        text(addr)
-                                            .px(px(8.0))
-                                            .py(px(3.0))
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .max_w_full()
+                                            .px(px(6.0))
                                             .rounded(px(6.0))
                                             .bg(move || theme().muted)
-                                            .text_size(px(12.0))
-                                            .text_color(move || theme().foreground)
+                                            .child(
+                                                text(addr.clone())
+                                                    .min_w(px(0.0))
+                                                    .truncate()
+                                                    .tooltip(text_tooltip(addr.clone()))
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || theme().foreground),
+                                            )
+                                            .child(copy_address(&st_copy, addr))
                                     })),
                             )
                             .child(
@@ -1206,6 +1265,7 @@ fn routes_view(state: NetState) -> View {
     let routes = state.routes;
     let loading = state.tab_loading;
     let st_empty = state.clone();
+    let st_copy = state.clone();
     view()
         .w_full()
         .min_w(px(0.0))
@@ -1262,7 +1322,7 @@ fn routes_view(state: NetState) -> View {
                                             r.destination, r.gateway, r.interface, r.metric
                                         )
                                     },
-                                    |item, _| {
+                                    move |item, _| {
                                         let r = item.get();
                                         let def = r.is_default;
                                         view()
@@ -1301,12 +1361,7 @@ fn routes_view(state: NetState) -> View {
                                                         },
                                                     )),
                                             )
-                                            .child(
-                                                text(r.gateway.clone())
-                                                    .w(px(160.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground),
-                                            )
+                                            .child(address_cell(&st_copy, r.gateway, 160.0))
                                             .child(
                                                 text(r.netmask.clone())
                                                     .w(px(150.0))
@@ -1625,11 +1680,11 @@ fn connections_view(state: NetState) -> View {
                                             c.inode
                                         )
                                     },
-                                    |item, _| {
+                                    move |item, _| {
                                         let c = item.get();
-                                        let local = format!("{}:{}", c.local_address, c.local_port);
+                                        let local = format_endpoint(&c.local_address, c.local_port);
                                         let remote =
-                                            format!("{}:{}", c.remote_address, c.remote_port);
+                                            format_endpoint(&c.remote_address, c.remote_port);
                                         let state_label = c.state.clone();
                                         let state_tone = conn_state_tone(&state_label);
                                         let proc_label = match (c.process.clone(), c.pid) {
@@ -1650,18 +1705,8 @@ fn connections_view(state: NetState) -> View {
                                                     status_badge(c.protocol.clone(), || Tone::Info),
                                                 ),
                                             )
-                                            .child(
-                                                text(local)
-                                                    .w(px(210.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().foreground),
-                                            )
-                                            .child(
-                                                text(remote)
-                                                    .w(px(210.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().foreground),
-                                            )
+                                            .child(address_cell(&state, local, 210.0))
+                                            .child(address_cell(&state, remote, 210.0))
                                             .child(
                                                 view()
                                                     .w(px(120.0))
@@ -1670,9 +1715,10 @@ fn connections_view(state: NetState) -> View {
                                                     })),
                                             )
                                             .child(
-                                                text(proc_label)
+                                                text(proc_label.clone())
                                                     .w(px(190.0))
                                                     .truncate()
+                                                    .tooltip(text_tooltip(proc_label))
                                                     .text_size(px(12.0))
                                                     .text_color(move || theme().muted_foreground),
                                             )
@@ -2484,7 +2530,13 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                                 },
                             ))
                             .child(button_primary_state(
-                                t!("network_ui.rule_submit"),
+                                move || {
+                                    if busy.get() {
+                                        t!("infra4_submitting")
+                                    } else {
+                                        t!("network_ui.rule_submit")
+                                    }
+                                },
                                 move || busy.get(),
                                 {
                                     let st = st_form_ok.clone();
@@ -2510,7 +2562,7 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                 let is_enable = kind.as_ref() == "enable";
                 let is_disable = kind.as_ref() == "disable";
                 let del_id = kind.strip_prefix("delete:").map(str::to_string);
-                let danger = is_disable || del_id.is_some();
+                let danger = !is_service;
                 let title = if is_service {
                     t!("network_ui.fw_add_service").to_string()
                 } else if is_enable {
@@ -2617,11 +2669,18 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                                     }
                                 };
                                 if danger {
-                                    button_danger(t!("network_ui.confirm"), submit).into_element()
+                                    danger_confirm_button(t!("network_ui.confirm"), busy, submit)
+                                        .into_element()
                                 } else {
                                     button_primary_state(
-                                        t!("network_ui.confirm"),
-                                        move || busy.get() || (is_service && invalid_service()),
+                                        move || {
+                                            if busy.get() {
+                                                t!("infra4_submitting")
+                                            } else {
+                                                t!("network_ui.confirm")
+                                            }
+                                        },
+                                        move || busy.get() || invalid_service(),
                                         submit,
                                     )
                                     .into_element()
@@ -2658,6 +2717,8 @@ pub(crate) fn page_with_state(state: NetState) -> View {
 
     let summary = state.summary;
     let loading = state.summary_loading;
+    let tab_loading = state.tab_loading;
+    let tab = state.tab;
     let st_tabs = state.clone();
     let st_refresh = state.clone();
     let st_body = state.clone();
@@ -2822,6 +2883,12 @@ pub(crate) fn page_with_state(state: NetState) -> View {
                                     .child(tab_chip(st_tabs.clone(), NetTab::Firewall)),
                             ),
                     )
+                    .child(when(
+                        move || {
+                            loading.get() || (tab_loading.get() && tab.get() != NetTab::Firewall)
+                        },
+                        || loading_state(t!("network_ui.loading")),
+                    ))
                     .child(dynamic(move || match st_body.tab.get() {
                         NetTab::Overview => overview_view(st_body.clone()).into_element(),
                         NetTab::Interfaces => interfaces_view(st_body.clone()).into_element(),

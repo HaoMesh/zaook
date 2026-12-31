@@ -28,7 +28,12 @@ pub(super) fn record(state: State, pane: Rc<Pane>) {
             Ok(info) => {
                 pane.recording.set(info.recording && pane.ready());
                 pane.recording_file.set(Some(info.file.clone()));
-                if !info.recording {
+                if info.recording {
+                    state.notice.set(Some((
+                        Tone::Success,
+                        t!("system5_terminal_recording_started"),
+                    )));
+                } else {
                     state.notice.set(Some((
                         Tone::Success,
                         t!(
@@ -110,17 +115,20 @@ struct Library {
     reload: Signal<u64>,
     items: Signal<Option<Vec<Recording>>>,
     loading: Signal<bool>,
+    fetching: Signal<bool>,
     error: Signal<Option<String>>,
+    notice: Signal<Option<(Tone, String)>>,
     selected: Signal<Option<Rc<Cast>>>,
 }
 
 impl Library {
     fn fetch(self, name: String, play: bool) {
-        if self.loading.get_untracked() {
+        if self.loading.get_untracked() || self.fetching.get_untracked() {
             return;
         }
         self.error.set(None);
-        self.loading.set(true);
+        self.notice.set(None);
+        self.fetching.set(true);
         crate::spawn_root(self.owner, async move {
             let path = format!("recordings/{}", segment(&name));
             let result = request("GET", &path, None).await.and_then(|text| {
@@ -129,13 +137,18 @@ impl Library {
                     self.selected.set(Some(Rc::new(cast)));
                     Ok(())
                 } else {
-                    browser::download(&name, &text)
+                    browser::download(&name, &text)?;
+                    self.notice.set(Some((
+                        Tone::Success,
+                        t!("system5_terminal_download", name = name),
+                    )));
+                    Ok(())
                 }
             });
             if let Err(e) = result {
                 self.error.set(Some(e));
             }
-            self.loading.set(false);
+            self.fetching.set(false);
         });
     }
 
@@ -161,6 +174,7 @@ impl Library {
                             .min_w(px(0.0))
                             .max_w_full()
                             .truncate()
+                            .tooltip(crate::ui_layout::text_tooltip(name.clone()))
                             .text_size(px(13.0)),
                     )
                     .child(status_badge(t!("terminal_ui.record"), || Tone::Info)),
@@ -173,12 +187,16 @@ impl Library {
             .child(
                 row()
                     .flex_wrap()
-                    .child(action(t!("terminal_ui.replay"), move || {
-                        self.fetch(play.clone(), true)
-                    }))
-                    .child(action(t!("terminal_ui.download"), move || {
-                        self.fetch(name.clone(), false)
-                    })),
+                    .child(button_secondary_state(
+                        t!("terminal_ui.replay"),
+                        move || self.loading.get() || self.fetching.get(),
+                        move || self.fetch(play.clone(), true),
+                    ))
+                    .child(button_secondary_state(
+                        t!("terminal_ui.download"),
+                        move || self.loading.get() || self.fetching.get(),
+                        move || self.fetch(name.clone(), false),
+                    )),
             )
     }
 }
@@ -189,18 +207,21 @@ pub(super) fn recordings(state: State) -> View {
         reload: state.recordings_revision,
         items: signal(None),
         loading: signal(false),
+        fetching: signal(false),
         error: signal(None),
+        notice: state.notice,
         selected: signal(None),
     };
     effect(move || {
         lib.reload.get();
         lib.error.set(None);
-        lib.items.set(None);
+        lib.loading.set(true);
         spawn(async move {
             match api::<Recordings>("GET", "recordings", None).await {
                 Ok(records) => lib.items.set(Some(records.items)),
                 Err(e) => lib.error.set(Some(e)),
             }
+            lib.loading.set(false);
         });
     });
     view()
@@ -209,14 +230,13 @@ pub(super) fn recordings(state: State) -> View {
         .flex_col()
         .flex_1()
         .gap(px(6.0))
-        .child(action(t!("terminal_ui.refresh"), move || {
-            lib.reload.update(|v| *v += 1)
-        }))
+        .child(button_secondary_state(
+            t!("terminal_ui.refresh"),
+            move || lib.loading.get() || lib.fetching.get(),
+            move || lib.reload.update(|v| *v += 1),
+        ))
         .child(when(
-            move || {
-                lib.loading.get()
-                    || (lib.error.with(Option::is_none) && lib.items.with(Option::is_none))
-            },
+            move || lib.loading.get() || lib.fetching.get(),
             || crate::ui_layout::loading_state(t!("terminal_ui.loading")),
         ))
         .child(when(

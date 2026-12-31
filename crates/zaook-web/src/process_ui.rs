@@ -19,12 +19,15 @@ use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::files_ui::{copy_button, inline_feedback};
 use crate::icons::{Icon, icon};
 use crate::monitor::fmt_bytes;
+use crate::network_ui::format_endpoint;
 use crate::ui::{
-    ModalFrame, Tone, button_secondary, button_secondary_state, card, inline_alert, modal_frame,
-    status_badge, text_field,
+    ModalFrame, Tone, button_danger, button_secondary, button_secondary_state, card, inline_alert,
+    modal_frame, status_badge, text_field,
 };
+use crate::ui_layout::text_tooltip;
 
 /// 自动轮询间隔。
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -287,7 +290,7 @@ struct ProcessInner {
     confirm: Signal<Option<ConfirmTarget>>,
     confirm_error: Signal<Option<SharedString>>,
     busy: Signal<bool>,
-    notice: Signal<Option<SharedString>>,
+    notice: Signal<Option<(Tone, String)>>,
     // 批量选择与批量确认
     selected: Signal<Vec<u32>>,
     batch_confirm: Signal<Option<SignalKind>>,
@@ -550,12 +553,15 @@ impl ProcessState {
                 Ok(()) => {
                     st.confirm.set(None);
                     st.confirm_error.set(None);
-                    st.notice.set(Some(SharedString::from(format!(
-                        "已向进程 {}（{}）发送 SIG{}",
-                        target.pid,
-                        target.name,
-                        target.signal.api_value(),
-                    ))));
+                    st.notice.set(Some((
+                        Tone::Success,
+                        format!(
+                            "已向进程 {}（{}）发送 SIG{}",
+                            target.pid,
+                            target.name,
+                            target.signal.api_value(),
+                        ),
+                    )));
                     st.load_processes(false);
                 }
                 Err(message) => {
@@ -634,8 +640,6 @@ impl ProcessState {
             match crate::api_post_authed::<BatchResult>("/api/v1/processes/signal", &body).await {
                 Ok(result) => {
                     st.batch_busy.set(false);
-                    st.batch_confirm.set(None);
-                    st.selected.set(Vec::new());
                     let failed: Vec<String> = result
                         .results
                         .iter()
@@ -665,7 +669,18 @@ impl ProcessState {
                                 .join("，"),
                         );
                     }
-                    st.notice.set(Some(SharedString::from(text)));
+                    if result.succeeded == 0 {
+                        st.batch_error.set(Some(SharedString::from(text)));
+                    } else {
+                        st.batch_confirm.set(None);
+                        st.selected.set(Vec::new());
+                        let tone = if failed.is_empty() {
+                            Tone::Success
+                        } else {
+                            Tone::Warning
+                        };
+                        st.notice.set(Some((tone, text)));
+                    }
                     st.load_processes(true);
                 }
                 Err(message) => {
@@ -853,7 +868,6 @@ impl ProcessState {
         self.conn_busy.set(true);
         self.conn_error.set(None);
         self.conn_notice.set(None);
-        self.conn_confirm.set(false);
         crate::spawn_root(self.owner, async move {
             let body = json!({"confirm": true});
             match crate::api_post_authed::<serde_json::Value>(
@@ -865,8 +879,10 @@ impl ProcessState {
                 Ok(data) => {
                     let detail = data["detail"].as_str().unwrap_or("已断开").to_string();
                     st.conn_notice.set(Some(SharedString::from(detail)));
+                    st.conn_confirm.set(false);
                     st.load_connections();
                     st.load_ports(true);
+                    return;
                 }
                 Err(message) => st.conn_error.set(Some(SharedString::from(message))),
             }
@@ -1214,37 +1230,20 @@ fn row_signal_button(
         }))
 }
 
-fn danger_confirm_button(
-    label: &'static str,
-    disabled: impl Fn() -> bool + Copy + 'static,
-    press: impl Fn() + 'static,
+pub(super) fn danger_confirm_button(
+    label: impl Into<SharedString>,
+    busy: Signal<bool>,
+    press: impl Fn() + Clone + 'static,
 ) -> impl IntoElement {
-    button()
-        .h(px(30.0))
-        .px(px(12.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(8.0))
-        .bg(move || theme().destructive)
-        .hover(|s| s.opacity(0.9))
-        .active(|s| s.opacity(0.8))
-        .disabled(disabled)
-        .disabled_style(|s| s.opacity(0.5))
-        .on_press(press)
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    theme()
-                        .color("destructive-foreground")
-                        .unwrap_or_else(|| theme().background)
-                }),
-        )
+    let label = label.into();
+    let pending = press.clone();
+    when(busy, move || {
+        button_secondary_state(nsh_core::t!("infra4_processing"), || true, pending.clone())
+    })
+    .otherwise(move || button_danger(label.clone(), press.clone()))
 }
 
-fn detail_row(label: &'static str, value: impl IntoReactive<SharedString> + 'static) -> View {
+fn detail_row(label: &'static str, value: impl Fn() -> String + Copy + 'static) -> View {
     view()
         .w_full()
         .min_w(px(0.0))
@@ -1262,10 +1261,35 @@ fn detail_row(label: &'static str, value: impl IntoReactive<SharedString> + 'sta
             text(value)
                 .flex_1()
                 .min_w(px(0.0))
+                .truncate()
+                .tooltip(text_tooltip(value))
                 .text_size(px(12.0))
                 .line_height(px(18.0))
                 .text_color(move || theme().foreground),
         )
+}
+
+fn copy_detail_row(
+    label: &'static str,
+    copy_label: String,
+    value: impl Fn() -> String + Copy + 'static,
+    feedback: Signal<Option<(Tone, String)>>,
+) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(detail_row(label, value).flex_1())
+        .child(when(
+            move || !value().is_empty(),
+            move || {
+                copy_button(copy_label.clone(), value, move |tone, msg| {
+                    feedback.set(Some((tone, msg)))
+                })
+            },
+        ))
 }
 
 fn tab_button(
@@ -1919,7 +1943,7 @@ fn port_row(state: ProcessState, item: ReadSignal<Rc<PortInfo>>) -> impl IntoEle
                 )),
         )
         .child(cell_text(
-            move || format!("{}:{}", item.get().address, item.get().port),
+            move || item.with(|info| format_endpoint(&info.address, info.port)),
             W_ADDRESS,
             false,
         ))
@@ -2199,11 +2223,9 @@ fn confirm_modal(state: ProcessState) -> impl IntoElement {
                     move || busy.get(),
                     move || st_cancel_button.close_confirm(),
                 ))
-                .child(danger_confirm_button(
-                    "确认终止",
-                    move || busy.get(),
-                    move || st_confirm_button.submit_signal(),
-                ));
+                .child(danger_confirm_button("确认终止", busy, move || {
+                    st_confirm_button.submit_signal()
+                }));
             modal_frame(
                 ModalFrame::new(title, 480.0, on_close, body)
                     .subtitle("向目标进程发送终止信号，请核对 PID、名称与命令行。")
@@ -2454,11 +2476,9 @@ fn batch_modal(state: ProcessState) -> impl IntoElement {
                     move || busy.get(),
                     move || cancel.close_batch_confirm(),
                 ))
-                .child(danger_confirm_button(
-                    "确认终止",
-                    move || busy.get(),
-                    move || confirm.submit_batch(),
-                ));
+                .child(danger_confirm_button("确认终止", busy, move || {
+                    confirm.submit_batch()
+                }));
             modal_frame(
                 ModalFrame::new(title, 460.0, on_close, body)
                     .subtitle("对所选进程批量发送同一终止信号，请确认数量与信号强度。")
@@ -2511,6 +2531,7 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                 }
             });
             let title = format!("进程详情 #{}", pid_sig.get().unwrap_or_default());
+            let copied = signal(None);
             let body = view()
                 .w_full()
                 .min_w(px(0.0))
@@ -2565,6 +2586,11 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                         )
                     },
                 ))
+                .child(inline_feedback(copied))
+                .child(when(
+                    move || busy.get() && detail.with(Option::is_some),
+                    || crate::ui_layout::loading_state(nsh_core::t!("infra4_processing")),
+                ))
                 .child(when(
                     move || detail.get().is_none() && error.with(Option::is_none),
                     || crate::ui_layout::loading_state("正在加载进程详情…"),
@@ -2606,6 +2632,9 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                                             .child(detail_row("名称", move || {
                                                 detail.get().map(|d| d.info.name).unwrap_or_default()
                                             }))
+                                            .child(copy_detail_row("PID", nsh_core::t!("system5_copy_id"), move || {
+                                                pid_sig.get().map(|pid| pid.to_string()).unwrap_or_default()
+                                            }, copied))
                                             .child(detail_row("用户", move || {
                                                 detail.get().map(|d| format!("{} · PPID {}", d.info.user, d.info.ppid)).unwrap_or_default()
                                             }))
@@ -2633,12 +2662,12 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                                             .child(detail_row("命令行", move || {
                                                 detail.get().map(|d| d.info.cmdline).unwrap_or_default()
                                             }))
-                                            .child(detail_row("可执行", move || {
-                                                detail.get().map(|d| d.info.exe).unwrap_or_default()
-                                            }))
-                                            .child(detail_row("工作目录", move || {
-                                                detail.get().map(|d| d.info.cwd).unwrap_or_default()
-                                            }))
+                                            .child(copy_detail_row("可执行", nsh_core::t!("files_ui.copy_path"), move || {
+                                                detail.with(|d| d.as_ref().map(|d| d.info.exe.clone()).unwrap_or_default())
+                                            }, copied))
+                                            .child(copy_detail_row("工作目录", nsh_core::t!("files_ui.copy_path"), move || {
+                                                detail.with(|d| d.as_ref().map(|d| d.info.cwd.clone()).unwrap_or_default())
+                                            }, copied))
                                             .child(section_hint("环境变量（最多显示 12 项）"))
                                             .child(mono_block(move || {
                                                 detail.get().map(|d| {
@@ -2693,13 +2722,13 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                                         view().flex_row().items_center().gap(px(4.0))
                                             .child(section_hint("nice"))
                                             .child(view().w(px(64.0)).child(text_field("0".to_string(), nice, move |value| nice.set(value))))
-                                            .child(small_button("应用 nice", move || apply_nice.detail_renice())),
+                                            .child(button_secondary_state("应用 nice", move || busy.get(), move || apply_nice.detail_renice())),
                                     )
                                     .child(
                                         view().flex_row().items_center().gap(px(4.0))
                                             .child(section_hint("CPU 亲和"))
                                             .child(view().w(px(130.0)).child(text_field("0,1".to_string(), affinity, move |value| affinity.set(value))))
-                                            .child(small_button("应用亲和", move || apply_aff.detail_affinity())),
+                                            .child(button_secondary_state("应用亲和", move || busy.get(), move || apply_aff.detail_affinity())),
                                     ),
                             )
                     },
@@ -2758,6 +2787,7 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                     close_owner.close_connections();
                 }
             });
+            let copied = signal(None);
             let rows = each(
                 move || items.get(),
                 |item: &ConnInfo| {
@@ -2769,7 +2799,7 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                         item.remote_port,
                     )
                 },
-                |item, _index| {
+                move |item, _index| {
                     dynamic(move || {
                         let conn = item.get();
                         let owner = match (&conn.process, conn.pid) {
@@ -2781,8 +2811,9 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                         let state_text = conn.state.clone();
                         let state_tone = port_tone(&state_text);
                         let endpoints = format!(
-                            "{}:{} → {}:{}",
-                            conn.local_addr, conn.local_port, conn.remote_addr, conn.remote_port
+                            "{} → {}",
+                            format_endpoint(&conn.local_addr, conn.local_port),
+                            format_endpoint(&conn.remote_addr, conn.remote_port),
                         );
                         view()
                             .w_full()
@@ -2792,14 +2823,20 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                             .gap(px(6.0))
                             .child(status_badge(proto, || Tone::Info))
                             .child(
-                                text(endpoints)
+                                text(endpoints.clone())
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .truncate()
+                                    .tooltip(text_tooltip(endpoints.clone()))
                                     .text_size(px(11.0))
                                     .line_height(px(17.0))
                                     .text_color(move || theme().foreground),
                             )
+                            .child(copy_button(
+                                nsh_core::t!("system5_copy_endpoints"),
+                                move || endpoints.clone(),
+                                move |tone, msg| copied.set(Some((tone, msg))),
+                            ))
                             .child(status_badge(state_text, move || state_tone))
                             .child(
                                 text(owner)
@@ -2870,8 +2907,8 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                     },
                 ))
                 .child(when(
-                    move || busy.get() && items.with(Vec::is_empty) && error.with(Option::is_none),
-                    || crate::ui_layout::loading_state("正在读取端口连接…"),
+                    busy,
+                    move || crate::ui_layout::loading_state(if confirming.get() { nsh_core::t!("infra4_processing") } else { "正在读取端口连接…".to_string() }),
                 ))
                 .child(when(
                     move || {
@@ -2901,6 +2938,7 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                         .max_h(px(340.0))
                         .child(view().w_full().flex_col().gap(px(3.0)).child(rows)),
                 )
+                .child(inline_feedback(copied))
                 .child(when(
                     move || confirming.get(),
                     || {
@@ -2929,7 +2967,7 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                                 let disconnect = disconnect.clone();
                                 danger_confirm_button(
                                     "确认断开",
-                                    move || busy.get(),
+                                    busy,
                                     move || disconnect.disconnect_connections(),
                                 )
                             },
@@ -2941,7 +2979,7 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                                 row_signal_button(
                                     "断开全部连接",
                                     true,
-                                    || false,
+                                    move || busy.get(),
                                     move || toggle.toggle_conn_confirm(),
                                 )
                             },
@@ -2985,20 +3023,7 @@ pub fn process_page() -> impl IntoElement {
             .flex_col()
             .gap(px(12.0))
             .child(page_header(state.clone()))
-            .child(when(
-                move || notice.with(Option::is_some),
-                move || {
-                    inline_alert(
-                        move || {
-                            notice
-                                .get()
-                                .map(|value| value.to_string())
-                                .unwrap_or_default()
-                        },
-                        || Tone::Success,
-                    )
-                },
-            ))
+            .child(inline_feedback(notice))
             .child(when(
                 move || tab.get() == ProcessTab::Processes,
                 move || processes_panel(st_processes.clone()),
