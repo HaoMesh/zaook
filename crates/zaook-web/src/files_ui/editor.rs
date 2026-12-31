@@ -24,6 +24,8 @@ pub(super) struct Document {
     saving: Signal<bool>,
     saved: Signal<bool>,
     discard: Signal<bool>,
+    pending_open: Signal<Option<String>>,
+    seq: Signal<u64>,
 }
 
 impl Document {
@@ -38,6 +40,8 @@ impl Document {
             saving: signal(false),
             saved: signal(false),
             discard: signal(false),
+            pending_open: signal(None),
+            seq: signal(0),
         }
     }
 
@@ -45,11 +49,28 @@ impl Document {
         self.draft.get() != self.original.get()
     }
 
+    fn begin_load(self) -> u64 {
+        let seq = self.seq.get_untracked() + 1;
+        self.seq.set(seq);
+        self.error.set(None);
+        self.saved.set(false);
+        self.discard.set(false);
+        self.pending_open.set(None);
+        seq
+    }
+
+    fn accepts(self, seq: u64) -> bool {
+        self.seq.get_untracked() == seq
+    }
+
     fn close(self) {
         self.path.set(String::new());
         self.draft.set(SharedString::from(""));
         self.original.set(SharedString::from(""));
+        self.error.set(None);
+        self.saved.set(false);
         self.discard.set(false);
+        self.pending_open.set(None);
     }
 
     fn request_close(self) {
@@ -96,14 +117,28 @@ impl Document {
 }
 
 pub(super) fn open(state: Files, path: String) {
+    let doc = state.editor;
+    if doc.path.with(|current| current == &path) {
+        return;
+    }
+    if doc.dirty() {
+        doc.pending_open.set(Some(path));
+        doc.request_close();
+        return;
+    }
+    load(state, path);
+}
+
+fn load(state: Files, path: String) {
     if !state.start() {
         return;
     }
+    let doc = state.editor;
+    let seq = doc.begin_load();
     crate::spawn_root(state.owner, async move {
         let endpoint = format!("read?path={}", encode(&path));
         match request::<ReadFile>("GET", &endpoint, None).await {
-            Ok(file) => {
-                let doc = state.editor;
+            Ok(file) if doc.accepts(seq) => {
                 let content = SharedString::from(file.content);
                 doc.original.set(content.clone());
                 doc.draft.set(content);
@@ -113,9 +148,12 @@ pub(super) fn open(state: Files, path: String) {
                 doc.saved.set(false);
                 doc.path.set(file.path);
             }
-            Err(e) => state.error(e),
+            Err(e) if doc.accepts(seq) => state.error(e),
+            _ => {}
         }
-        state.busy.set(false);
+        if doc.accepts(seq) {
+            state.busy.set(false);
+        }
     });
 }
 
@@ -143,6 +181,7 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
         move || doc.path.with(|s| !s.is_empty()),
         move || {
             let save = state.clone();
+            let discard = state.clone();
             let panel = card()
                 .w_full()
                 .min_w(px(0.0))
@@ -203,6 +242,7 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
                     when(
                         move || doc.discard.get(),
                         move || {
+                            let discard_click = discard.clone();
                             view()
                                 .flex_col()
                                 .gap(px(8.0))
@@ -216,11 +256,21 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
                                         .justify_end()
                                         .child(button_secondary(
                                             nsh_core::t!("files_ui.continue"),
-                                            move || doc.discard.set(false),
+                                            move || {
+                                                doc.pending_open.set(None);
+                                                doc.discard.set(false);
+                                            },
                                         ))
                                         .child(button_danger(
                                             nsh_core::t!("files_ui.discard"),
-                                            move || doc.close(),
+                                            move || {
+                                                let next =
+                                                    doc.pending_open.with_untracked(|v| v.clone());
+                                                doc.close();
+                                                if let Some(path) = next {
+                                                    load(discard_click.clone(), path);
+                                                }
+                                            },
                                         )),
                                 )
                         },
@@ -252,4 +302,55 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
             modal(960.0, panel, move || doc.request_close())
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_another_file_preserves_unsaved_draft_until_discarded() {
+        crate::with_page_owner(|| {
+            let state = FilesState::new();
+            let doc = state.editor;
+            doc.path.set("/srv/a.txt".into());
+            doc.original.set(SharedString::from("saved"));
+            doc.draft.set(SharedString::from("unsaved edit"));
+            assert!(doc.dirty());
+
+            open(state.clone(), "/srv/b.txt".into());
+            assert_eq!(doc.path.get_untracked(), "/srv/a.txt");
+            assert_eq!(doc.draft.get().as_ref(), "unsaved edit");
+            assert!(doc.discard.get_untracked());
+            assert!(
+                doc.pending_open
+                    .with_untracked(|v| v.as_deref() == Some("/srv/b.txt"))
+            );
+
+            // Continuing cancels the pending switch instead of discarding silently.
+            doc.pending_open.set(None);
+            doc.discard.set(false);
+            assert_eq!(doc.path.get_untracked(), "/srv/a.txt");
+
+            doc.pending_open.set(Some("/srv/b.txt".into()));
+            let next = doc.pending_open.with_untracked(|v| v.clone());
+            doc.close();
+            assert_eq!(next.as_deref(), Some("/srv/b.txt"));
+            assert!(doc.path.get_untracked().is_empty());
+            assert!(!doc.dirty());
+            assert!(doc.pending_open.with_untracked(Option::is_none));
+        });
+    }
+
+    #[test]
+    fn stale_editor_reads_are_ignored() {
+        crate::with_page_owner(|| {
+            let doc = Document::new();
+            let first = doc.begin_load();
+            let second = doc.begin_load();
+            assert_ne!(first, second);
+            assert!(!doc.accepts(first));
+            assert!(doc.accepts(second));
+        });
+    }
 }

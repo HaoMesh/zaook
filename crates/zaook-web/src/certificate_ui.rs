@@ -150,6 +150,8 @@ enum Dialog {
     Renew(Rc<CertItem>),
     Auto(Rc<CertItem>),
     Delete(Rc<CertItem>),
+    DeleteAcmeAccount(i64, String),
+    DeleteDnsAccount(i64, String),
 }
 
 impl Dialog {
@@ -164,6 +166,8 @@ impl Dialog {
             Self::Auto(c) if c.auto_renew => t!("certificate.auto_disable"),
             Self::Auto(_) => t!("certificate.auto_enable"),
             Self::Delete(_) => t!("certificate.delete_title"),
+            Self::DeleteAcmeAccount(..) => t!("certificate.acme_delete_account_title"),
+            Self::DeleteDnsAccount(..) => t!("certificate.acme_delete_dns_title"),
         }
     }
 }
@@ -455,17 +459,6 @@ impl State {
         });
     }
 
-    fn delete_acme_account(self, id: i64) {
-        spawn(async move {
-            match crate::api_delete_ok_authed(&format!("/api/v1/certificates/acme/accounts/{id}"))
-                .await
-            {
-                Ok(()) => self.load_acme(),
-                Err(e) => self.acme_error.set(Some(e)),
-            }
-        });
-    }
-
     fn create_dns_account(self) {
         let name = self.dns_name.get_untracked().trim().to_string();
         let provider = self.dns_provider.get_untracked();
@@ -496,19 +489,6 @@ impl State {
                     self.acme_error.set(None);
                     self.load_acme();
                 }
-                Err(e) => self.acme_error.set(Some(e)),
-            }
-        });
-    }
-
-    fn delete_dns_account(self, id: i64) {
-        spawn(async move {
-            match crate::api_delete_ok_authed(&format!(
-                "/api/v1/certificates/acme/dns-accounts/{id}"
-            ))
-            .await
-            {
-                Ok(()) => self.load_acme(),
                 Err(e) => self.acme_error.set(Some(e)),
             }
         });
@@ -601,6 +581,12 @@ impl State {
             .await
             .map(|_| ()),
             Dialog::Delete(c) => crate::api_delete_ok_authed(&format!("{API}/{}", c.id)).await,
+            Dialog::DeleteAcmeAccount(id, _) => {
+                crate::api_delete_ok_authed(&format!("{API}/acme/accounts/{id}")).await
+            }
+            Dialog::DeleteDnsAccount(id, _) => {
+                crate::api_delete_ok_authed(&format!("{API}/acme/dns-accounts/{id}")).await
+            }
             Dialog::Details(_) => unreachable!("read-only dialog"),
             Dialog::Acme => unreachable!("ACME dialog has its own actions"),
         }
@@ -612,11 +598,18 @@ impl State {
         }
         self.busy.set(true);
         self.form_error.set(None);
+        let account_deleted = matches!(
+            dialog,
+            Dialog::DeleteAcmeAccount(..) | Dialog::DeleteDnsAccount(..)
+        );
         spawn(async move {
             let result = self.send(dialog).await;
             self.busy.set(false);
             match result {
                 Ok(()) => {
+                    if account_deleted {
+                        self.load_acme();
+                    }
                     self.close();
                     self.notice.set(true);
                     self.load();
@@ -1047,6 +1040,7 @@ fn acme_editor(state: State) -> View {
         let mut col = view().w_full().flex_col().gap(px(4.0));
         for account in list.iter() {
             let id = account.id;
+            let name = account.name.clone();
             let st = delete_account_state;
             col = col.child(toolbar(
                 filter_chip(
@@ -1054,7 +1048,9 @@ fn acme_editor(state: State) -> View {
                     move || selected_account.get() == Some(id),
                     move || selected_account.set(Some(id)),
                 ),
-                button_secondary(t!("certificate.delete"), move || st.delete_acme_account(id)),
+                button_secondary(t!("certificate.delete"), move || {
+                    st.open(Dialog::DeleteAcmeAccount(id, name.clone()))
+                }),
             ));
         }
         col
@@ -1064,6 +1060,7 @@ fn acme_editor(state: State) -> View {
         let mut col = view().w_full().flex_col().gap(px(4.0));
         for account in list.iter() {
             let id = account.id;
+            let name = account.name.clone();
             let st = delete_dns_state;
             col = col.child(toolbar(
                 filter_chip(
@@ -1071,7 +1068,9 @@ fn acme_editor(state: State) -> View {
                     move || selected_dns.get() == Some(id),
                     move || selected_dns.set(Some(id)),
                 ),
-                button_secondary(t!("certificate.delete"), move || st.delete_dns_account(id)),
+                button_secondary(t!("certificate.delete"), move || {
+                    st.open(Dialog::DeleteDnsAccount(id, name.clone()))
+                }),
             ));
         }
         col
@@ -1264,6 +1263,14 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 Tone::Danger
             })
         }
+        Dialog::DeleteAcmeAccount(_, name) => inline_alert(
+            t!("certificate.acme_delete_account_desc", name = name.clone()),
+            || Tone::Danger,
+        ),
+        Dialog::DeleteDnsAccount(_, name) => inline_alert(
+            t!("certificate.acme_delete_dns_desc", name = name.clone()),
+            || Tone::Danger,
+        ),
     };
     let body = view()
         .w_full()
@@ -1280,7 +1287,10 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
     let mut frame = ModalFrame::new(title, 600.0, close, body);
     if !matches!(dialog, Dialog::Details(_)) {
         let binding = matches!(dialog, Dialog::Bind(_));
-        let deleting = matches!(dialog, Dialog::Delete(_));
+        let deleting = matches!(
+            dialog,
+            Dialog::Delete(_) | Dialog::DeleteAcmeAccount(..) | Dialog::DeleteDnsAccount(..)
+        );
         let footer = action_group()
             .w_full()
             .justify_end()
@@ -1341,6 +1351,84 @@ mod tests {
             assert_eq!(body["dns_account_id"], 2);
             state.name.set("x".into());
             assert!(state.acme_body().is_err());
+        });
+    }
+
+    #[component]
+    fn AcmeAccountsSurface() -> impl IntoElement {
+        let mut state = State::new();
+        state.manage = true;
+        state.acme_accounts.set(vec![Rc::new(AcmeAccount {
+            id: 3,
+            name: "le-prod".into(),
+            directory_url: "https://acme-v02.example/directory".into(),
+            email: "ops@example.com".into(),
+            account_url: "https://acme-v02.example/acct/3".into(),
+        })]);
+        state.dns_accounts.set(vec![Rc::new(DnsAccount {
+            id: 5,
+            name: "cf-prod".into(),
+            provider: "cloudflare".into(),
+            has_credentials: true,
+        })]);
+        state.dialog.set(Some(Dialog::Acme));
+        page_view(state)
+    }
+
+    #[test]
+    fn deleting_acme_and_dns_accounts_requires_confirmation() {
+        use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+        let size = Size::new(Points(1280.0), Points(800.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<AcmeAccountsSurface>(|| ()));
+        let mounted = core.commit().unwrap().items;
+        let has = |items: &[MountItem], key: &str| {
+            items.iter().any(
+                |item| matches!(item, MountItem::Text { text, .. } if text.text.ends_with(key)),
+            )
+        };
+        assert!(has(&mounted, "certificate.delete"));
+        let mut node = mounted
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text.ends_with("certificate.delete") => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        while !core.listens(node, EventKind::Press) {
+            node = mounted
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                    _ => None,
+                })
+                .unwrap();
+        }
+        core.component_event(node, EventKind::Press, &EventPayload::None);
+        let changed = core.commit().unwrap().items;
+        assert!(
+            (has(&changed, "certificate.acme_delete_account_title")
+                && has(&changed, "certificate.acme_delete_account_desc"))
+                || (has(&changed, "certificate.acme_delete_dns_title")
+                    && has(&changed, "certificate.acme_delete_dns_desc")),
+            "account delete must open a confirmation dialog"
+        );
+        crate::with_page_owner(|| {
+            assert_eq!(
+                Dialog::DeleteAcmeAccount(3, "le-prod".into()).title(),
+                nsh_core::t!("certificate.acme_delete_account_title").to_string()
+            );
+            assert_eq!(
+                Dialog::DeleteDnsAccount(5, "cf-prod".into()).title(),
+                nsh_core::t!("certificate.acme_delete_dns_title").to_string()
+            );
         });
     }
 

@@ -73,6 +73,16 @@ fn backups_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("backups").join("docker")
 }
 
+/// Identifies the compose project directory so backups for different projects
+/// sharing a filename (e.g. `docker-compose.yml`) never mix.
+pub(super) fn backup_key(path: &Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    sha256_hex(&path_to_string(&canonical))
+        .chars()
+        .take(16)
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // 路径白名单
 // ---------------------------------------------------------------------------
@@ -296,13 +306,8 @@ pub(super) async fn backups(
     check_compose_scope(&access, raw, "read").await?;
     let roots = allowed_compose_roots().await;
     let (path, _meta) = resolve_compose_path(raw, &roots)?;
-    let target_filename = path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default()
-        .to_string();
     let dir = backups_dir(&data_dir(&access));
-    let items = list_backups(&dir, &target_filename);
+    let items = list_backups(&dir, &path);
     ok(Items { items })
 }
 
@@ -560,20 +565,16 @@ pub(super) fn backup_file_name(prefix: &str, filename: &str, attempt: u32) -> St
     }
 }
 
-pub(super) fn backup_matches(name: &str, target_filename: &str) -> bool {
-    if target_filename.is_empty() {
+pub(super) fn backup_matches(name: &str, target_filename: &str, key: &str) -> bool {
+    if target_filename.is_empty() || key.is_empty() {
         return false;
     }
-    let base = format!("-{target_filename}");
-    if name.ends_with(&base) {
-        return true;
-    }
-    match name.rsplit_once('-') {
-        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => {
-            head.ends_with(&base)
-        }
-        _ => false,
-    }
+    let base = format!("-{key}-{target_filename}");
+    let stem = match name.rsplit_once('-') {
+        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => name,
+    };
+    stem.ends_with(&base)
 }
 
 fn ensure_backups_dir(dir: &Path) -> Result<(), AppError> {
@@ -633,7 +634,11 @@ pub(super) fn create_backup(
     ))
 }
 
-pub(super) fn list_backups(dir: &Path, target_filename: &str) -> Vec<BackupItem> {
+pub(super) fn list_backups(dir: &Path, path: &Path) -> Vec<BackupItem> {
+    let Some(target_filename) = path.file_name().and_then(OsStr::to_str) else {
+        return Vec::new();
+    };
+    let key = backup_key(path);
     let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
@@ -647,7 +652,7 @@ pub(super) fn list_backups(dir: &Path, target_filename: &str) -> Vec<BackupItem>
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !backup_matches(&name, target_filename) {
+        if !backup_matches(&name, target_filename, &key) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -670,6 +675,7 @@ pub(super) fn list_backups(dir: &Path, target_filename: &str) -> Vec<BackupItem>
 pub(super) fn validate_backup_file(
     raw: &str,
     backups: &Path,
+    path: &Path,
 ) -> Result<(PathBuf, fs::Metadata), AppError> {
     if raw.is_empty() || raw.contains('\0') {
         return Err(bad("compose_invalid_path"));
@@ -714,6 +720,14 @@ pub(super) fn validate_backup_file(
     };
     if !meta.is_file() || meta.len() > COMPOSE_MAX_BYTES {
         return Err(bad("compose_invalid_path"));
+    }
+    let name = candidate
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default();
+    let target_filename = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    if !backup_matches(name, target_filename, &backup_key(path)) {
+        return Err(error(StatusCode::NOT_FOUND, "compose_backup_not_found"));
     }
     Ok((candidate, meta))
 }
@@ -1001,7 +1015,8 @@ async fn perform_save(
         .and_then(OsStr::to_str)
         .unwrap_or("compose.yml")
         .to_string();
-    let prefix = unix_secs().to_string();
+    let key = backup_key(&path);
+    let prefix = format!("{}-{key}", unix_secs());
     let backup_root = backups_dir(&data_dir(access));
     let backup = match create_backup(&backup_root, &prefix, &filename, old_text.as_bytes()) {
         Ok(backup) => backup,
@@ -1078,7 +1093,7 @@ async fn perform_rollback(
     let roots = allowed_compose_roots().await;
     let (path, meta) = resolve_compose_path(&body.path, &roots)?;
     let backup_root = backups_dir(&data_dir(access));
-    let (backup_path, backup_meta) = validate_backup_file(&body.backup, &backup_root)?;
+    let (backup_path, backup_meta) = validate_backup_file(&body.backup, &backup_root, &path)?;
     let backup_bytes = read_limited(&backup_path, &backup_meta)?;
     let backup_text = decode_utf8(backup_bytes)?;
     let dir = path
@@ -1097,7 +1112,8 @@ async fn perform_rollback(
         .and_then(OsStr::to_str)
         .unwrap_or("compose.yml")
         .to_string();
-    let prefix = format!("{}-pre-rollback", unix_secs());
+    let key = backup_key(&path);
+    let prefix = format!("{}-pre-rollback-{key}", unix_secs());
     let pre_backup = match create_backup(&backup_root, &prefix, &filename, &current_bytes) {
         Ok(backup) => backup,
         Err(err) => {

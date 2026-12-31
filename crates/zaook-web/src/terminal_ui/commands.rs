@@ -159,8 +159,6 @@ fn reader(state: State) -> View {
     let add_input = input;
     let add_custom = custom;
     let copy_state = state.clone();
-    let remove_state = state.clone();
-    let refresh_state = state.clone();
 
     view()
         .w_full()
@@ -169,13 +167,14 @@ fn reader(state: State) -> View {
         .flex_col()
         .gap(px(6.0))
         .child(hint(t!("terminal_ui.reader_hint")))
-        .child(row().w_full().justify_end().child(action(
-            t!("terminal_ui.reader_refresh"),
-            move || {
-                let _ = &refresh_state;
-                refresh.update(|value| *value += 1);
-            },
-        )))
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .child(action(t!("terminal_ui.reader_refresh"), move || {
+                    refresh.update(|value| *value += 1)
+                })),
+        )
         .child(heading(t!("terminal_ui.reader_keywords")))
         .child(view().w_full().child(when(
             move || insight.get().counts.is_empty(),
@@ -278,13 +277,11 @@ fn reader(state: State) -> View {
                     move |item, _| {
                         let word = item.get_untracked();
                         let label = word.clone();
-                        let remove = remove_state.clone();
                         action(format!("{word} ×"), move || {
                             let mut list = custom.get_untracked();
                             list.retain(|entry| entry != &label);
                             let _ = browser::store_keywords(&list);
                             custom.set(list);
-                            let _ = &remove;
                         })
                     },
                 )),

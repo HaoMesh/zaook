@@ -67,19 +67,6 @@ pub(super) fn filter_history(lines: &[String], query: &str) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// AI 上下文
-// ---------------------------------------------------------------------------
-
-pub(super) fn tail_lines(text: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(max);
-    lines[start..].join("\n")
-}
-
-// ---------------------------------------------------------------------------
 // 关键词规则
 // ---------------------------------------------------------------------------
 
@@ -335,19 +322,6 @@ mod tests {
         assert_eq!(filter_history(&lines, "dcp"), vec!["docker ps -a"]);
         assert_eq!(filter_history(&lines, "").len(), 3);
         assert!(filter_history(&lines, "zzz").is_empty());
-    }
-
-    #[test]
-    fn tail_lines_keeps_last_n_and_handles_edges() {
-        assert_eq!(tail_lines("a\nb\nc\nd", 2), "c\nd");
-        assert_eq!(tail_lines("a\nb", 5), "a\nb");
-        assert_eq!(tail_lines("", 5), "");
-        assert_eq!(tail_lines("a\nb", 0), "");
-        let many: String = (1..=600).map(|n| format!("line-{n}\n")).collect();
-        let tail = tail_lines(&many, 500);
-        assert_eq!(tail.lines().count(), 500);
-        assert!(tail.starts_with("line-101\n"));
-        assert!(tail.ends_with("line-600"));
     }
 
     #[test]

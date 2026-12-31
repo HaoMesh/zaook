@@ -2679,7 +2679,7 @@ pub(super) fn open_quicklook(state: &Files, entry: Rc<Entry>) {
     crate::spawn_root(st.owner, async move {
         let endpoint = format!("read?path={}", encode(&path));
         match request::<PreviewRead>("GET", &endpoint, None).await {
-            Ok(file) => {
+            Ok(file) if st.ql_path.with_untracked(|current| current == &path) => {
                 let text = if file.content.chars().count() > 60000 {
                     let mut t: String = file.content.chars().take(60000).collect();
                     t.push_str("\n…");
@@ -2689,7 +2689,10 @@ pub(super) fn open_quicklook(state: &Files, entry: Rc<Entry>) {
                 };
                 st.ql_text.set(Some(text));
             }
-            Err(e) => st.ql_error.set(Some(e)),
+            Err(e) if st.ql_path.with_untracked(|current| current == &path) => {
+                st.ql_error.set(Some(e));
+            }
+            _ => {}
         }
     });
 }
