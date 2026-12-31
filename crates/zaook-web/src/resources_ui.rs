@@ -11,9 +11,9 @@ use crate::{
     hub_ui::{muted_text, paragraph, stamp},
     icons::{Icon, ui_icon},
     ui::{
-        ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
-        field_group, filter_chip, icon_button, icon_button_danger, inline_alert, kv_row,
-        modal_frame, status_badge, text_field, tone_fg,
+        ModalFrame, Tone, button_danger, button_primary_state, button_secondary_state, field_group,
+        filter_chip, icon_button, icon_button_danger, inline_alert, kv_row, modal_frame,
+        status_badge, text_field, tone_fg,
     },
     ui_layout::{
         PAGE_GAP, SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell,
@@ -598,6 +598,7 @@ fn row_with_target(
     target_info: (&'static str, &'static str, Icon),
     title: String,
     detail: String,
+    kind_badge: Option<(&'static str, Tone)>,
     status: Option<(&'static str, Tone)>,
 ) -> View {
     let (label, slug, icon) = target_info;
@@ -605,13 +606,34 @@ fn row_with_target(
     if let Some((text, tone)) = status {
         actions = actions.child(status_badge(text, move || tone));
     }
-    let body = view()
+    let mut body = view()
         .flex_1()
         .min_w(px(122.0))
         .flex_col()
         .gap(px(3.0))
-        .child(paragraph(title))
-        .child(muted_text(detail));
+        .child(paragraph(title));
+    if let Some((badge_label, tone)) = kind_badge {
+        body = body.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(status_badge(badge_label, move || tone))
+                .child(
+                    text(detail)
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        );
+    } else {
+        body = body.child(muted_text(detail));
+    }
     table_row()
         .flex_wrap()
         .child(ui_icon(icon, 17.0).text_color(move || theme().muted_foreground))
@@ -626,7 +648,7 @@ fn row_with_target(
 }
 
 fn row(kind: &str, title: String, detail: String, status: Option<(&'static str, Tone)>) -> View {
-    row_with_target(target(kind), title, detail, status)
+    row_with_target(target(kind), title, detail, None, status)
 }
 
 fn resource_row(item: &Resource) -> View {
@@ -636,12 +658,17 @@ fn resource_row(item: &Resource) -> View {
         target(&item.kind)
     };
     let kind = target_info.0;
-    let detail = &item.detail;
+    let detail = if item.detail.trim().is_empty() {
+        item.id.clone()
+    } else {
+        format!("{} · {}", item.id, item.detail)
+    };
     let status = state_label(&item.status);
     row_with_target(
         target_info,
         item.name.clone(),
-        format!("{kind} · {} · {detail}", item.id),
+        detail,
+        Some((kind, Tone::Info)),
         Some(status),
     )
 }
@@ -1196,10 +1223,24 @@ impl State {
             )));
         }
         if filtered == 0 {
+            let reset_label = if !self.query.get().trim().is_empty() || !filter.is_empty() {
+                t!("core3_resources_reset_filters")
+            } else {
+                nsh_core::t!("common.refresh")
+            };
+            let empty_action = button_secondary_state(
+                reset_label,
+                move || self.pending.get(),
+                move || {
+                    self.query.set(String::new());
+                    self.filter.set(String::new());
+                    self.load_inventory_or_report(Tab::Inventory, 0);
+                },
+            );
             return panel.child(empty_state(
                 "没有匹配的资源",
-                Some("更换关键词后重新搜索。".into()),
-                None,
+                Some(t!("core3_resources_empty_desc")),
+                Some(empty_action.into_element()),
             ));
         }
         let page = self.page.get().min((filtered - 1) / PAGE_SIZE);
@@ -1282,7 +1323,16 @@ impl State {
             panel = panel.child(muted_text("每日零点汇总前一天的记录，发送到个人站内通知。"));
         }
         if digest.lines.is_empty() {
-            return panel.child(empty_state("暂无可查看的日报项目", None, None));
+            let empty_action = button_secondary_state(
+                nsh_core::t!("common.refresh"),
+                move || self.pending.get(),
+                move || self.load_inventory_or_report(Tab::Report, self.days_ago.get_untracked()),
+            );
+            return panel.child(empty_state(
+                "暂无可查看的日报项目",
+                Some(t!("core3_resources_report_empty_desc")),
+                Some(empty_action.into_element()),
+            ));
         }
         panel
             .child(table_panel().children(digest.lines.iter().map(|line| {
@@ -1398,7 +1448,19 @@ impl State {
         }
 
         if filtered.is_empty() {
-            return panel.child(empty_state(t!("servers_ui.filtered_empty"), None, None));
+            let clear_action = button_secondary_state(
+                t!("core3_servers_clear_filters"),
+                || false,
+                move || {
+                    self.group_filter.set(String::new());
+                    self.status_filter.set("");
+                },
+            );
+            return panel.child(empty_state(
+                t!("servers_ui.filtered_empty"),
+                Some(t!("core3_servers_filtered_desc")),
+                Some(clear_action.into_element()),
+            ));
         }
 
         let mut table = table_panel();
@@ -1603,7 +1665,7 @@ impl State {
                 body = body.child(muted_text(t!("servers_ui.inspect_empty")));
             }
         } else {
-            body = body.child(loading_state(t!("common.loading")));
+            body = body.child(loading_state(t!("core3_servers_inspect_loading")));
         }
 
         if let Some(ins) = latest {
@@ -1780,17 +1842,42 @@ impl State {
                         None,
                     ))
                     .child(
-                        checkbox()
-                            .checked(move || form.enabled.get())
-                            .on_change(move |checked: &bool| form.enabled.set(*checked))
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                text(t!("servers_ui.field_enabled"))
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().foreground),
-                            ),
+                                checkbox()
+                                    .checked(move || form.enabled.get())
+                                    .on_change(move |checked: &bool| form.enabled.set(*checked))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        text(t!("servers_ui.field_enabled"))
+                                            .text_size(px(12.0))
+                                            .text_color(move || theme().foreground),
+                                    ),
+                            )
+                            .child(status_badge(
+                                move || {
+                                    if form.enabled.get() {
+                                        t!("core2_status_enabled")
+                                    } else {
+                                        t!("core2_status_disabled")
+                                    }
+                                },
+                                move || {
+                                    if form.enabled.get() {
+                                        Tone::Success
+                                    } else {
+                                        Tone::Warning
+                                    }
+                                },
+                            )),
                     )
                     .child(field_group(
                         t!("servers_ui.field_interval"),
@@ -1817,7 +1904,11 @@ impl State {
                         busy,
                         move || self.submit_form(edit_id),
                     ));
-                modal_frame(ModalFrame::new(title, 560.0, close, body).footer(footer))
+                modal_frame(
+                    ModalFrame::new(title, 560.0, close, body)
+                        .subtitle(t!("core3_servers_form_desc"))
+                        .footer(footer),
+                )
             }
             ServerDialog::Delete(id) => {
                 let target_item = self
@@ -1831,11 +1922,29 @@ impl State {
                     .as_ref()
                     .map(|s| format!("{}@{}:{}", s.username, s.host, s.port))
                     .unwrap_or_default();
-                let body = view()
+                let subtitle = if addr.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name} · {addr}")
+                };
+                let mut body = view()
                     .w_full()
+                    .min_w(px(0.0))
                     .flex_col()
-                    .gap(px(SECTION_GAP))
-                    .child(td(format!("{name} · {addr}")))
+                    .gap(px(SECTION_GAP));
+                if let Some(item) = &target_item {
+                    let (status_text, status_tone) = server_status_tone(&item.last_status);
+                    let mut badges =
+                        action_group().child(status_badge(status_text, move || status_tone));
+                    if !item.enabled {
+                        badges = badges
+                            .child(status_badge(t!("servers_ui.status_disabled"), || {
+                                Tone::Warning
+                            }));
+                    }
+                    body = body.child(badges);
+                }
+                let body = body
                     .child(inline_alert(t!("servers_ui.delete_warning"), || {
                         Tone::Warning
                     }))
@@ -1846,13 +1955,13 @@ impl State {
                         busy,
                         move || self.close_dialog(),
                     ))
-                    .child(button_danger_outline(
-                        t!("servers_ui.confirm_delete"),
-                        busy,
-                        move || self.confirm_delete(id, name.clone()),
-                    ));
+                    .child(button_danger(t!("servers_ui.confirm_delete"), move || {
+                        self.confirm_delete(id, name.clone())
+                    }));
                 modal_frame(
-                    ModalFrame::new(t!("servers_ui.delete"), 440.0, close, body).footer(footer),
+                    ModalFrame::new(t!("servers_ui.delete"), 440.0, close, body)
+                        .subtitle(subtitle)
+                        .footer(footer),
                 )
             }
         };
@@ -2002,7 +2111,7 @@ pub(crate) fn page(wide: Memo<bool>) -> View {
                     {
                         panel
                     } else if busy() {
-                        loading_state("正在汇总已授权的记录…")
+                        loading_state(t!("core3_resources_report_loading"))
                     } else {
                         view()
                     }
@@ -2014,7 +2123,7 @@ pub(crate) fn page(wide: Memo<bool>) -> View {
                     {
                         panel
                     } else if busy() {
-                        loading_state("正在汇总已授权的记录…")
+                        loading_state(t!("core3_resources_inventory_loading"))
                     } else {
                         view()
                     }

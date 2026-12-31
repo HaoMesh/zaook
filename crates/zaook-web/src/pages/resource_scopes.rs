@@ -8,7 +8,7 @@ use crate::{
         Tone, button_primary_state, button_secondary_state, card, field_group, filter_chip,
         inline_alert, status_badge, text_field,
     },
-    ui_layout::{action_group, chip_group},
+    ui_layout::{action_group, chip_group, empty_state, loading_state},
 };
 
 const USERS_API: &str = "/api/v1/users";
@@ -77,6 +77,7 @@ fn payload(rows: &[Row]) -> Result<Value, String> {
 #[derive(Clone, Copy)]
 struct Form {
     users: Signal<Vec<UserItem>>,
+    users_loaded: Signal<bool>,
     selected: Signal<Option<i64>>,
     rows: Signal<Vec<Row>>,
     new_type: Signal<String>,
@@ -92,6 +93,7 @@ impl Form {
         spawn(async move {
             let result: Result<UserList, _> = crate::api_get_authed(USERS_API).await;
             self.busy.set(false);
+            self.users_loaded.set(true);
             match result {
                 Ok(data) => self.users.set(
                     data.items
@@ -193,6 +195,7 @@ impl Form {
 pub(super) fn scopes_card() -> View {
     let form = Form {
         users: signal(Vec::new()),
+        users_loaded: signal(false),
         selected: signal(None),
         rows: signal(Vec::new()),
         new_type: signal("website".to_string()),
@@ -215,9 +218,36 @@ pub(super) fn scopes_card() -> View {
                 .text_size(px(12.0))
                 .text_color(move || theme().muted_foreground),
         )
+        .child(when(
+            move || !form.users_loaded.get(),
+            move || loading_state(t!("core3_scopes_loading")),
+        ))
+        .child(when(
+            move || {
+                form.users_loaded.get()
+                    && form.users.with(Vec::is_empty)
+                    && form
+                        .message
+                        .with(|message| message.as_ref().map(|(error, _)| !*error).unwrap_or(true))
+            },
+            move || {
+                empty_state(
+                    t!("core3_scopes_no_users"),
+                    Some(t!("core3_scopes_no_users_desc")),
+                    None,
+                )
+            },
+        ))
         .child(dynamic(move || {
+            if !form.users_loaded.get() {
+                return None;
+            }
+            let users = form.users.get();
+            if users.is_empty() {
+                return None;
+            }
             let mut choices = chip_group();
-            for user in form.users.get() {
+            for user in users {
                 let id = user.id;
                 choices = choices.child(filter_chip(
                     user.username.clone(),

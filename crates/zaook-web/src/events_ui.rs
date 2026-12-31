@@ -361,14 +361,31 @@ impl Inbox {
                             if self.error.with(Option::is_some) {
                                 return view();
                             }
+                            if self.only_unread.get() {
+                                return empty_state(
+                                    "没有未读通知",
+                                    Some(nsh_core::t!("core3_events_unread_empty_desc")),
+                                    Some(
+                                        button_secondary_state(
+                                            nsh_core::t!("core3_events_view_all"),
+                                            || false,
+                                            move || self.load(false, false),
+                                        )
+                                        .into_element(),
+                                    ),
+                                );
+                            }
                             return empty_state(
-                                if self.only_unread.get() {
-                                    "没有未读通知"
-                                } else {
-                                    "暂无通知"
-                                },
-                                None,
-                                None,
+                                "暂无通知",
+                                Some(nsh_core::t!("core3_events_empty_desc")),
+                                Some(
+                                    button_secondary_state(
+                                        nsh_core::t!("common.refresh"),
+                                        move || self.pending.get(),
+                                        move || self.load(false, false),
+                                    )
+                                    .into_element(),
+                                ),
                             );
                         }
                         table_panel().children(items.iter().map(|item| self.row(item)))

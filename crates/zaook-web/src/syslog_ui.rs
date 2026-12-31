@@ -11,7 +11,7 @@ use crate::{
     pages::format_datetime_utc8,
     ui::{
         ModalFrame, Tone, button_primary_state, button_secondary_state, filter_chip, icon_button,
-        inline_alert, modal_frame, mono_font, status_badge, text_field,
+        inline_alert, kv_row, modal_frame, mono_font, status_badge, text_field,
     },
     ui_layout::{
         BODY_SIZE, SECTION_GAP, action_group, chip_group, empty_state, error_state, loading_state,
@@ -374,44 +374,76 @@ fn source_dialog(state: SyslogState) -> impl IntoElement {
                 )
             }))
     });
-    modal_frame(ModalFrame::new(
-        t!("syslog.select_source"),
-        640.0,
-        Rc::new(move || state.dialog.set(None)),
-        body,
-    ))
+    let footer = action_group().child(button_secondary_state(
+        t!("common.close"),
+        || false,
+        move || state.dialog.set(None),
+    ));
+    modal_frame(
+        ModalFrame::new(
+            t!("syslog.select_source"),
+            640.0,
+            Rc::new(move || state.dialog.set(None)),
+            body,
+        )
+        .subtitle(t!("core3_syslog_source_desc"))
+        .footer(footer),
+    )
 }
 
 fn detail_dialog(state: SyslogState, line: &Line) -> impl IntoElement {
+    let unit = if line.unit.is_empty() {
+        t!("common.unknown")
+    } else {
+        line.unit.clone()
+    };
     let body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
+        .child(action_group().child(badge(&line.level)))
+        .child(kv_row(t!("syslog.time"), line.time.label()))
+        .child(kv_row(t!("syslog.unit"), unit))
         .child(
-            action_group()
-                .child(badge(&line.level))
-                .child(td_mono(line.time.label())),
+            text(t!("syslog.message"))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
         )
         .child(
-            text(line.unit.clone())
-                .font_family(mono_font)
-                .text_size(px(BODY_SIZE))
-                .text_color(|| theme().muted_foreground),
-        )
-        .child(
-            text(line.message.clone())
+            view()
                 .w_full()
-                .font_family(mono_font)
-                .text_size(px(BODY_SIZE))
-                .text_color(|| theme().foreground),
+                .min_w(px(0.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().muted)
+                .p(px(10.0))
+                .child(
+                    text(line.message.clone())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .font_family(mono_font)
+                        .text_size(px(BODY_SIZE))
+                        .line_height(px(19.0))
+                        .text_color(|| theme().foreground),
+                ),
         );
-    modal_frame(ModalFrame::new(
-        t!("syslog.detail"),
-        760.0,
-        Rc::new(move || state.dialog.set(None)),
-        body,
-    ))
+    let footer = action_group().child(button_secondary_state(
+        t!("common.close"),
+        || false,
+        move || state.dialog.set(None),
+    ));
+    modal_frame(
+        ModalFrame::new(
+            t!("syslog.detail"),
+            760.0,
+            Rc::new(move || state.dialog.set(None)),
+            body,
+        )
+        .subtitle(t!("core3_syslog_detail_desc"))
+        .footer(footer),
+    )
 }
 
 fn badge(level: &str) -> View {
@@ -451,14 +483,32 @@ fn results_view(state: SyslogState, result: &Results, wide: bool) -> View {
             return table_panel().child(empty_state(
                 t!("syslog.no_sources"),
                 Some(t!("syslog.no_sources_desc")),
-                None,
+                Some(
+                    button_secondary_state(
+                        t!("common.refresh"),
+                        move || state.loading(),
+                        move || state.load(true),
+                    )
+                    .into_element(),
+                ),
             ));
         }
         Results::Ready(data) if data.lines.is_empty() => {
             return table_panel().child(empty_state(
                 t!("syslog.empty"),
                 Some(t!("syslog.empty_desc")),
-                None,
+                Some(
+                    button_secondary_state(
+                        t!("core3_syslog_reset_filters"),
+                        move || state.loading(),
+                        move || {
+                            state.level.set("all");
+                            state.keyword.set(String::new());
+                            state.load(false);
+                        },
+                    )
+                    .into_element(),
+                ),
             ));
         }
         Results::Ready(data) => data,

@@ -8,7 +8,7 @@ use crate::{
         Tone, button_primary_state, button_secondary_state, card, field_group, filter_chip,
         inline_alert, kv_row, password_field, status_badge, text_field,
     },
-    ui_layout::{action_group, chip_group, form_cell, form_grid},
+    ui_layout::{action_group, chip_group, form_cell, form_grid, loading_state},
 };
 
 const API: &str = "/api/v1/settings/access";
@@ -170,9 +170,23 @@ pub(super) fn access_card() -> View {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
         )
+        .child(
+            text(t!("core3_access_desc"))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
         .child(kv_row(t!("settings.access_source"), move || {
-            form.source.get()
+            let source = form.source.get();
+            if source.is_empty() {
+                nsh_core::t!("common.unknown")
+            } else {
+                source
+            }
         }))
+        .child(when(
+            move || form.busy.get() && form.source.with(|value| value.is_empty()),
+            move || loading_state(t!("core3_access_loading")),
+        ))
         .child(inline_alert(t!("settings.access_risk"), || Tone::Warning))
         .child(when(
             move || !form.source.with(String::is_empty),

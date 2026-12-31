@@ -14,8 +14,10 @@ use serde_json::json;
 
 use crate::icons::{Icon, icon, ui_icon};
 use crate::ui::{
-    Tone, button_danger_outline, button_secondary_state, card, inline_alert, modal, status_badge,
+    ModalFrame, Tone, button_danger_outline, button_secondary_state, card, inline_alert,
+    modal_frame, status_badge,
 };
+use crate::ui_layout::{action_group, empty_state, loading_state};
 
 /// 轮询间隔：4 秒
 const POLL_INTERVAL: Duration = Duration::from_secs(4);
@@ -151,6 +153,7 @@ pub struct TaskCenterState {
     pub error_msg: Signal<Option<String>>,
     pub action_busy: Signal<bool>,
     pub alive: Signal<bool>,
+    pub loaded: Signal<bool>,
     pub poll_gen: Signal<u64>,
     pub owner: Owner,
 }
@@ -166,6 +169,7 @@ impl TaskCenterState {
             error_msg: signal(None),
             action_busy: signal(false),
             alive: signal(true),
+            loaded: signal(false),
             poll_gen: signal(0),
             owner,
         }
@@ -191,6 +195,7 @@ impl TaskCenterState {
                     st.items.set(list.items);
                     st.running_count.set(list.running);
                     st.total_count.set(list.total);
+                    st.loaded.set(true);
                     if !silent {
                         st.error_msg.set(None);
                     }
@@ -199,6 +204,7 @@ impl TaskCenterState {
                     if !st.alive.get_untracked() {
                         return;
                     }
+                    st.loaded.set(true);
                     if !silent {
                         st.error_msg
                             .set(Some(nsh_core::t!("task_ui.load_failed", err = err)));
@@ -375,151 +381,125 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
         .child(when(
             move || st_panel.open.get(),
             move || {
-                let st_m = st_panel;
-                let cancel_fn = move || {
-                    st_m.open.set(false);
-                };
-
-                let content_view = {
-                    let st_c = st_panel;
-                    render_task_panel_content(st_c)
-                };
-
-                modal(460.0, content_view, cancel_fn)
+                let close = Rc::new(move || st_panel.open.set(false));
+                let content_view = render_task_panel_content(st_panel);
+                let footer = action_group().child(button_secondary_state(
+                    nsh_core::t!("task_ui.clear_finished"),
+                    move || {
+                        let items = st_panel.items.get();
+                        st_panel.action_busy.get() || !has_finished_tasks(&items)
+                    },
+                    move || st_panel.clear_finished(),
+                ));
+                modal_frame(
+                    ModalFrame::new("后台任务", 460.0, close, content_view)
+                        .subtitle(nsh_core::t!("core3_task_subtitle"))
+                        .footer(footer),
+                )
             },
         ))
 }
 
 /// 渲染后台任务弹出面板内部主体
 fn render_task_panel_content(st: TaskCenterState) -> View {
-    let st_head = st;
-    let st_list = st;
-    let st_clear = st;
-    let st_close = st;
     let st_alert = st;
     let st_empty = st;
+    let st_list = st;
+    let st_summary = st;
 
-    card()
+    view()
         .w_full()
-        .p(px(0.0))
-        .gap(px(0.0))
-        .overflow_hidden()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
         .child(
-            // 头部
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .p(px(16.0))
-                .border_b_1()
-                .border_color(move || theme().border)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text("后台任务")
-                                .text_size(px(16.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(status_badge(
-                            move || {
-                                let run = st_head.running_count.get();
-                                nsh_core::t!("task_ui.running_count", count = run)
-                            },
-                            move || {
-                                if st_head.running_count.get() > 0 {
-                                    Tone::Success
-                                } else {
-                                    Tone::Muted
-                                }
-                            },
-                        )),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            // 清空已完成按钮
-                            button_secondary_state(
-                                nsh_core::t!("task_ui.clear_finished"),
-                                move || {
-                                    let items = st_clear.items.get();
-                                    let busy = st_clear.action_busy.get();
-                                    busy || !has_finished_tasks(&items)
-                                },
-                                move || {
-                                    st_clear.clear_finished();
-                                },
-                            ),
-                        )
-                        .child(
-                            // 关闭按钮
-                            button()
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .rounded(px(6.0))
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .bg(move || theme().muted)
-                                .hover(move |s| s.bg(move || theme().accent))
-                                .accessibility_label("关闭")
-                                .on_press(move || {
-                                    st_close.open.set(false);
-                                })
-                                .child(
-                                    text("×")
-                                        .text_size(px(16.0))
-                                        .text_color(move || theme().foreground),
-                                ),
-                        ),
-                ),
+            action_group()
+                .gap(px(8.0))
+                .child(status_badge(
+                    move || {
+                        let run = st_summary.running_count.get();
+                        nsh_core::t!("task_ui.running_count", count = run)
+                    },
+                    move || {
+                        if st_summary.running_count.get() > 0 {
+                            Tone::Success
+                        } else {
+                            Tone::Muted
+                        }
+                    },
+                ))
+                .child(status_badge(
+                    move || {
+                        let total = st_summary.total_count.get();
+                        nsh_core::t!("core3_task_total_count", count = total)
+                    },
+                    || Tone::Info,
+                )),
         )
         .child(when(
             move || st_alert.error_msg.get().is_some(),
             move || {
                 let err_sig = st_alert.error_msg;
-                view().p(px(12.0)).child(inline_alert(
-                    move || err_sig.get().unwrap_or_default(),
-                    || Tone::Danger,
-                ))
+                inline_alert(move || err_sig.get().unwrap_or_default(), || Tone::Danger)
             },
         ))
-        .child(
-            // 列表区域或空状态
-            view()
-                .flex_col()
-                .child(when(
-                    move || st_empty.items.with(Vec::is_empty),
-                    move || {
-                        view()
-                            .flex_row()
-                            .justify_center()
-                            .items_center()
-                            .p(px(40.0))
-                            .child(
-                                text("暂无后台任务")
-                                    .text_size(px(14.0))
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                    },
-                ))
-                .child(when(
-                    move || !st_empty.items.with(Vec::is_empty),
-                    move || {
-                        scroll().max_h(px(400.0)).p(px(12.0)).child(each(
-                            move || st_list.items.get(),
-                            |item| item.id.clone(),
-                            move |item, _index| render_task_item(st_list, item),
-                        ))
-                    },
-                )),
-        )
+        .child(when(
+            move || {
+                st_empty.items.with(Vec::is_empty)
+                    && !st_empty.loaded.get()
+                    && st_empty.error_msg.get().is_none()
+            },
+            move || loading_state(nsh_core::t!("core3_task_loading")),
+        ))
+        .child(when(
+            move || st_empty.items.with(Vec::is_empty) && st_empty.loaded.get(),
+            move || {
+                let refresh_state = st_empty;
+                empty_state(
+                    nsh_core::t!("core3_task_empty_title"),
+                    Some(nsh_core::t!("core3_task_empty_desc")),
+                    Some(
+                        button_secondary_state(
+                            nsh_core::t!("common.refresh"),
+                            move || refresh_state.action_busy.get(),
+                            move || refresh_state.fetch_tasks(false),
+                        )
+                        .into_element(),
+                    ),
+                )
+            },
+        ))
+        .child(when(
+            move || !st_list.items.with(Vec::is_empty),
+            move || {
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(each(
+                        move || st_list.items.get(),
+                        |item| item.id.clone(),
+                        move |item, _index| render_task_item(st_list, item),
+                    ))
+            },
+        ))
+}
+
+fn task_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "backup" | "file_archive" | "file_extract" | "archive" | "compress" | "extract" => {
+            "备份归档"
+        }
+        "file_upload" | "upload" => "上传",
+        "download" => "下载",
+        "docker_pull" | "docker" | "app_docker" => "Docker",
+        "app_action" | "app_system" | "app_plugin" => "应用操作",
+        "disk_scan" => "磁盘扫描",
+        "copy" => "复制",
+        "delete" | "remove" => "删除",
+        _ => "后台任务",
+    }
 }
 
 /// 渲染单条任务卡片（接收 ReadSignal<TaskItem> 确保响应式）
@@ -539,6 +519,8 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                     .justify_between()
                     .child(
                         view()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
@@ -548,17 +530,23 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                                     .text_color(move || theme().muted_foreground)
                             }))
                             .child(
-                                text(move || {
-                                    let t = item.get();
-                                    if t.title.is_empty() { t.id } else { t.title }
-                                })
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().foreground),
+                                view().flex_1().min_w(px(0.0)).child(
+                                    text(move || {
+                                        let t = item.get();
+                                        if t.title.is_empty() { t.id } else { t.title }
+                                    })
+                                    .min_w(px(0.0))
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground),
+                                ),
                             ),
                     )
                     .child(
                         view()
+                            .flex_none()
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
@@ -582,16 +570,31 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                             )),
                     ),
             )
-            .child(when(
-                move || !item.with(|t| t.target.is_empty()),
-                move || {
-                    let target_sig = item;
-                    text(move || target_sig.with(|t| t.target.clone()))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground)
-                        .truncate()
-                },
-            ))
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(status_badge(
+                        move || task_kind_label(&item.with(|t| t.kind.clone())).to_string(),
+                        || Tone::Info,
+                    ))
+                    .child(when(
+                        move || !item.with(|t| t.target.is_empty()),
+                        move || {
+                            let target_sig = item;
+                            text(move || target_sig.with(|t| t.target.clone()))
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground)
+                        },
+                    )),
+            )
             .child(when(
                 move || item.with(|t| t.progress.is_some()),
                 move || {
@@ -640,6 +643,8 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                 move || {
                     let detail_sig = item;
                     text(move || detail_sig.with(|t| t.detail.clone()))
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground)
                 },

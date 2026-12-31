@@ -15,7 +15,7 @@ use crate::{
     ui::{
         self, Tone, button_danger, button_danger_outline, button_primary_state, button_secondary,
         button_secondary_state, card, field_group, filter_chip, inline_alert, kv_row,
-        password_field, status_badge, text_field, theme_option, tone_fg,
+        password_field, status_badge, text_field, theme_option,
     },
     ui_layout::{
         SIDE_NAV_W, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
@@ -870,6 +870,7 @@ fn maintenance_card(state: &MaintState) -> View {
     let st_backup = state.clone();
     let st_check = state.clone();
     let st_refresh = state.clone();
+    let st_empty = state.clone();
 
     let rows = dynamic(move || {
         let mut col = view().w_full().flex_col();
@@ -1052,11 +1053,25 @@ fn maintenance_card(state: &MaintState) -> View {
                 )),
         )
         .child(when(
-            move || backups.with(Vec::is_empty),
+            move || busy.get() && backups.with(Vec::is_empty),
+            move || loading_state(t!("core3_maint_loading")),
+        ))
+        .child(when(
+            move || !busy.get() && backups.with(Vec::is_empty),
             move || {
-                text(t!("settings.maint_backups_empty"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
+                let backup_state = st_empty.clone();
+                empty_state(
+                    t!("settings.maint_backups_empty"),
+                    Some(t!("core3_maint_backups_empty_desc")),
+                    Some(
+                        button_primary_state(
+                            t!("settings.maint_backup_now"),
+                            move || busy.get(),
+                            move || create_backup(backup_state.clone()),
+                        )
+                        .into_element(),
+                    ),
+                )
             },
         ))
         .child(rows)
@@ -1319,25 +1334,21 @@ fn appearance_card(
         )
         .child(when(
             move || saving.get(),
-            move || {
-                text(nsh_core::t!("settings.saving"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
-            },
+            move || status_badge(nsh_core::t!("settings.saving"), || Tone::Info),
         ))
         .child(when(
             move || !saving.get() && !save_msg.get().is_empty(),
             move || {
-                text(move || save_msg.get().to_string())
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || {
+                inline_alert(
+                    move || save_msg.get(),
+                    move || {
                         if save_is_error.get() {
-                            theme().destructive
+                            Tone::Danger
                         } else {
-                            tone_fg(Tone::Success)
+                            Tone::Success
                         }
-                    })
+                    },
+                )
             },
         ))
 }
@@ -2036,18 +2047,25 @@ fn users_card(state: &UsersCardState) -> View {
         )
         .child(dynamic(move || {
             let list = rows_state.items.get();
-            let mut col = view().w_full().flex_col();
             if list.is_empty() {
-                col = col.child(
-                    text(nsh_core::t!("settings.users_empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                );
+                if loading.get() {
+                    return loading_state(nsh_core::t!("core3_users_loading")).into_element();
+                }
+                if error.get().is_none() {
+                    return empty_state(
+                        nsh_core::t!("settings.users_empty"),
+                        Some(nsh_core::t!("core3_users_empty_desc")),
+                        None,
+                    )
+                    .into_element();
+                }
+                return view().into_element();
             }
+            let mut col = view().w_full().min_w(px(0.0)).flex_col();
             for user in list {
                 col = col.child(user_row(&rows_state, user));
             }
-            col
+            col.into_element()
         }))
 }
 
@@ -2059,6 +2077,7 @@ fn sessions_card(state: &SessionsCardState) -> View {
     let is_error = state.is_error;
     let revoking_others = state.revoking_others;
     let refresh = state.on_refresh.clone();
+    let empty_refresh = state.on_refresh.clone();
     let revoke = state.on_revoke.clone();
     let revoke_others = state.on_revoke_others.clone();
 
@@ -2150,18 +2169,24 @@ fn sessions_card(state: &SessionsCardState) -> View {
         ))
         .child(when(
             move || loading.get() && items.get().is_empty(),
-            move || {
-                text(nsh_core::t!("common.loading"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
-            },
+            move || loading_state(nsh_core::t!("core3_sessions_loading")),
         ))
         .child(when(
             move || !loading.get() && items.get().is_empty() && error.get().is_none(),
             move || {
-                text(nsh_core::t!("settings.sessions_empty"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
+                let refresh = empty_refresh.clone();
+                empty_state(
+                    nsh_core::t!("settings.sessions_empty"),
+                    Some(nsh_core::t!("core3_sessions_empty_desc")),
+                    Some(
+                        button_secondary_state(
+                            nsh_core::t!("common.refresh"),
+                            move || loading.get(),
+                            move || refresh(),
+                        )
+                        .into_element(),
+                    ),
+                )
             },
         ))
         .child(each(
@@ -2428,6 +2453,7 @@ pub fn audit_logs_page(state: AuditPageState) -> impl IntoElement {
     let refresh_loader = state.on_load.clone();
     let prev_loader = state.on_load.clone();
     let next_loader = state.on_load.clone();
+    let empty_loader = state.on_load.clone();
 
     let header = table_head()
         .child(
@@ -2487,7 +2513,25 @@ pub fn audit_logs_page(state: AuditPageState) -> impl IntoElement {
         ))
         .child(when(
             move || !loading.get() && items.get().is_empty() && error.get().is_none(),
-            move || empty_state(nsh_core::t!("audit.empty"), None, None),
+            move || {
+                let loader = empty_loader.clone();
+                empty_state(
+                    nsh_core::t!("audit.empty"),
+                    Some(nsh_core::t!("core3_audit_empty_desc")),
+                    Some(
+                        button_secondary_state(
+                            nsh_core::t!("common.refresh"),
+                            move || loading.get(),
+                            move || {
+                                let current_action = action.get_untracked();
+                                let current_page = page.get_untracked().max(1);
+                                (loader)(current_action, current_page);
+                            },
+                        )
+                        .into_element(),
+                    ),
+                )
+            },
         ))
         .child(each(
             move || items.get(),
@@ -2565,7 +2609,13 @@ pub fn audit_logs_page(state: AuditPageState) -> impl IntoElement {
                 move || error.get().is_some(),
                 move || error_state(move || error.get().map(|s| s.to_string()).unwrap_or_default()),
             ))
-            .child(table)
+            .child(
+                scroll()
+                    .horizontal()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(view().w_full().min_w(px(960.0)).child(table)),
+            )
             .child(pagination_bar(
                 move || nsh_core::t!("audit.total", total = total.get()),
                 view()

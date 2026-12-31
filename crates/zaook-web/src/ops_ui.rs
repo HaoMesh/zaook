@@ -11,9 +11,11 @@ use serde::Deserialize;
 
 use crate::monitor::fmt_bytes;
 use crate::ui::{
-    Tone, button_danger, button_primary, button_secondary, card, filter_chip as ui_filter_chip,
-    inline_alert, status_badge, text_field,
+    Tone, button_danger, button_danger_outline, button_primary, button_secondary,
+    button_secondary_state, card, filter_chip as ui_filter_chip, inline_alert, mono_font,
+    status_badge, text_field, tone_fg,
 };
+use crate::ui_layout::{empty_state, loading_state};
 
 // ---------------------------------------------------------------------------
 // API 数据类型
@@ -136,11 +138,22 @@ pub enum ConfirmAction {
     },
 }
 
+fn service_action_label(action: &str) -> String {
+    match action {
+        "stop" => nsh_core::t!("core3_ops_service_stop"),
+        "start" => nsh_core::t!("core3_ops_service_start"),
+        "restart" => nsh_core::t!("core3_ops_service_restart"),
+        other => other.to_string(),
+    }
+}
+
 impl ConfirmAction {
     fn title(&self) -> String {
         match self {
             Self::ProcessSignal { signal, .. } => format!("终止进程（SIG{signal}）"),
-            Self::ServiceAction { action, .. } => format!("服务操作：{action}"),
+            Self::ServiceAction { action, .. } => {
+                format!("服务操作：{}", service_action_label(action))
+            }
             Self::UnitSave { unit, .. } => format!("保存单元文件：{unit}"),
             Self::UnitRollback { unit, .. } => format!("回滚单元文件：{unit}"),
         }
@@ -151,7 +164,10 @@ impl ConfirmAction {
                 format!("确认向进程 {pid}（{name}）发送终止信号？该操作会立即生效并记入审计日志。")
             }
             Self::ServiceAction { unit, action } => {
-                format!("确认对 {unit} 执行 {action}？操作将立即影响系统服务并记入审计日志。")
+                format!(
+                    "确认对 {unit} 执行{}？操作将立即影响系统服务并记入审计日志。",
+                    service_action_label(action)
+                )
             }
             Self::UnitSave { unit, .. } => {
                 format!("确认写入 {unit} 的新内容？保存前会自动备份旧文件并执行 daemon-reload。")
@@ -159,6 +175,26 @@ impl ConfirmAction {
             Self::UnitRollback { unit, backup } => {
                 format!("确认用备份回滚 {unit}？\n备份：{backup}")
             }
+        }
+    }
+    fn badge(&self) -> (String, Tone) {
+        match self {
+            Self::ProcessSignal { .. } => {
+                (nsh_core::t!("core3_ops_confirm_kind_process"), Tone::Danger)
+            }
+            Self::ServiceAction { action, .. } => (
+                nsh_core::t!("core3_ops_confirm_kind_service"),
+                if matches!(action.as_str(), "stop" | "restart") {
+                    Tone::Warning
+                } else {
+                    Tone::Info
+                },
+            ),
+            Self::UnitSave { .. } => (nsh_core::t!("core3_ops_confirm_kind_unit_save"), Tone::Info),
+            Self::UnitRollback { .. } => (
+                nsh_core::t!("core3_ops_confirm_kind_rollback"),
+                Tone::Warning,
+            ),
         }
     }
 }
@@ -527,7 +563,10 @@ async fn open_unit_editor(st: OpsState, unit: String) {
             st.unit_data.set(Some(data));
         }
         Err(e) => {
-            st.toast.set(Some(SharedString::from(e)));
+            st.toast.set(Some(SharedString::from(format!(
+                "{}：{e}",
+                nsh_core::t!("ops.failed")
+            ))));
         }
     }
 }
@@ -654,8 +693,10 @@ async fn run_confirm(st: OpsState, action: ConfirmAction) {
             }
         }
         Err(e) => {
-            st.toast
-                .set(Some(SharedString::from(format!("操作失败：{e}"))));
+            st.toast.set(Some(SharedString::from(format!(
+                "{}：{e}",
+                nsh_core::t!("ops.failed")
+            ))));
             // 刷新当前列表，避免界面停留在过期数据上
             match st.tab.get_untracked() {
                 OpsTab::Processes => {
@@ -903,6 +944,7 @@ fn filter_chip(key: &'static str, label: String, filter: Signal<SharedString>) -
 fn processes_panel(state: OpsState) -> impl IntoElement {
     let st_search = state.clone();
     let st_clear = state.clone();
+    let st_empty = state.clone();
 
     let procs = state.procs;
     let total = state.proc_total;
@@ -1103,11 +1145,43 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                 ),
             )
             .child(when(
-                move || loaded.get() && procs.get().is_empty(),
+                move || !loaded.get() && procs.with(Vec::is_empty) && error.get().is_none(),
+                move || loading_state(nsh_core::t!("core3_ops_loading_processes")),
+            ))
+            .child(when(
+                move || loaded.get() && procs.with(Vec::is_empty),
                 move || {
-                    text(nsh_core::t!("ops.proc_empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground)
+                    let label_state = st_empty.clone();
+                    let press_state = st_empty.clone();
+                    empty_state(
+                        nsh_core::t!("ops.proc_empty"),
+                        Some(nsh_core::t!("core3_ops_proc_empty_desc")),
+                        Some(
+                            button_secondary_state(
+                                move || {
+                                    if label_state
+                                        .proc_search
+                                        .with(|value| !value.trim().is_empty())
+                                    {
+                                        nsh_core::t!("core3_ops_clear_search")
+                                    } else {
+                                        nsh_core::t!("common.refresh")
+                                    }
+                                },
+                                || false,
+                                move || {
+                                    if !press_state
+                                        .proc_search
+                                        .with_untracked(|value| value.trim().is_empty())
+                                    {
+                                        press_state.proc_search.set(String::new());
+                                    }
+                                    spawn(load_procs(press_state.clone()));
+                                },
+                            )
+                            .into_element(),
+                        ),
+                    )
                 },
             )),
     )
@@ -1116,6 +1190,7 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
 fn ports_panel(state: OpsState) -> impl IntoElement {
     let st_refresh = state.clone();
     let st_clear = state.clone();
+    let st_empty = state.clone();
     let ports = state.ports;
     let error = state.port_error;
     let loaded = state.port_loaded;
@@ -1267,11 +1342,37 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                 ),
             )
             .child(when(
-                move || loaded.get() && ports.get().is_empty(),
+                move || !loaded.get() && ports.with(Vec::is_empty) && error.get().is_none(),
+                move || loading_state(nsh_core::t!("core3_ops_loading_ports")),
+            ))
+            .child(when(
+                move || loaded.get() && ports.with(Vec::is_empty),
                 move || {
-                    text(nsh_core::t!("ops.port_empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground)
+                    let label_state = st_empty.clone();
+                    let press_state = st_empty.clone();
+                    empty_state(
+                        nsh_core::t!("ops.port_empty"),
+                        Some(nsh_core::t!("core3_ops_port_empty_desc")),
+                        Some(
+                            button_secondary_state(
+                                move || {
+                                    if label_state.port_pid_filter.get().is_some() {
+                                        nsh_core::t!("ops.clear_filter")
+                                    } else {
+                                        nsh_core::t!("common.refresh")
+                                    }
+                                },
+                                || false,
+                                move || {
+                                    if press_state.port_pid_filter.get_untracked().is_some() {
+                                        press_state.port_pid_filter.set(None);
+                                    }
+                                    spawn(load_ports(press_state.clone()));
+                                },
+                            )
+                            .into_element(),
+                        ),
+                    )
                 },
             )),
     )
@@ -1307,6 +1408,15 @@ fn service_state_label(active: &str) -> String {
     }
 }
 
+fn service_matches_filter(active: &str, filter: &str) -> bool {
+    match filter {
+        "running" => active == "active",
+        "failed" => active == "failed",
+        "stopped" => active == "inactive",
+        _ => true,
+    }
+}
+
 fn tier_for_state(active: &str) -> Tone {
     match active {
         "active" => Tone::Success,
@@ -1319,12 +1429,15 @@ fn tier_for_state(active: &str) -> Tone {
 fn services_panel(state: OpsState) -> impl IntoElement {
     let st_refresh = state.clone();
     let st_alert = state.clone();
+    let st_empty_services = state.clone();
+    let st_empty_filtered = state.clone();
 
     let available = state.svc_available;
     let reason = state.svc_reason;
     let items = state.svc_items;
     let error = state.svc_error;
     let filter = state.svc_filter;
+    let loaded = state.svc_loaded;
 
     let state_svc_rows = state.clone();
     let rows = each(
@@ -1333,12 +1446,7 @@ fn services_panel(state: OpsState) -> impl IntoElement {
             items
                 .get()
                 .into_iter()
-                .filter(|s| match f.as_ref() {
-                    "running" => s.active == "active",
-                    "failed" => s.active == "failed",
-                    "stopped" => s.active == "inactive",
-                    _ => true,
-                })
+                .filter(|s| service_matches_filter(&s.active, f.as_ref()))
                 .collect::<Vec<_>>()
         },
         |s: &ServiceInfoData| s.unit.clone(),
@@ -1566,6 +1674,56 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                             ),
                     ),
                 )
+                .child(when(
+                    move || !loaded.get() && items.with(Vec::is_empty) && error.get().is_none(),
+                    move || loading_state(nsh_core::t!("core3_ops_loading_services")),
+                ))
+                .child(when(
+                    move || loaded.get() && items.with(Vec::is_empty),
+                    move || {
+                        let press_state = st_empty_services.clone();
+                        empty_state(
+                            nsh_core::t!("core3_ops_svc_empty"),
+                            Some(nsh_core::t!("core3_ops_svc_empty_desc")),
+                            Some(
+                                button_secondary_state(
+                                    nsh_core::t!("common.refresh"),
+                                    || false,
+                                    move || {
+                                        spawn(load_services(press_state.clone()));
+                                    },
+                                )
+                                .into_element(),
+                            ),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || {
+                        loaded.get()
+                            && !items.with(Vec::is_empty)
+                            && !items.with(|list| {
+                                let f = filter.get();
+                                list.iter()
+                                    .any(|s| service_matches_filter(&s.active, f.as_ref()))
+                            })
+                    },
+                    move || {
+                        let filter_state = st_empty_filtered.clone();
+                        empty_state(
+                            nsh_core::t!("core3_ops_svc_filtered_empty"),
+                            Some(nsh_core::t!("core3_ops_svc_filtered_desc")),
+                            Some(
+                                button_secondary_state(
+                                    nsh_core::t!("ops.filter_all"),
+                                    || false,
+                                    move || filter_state.svc_filter.set(SharedString::from("all")),
+                                )
+                                .into_element(),
+                            ),
+                        )
+                    },
+                ))
         })
 }
 
@@ -1712,6 +1870,12 @@ pub fn ops_overlays(state: OpsState) -> View {
                 .min_w(px(0.0))
                 .flex_col()
                 .gap(px(12.0))
+                .child(dynamic(move || {
+                    confirm.get().map(|action| {
+                        let (label, tone) = action.badge();
+                        status_badge(label, move || tone)
+                    })
+                }))
                 .child(
                     text(move || confirm.get().map(|a| a.detail()).unwrap_or_default())
                         .text_size(px(12.0))
@@ -1726,22 +1890,26 @@ pub fn ops_overlays(state: OpsState) -> View {
                         )
                     },
                     move || {
-                        small_button(nsh_core::t!("ops.upgrade_kill"), move || {
-                            if let Some(ConfirmAction::ProcessSignal {
-                                pid,
-                                name,
-                                start_ticks,
-                                ..
-                            }) = confirm.get()
-                            {
-                                confirm.set(Some(ConfirmAction::ProcessSignal {
+                        button_danger_outline(
+                            nsh_core::t!("ops.upgrade_kill"),
+                            || false,
+                            move || {
+                                if let Some(ConfirmAction::ProcessSignal {
                                     pid,
                                     name,
                                     start_ticks,
-                                    signal: "KILL".to_string(),
-                                }));
-                            }
-                        })
+                                    ..
+                                }) = confirm.get()
+                                {
+                                    confirm.set(Some(ConfirmAction::ProcessSignal {
+                                        pid,
+                                        name,
+                                        start_ticks,
+                                        signal: "KILL".to_string(),
+                                    }));
+                                }
+                            },
+                        )
                     },
                 ));
             let footer = view()
@@ -1782,6 +1950,8 @@ pub fn ops_overlays(state: OpsState) -> View {
             let body = view()
                 .w_full()
                 .min_w(px(0.0))
+                .flex_1()
+                .min_h(px(0.0))
                 .flex_col()
                 .gap(px(10.0))
                 .child(
@@ -1842,14 +2012,42 @@ pub fn ops_overlays(state: OpsState) -> View {
                     },
                 ))
                 .child(
-                    scroll().flex_1().w_full().min_w(px(0.0)).child(
-                        scroll().horizontal().w_full().child(
-                            text(move || journal_text.get())
-                                .text_size(px(11.0))
-                                .line_height(px(17.0))
-                                .text_color(move || theme().foreground),
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .flex_col()
+                        .gap(px(6.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().muted)
+                        .p(px(10.0))
+                        .child(when(
+                            move || journal_text.with(|text| text.is_empty()),
+                            move || {
+                                text(nsh_core::t!("core3_ops_journal_empty"))
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().muted_foreground)
+                            },
+                        ))
+                        .child(
+                            scroll()
+                                .flex_1()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .child(
+                                    scroll().horizontal().w_full().child(
+                                        text(move || journal_text.get())
+                                            .font_family(mono_font)
+                                            .text_size(px(11.0))
+                                            .line_height(px(17.0))
+                                            .text_color(move || theme().foreground),
+                                    ),
+                                ),
                         ),
-                    ),
                 );
             let footer = view().child(button_secondary(nsh_core::t!("ops.close"), move || {
                 close_journal(&s_close);
@@ -1857,6 +2055,7 @@ pub fn ops_overlays(state: OpsState) -> View {
             crate::ui::modal_frame(
                 crate::ui::ModalFrame::new(title, 860.0, on_close, body)
                     .height(560.0)
+                    .subtitle(nsh_core::t!("core3_ops_journal_desc"))
                     .footer(footer),
             )
         },
@@ -1879,6 +2078,8 @@ pub fn ops_overlays(state: OpsState) -> View {
             let body = view()
                 .w_full()
                 .min_w(px(0.0))
+                .flex_1()
+                .min_h(px(0.0))
                 .flex_col()
                 .gap(px(10.0))
                 .child(when(
@@ -1893,17 +2094,46 @@ pub fn ops_overlays(state: OpsState) -> View {
                 .child(when(
                     move || st_pv.get(),
                     move || {
-                        scroll().w_full().h(px(180.0)).child(
-                            scroll().horizontal().w_full().child(
-                                text(move || match (unit_open.get(), st_draft.get()) {
-                                    (Some(u), d) => line_diff(&u.content, &d).join("\n"),
-                                    _ => String::new(),
-                                })
-                                .text_size(px(11.0))
-                                .line_height(px(17.0))
-                                .text_color(move || theme().muted_foreground),
-                            ),
-                        )
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                text(nsh_core::t!("core3_ops_diff_title"))
+                                    .text_size(px(11.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .h(px(180.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .bg(move || theme().muted)
+                                    .overflow_hidden()
+                                    .p(px(8.0))
+                                    .child(
+                                        scroll().w_full().h_full().child(
+                                            scroll().horizontal().w_full().child(
+                                                text(move || {
+                                                    match (unit_open.get(), st_draft.get()) {
+                                                        (Some(u), d) => {
+                                                            line_diff(&u.content, &d).join("\n")
+                                                        }
+                                                        _ => String::new(),
+                                                    }
+                                                })
+                                                .font_family(mono_font)
+                                                .text_size(px(11.0))
+                                                .line_height(px(17.0))
+                                                .text_color(move || theme().muted_foreground),
+                                            ),
+                                        ),
+                                    ),
+                            )
                     },
                 ))
                 .child(
@@ -1935,39 +2165,50 @@ pub fn ops_overlays(state: OpsState) -> View {
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .child(
-                    text(move || match unit_open.get() {
-                        Some(u) if !u.editable => {
-                            nsh_core::t!("ops.unit_readonly_hint")
-                        }
-                        Some(u) if !u.backups.is_empty() => {
-                            nsh_core::t!("ops.unit_backups", n = u.backups.len())
-                        }
-                        _ => String::new(),
-                    })
-                    .text_size(px(11.0))
-                    .text_color(move || theme().muted_foreground),
-                )
+                .child(dynamic(move || match unit_open.get() {
+                    Some(u) if !u.editable => {
+                        Some(status_badge(nsh_core::t!("ops.unit_readonly_hint"), || {
+                            Tone::Warning
+                        }))
+                    }
+                    Some(u) if !u.backups.is_empty() => Some(status_badge(
+                        nsh_core::t!("ops.unit_backups", n = u.backups.len()),
+                        || Tone::Info,
+                    )),
+                    _ => None,
+                }))
                 .child(
                     view()
                         .flex_row()
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .child(small_button(nsh_core::t!("ops.preview_diff"), move || {
-                            let cur = s_pv.unit_preview_diff.get_untracked();
-                            s_pv.unit_preview_diff.set(!cur);
-                        }))
-                        .child(small_button(nsh_core::t!("ops.unit_rollback"), move || {
-                            if let Some(u) = unit_open.get()
-                                && let Some(b) = u.backups.first()
-                            {
-                                s_roll.confirm.set(Some(ConfirmAction::UnitRollback {
-                                    unit: u.unit,
-                                    backup: b.clone(),
-                                }));
-                            }
-                        }))
+                        .child(ui_filter_chip(
+                            nsh_core::t!("ops.preview_diff").to_string(),
+                            move || st_pv.get(),
+                            move || {
+                                let cur = s_pv.unit_preview_diff.get_untracked();
+                                s_pv.unit_preview_diff.set(!cur);
+                            },
+                        ))
+                        .child(button_danger_outline(
+                            nsh_core::t!("ops.unit_rollback"),
+                            move || {
+                                unit_open.with(|unit| {
+                                    unit.as_ref().map(|u| u.backups.is_empty()).unwrap_or(true)
+                                })
+                            },
+                            move || {
+                                if let Some(u) = unit_open.get()
+                                    && let Some(b) = u.backups.first()
+                                {
+                                    s_roll.confirm.set(Some(ConfirmAction::UnitRollback {
+                                        unit: u.unit,
+                                        backup: b.clone(),
+                                    }));
+                                }
+                            },
+                        ))
                         .child(button_secondary(nsh_core::t!("ops.close"), move || {
                             s_close.unit_data.set(None);
                         }))
@@ -1986,11 +2227,24 @@ pub fn ops_overlays(state: OpsState) -> View {
             crate::ui::modal_frame(
                 crate::ui::ModalFrame::new(title, 900.0, on_close, body)
                     .height(640.0)
+                    .subtitle(nsh_core::t!("core3_ops_unit_desc"))
                     .footer(footer),
             )
         },
     );
 
+    let toast_tone = move || {
+        let prefix = nsh_core::t!("ops.failed");
+        if toast.with(|message| {
+            message
+                .as_ref()
+                .is_some_and(|m| m.starts_with(prefix.as_str()))
+        }) {
+            Tone::Danger
+        } else {
+            Tone::Success
+        }
+    };
     let toast_box = when(
         move || toast.get().is_some(),
         move || {
@@ -2000,14 +2254,15 @@ pub fn ops_overlays(state: OpsState) -> View {
                     .px(px(12.0))
                     .py(px(8.0))
                     .rounded(px(8.0))
-                    .bg(move || theme().card)
+                    .bg(move || tone_fg(toast_tone()).opacity(0.10))
                     .border_1()
-                    .border_color(move || theme().border)
+                    .border_color(move || tone_fg(toast_tone()).opacity(0.35))
                     .on_press(move || toast.set(None))
                     .child(
                         text(move || toast.get().map(|t| t.to_string()).unwrap_or_default())
                             .text_size(px(12.0))
-                            .text_color(move || theme().foreground),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || tone_fg(toast_tone())),
                     ),
             )
         },
