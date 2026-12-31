@@ -707,6 +707,12 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
     if path == "/events" || path.starts_with("/events/") {
         return Permission("bots.read");
     }
+    if path == "/tooling/gate-decisions"
+        || path == "/tooling/intercept-rules"
+        || path.starts_with("/tooling/intercept-rules/")
+    {
+        return Permission(if read { "bots.read" } else { "bots.manage" });
+    }
     if path == "/triggers" || path.starts_with("/triggers/") {
         if !read && path.ends_with("/run") {
             return Permission("bots.run");
@@ -1499,6 +1505,21 @@ mod tests {
         assert!(has_permission("viewer", "toolbox.read"));
         assert!(!has_permission("viewer", "toolbox.manage"));
         assert!(!has_permission("unknown", "system.read"));
+    }
+
+    #[test]
+    fn tool_gate_access_separates_rule_management_from_history() {
+        use RouteAccess::Permission;
+        for path in ["/tooling/intercept-rules", "/tooling/gate-decisions"] {
+            assert_eq!(route_access(path, &Method::GET), Permission("bots.read"));
+        }
+        for (path, method) in [
+            ("/tooling/intercept-rules", Method::POST),
+            ("/tooling/intercept-rules/3", Method::PUT),
+            ("/tooling/intercept-rules/3", Method::DELETE),
+        ] {
+            assert_eq!(route_access(path, &method), Permission("bots.manage"));
+        }
     }
 
     #[test]

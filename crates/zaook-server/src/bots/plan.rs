@@ -183,6 +183,8 @@ impl PreparedSelection {
                 at: now,
                 tool_id: String::new(),
                 status: None,
+                decided_by: None,
+                rule_id: None,
             })
         };
         if trigger == "webhook" {

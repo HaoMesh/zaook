@@ -31,9 +31,14 @@ use crate::{
         bad, clean_optional, clean_text, clip, default_true, encode, now_unix, parse_i64_list,
         parse_id, parse_json, parse_object, parse_string_list, sha256_hex,
     },
-    tooling::{self, SkillSpec, ToolOutcome, ToolSpec},
+    tooling::{
+        self, SkillSpec, ToolOutcome, ToolSpec,
+        intercept::{self, GateDecision},
+    },
 };
 
+mod gate;
+use gate::{record_gate, tool_arguments_hash};
 mod plan;
 use plan::{ApprovalDisclosure, WEBHOOK_SESSION, prepare_selection, require_run};
 
@@ -131,21 +136,6 @@ fn model_share_hash(
     ))
 }
 
-fn tool_arguments_hash(
-    plan: &tooling::WritePlan,
-    bot_id: i64,
-    run_id: i64,
-) -> Result<String, AppError> {
-    Ok(sha256_hex(&format!(
-        "tool|{}|{}|{}|{}|{}",
-        plan.tool_id,
-        encode(&plan.params)?,
-        bot_id,
-        run_id,
-        plan.classification
-    )))
-}
-
 fn map_db_error(err: rusqlite::Error) -> AppError {
     if let rusqlite::Error::SqliteFailure(sqlite, Some(message)) = &err
         && sqlite.code == rusqlite::ErrorCode::ConstraintViolation
@@ -211,6 +201,7 @@ pub(crate) struct Bot {
     pub instructions: String,
     pub skills: Vec<String>,
     pub memory_enabled: bool,
+    pub max_tool_calls: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -234,6 +225,7 @@ struct BotInput {
     skills: Vec<String>,
     #[serde(default = "default_true")]
     memory_enabled: bool,
+    max_tool_calls: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -243,7 +235,7 @@ struct ConnectionChoice {
     kind: String,
 }
 
-const BOT_COLUMNS: &str = "id, name, description, enabled, runtime, connection_id, tools_json, connection_ids_json, instructions, skills_json, memory_enabled";
+const BOT_COLUMNS: &str = "id, name, description, enabled, runtime, connection_id, tools_json, connection_ids_json, instructions, skills_json, memory_enabled, max_tool_calls";
 
 fn bot_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
     Ok(Bot {
@@ -258,6 +250,7 @@ fn bot_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
         instructions: row.get(8)?,
         skills: parse_string_list(&row.get::<_, String>(9)?),
         memory_enabled: row.get::<_, i64>(10)? != 0,
+        max_tool_calls: row.get(11)?,
     })
 }
 
@@ -347,6 +340,15 @@ fn validate_bot(
     access: &Access,
     input: &BotInput,
 ) -> Result<BotSelection, AppError> {
+    if input
+        .max_tool_calls
+        .is_some_and(|n| !(1..=100).contains(&n))
+    {
+        return Err(bad(
+            "bot_budget_invalid",
+            "单次运行工具调用上限须为 1 至 100",
+        ));
+    }
     let name = clean_text(&input.name, MAX_NAME)?;
     if name.chars().any(|c| c.is_control()) {
         return Err(bad("invalid_input", "Bot 名称不能包含控制字符"));
@@ -509,8 +511,8 @@ async fn create_bot(
             conn.execute(
                 "INSERT INTO bots (user_id, name, description, enabled, runtime, connection_id,
                     tools_json, connection_ids_json, instructions, skills_json, memory_enabled,
-                    created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                    created_at, updated_at, max_tool_calls)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
                 params![
                     auth.user_id,
                     name,
@@ -523,7 +525,8 @@ async fn create_bot(
                     instructions,
                     encode(&skills)?,
                     i64::from(memory_enabled),
-                    now
+                    now,
+                    input.max_tool_calls.unwrap_or(20)
                 ],
             )
             .map_err(map_db_error)?;
@@ -570,7 +573,8 @@ async fn update_bot(
             conn.execute(
                 "UPDATE bots SET name=?1, description=?2, enabled=?3, runtime=?4,
                     connection_id=?5, tools_json=?6, connection_ids_json=?7, instructions=?8,
-                    skills_json=?9, memory_enabled=?10, updated_at=?11
+                    skills_json=?9, memory_enabled=?10, updated_at=?11,
+                    max_tool_calls=COALESCE(?14,max_tool_calls)
                  WHERE id=?12 AND user_id=?13",
                 params![
                     name,
@@ -585,7 +589,8 @@ async fn update_bot(
                     i64::from(memory_enabled),
                     now_unix(),
                     id,
-                    auth.user_id
+                    auth.user_id,
+                    input.max_tool_calls
                 ],
             )
             .map_err(map_db_error)?;
@@ -797,6 +802,10 @@ pub(crate) struct RunEvent {
     pub tool_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -925,6 +934,8 @@ fn cancelled_run(run: &Run, now: i64, detail: &str) -> Run {
         at: now,
         tool_id: String::new(),
         status: None,
+        decided_by: None,
+        rule_id: None,
     });
     cancelled
 }
@@ -1036,6 +1047,8 @@ fn push_event(run: &mut Run, kind: &str, detail: &str) {
         at: now_unix(),
         tool_id: String::new(),
         status: None,
+        decided_by: None,
+        rule_id: None,
     });
 }
 
@@ -1056,6 +1069,8 @@ fn push_tool_event(run: &mut Run, tool_id: &str, detail: &str, status: &str) {
         at: now_unix(),
         tool_id: tool_id.to_string(),
         status: Some(status.to_string()),
+        decided_by: None,
+        rule_id: None,
     });
 }
 
@@ -1255,7 +1270,11 @@ async fn after_run_finished(state: &AppState, bot: &Bot, run: &Run) {
     event.bot_id = Some(bot.id);
     event.run_id = Some(run.id);
     event.trigger_id = run.trigger_id;
-    event.detail = clip(&run.output, 300);
+    event.detail = run
+        .events
+        .last()
+        .filter(|e| e.kind == "tool_budget_exceeded")
+        .map_or_else(|| clip(&run.output, 300), |e| e.detail.clone());
     event.dedupe_key = format!("run:{}:finished:{kind}", run.id);
     let _ = events::push(&db, event).await;
 }
@@ -1602,6 +1621,16 @@ async fn complete_tools_stage(
 
 /// Resume at the first unexecuted step. Only a matching, successful write decision
 /// can advance past a write, and every later write gets its own bound approval.
+fn stop_for_budget(run: &mut Run, limit: usize) {
+    let reason = format!(
+        "工具调用已达上限（{limit} 次），已停止后续步骤。请检查运行计划或调整 Bot 的调用上限。"
+    );
+    push_event(run, "tool_budget_exceeded", &reason);
+    append_output(run, &reason);
+    run.status = "needs_attention".into();
+    run.finished_at = Some(now_unix());
+}
+
 async fn execute_run(
     access: &Access,
     state: &AppState,
@@ -1641,6 +1670,11 @@ async fn execute_run(
     for index in start_index..run.tools.len() {
         if cancel.is_cancelled() {
             return Err(cancelled_error());
+        }
+        let limit = usize::try_from(bot.max_tool_calls).unwrap_or(0);
+        if run.tool_calls.len() >= limit {
+            stop_for_budget(run, limit);
+            return Ok(Stage::Done);
         }
         let tool = &run.tools[index];
         let spec = tooling::find(tool)
@@ -1714,24 +1748,31 @@ async fn execute_run(
             .get(tool)
             .ok_or_else(|| bad("bot_tool_params_invalid", "缺少已验证的工具参数"))?;
         let mut plan = tooling::plan_write(tool, params)?;
-        tooling::bind_write(access, &mut plan).await?;
-        let canonical = encode(&plan.params)?;
-        let arguments_hash = tool_arguments_hash(&plan, bot_id, run_id)?;
-        let idem = format!("run:{run_id}:{tool}");
-        let now = now_unix();
-        run.status = "waiting_approval".into();
-        run.destination = plan.resource.clone();
-        push_tool_event(
-            run,
-            &plan.tool_id,
-            &format!("{step} · 待审批：{}", plan.summary),
-            "needs_approval",
-        );
+        let binding = tooling::bind_write(access, &mut plan).await;
         let mut snapshot = run.clone();
         let token = cancel.clone();
-        let (approval_id, call) = db
+        let (updated, denial) = db
             .with_conn(move |conn| {
                 let tx = conn.unchecked_transaction()?;
+                let rules = intercept::load_rules(&tx, user_id)?;
+                let mut gate = intercept::evaluate(&spec, &rules, &plan.tool_id, &plan.params);
+                if gate.decision != "deny"
+                    && let Err(error) = binding
+                {
+                    gate = GateDecision::system_deny(error.public_message());
+                }
+                let arguments_hash =
+                    tool_arguments_hash(&plan, bot_id, run_id, intercept::revision(&tx, user_id)?)?;
+                record_gate(
+                    &tx,
+                    user_id,
+                    &mut snapshot,
+                    &plan.tool_id,
+                    &arguments_hash,
+                    &gate,
+                )?;
+                let denied = gate.decision == "deny";
+                let now = now_unix();
                 let call = insert_tool_call(
                     &tx,
                     user_id,
@@ -1739,42 +1780,54 @@ async fn execute_run(
                     run_id,
                     &plan.tool_id,
                     plan.classification,
-                    "needs_approval",
-                    &idem,
-                    &plan.summary,
+                    if denied { "denied" } else { "needs_approval" },
+                    &format!("run:{run_id}:{}", plan.tool_id),
+                    if denied { &gate.detail } else { &plan.summary },
                     "",
                     &[],
                     started_at,
-                    None,
+                    denied.then_some(now),
                 )?;
-                let id = insert_approval(
-                    &tx,
-                    run_id,
-                    bot_id,
-                    user_id,
-                    "tool_call",
-                    "",
-                    &plan.resource,
-                    &plan.tool_id,
-                    plan.classification,
-                    &canonical,
-                    &plan.summary,
-                    None,
-                    None,
-                    &arguments_hash,
-                    "",
-                    now,
-                )?;
-                snapshot.approval_id = Some(id);
+                snapshot.tool_calls.push(call);
+                if !denied {
+                    snapshot.status = "waiting_approval".into();
+                    snapshot.destination = plan.resource.clone();
+                    push_tool_event(
+                        &mut snapshot,
+                        &plan.tool_id,
+                        &format!("{step} · 待审批：{}", plan.summary),
+                        "needs_approval",
+                    );
+                    snapshot.approval_id = Some(insert_approval(
+                        &tx,
+                        run_id,
+                        bot_id,
+                        user_id,
+                        "tool_call",
+                        "",
+                        &plan.resource,
+                        &plan.tool_id,
+                        plan.classification,
+                        &encode(&plan.params)?,
+                        &plan.summary,
+                        None,
+                        None,
+                        &arguments_hash,
+                        "",
+                        now,
+                    )?);
+                }
                 if !save_run_unless_cancelled(&tx, &snapshot, None, &token)? {
                     return Err(cancelled_error());
                 }
                 tx.commit()?;
-                Ok((id, call))
+                Ok((snapshot, denied.then_some(gate.detail)))
             })
             .await?;
-        run.tool_calls.push(call);
-        run.approval_id = Some(approval_id);
+        *run = updated;
+        if let Some(detail) = denial {
+            return Err(AppError::forbidden("tool_gate_denied", detail));
+        }
         return Ok(Stage::Waiting);
     }
     complete_tools_stage(access, state, bot, run, cancel).await
@@ -2466,9 +2519,8 @@ enum ApprovalDecision {
     },
     ToolCall {
         bot_id: i64,
-        tool_id: String,
-        summary: String,
-        params: Value,
+        plan: tooling::WritePlan,
+        arguments_hash: String,
         claimed_call_id: i64,
         next_index: usize,
     },
@@ -2486,6 +2538,8 @@ fn denied_approval_run(run: &Run, approval: &ApprovalRow, now: i64) -> Run {
             at: now,
             tool_id: approval.tool_id.clone(),
             status: Some("denied".into()),
+            decided_by: Some("human".into()),
+            rule_id: None,
         });
         append_output(&mut denied, "\n\n已拒绝执行该工具，本次运行已取消。");
     } else {
@@ -2495,41 +2549,55 @@ fn denied_approval_run(run: &Run, approval: &ApprovalRow, now: i64) -> Run {
             at: now,
             tool_id: String::new(),
             status: None,
+            decided_by: Some("human".into()),
+            rule_id: None,
         });
         append_output(&mut denied, "\n\n已拒绝向模型发送巡检内容。");
     }
     denied
 }
 
-#[allow(clippy::too_many_arguments)]
 fn invalidate_approval_tx(
     conn: &Connection,
     user_id: i64,
-    approval_id: i64,
-    run_id: i64,
-    tool_id: &str,
-    detail: &str,
-    output: &str,
+    approval: &ApprovalRow,
+    mut stale: Run,
+    gate: GateDecision,
     now: i64,
-) -> Result<(), AppError> {
+) -> Result<(Run, ApprovalDecision), AppError> {
     conn.execute(
         "UPDATE bot_approvals SET status='expired', decided_at=?1 WHERE id=?2 AND status='pending'",
-        params![now, approval_id],
+        params![now, approval.id],
     )?;
-    conn.execute("UPDATE bot_tool_calls SET status='cancelled', finished_at=?1 WHERE run_id=?2 AND status='needs_approval'", params![now, run_id])?;
-    let mut stale = load_run(conn, user_id, run_id)?.ok_or_else(not_found)?;
+    if approval.kind == "tool_call" {
+        conn.execute("UPDATE bot_tool_calls SET status='cancelled', finished_at=?1 WHERE run_id=?2 AND status='needs_approval'", params![now, stale.id])?;
+        record_gate(
+            conn,
+            user_id,
+            &mut stale,
+            &approval.tool_id,
+            &approval.arguments_hash,
+            &gate,
+        )?;
+    }
     stale.status = "needs_attention".into();
     stale.finished_at = Some(now);
     stale.approval_id = None;
-    append_output(&mut stale, output);
+    append_output(&mut stale, &gate.detail);
     stale.events.push(RunEvent {
         kind: "approval_invalid".into(),
-        detail: clip(detail, MAX_DETAIL),
+        detail: clip(&gate.detail, MAX_DETAIL),
         at: now,
-        tool_id: tool_id.to_string(),
+        tool_id: approval.tool_id.clone(),
         status: None,
+        decided_by: Some(gate.decided_by.into()),
+        rule_id: gate.rule_id,
     });
-    save_run(conn, &stale, Some(now))
+    save_run(conn, &stale, Some(now))?;
+    Ok((
+        load_run(conn, user_id, stale.id)?.ok_or_else(not_found)?,
+        ApprovalDecision::Invalidated,
+    ))
 }
 
 /// Validate, claim and persist an approval decision in a single DB lock.
@@ -2577,7 +2645,10 @@ fn decide_approval_tx(
                 params![now, run.id, approval.tool_id],
             )?;
         }
-        let denied = denied_approval_run(&run, &approval, now);
+        let mut denied = denied_approval_run(&run, &approval, now);
+        if approval.kind == "tool_call" {
+            gate::human_decision(conn, user_id, &mut denied, &approval, false)?;
+        }
         save_run(conn, &denied, Some(now))?;
         let reloaded = load_run(conn, user_id, run.id)?.ok_or_else(not_found)?;
         return Ok((reloaded, ApprovalDecision::Denied));
@@ -2600,18 +2671,16 @@ fn decide_approval_tx(
             || (approval.connection_revision.is_some() && !credential_valid)
             || (is_cli_runtime(&approval.runtime) && !access.allows("users.manage"))
         {
-            invalidate_approval_tx(
+            return invalidate_approval_tx(
                 conn,
                 user_id,
-                approval.id,
-                run.id,
-                "",
-                "凭据或权限已变更",
-                "\n\n账号凭据或权限已变更，本次审批已失效，请重新发起巡检后确认。",
+                &approval,
+                run,
+                GateDecision::system_deny(
+                    "账号凭据或权限已变更，本次审批已失效，请重新发起巡检后确认。",
+                ),
                 now,
-            )?;
-            let reloaded = load_run(conn, user_id, run.id)?.ok_or_else(not_found)?;
-            return Ok((reloaded, ApprovalDecision::Invalidated));
+            );
         }
         let rows = conn.execute(
             "UPDATE bot_approvals SET status='approved', decided_at=?1 WHERE id=?2 AND status='pending'",
@@ -2629,6 +2698,8 @@ fn decide_approval_tx(
             at: now,
             tool_id: String::new(),
             status: Some("approved".into()),
+            decided_by: Some("human".into()),
+            rule_id: None,
         });
         save_run(conn, &approved_run, None)?;
         state
@@ -2660,18 +2731,14 @@ fn decide_approval_tx(
                 && tooling::available(access, &spec)
         })
     {
-        invalidate_approval_tx(
+        return invalidate_approval_tx(
             conn,
             user_id,
-            approval.id,
-            run.id,
-            &approval.tool_id,
-            "工具权限已变更",
-            "\n\n权限或工具定义已变更，本次审批无法执行。",
+            &approval,
+            run,
+            GateDecision::system_deny("权限或工具定义已变更，本次审批无法执行。"),
             now,
-        )?;
-        let reloaded = load_run(conn, user_id, run.id)?.ok_or_else(not_found)?;
-        return Ok((reloaded, ApprovalDecision::Invalidated));
+        );
     }
     let params: Value =
         serde_json::from_str(&approval.params_json).map_err(|_| stale_approval())?;
@@ -2679,9 +2746,18 @@ fn decide_approval_tx(
     if plan.params != params
         || plan.resource != approval.destination
         || plan.summary != approval.summary
-        || tool_arguments_hash(&plan, approval.bot_id, approval.run_id)? != approval.arguments_hash
     {
         return Err(stale_approval());
+    }
+    if let Some(gate) = gate::recheck(
+        conn,
+        user_id,
+        &plan,
+        approval.bot_id,
+        approval.run_id,
+        &approval.arguments_hash,
+    )? {
+        return invalidate_approval_tx(conn, user_id, &approval, run, gate, now);
     }
     let claimed = run
         .tool_calls
@@ -2728,6 +2804,7 @@ fn decide_approval_tx(
         return Err(stale_approval());
     }
     let mut save_approved = run.clone();
+    gate::human_decision(conn, user_id, &mut save_approved, &approval, true)?;
     save_approved.status = "running".into();
     save_approved.approval_id = None;
     save_approved.destination = plan.resource.clone();
@@ -2737,6 +2814,8 @@ fn decide_approval_tx(
         at: now,
         tool_id: plan.tool_id.clone(),
         status: Some("approved".into()),
+        decided_by: Some("human".into()),
+        rule_id: None,
     });
     append_output(
         &mut save_approved,
@@ -2753,9 +2832,8 @@ fn decide_approval_tx(
         reloaded,
         ApprovalDecision::ToolCall {
             bot_id: approval.bot_id,
-            tool_id: plan.tool_id.clone(),
-            summary: plan.summary.clone(),
-            params: plan.params.clone(),
+            plan,
+            arguments_hash: approval.arguments_hash,
             claimed_call_id: claimed.id,
             next_index,
         },
@@ -2836,7 +2914,7 @@ async fn decide_approval(
                     "bot.approval.deny",
                     &approval_id.to_string(),
                     "success",
-                    json!({"run_id": run.id, "kind": approval.kind}),
+                    json!({"run_id": run.id, "kind": approval.kind, "decided_by": "human"}),
                 )
                 .await;
             return Ok(Json(ApiResponse { data: run }));
@@ -2847,6 +2925,14 @@ async fn decide_approval(
                 .lock()
                 .unwrap()
                 .retain(|_, t| !Arc::ptr_eq(t, &token));
+            access
+                .audit(
+                    "bot.approval.invalidate",
+                    &approval_id.to_string(),
+                    "success",
+                    json!({"run_id": run.id, "kind": approval.kind, "tool_id": approval.tool_id}),
+                )
+                .await;
             return Ok(Json(ApiResponse { data: run }));
         }
         _ => {}
@@ -2890,7 +2976,7 @@ async fn decide_approval(
         handle_stage_result(&access, &state, &bot, current, result, &token).await;
     });
     access.audit("bot.approval.approve", &approval_id.to_string(), "success",
-        json!({"run_id": run.id, "kind": approval.kind, "tool_id": approval.tool_id, "runtime": approval.runtime})).await;
+        json!({"run_id": run.id, "kind": approval.kind, "tool_id": approval.tool_id, "runtime": approval.runtime, "decided_by": "human"})).await;
     Ok(Json(ApiResponse { data: run }))
 }
 
@@ -2968,18 +3054,32 @@ async fn resume_approved(
         }
         ApprovalDecision::ToolCall {
             bot_id,
-            tool_id,
-            summary,
-            params,
+            plan,
+            arguments_hash,
             claimed_call_id,
             next_index,
         } => {
             if bot_id != bot.id
-                || !bot.tools.contains(&tool_id)
-                || !tooling::find(&tool_id).is_some_and(|s| tooling::available(access, &s))
+                || !bot.tools.contains(&plan.tool_id)
+                || !tooling::find(&plan.tool_id).is_some_and(|s| tooling::available(access, &s))
             {
                 return Err(stale_approval());
             }
+            let Some(plan) =
+                gate::dispatch_guard(access, bot, run, claimed_call_id, plan, arguments_hash)
+                    .await?
+            else {
+                return Ok(Stage::Done);
+            };
+            if token.is_cancelled() {
+                return Err(cancelled_error());
+            }
+            let tooling::WritePlan {
+                tool_id,
+                summary,
+                params,
+                ..
+            } = plan;
             let outcome = tooling::execute_write(access, state, &tool_id, &params)
                 .await
                 .unwrap_or_else(|error| ToolOutcome {
@@ -3091,6 +3191,8 @@ pub(crate) async fn expire_approvals(db: &Db) -> Result<(), AppError> {
                     at: now,
                     tool_id: String::new(),
                     status: Some("expired".into()),
+                    decided_by: Some("system".into()),
+                    rule_id: None,
                 });
                 if kind == "tool_call" {
                     conn.execute(
@@ -4329,5 +4431,464 @@ mod tests {
             &prompt,
         );
         assert_eq!(hash.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn intercept_gate_denies_with_rule_attribution_and_respects_user_isolation() {
+        let (state, addr, dir) = spawn_app("intercept-gate").await;
+        let bot_id = create_bot(addr, r#"{"name":"门禁维护","tools":["service.restart"]}"#).await;
+        let session_id = create_session(addr, bot_id).await;
+
+        // User B creates a deny rule on service.restart; it must not affect User A.
+        request_json(
+            addr,
+            "POST",
+            "/tooling/intercept-rules",
+            SESSION_B,
+            r#"{"name":"别人禁用","kind":"tool","pattern":"service.restart","action":"deny","enabled":true}"#,
+            200,
+        )
+        .await;
+
+        let run1 = request_json(
+            addr,
+            "POST",
+            &format!("/bot-sessions/{session_id}/messages"),
+            SESSION_A,
+            r#"{"content":"重启 nginx","tools":["service.restart"],"tool_params":{"service.restart":{"unit":"nginx.service"}}}"#,
+            200,
+        )
+        .await;
+        let run1_id = run1["data"]["id"].as_i64().unwrap();
+        let waiting1 = wait_run(addr, run1_id, &["waiting_approval", "failed"]).await;
+        assert_eq!(waiting1["data"]["status"], "waiting_approval", "{waiting1}");
+        let approval1 = waiting1["data"]["approval_id"].as_i64().unwrap();
+        let gate_ev1 = waiting1["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "tool_gate")
+            .unwrap();
+        assert_eq!(gate_ev1["status"], "ask");
+        assert_eq!(gate_ev1["decided_by"], "system");
+        assert!(gate_ev1.get("rule_id").is_none());
+
+        let decisions =
+            request_json(addr, "GET", "/tooling/gate-decisions", SESSION_A, "", 200).await;
+        assert_eq!(decisions["data"]["items"][0]["decision"], "ask");
+        assert_eq!(decisions["data"]["items"][0]["decided_by"], "system");
+        assert_eq!(decisions["data"]["items"][0]["rule_id"], Value::Null);
+
+        // Human denial attributes both tool_gate_decisions and RunEvent to human and audits it.
+        let denied = request_json(
+            addr,
+            "POST",
+            &format!("/approvals/{approval1}/deny"),
+            SESSION_A,
+            "{}",
+            200,
+        )
+        .await;
+        assert_eq!(denied["data"]["status"], "cancelled");
+        assert!(
+            denied["data"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "tool_gate"
+                    && e["status"] == "deny"
+                    && e["decided_by"] == "human")
+        );
+        let decisions =
+            request_json(addr, "GET", "/tooling/gate-decisions", SESSION_A, "", 200).await;
+        assert_eq!(decisions["data"]["items"][0]["decision"], "deny");
+        assert_eq!(decisions["data"]["items"][0]["decided_by"], "human");
+        let deny_audited: i64 = state
+            .db
+            .with_conn(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM audit_logs WHERE action='bot.approval.deny' AND target=?1 AND result='success'",
+                    [approval1.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(deny_audited, 1);
+
+        // User A creates both an ask rule on service.restart and a deny prefix rule on nginx.service.
+        let ask_rule_id = request_json(
+            addr,
+            "POST",
+            "/tooling/intercept-rules",
+            SESSION_A,
+            r#"{"name":"重启前确认","kind":"tool","pattern":"service.restart","action":"ask","enabled":true}"#,
+            200,
+        )
+        .await["data"]["id"]
+            .as_i64()
+            .unwrap();
+        let deny_rule_id = request_json(
+            addr,
+            "POST",
+            "/tooling/intercept-rules",
+            SESSION_A,
+            r#"{"name":"禁止重启生产","kind":"argv_prefix","pattern":["service.restart","nginx.service"],"action":"deny","enabled":true}"#,
+            200,
+        )
+        .await["data"]["id"]
+            .as_i64()
+            .unwrap();
+
+        // Deny wins over ask for nginx.service; no approval is created.
+        let run2 = request_json(
+            addr,
+            "POST",
+            &format!("/bot-sessions/{session_id}/messages"),
+            SESSION_A,
+            r#"{"content":"重启 nginx","tools":["service.restart"],"tool_params":{"service.restart":{"unit":"nginx.service"}}}"#,
+            200,
+        )
+        .await;
+        let run2_id = run2["data"]["id"].as_i64().unwrap();
+        let failed2 = wait_run(addr, run2_id, &["failed", "waiting_approval", "succeeded"]).await;
+        assert_eq!(failed2["data"]["status"], "failed", "{failed2}");
+        assert_eq!(failed2["data"]["approval_id"], Value::Null);
+        assert_eq!(failed2["data"]["tool_calls"][0]["status"], "denied");
+        let output2 = failed2["data"]["output"].as_str().unwrap();
+        assert!(output2.contains("tool_gate_denied"), "{output2}");
+        assert!(output2.contains("禁止重启生产"), "{output2}");
+        let gate_ev2 = failed2["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "tool_gate")
+            .unwrap();
+        assert_eq!(gate_ev2["status"], "deny");
+        assert_eq!(gate_ev2["decided_by"], "rule");
+        assert_eq!(gate_ev2["rule_id"], deny_rule_id);
+        assert!(
+            gate_ev2["detail"]
+                .as_str()
+                .unwrap()
+                .contains("tool_gate_denied")
+        );
+        assert!(
+            gate_ev2["detail"]
+                .as_str()
+                .unwrap()
+                .contains("禁止重启生产")
+        );
+        let decisions =
+            request_json(addr, "GET", "/tooling/gate-decisions", SESSION_A, "", 200).await;
+        assert_eq!(decisions["data"]["items"][0]["decision"], "deny");
+        assert_eq!(decisions["data"]["items"][0]["decided_by"], "rule");
+        assert_eq!(decisions["data"]["items"][0]["rule_id"], deny_rule_id);
+
+        // redis.service misses the nginx.service prefix rule but hits the ask tool rule.
+        let run3 = request_json(
+            addr,
+            "POST",
+            &format!("/bot-sessions/{session_id}/messages"),
+            SESSION_A,
+            r#"{"content":"重启 redis","tools":["service.restart"],"tool_params":{"service.restart":{"unit":"redis.service"}}}"#,
+            200,
+        )
+        .await;
+        let run3_id = run3["data"]["id"].as_i64().unwrap();
+        let waiting3 = wait_run(addr, run3_id, &["waiting_approval", "failed"]).await;
+        assert_eq!(waiting3["data"]["status"], "waiting_approval", "{waiting3}");
+        let decisions =
+            request_json(addr, "GET", "/tooling/gate-decisions", SESSION_A, "", 200).await;
+        assert_eq!(decisions["data"]["items"][0]["decision"], "ask");
+        assert_eq!(decisions["data"]["items"][0]["decided_by"], "rule");
+        assert_eq!(decisions["data"]["items"][0]["rule_id"], ask_rule_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rule_change_invalidates_pending_approval_and_dispatch_guard_blocks_toctou() {
+        let (state, addr, dir) = spawn_app("intercept-toctou").await;
+        let bot_id = create_bot(
+            addr,
+            r#"{"name":"TOCTOU 防护","tools":["service.restart"]}"#,
+        )
+        .await;
+        let session_id = create_session(addr, bot_id).await;
+
+        // Case A: Adding a matching deny rule before approval claim invalidates the approval.
+        let (_run_a, approval_a) = setup_waiting_tool_run(&state, addr, bot_id, session_id).await;
+        let deny_id = request_json(
+            addr,
+            "POST",
+            "/tooling/intercept-rules",
+            SESSION_A,
+            r#"{"name":"审批后禁止","kind":"argv_prefix","pattern":["service.restart","nginx.service"],"action":"deny","enabled":true}"#,
+            200,
+        )
+        .await["data"]["id"]
+            .as_i64()
+            .unwrap();
+        let res_a = request_json(
+            addr,
+            "POST",
+            &format!("/approvals/{approval_a}/approve"),
+            SESSION_A,
+            "{}",
+            200,
+        )
+        .await;
+        assert_eq!(res_a["data"]["status"], "needs_attention", "{res_a}");
+        let (status_a, invalid_audited): (String, i64) = state
+            .db
+            .with_conn(move |conn| {
+                let status = conn.query_row(
+                    "SELECT status FROM bot_approvals WHERE id=?1",
+                    [approval_a],
+                    |r| r.get(0),
+                )?;
+                let audited = conn.query_row(
+                    "SELECT COUNT(*) FROM audit_logs WHERE action='bot.approval.invalidate' AND target=?1 AND result='success'",
+                    [approval_a.to_string()],
+                    |r| r.get(0),
+                )?;
+                Ok((status, audited))
+            })
+            .await
+            .unwrap();
+        assert_eq!(status_a, "expired");
+        assert_eq!(invalid_audited, 1);
+        let decisions =
+            request_json(addr, "GET", "/tooling/gate-decisions", SESSION_A, "", 200).await;
+        assert_eq!(decisions["data"]["items"][0]["decision"], "deny");
+        assert_eq!(decisions["data"]["items"][0]["decided_by"], "rule");
+        assert_eq!(decisions["data"]["items"][0]["rule_id"], deny_id);
+
+        // Remove deny rule for Cases B & C.
+        request_json(
+            addr,
+            "DELETE",
+            &format!("/tooling/intercept-rules/{deny_id}"),
+            SESSION_A,
+            "",
+            200,
+        )
+        .await;
+
+        // Case B: Unrelated rule add+delete bumps tool_gate_revisions and invalidates pending approval.
+        let (_run_b, approval_b) = setup_waiting_tool_run(&state, addr, bot_id, session_id).await;
+        let unrelated_id = request_json(
+            addr,
+            "POST",
+            "/tooling/intercept-rules",
+            SESSION_A,
+            r#"{"name":"临时备份规则","kind":"tool","pattern":"backup.create","action":"ask","enabled":true}"#,
+            200,
+        )
+        .await["data"]["id"]
+            .as_i64()
+            .unwrap();
+        request_json(
+            addr,
+            "DELETE",
+            &format!("/tooling/intercept-rules/{unrelated_id}"),
+            SESSION_A,
+            "",
+            200,
+        )
+        .await;
+        let res_b = request_json(
+            addr,
+            "POST",
+            &format!("/approvals/{approval_b}/approve"),
+            SESSION_A,
+            "{}",
+            200,
+        )
+        .await;
+        assert_eq!(res_b["data"]["status"], "needs_attention", "{res_b}");
+        let decisions =
+            request_json(addr, "GET", "/tooling/gate-decisions", SESSION_A, "", 200).await;
+        assert_eq!(decisions["data"]["items"][0]["decision"], "deny");
+        assert_eq!(decisions["data"]["items"][0]["decided_by"], "system");
+
+        // Case C: Post-approval TOCTOU blocked by gate::dispatch_guard before broker execution.
+        let (run_c, approval_c) = setup_waiting_tool_run(&state, addr, bot_id, session_id).await;
+        let user_id = run_owner(&state, run_c).await.unwrap();
+        let access = hub::user_access(&state, user_id).await.unwrap();
+        let (mut claimed_run, decision, bot) = state
+            .db
+            .with_conn({
+                let access = access.clone();
+                let state = state.clone();
+                move |conn| {
+                    let token = Arc::new(CancelToken::default());
+                    let tx = conn.unchecked_transaction()?;
+                    let (run, decision) = decide_approval_tx(
+                        &tx,
+                        &access,
+                        &state,
+                        &token,
+                        user_id,
+                        approval_c,
+                        true,
+                        now_unix(),
+                        true,
+                    )?;
+                    let bot = load_bot(&tx, user_id, bot_id)?.unwrap();
+                    tx.commit()?;
+                    Ok((run, decision, bot))
+                }
+            })
+            .await
+            .unwrap();
+        let decisions =
+            request_json(addr, "GET", "/tooling/gate-decisions", SESSION_A, "", 200).await;
+        assert_eq!(decisions["data"]["items"][0]["decision"], "allow");
+        assert_eq!(decisions["data"]["items"][0]["decided_by"], "human");
+
+        let post_deny_id = request_json(
+            addr,
+            "POST",
+            "/tooling/intercept-rules",
+            SESSION_A,
+            r#"{"name":"派发前拦截","kind":"tool","pattern":"service.restart","action":"deny","enabled":true}"#,
+            200,
+        )
+        .await["data"]["id"]
+            .as_i64()
+            .unwrap();
+
+        let (plan, arguments_hash, claimed_call_id) = match decision {
+            ApprovalDecision::ToolCall {
+                plan,
+                arguments_hash,
+                claimed_call_id,
+                ..
+            } => (plan, arguments_hash, claimed_call_id),
+            _ => panic!("expected tool call approval decision"),
+        };
+        let guarded = gate::dispatch_guard(
+            &access,
+            &bot,
+            &mut claimed_run,
+            claimed_call_id,
+            plan,
+            arguments_hash,
+        )
+        .await
+        .unwrap();
+        assert!(guarded.is_none());
+        assert_eq!(claimed_run.status, "needs_attention");
+        let call_status: String = state
+            .db
+            .with_conn(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT status FROM bot_tool_calls WHERE id=?1",
+                    [claimed_call_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(call_status, "denied");
+        let decisions =
+            request_json(addr, "GET", "/tooling/gate-decisions", SESSION_A, "", 200).await;
+        assert_eq!(decisions["data"]["items"][0]["decision"], "deny");
+        assert_eq!(decisions["data"]["items"][0]["decided_by"], "rule");
+        assert_eq!(decisions["data"]["items"][0]["rule_id"], post_deny_id);
+        let events = request_json(addr, "GET", "/events", SESSION_A, "", 200).await;
+        assert!(
+            events["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "run.needs_attention" && e["run_id"] == run_c),
+            "{events}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bot_budget_cap_stops_run_with_needs_attention_and_notification() {
+        let (_state, addr, dir) = spawn_app("budget-cap").await;
+        for invalid in [0, 101] {
+            let err = request_json(
+                addr,
+                "POST",
+                "/bots",
+                SESSION_A,
+                &json!({"name": format!("越界{invalid}"), "tools": ["system.health.read"], "max_tool_calls": invalid}).to_string(),
+                400,
+            )
+            .await;
+            assert_eq!(err["error"]["code"], "bot_budget_invalid");
+        }
+
+        let created = request_json(
+            addr,
+            "POST",
+            "/bots",
+            SESSION_A,
+            r#"{"name":"预算巡检","tools":["system.health.read","metrics.read"],"max_tool_calls":1}"#,
+            200,
+        )
+        .await;
+        let bot_id = created["data"]["id"].as_i64().unwrap();
+        let bots = request_json(addr, "GET", "/bots", SESSION_A, "", 200).await;
+        let entry = bots["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == bot_id)
+            .unwrap();
+        assert_eq!(entry["max_tool_calls"], 1);
+
+        // Updating without max_tool_calls preserves the custom limit.
+        let updated = request_json(
+            addr,
+            "PUT",
+            &format!("/bots/{bot_id}"),
+            SESSION_A,
+            r#"{"name":"预算巡检","tools":["system.health.read","metrics.read"],"description":"保持上限"}"#,
+            200,
+        )
+        .await;
+        assert_eq!(updated["data"]["max_tool_calls"], 1);
+
+        let session_id = create_session(addr, bot_id).await;
+        let run = request_json(
+            addr,
+            "POST",
+            &format!("/bot-sessions/{session_id}/messages"),
+            SESSION_A,
+            r#"{"content":"执行两项检查","tools":["system.health.read","metrics.read"]}"#,
+            200,
+        )
+        .await;
+        let run_id = run["data"]["id"].as_i64().unwrap();
+        let finished = wait_run(addr, run_id, &["succeeded", "failed", "needs_attention"]).await;
+        assert_eq!(finished["data"]["status"], "needs_attention", "{finished}");
+        assert_eq!(finished["data"]["tool_calls"].as_array().unwrap().len(), 1);
+        assert!(
+            finished["data"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "tool_budget_exceeded"),
+            "{finished}"
+        );
+        let events = request_json(addr, "GET", "/events", SESSION_A, "", 200).await;
+        let alert = events["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "run.needs_attention" && e["run_id"] == run_id)
+            .unwrap();
+        assert!(
+            alert["detail"].as_str().unwrap().contains("上限"),
+            "{alert}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

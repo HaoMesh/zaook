@@ -56,6 +56,14 @@ fn default_local() -> String {
     "local".into()
 }
 
+fn default_max_tool_calls() -> i64 {
+    20
+}
+
+fn parse_max_tool_calls(input: &str) -> Option<i64> {
+    input.trim().parse().ok().filter(|n| (1..=100).contains(n))
+}
+
 #[derive(Clone, Deserialize, PartialEq)]
 struct Bot {
     id: i64,
@@ -85,6 +93,8 @@ struct Config {
     skills: Vec<String>,
     #[serde(default = "default_true")]
     memory_enabled: bool,
+    #[serde(default = "default_max_tool_calls")]
+    max_tool_calls: i64,
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -148,6 +158,7 @@ impl Catalog {
             instructions: String::new(),
             skills: Vec::new(),
             memory_enabled: true,
+            max_tool_calls: default_max_tool_calls(),
         }
     }
 
@@ -1759,7 +1770,11 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
                         if enabled { "已启用" } else { "已停用" },
                         move || tone,
                     ))
-                    .child(td_muted(runtime_label(&bot.config.runtime))),
+                    .child(td_muted(runtime_label(&bot.config.runtime)))
+                    .child(td_muted(nsh_core::t!(
+                        "pages.bots.budget_summary",
+                        count = bot.config.max_tool_calls
+                    ))),
                 actions,
             )),
     );
@@ -3381,10 +3396,19 @@ struct Editor {
     tools: Signal<Vec<String>>,
     accounts: Signal<Vec<i64>>,
     memory: Signal<bool>,
+    max_tool_calls: Signal<String>,
 }
 
 impl Editor {
     fn submit(self, st: Console) {
+        let Some(max_tool_calls) = self
+            .max_tool_calls
+            .with_untracked(|s| parse_max_tool_calls(s))
+        else {
+            st.error
+                .set(Some(nsh_core::t!("pages.bots.budget_invalid")));
+            return;
+        };
         let runtime = self.runtime.get_untracked();
         let tools = self.tools.get_untracked();
         let mut skills = self.skills.get_untracked();
@@ -3411,6 +3435,7 @@ impl Editor {
             instructions: self.instructions.get_untracked().trim().to_owned(),
             skills,
             memory_enabled: self.memory.get_untracked(),
+            max_tool_calls,
         };
         let error = if config.name.is_empty() {
             "请填写 Bot 名称。"
@@ -3544,6 +3569,7 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
             tools: signal(config.tools),
             accounts: signal(config.connection_ids),
             memory: signal(config.memory_enabled),
+            max_tool_calls: signal(config.max_tool_calls.to_string()),
         };
         let mut body = column()
             .gap(px(SECTION_GAP))
@@ -3675,11 +3701,21 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
                 Some("技能可作自选工具的起点。全面巡检（日常巡检）、服务诊断、备份检查还可作为固定 Runbook；请同时授权列出的全部工具。".into()),
             ));
         }
-        body = body.child(field_group(
-            "工具授权".into(),
-            tool_grants(catalog, ed.tools, st.busy),
-            Some("只读工具可直接执行；写入与敏感写入工具每次执行都需审批。".into()),
-        ));
+        body = body
+            .child(field_group(
+                nsh_core::t!("pages.bots.max_tool_calls"),
+                text_field(default_max_tool_calls().to_string(), ed.max_tool_calls, move |v| {
+                    ed.max_tool_calls.set(v);
+                    st.error.set(None);
+                })
+                .on_submit(move |_: &str| ed.submit(st)),
+                Some(nsh_core::t!("pages.bots.budget_hint")),
+            ))
+            .child(field_group(
+                "工具授权".into(),
+                tool_grants(catalog, ed.tools, st.busy),
+                Some(nsh_core::t!("pages.bots.grants_hint")),
+            ));
         let accounts: Vec<_> = catalog
             .connections
             .iter()
@@ -4029,6 +4065,35 @@ fn trigger_delete_dialog(st: Console, trigger: Trigger) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_budget_requires_an_integer_in_the_inclusive_range() {
+        assert_eq!(parse_max_tool_calls(" 1 "), Some(1));
+        assert_eq!(parse_max_tool_calls("100"), Some(100));
+        for value in [
+            "",
+            " ",
+            "0",
+            "-1",
+            "101",
+            "1.5",
+            "2e1",
+            "20次",
+            "18446744073709551616",
+        ] {
+            assert_eq!(parse_max_tool_calls(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn bot_updates_preserve_custom_limits_and_old_configs_use_the_creation_budget() {
+        let old: Bot = serde_json::from_value(json!({"id": 4, "name": "巡检"})).unwrap();
+        assert_eq!(old.config.max_tool_calls, 20);
+        assert_eq!(json!(Catalog::default().preset())["max_tool_calls"], 20);
+        let mut bot: Bot = serde_json::from_value(json!({"id": 4, "max_tool_calls": 7})).unwrap();
+        bot.config.enabled = false;
+        assert_eq!(json!(bot.config)["max_tool_calls"], 7);
+    }
 
     fn sample_run() -> Run {
         Run {

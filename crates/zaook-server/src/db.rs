@@ -36,6 +36,8 @@ const HUB_SCHEMA: &str = include_str!("hub.sql");
 // Independent, additive tables use the same definitions on fresh and existing
 // epoch databases. Never change an older epoch or reset a database here.
 const FEATURE_SCHEMA: &str = concat!(
+    include_str!("tooling/intercept.sql"),
+    "\n",
     include_str!("connections/extra.sql"),
     "\n",
     include_str!("channels/schema.sql"),
@@ -2950,6 +2952,7 @@ mod tests {
         for _ in 0..2 {
             let db = Db::open(&path).unwrap();
             let conn = db.conn.lock().unwrap();
+            assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('tool_intercept_rules','tool_gate_decisions')", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
             conn.execute("INSERT OR IGNORE INTO daily_subscriptions(user_id,next_day) SELECT id,123 FROM users WHERE username='keeper'",[]).unwrap();
             assert_eq!(
                 conn.query_row(
