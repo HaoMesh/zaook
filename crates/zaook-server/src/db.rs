@@ -46,6 +46,8 @@ const FEATURE_SCHEMA: &str = concat!(
     "\n",
     include_str!("diskscan/retention.sql"),
     "\n",
+    include_str!("servers.sql"),
+    "\n",
     "CREATE TABLE IF NOT EXISTS merge_attempts (
         queue_id INTEGER PRIMARY KEY REFERENCES merge_queue(id) ON DELETE CASCADE,
         attempt INTEGER NOT NULL DEFAULT 1

@@ -49,6 +49,7 @@ pub mod resource_scope;
 mod resources;
 pub mod secret;
 pub mod security;
+pub mod servers;
 pub mod ssh;
 pub mod syslog;
 pub mod tasks;
@@ -208,6 +209,7 @@ pub fn api_router(state: api::AppState) -> Router {
         .merge(database::routes())
         .merge(firewall::routes())
         .merge(security::routes())
+        .merge(servers::routes())
         .merge(ssh::routes())
         .merge(syslog::routes())
         .merge(mail::routes())

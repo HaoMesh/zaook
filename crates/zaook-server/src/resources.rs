@@ -110,6 +110,7 @@ async fn inventory(
     let state = &access.state;
     let sites = access.allows("websites.read") && state.modules.is_enabled("website");
     let databases = access.allows("databases.read") && state.modules.is_enabled("database");
+    let servers = access.allows("servers.read");
     let site_scope = if sites {
         scope(&access, "website").await?
     } else {
@@ -117,6 +118,11 @@ async fn inventory(
     };
     let db_scope = if databases {
         scope(&access, "database").await?
+    } else {
+        None
+    };
+    let server_scope = if servers {
+        scope(&access, "server").await?
     } else {
         None
     };
@@ -130,6 +136,22 @@ async fn inventory(
         let uid = auth.user_id;
         if hostname.to_ascii_lowercase().contains(q) {
             out.add("server", "local".into(), hostname, format!("zaook {} · {}", env!("CARGO_PKG_VERSION"),std::env::consts::ARCH), "online".into());
+        }
+        if servers {
+            out.group(
+                conn,
+                "server",
+                "SELECT CAST(id AS TEXT), name,
+                    CASE WHEN group_name <> '' THEN group_name || ' · ' || username || '@' || host || ':' || port
+                         ELSE username || '@' || host || ':' || port END,
+                    last_status
+                 FROM servers
+                 WHERE user_id = ?1
+                   AND (?3 IS NULL OR name IN (SELECT value FROM json_each(?3)) OR CAST(id AS TEXT) IN (SELECT value FROM json_each(?3)))
+                   AND (instr(lower(name), ?2) OR instr(lower(host), ?2) OR instr(lower(group_name), ?2))
+                 ORDER BY id DESC",
+                params![uid, q, server_scope],
+            )?;
         }
         if sites {
             out.group(conn,"website", "SELECT CAST(id AS TEXT),name,COALESCE((SELECT group_concat(value, ' · ') FROM json_each(websites.domains)),''),CASE enabled WHEN 1 THEN 'enabled' ELSE 'disabled' END
