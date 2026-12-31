@@ -2948,4 +2948,279 @@ mod tests {
         assert!(cfg.contains("    allow 192.168.1.0/24;\n    deny all;\n"));
         assert!(cfg.contains("    add_header X-Test 1;\n"));
     }
+
+    #[test]
+    fn waf_and_security_headers_default_render_is_unchanged() {
+        let site = validate_input(&sample_input()).unwrap();
+        let expected = r#"# Managed by zaook website module. Do not edit by hand.
+# site: blog
+server {
+    listen 80;
+    listen [::]:80;
+    server_name example.com www.example.com;
+    access_log /var/log/nginx/zaook-0-access.log combined;
+    error_log /var/log/nginx/zaook-0-error.log warn;
+    client_max_body_size 64m;
+    root /var/www/blog;
+    index index.html index.htm;
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}
+"#;
+        let cfg = render_config(&site);
+        assert_eq!(cfg, expected);
+        assert!(!cfg.contains("server_tokens off;"));
+        assert!(!cfg.contains("add_header X-"));
+        assert!(!cfg.contains("large_client_header_buffers"));
+
+        // Legacy settings payloads without waf/security_headers keep rendering
+        // the exact same bytes.
+        let mut legacy_input = sample_input();
+        legacy_input.settings = Some(serde_json::from_value(json!({})).unwrap());
+        let legacy = validate_input(&legacy_input).unwrap();
+        assert_eq!(
+            render_config(&legacy).as_bytes(),
+            expected.as_bytes(),
+            "legacy config must be byte-identical"
+        );
+    }
+
+    #[test]
+    fn waf_presets_and_security_headers_render() {
+        let render = |settings: Settings| {
+            let mut input = sample_input();
+            input.settings = Some(settings);
+            render_config(&validate_input(&input).unwrap())
+        };
+        let normal = render(Settings {
+            waf: rules::Waf {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(normal.contains("    server_tokens off;\n"));
+        assert!(normal.contains(
+            "    if ($request_uri ~* \"(\\.\\./|\\.%2e|%2e%2e|/etc/passwd|/proc/self)\") { return 403; }\n"
+        ));
+        assert!(normal.contains(
+            "    if ($query_string ~* \"(union[\\+]?select|sleep\\(|benchmark\\(|<script|javascript:|into[\\+]?outfile)\") { return 403; }\n"
+        ));
+        assert!(!normal.contains("$request_method"));
+        assert!(!normal.contains("$http_user_agent"));
+        assert!(!normal.contains("large_client_header_buffers"));
+        assert!(!normal.contains("return 414"));
+
+        let strict = render(Settings {
+            waf: rules::Waf {
+                enabled: true,
+                level: "strict".into(),
+                block_scanners: true,
+                max_query_len: 2048,
+                max_header_kb: 16,
+            },
+            ..Default::default()
+        });
+        assert!(strict.contains(
+            "    if ($request_method !~ ^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$) { return 405; }\n"
+        ));
+        assert!(strict.contains(
+            "    if ($http_user_agent ~* \"(sqlmap|nikto|masscan|acunetix|nessus|nmap|wpscan|dirbuster|gobuster|hydra)\") { return 403; }\n"
+        ));
+        assert!(strict.contains("    if ($query_string ~ \".{2048}\") { return 414; }\n"));
+        assert!(strict.contains("    large_client_header_buffers 4 16k;\n"));
+
+        // Rules sit after auth_basic/allow-deny and before content locations.
+        let positioned = render(Settings {
+            auth: Auth {
+                enabled: true,
+                username: "webmaster".into(),
+                password: String::new(),
+                password_hash: "$apr1$abcdefgh$7baUNtevkba5QtA8nxLi2/".into(),
+            },
+            access: Access {
+                allow: vec!["192.168.1.0/24".into()],
+                deny: Vec::new(),
+            },
+            waf: rules::Waf {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let htpasswd = positioned.find("    auth_basic_user_file ").unwrap();
+        let deny_all = positioned.find("    deny all;\n").unwrap();
+        let tokens = positioned.find("    server_tokens off;\n").unwrap();
+        let location = positioned.find("    location / {\n").unwrap();
+        assert!(htpasswd < deny_all && deny_all < tokens && tokens < location);
+
+        // Disabled WAF drops dirty values instead of rejecting or rendering.
+        let cleared = validate_input(&{
+            let mut input = sample_input();
+            input.settings = Some(Settings {
+                waf: rules::Waf {
+                    enabled: false,
+                    level: "bogus".into(),
+                    block_scanners: true,
+                    max_query_len: 3,
+                    max_header_kb: 100,
+                },
+                security_headers: rules::SecHeaders {
+                    enabled: false,
+                    nosniff: false,
+                    frame: false,
+                    referrer: false,
+                    permissions: false,
+                    csp: true,
+                },
+                ..Default::default()
+            });
+            input
+        })
+        .unwrap();
+        assert_eq!(cleared.settings.waf, rules::Waf::default());
+        assert_eq!(
+            cleared.settings.security_headers,
+            rules::SecHeaders::default()
+        );
+    }
+
+    #[test]
+    fn waf_settings_validation_rejects_bad_level_and_limits() {
+        let mut input = sample_input();
+        input.settings = Some(Settings {
+            waf: rules::Waf {
+                enabled: true,
+                level: "loose".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            validate_input(&input).unwrap_err().code(),
+            "website_waf_level"
+        );
+        for (waf, code) in [
+            (
+                rules::Waf {
+                    enabled: true,
+                    max_query_len: 63,
+                    ..Default::default()
+                },
+                "website_waf_query_len",
+            ),
+            (
+                rules::Waf {
+                    enabled: true,
+                    max_query_len: 8193,
+                    ..Default::default()
+                },
+                "website_waf_query_len",
+            ),
+            (
+                rules::Waf {
+                    enabled: true,
+                    max_header_kb: 3,
+                    ..Default::default()
+                },
+                "website_waf_header_kb",
+            ),
+            (
+                rules::Waf {
+                    enabled: true,
+                    max_header_kb: 65,
+                    ..Default::default()
+                },
+                "website_waf_header_kb",
+            ),
+        ] {
+            let mut input = sample_input();
+            input.settings = Some(Settings {
+                waf,
+                ..Default::default()
+            });
+            assert_eq!(validate_input(&input).unwrap_err().code(), code);
+        }
+        for waf in [
+            rules::Waf {
+                enabled: true,
+                level: " strict ".into(),
+                ..Default::default()
+            },
+            rules::Waf {
+                enabled: true,
+                level: "strict".into(),
+                max_query_len: 64,
+                max_header_kb: 4,
+                ..Default::default()
+            },
+            rules::Waf {
+                enabled: true,
+                max_query_len: 8192,
+                max_header_kb: 64,
+                ..Default::default()
+            },
+        ] {
+            let mut input = sample_input();
+            input.settings = Some(Settings {
+                waf,
+                ..Default::default()
+            });
+            let site = validate_input(&input).unwrap();
+            assert_eq!(site.settings.waf.level, site.settings.waf.level.trim());
+        }
+    }
+
+    #[test]
+    fn security_headers_switches_render_always() {
+        let render = |headers: rules::SecHeaders| {
+            let mut input = sample_input();
+            input.settings = Some(Settings {
+                security_headers: headers,
+                ..Default::default()
+            });
+            render_config(&validate_input(&input).unwrap())
+        };
+        let defaults = render(rules::SecHeaders {
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(defaults.contains("    add_header X-Content-Type-Options \"nosniff\" always;\n"));
+        assert!(defaults.contains("    add_header X-Frame-Options \"SAMEORIGIN\" always;\n"));
+        assert!(defaults.contains(
+            "    add_header Referrer-Policy \"strict-origin-when-cross-origin\" always;\n"
+        ));
+        assert!(defaults.contains(
+            "    add_header Permissions-Policy \"camera=(), microphone=(), geolocation=()\" always;\n"
+        ));
+        assert!(!defaults.contains("Content-Security-Policy"));
+
+        let with_csp = render(rules::SecHeaders {
+            enabled: true,
+            nosniff: false,
+            frame: false,
+            referrer: false,
+            permissions: false,
+            csp: true,
+        });
+        assert!(!with_csp.contains("X-Content-Type-Options"));
+        assert!(!with_csp.contains("X-Frame-Options"));
+        assert!(!with_csp.contains("Referrer-Policy"));
+        assert!(!with_csp.contains("Permissions-Policy"));
+        assert!(with_csp.contains(
+            "    add_header Content-Security-Policy \"default-src 'self' 'unsafe-inline' 'unsafe-eval' data: https:;\" always;\n"
+        ));
+
+        let disabled = render(rules::SecHeaders {
+            enabled: false,
+            nosniff: true,
+            frame: true,
+            referrer: true,
+            permissions: true,
+            csp: true,
+        });
+        assert!(!disabled.contains("add_header X-Content-Type-Options"));
+        assert!(!disabled.contains("Content-Security-Policy"));
+    }
 }
