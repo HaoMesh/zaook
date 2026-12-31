@@ -7,9 +7,10 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    hub_ui::{muted_text, paragraph, stamp},
+    hub_ui::{muted_text, stamp},
     icons::{Icon, ui_icon},
-    ui::{Tone, button_secondary_state, filter_chip, icon_button, status_badge},
+    pages::feedback::{busy_label, copy_button, labeled_icon_button, with_text_tooltip},
+    ui::{Tone, button_secondary_state, filter_chip, inline_alert, status_badge},
     ui_layout::{
         action_group, chip_group, empty_state, error_state, loading_state, page_shell, table_panel,
         table_row, toolbar,
@@ -96,6 +97,7 @@ pub(crate) struct Inbox {
     only_unread: Signal<bool>,
     has_more: Signal<bool>,
     error: Signal<Option<SharedString>>,
+    notice: Signal<Option<SharedString>>,
 }
 
 impl Inbox {
@@ -110,6 +112,7 @@ impl Inbox {
             only_unread: signal(false),
             has_more: signal(false),
             error: signal(None),
+            notice: signal(None),
         };
         if crate::hub_ui::permitted("bots.read") {
             state.poll();
@@ -139,6 +142,7 @@ impl Inbox {
         self.pending.set(true);
         self.revision.update(|value| *value += 1);
         self.error.set(None);
+        self.notice.set(None);
     }
 
     fn load(self, unread: bool, more: bool) {
@@ -161,6 +165,10 @@ impl Inbox {
                     self.has_more.set(batch.has_more);
                     self.only_unread.set(unread);
                     if more {
+                        self.notice.set(Some(
+                            nsh_core::t!("core5_events_loaded_more", count = batch.items.len())
+                                .into(),
+                        ));
                         self.items.update(|items| items.extend(batch.items));
                     } else {
                         self.items.set(batch.items);
@@ -205,11 +213,18 @@ impl Inbox {
                                 row.read = true;
                             }
                         });
-                        if !self.items.with_untracked(Vec::is_empty) {
-                            return;
-                        }
                     }
-                    self.load(only_unread, false);
+                    if id.is_none() || self.items.with_untracked(Vec::is_empty) {
+                        self.load(only_unread, false);
+                    }
+                    self.notice.set(Some(
+                        if id.is_some() {
+                            nsh_core::t!("core5_event_read")
+                        } else {
+                            nsh_core::t!("core5_events_read")
+                        }
+                        .into(),
+                    ));
                 }
                 Err(err) => self.error.set(Some(err.into())),
             }
@@ -233,6 +248,7 @@ impl Inbox {
                     .bg(move || theme().background)
                     .hover(|s| s.bg(move || theme().accent))
                     .accessibility_label(nsh_core::t!("nav.events"))
+                    .tooltip(crate::ui_layout::text_tooltip(nsh_core::t!("nav.events")))
                     .on_press(move || crate::navigate("events"))
                     .child(ui_icon(Icon::Bell, 16.0).text_color(move || theme().foreground))
                     .child(when(
@@ -271,9 +287,12 @@ impl Inbox {
         if unread {
             heading = heading.child(status_badge("未读", || Tone::Warning));
         }
-        let mut actions = action_group();
+        let mut actions = action_group()
+            .child(copy_button(nsh_core::t!("core5_event_id"), move || {
+                id.to_string().into()
+            }));
         if unread {
-            actions = actions.child(icon_button(
+            actions = actions.child(labeled_icon_button(
                 Icon::Check,
                 "标为已读".into(),
                 || false,
@@ -297,9 +316,15 @@ impl Inbox {
                 heading.child(muted_text(stamp(item.created_at))),
                 actions,
             ))
-            .child(paragraph(item.title.clone()));
+            .child(with_text_tooltip(
+                crate::ui_layout::td(item.title.clone()),
+                item.title.clone(),
+            ));
         if !item.detail.is_empty() {
-            body = body.child(muted_text(item.detail.clone()));
+            body = body.child(with_text_tooltip(
+                crate::ui_layout::td_muted(item.detail.clone()),
+                item.detail.clone(),
+            ));
         }
         table_row().child(body)
     }
@@ -337,7 +362,7 @@ impl Inbox {
                 move || busy() || self.count.get() == 0 || self.items.with(Vec::is_empty),
                 move || self.mark(None),
             ))
-            .child(icon_button(
+            .child(labeled_icon_button(
                 Icon::Refresh,
                 "刷新通知".into(),
                 || false,
@@ -351,7 +376,16 @@ impl Inbox {
                 .flex_col()
                 .gap(px(12.0))
                 .child(toolbar(tabs, actions))
+                .child(when(
+                    move || busy() && !self.items.with(Vec::is_empty),
+                    || status_badge(nsh_core::t!("infra4_processing"), || Tone::Info),
+                ))
                 .child(dynamic(move || self.error.get().map(error_state)))
+                .child(dynamic(move || {
+                    self.notice
+                        .get()
+                        .map(|msg| inline_alert(msg, || Tone::Success))
+                }))
                 .child(dynamic(move || {
                     self.items.with(|items| {
                         if items.is_empty() {
@@ -394,9 +428,15 @@ impl Inbox {
                 .child(when(
                     move || self.has_more.get(),
                     move || {
-                        button_secondary_state("加载更早通知", busy, move || {
-                            self.load(self.only_unread.get_untracked(), true)
-                        })
+                        button_secondary_state(
+                            busy_label(
+                                "加载更早通知".into(),
+                                nsh_core::t!("infra4_processing"),
+                                busy,
+                            ),
+                            busy,
+                            move || self.load(self.only_unread.get_untracked(), true),
+                        )
                     },
                 )),
         )

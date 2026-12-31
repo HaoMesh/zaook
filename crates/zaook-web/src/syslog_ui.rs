@@ -1,21 +1,24 @@
 //! 只读系统日志：刷新时重新发现来源，查询时仅提交当前筛选。
 use std::rc::Rc;
 
-use nsh_base::theme;
+use nsh_base::{button, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 
 use crate::{
     api_get_authed, encode_segment,
     icons::Icon,
-    pages::format_datetime_utc8,
+    pages::{
+        feedback::{busy_label, copy_button, labeled_icon_button, with_text_tooltip},
+        format_datetime_utc8,
+    },
     ui::{
-        ModalFrame, Tone, button_primary_state, button_secondary_state, filter_chip, icon_button,
-        inline_alert, kv_row, modal_frame, mono_font, status_badge, text_field,
+        ModalFrame, Tone, button_primary_state, button_secondary_state, filter_chip, inline_alert,
+        kv_row, modal_frame, mono_font, status_badge, text_field,
     },
     ui_layout::{
         BODY_SIZE, SECTION_GAP, action_group, chip_group, empty_state, error_state, loading_state,
-        page_shell, table_head, table_panel, table_row, td_mono, th, toolbar,
+        page_shell, table_head, table_panel, table_row, td_mono, text_tooltip, th, toolbar,
     },
 };
 
@@ -165,6 +168,7 @@ impl SyslogState {
         {
             return;
         }
+        self.dialog.set(None);
         self.results.set(Results::Loading);
         // 选择来源或重试会卸载触发按钮，查询必须跟随页面而非按钮的生命周期。
         crate::spawn_root(self.owner, async move {
@@ -204,30 +208,36 @@ pub(crate) fn syslog_page(wide: Memo<bool>) -> View {
 }
 
 pub(crate) fn page_view(state: SyslogState, wide: Memo<bool>) -> View {
-    let disabled = move || state.loading() || state.sources.with(Vec::is_empty);
+    let busy = move || state.loading();
+    let disabled = move || busy() || state.sources.with(Vec::is_empty);
+    let source_label = move || {
+        state
+            .sources
+            .with(|items| items.get(state.selected.get()).map(Source::label))
+            .unwrap_or_else(|| t!("common.unknown"))
+    };
     let source = button_secondary_state(
         move || {
-            let label = state
-                .sources
-                .with(|items| items.get(state.selected.get()).map(Source::label))
-                .unwrap_or_else(|| t!("common.unknown"));
-            let short = label
-                .char_indices()
-                .nth(22)
-                .map(|(end, _)| format!("{}…", &label[..end]))
-                .unwrap_or(label);
-            SharedString::from(t!("syslog.source", name = short))
+            t!(
+                "syslog.source",
+                name = crate::hub_ui::clip(&source_label(), 22)
+            )
         },
         disabled,
         move || state.dialog.set(Some(Dialog::Sources)),
-    );
+    )
+    .tooltip(text_tooltip(source_label));
     let search = text_field(t!("syslog.keyword"), state.keyword, move |mut value| {
         if let Some((end, _)) = value.char_indices().nth(128) {
             value.truncate(end);
         }
         state.keyword.set(value);
     })
-    .on_submit(move |_: &str| state.load(false));
+    .on_submit(move |_: &str| {
+        if !disabled() {
+            state.load(false);
+        }
+    });
     let counts = chip_group().children([100, 200, 500].map(|n| {
         filter_chip(
             t!("syslog.lines", n = n),
@@ -269,15 +279,15 @@ pub(crate) fn page_view(state: SyslogState, wide: Memo<bool>) -> View {
                 .child(counts),
             action_group()
                 .child(button_primary_state(
-                    t!("syslog.query"),
+                    busy_label(t!("syslog.query"), t!("syslog.loading"), busy),
                     disabled,
                     move || state.load(false),
                 ))
-                .child(icon_button(
+                .child(labeled_icon_button(
                     Icon::Refresh,
                     t!("common.refresh"),
                     || false,
-                    move || state.loading(),
+                    busy,
                     move || state.load(true),
                 )),
         ))
@@ -397,6 +407,14 @@ fn detail_dialog(state: SyslogState, line: &Line) -> impl IntoElement {
     } else {
         line.unit.clone()
     };
+    let mut unit_row = action_group()
+        .w_full()
+        .child(kv_row(t!("syslog.unit"), unit));
+    if !line.unit.is_empty() {
+        let unit = SharedString::from(line.unit.clone());
+        unit_row = unit_row.child(copy_button(t!("syslog.unit"), move || unit.clone()));
+    }
+    let message = SharedString::from(line.message.clone());
     let body = view()
         .w_full()
         .min_w(px(0.0))
@@ -404,12 +422,13 @@ fn detail_dialog(state: SyslogState, line: &Line) -> impl IntoElement {
         .gap(px(SECTION_GAP))
         .child(action_group().child(badge(&line.level)))
         .child(kv_row(t!("syslog.time"), line.time.label()))
-        .child(kv_row(t!("syslog.unit"), unit))
-        .child(
+        .child(unit_row)
+        .child(toolbar(
             text(t!("syslog.message"))
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
-        )
+            copy_button(t!("syslog.message"), move || message.clone()),
+        ))
         .child(
             view()
                 .w_full()
@@ -536,15 +555,18 @@ fn results_view(state: SyslogState, result: &Results, wide: bool) -> View {
     }
     body.child(
         table.children(logs.lines.iter().enumerate().map(|(index, line)| {
-            let row = table_row().on_press(move || state.dialog.set(Some(Dialog::Detail(index))));
-            let time = td_mono(line.time.label());
-            let unit = td_mono(if line.unit.is_empty() {
+            let row = table_row();
+            let timestamp = line.time.label();
+            let time = td_mono(timestamp.clone());
+            let unit = SharedString::from(if line.unit.is_empty() {
                 t!("common.unknown")
             } else {
                 line.unit.clone()
             });
-            let message = td_mono(line.message.clone());
-            if wide {
+            let unit = with_text_tooltip(td_mono(unit.clone()), unit);
+            let message = SharedString::from(line.message.clone());
+            let message = with_text_tooltip(td_mono(message.clone()), message);
+            let row = if wide {
                 row.child(column(166.0).child(time))
                     .child(column(78.0).child(badge(&line.level)))
                     .child(column(164.0).child(unit))
@@ -562,7 +584,18 @@ fn results_view(state: SyslogState, result: &Results, wide: bool) -> View {
                         )
                         .child(message),
                 )
-            }
+            };
+            button()
+                .w_full()
+                .min_w(px(0.0))
+                .hover(|s| s.bg(move || theme().accent))
+                .accessibility_label(t!(
+                    "core5_syslog_open_detail",
+                    time = timestamp,
+                    message = crate::hub_ui::clip(&line.message, 80)
+                ))
+                .on_press(move || state.dialog.set(Some(Dialog::Detail(index))))
+                .child(row)
         })),
     )
 }

@@ -1,12 +1,15 @@
-use nsh_base::{checkbox, theme};
+use std::rc::Rc;
+
+use nsh_base::theme;
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::feedback::{busy_label, copyable_row, danger_confirm_button};
 use crate::{
     ui::{
-        Tone, button_primary_state, button_secondary_state, card, field_group, filter_chip,
-        inline_alert, kv_row, password_field, status_badge, text_field,
+        ModalFrame, Tone, button_danger_outline, button_secondary_state, card, field_group,
+        filter_chip, inline_alert, modal_frame, password_field, status_badge, text_field,
     },
     ui_layout::{action_group, chip_group, form_cell, form_grid, loading_state},
 };
@@ -64,19 +67,20 @@ fn payload(
 #[derive(Clone, Copy)]
 struct Form {
     source: Signal<String>,
+    proxied: Signal<bool>,
     enabled: Signal<bool>,
     mode: Signal<Entry>,
     path: Signal<String>,
     repeat: Signal<String>,
     allowlist: Signal<String>,
-    confirmed: Signal<bool>,
+    confirm_open: Signal<bool>,
     busy: Signal<bool>,
     message: Signal<Option<(bool, String)>>,
 }
 
 impl Form {
     fn changed(self) {
-        self.confirmed.set(false);
+        self.confirm_open.set(false);
         self.message.set(None);
     }
 
@@ -94,7 +98,7 @@ impl Form {
             return;
         }
         let body = if save {
-            if !self.confirmed.get_untracked() {
+            if !self.confirm_open.get_untracked() {
                 return;
             }
             match payload(
@@ -113,8 +117,9 @@ impl Form {
         } else {
             None
         };
+        let refreshing = !self.source.with_untracked(String::is_empty);
         self.busy.set(true);
-        self.changed();
+        self.message.set(None);
         spawn(async move {
             let result: Result<Access, _> = match body {
                 Some(body) => crate::api_put_authed(API, &body).await,
@@ -126,14 +131,13 @@ impl Form {
                     self.select(Entry::Keep);
                     self.enabled.set(data.entry_enabled);
                     self.allowlist.set(data.allowlist.join(", "));
-                    let via = if data.proxied {
-                        t!("settings.access_proxy")
-                    } else {
-                        t!("settings.access_direct")
-                    };
-                    self.source.set(format!("{} · {via}", data.client_ip));
+                    self.proxied.set(data.proxied);
+                    self.source.set(data.client_ip);
                     if save {
                         self.message.set(Some((false, t!("settings.access_ok"))));
+                    } else if refreshing {
+                        self.message
+                            .set(Some((false, t!("core5_access_refreshed"))));
                     }
                 }
                 Err(error) => self.message.set(Some((true, error))),
@@ -142,15 +146,48 @@ impl Form {
     }
 }
 
+fn confirm_access(form: Form) -> impl IntoElement {
+    let busy = move || form.busy.get();
+    let close = move || {
+        if !form.busy.get_untracked() {
+            form.confirm_open.set(false);
+        }
+    };
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(inline_alert(t!("core5_access_scope"), || Tone::Warning))
+        .child(inline_alert(t!("settings.access_confirm"), || Tone::Info))
+        .child(dynamic(move || {
+            form.message
+                .get()
+                .map(|(_, error)| inline_alert(error, || Tone::Danger))
+        }));
+    let footer = action_group()
+        .child(button_secondary_state(t!("common.cancel"), busy, close))
+        .child(danger_confirm_button(
+            t!("settings.access_save"),
+            t!("core5_saving"),
+            busy,
+            move || form.request(true),
+        ));
+    modal_frame(
+        ModalFrame::new(t!("settings.access_save"), 480.0, Rc::new(close), body).footer(footer),
+    )
+}
+
 pub(super) fn access_card() -> View {
     let form = Form {
         source: signal(String::new()),
+        proxied: signal(false),
         enabled: signal(false),
         mode: signal(Entry::Keep),
         path: signal(String::new()),
         repeat: signal(String::new()),
         allowlist: signal(String::new()),
-        confirmed: signal(false),
+        confirm_open: signal(false),
         busy: signal(false),
         message: signal(None),
     };
@@ -175,14 +212,27 @@ pub(super) fn access_card() -> View {
                 .text_size(px(12.0))
                 .text_color(move || theme().muted_foreground),
         )
-        .child(kv_row(t!("settings.access_source"), move || {
-            let source = form.source.get();
-            if source.is_empty() {
-                nsh_core::t!("common.unknown")
-            } else {
-                source
-            }
-        }))
+        .child(when(
+            move || !form.source.with(String::is_empty),
+            move || {
+                view()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(copyable_row(t!("settings.access_source"), move || {
+                        form.source.get()
+                    }))
+                    .child(status_badge(
+                        move || {
+                            if form.proxied.get() {
+                                t!("settings.access_proxy")
+                            } else {
+                                t!("settings.access_direct")
+                            }
+                        },
+                        || Tone::Info,
+                    ))
+            },
+        ))
         .child(when(
             move || form.busy.get() && form.source.with(|value| value.is_empty()),
             move || loading_state(t!("core3_access_loading")),
@@ -261,54 +311,12 @@ pub(super) fn access_card() -> View {
                             .text_size(px(12.0))
                             .text_color(move || theme().muted_foreground),
                     )
-                    .child(
-                        checkbox()
-                            .checked(move || form.confirmed.get())
-                            .on_change(move |checked: &bool| form.confirmed.set(*checked))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                view()
-                                    .w(px(16.0))
-                                    .h(px(16.0))
-                                    .flex_none()
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(move || {
-                                        if form.confirmed.get() {
-                                            theme().primary
-                                        } else {
-                                            theme().input
-                                        }
-                                    })
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(move || {
-                                        if form.confirmed.get() {
-                                            theme().primary
-                                        } else {
-                                            theme().background
-                                        }
-                                    })
-                                    .child(when(
-                                        move || form.confirmed.get(),
-                                        || {
-                                            text(t!("files_ui.check"))
-                                                .text_size(px(11.0))
-                                                .text_color(move || theme().primary_foreground)
-                                        },
-                                    )),
-                            )
-                            .child(
-                                text(t!("settings.access_confirm"))
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().foreground),
-                            ),
-                    )
             },
         ))
         .child(dynamic(move || {
+            if form.confirm_open.get() {
+                return None;
+            }
             form.message.get().map(|(error, msg)| {
                 inline_alert(
                     msg,
@@ -319,20 +327,25 @@ pub(super) fn access_card() -> View {
         .child(
             action_group()
                 .child(button_secondary_state(
-                    t!("common.refresh"),
+                    busy_label(t!("common.refresh"), t!("core5_refreshing"), move || {
+                        form.busy.get() && !form.confirm_open.get()
+                    }),
                     move || form.busy.get(),
                     move || form.request(false),
                 ))
-                .child(button_primary_state(
+                .child(button_danger_outline(
                     t!("settings.access_save"),
+                    move || form.busy.get() || form.source.with(String::is_empty),
                     move || {
-                        form.busy.get()
-                            || !form.confirmed.get()
-                            || form.source.with(String::is_empty)
+                        form.message.set(None);
+                        form.confirm_open.set(true);
                     },
-                    move || form.request(true),
                 )),
         )
+        .child(when(
+            move || form.confirm_open.get(),
+            move || confirm_access(form),
+        ))
 }
 
 #[cfg(test)]

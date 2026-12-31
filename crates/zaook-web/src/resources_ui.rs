@@ -10,15 +10,22 @@ use serde_json::{Value, json};
 use crate::{
     hub_ui::{muted_text, paragraph, stamp},
     icons::{Icon, ui_icon},
+    monitor::fmt_bytes,
+    pages::{
+        feedback::{
+            busy_label, copy_button, danger_confirm_button, labeled_icon_button as icon_button,
+            with_text_tooltip,
+        },
+        format_uptime,
+    },
     ui::{
-        ModalFrame, Tone, button_danger, button_primary_state, button_secondary_state, field_group,
-        filter_chip, icon_button, icon_button_danger, inline_alert, kv_row, modal_frame,
-        status_badge, text_field, tone_fg,
+        ModalFrame, Tone, button_primary_state, button_secondary_state, field_group, filter_chip,
+        icon_button_danger, inline_alert, kv_row, modal_frame, status_badge, text_field, tone_fg,
     },
     ui_layout::{
         PAGE_GAP, SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell,
         form_grid, loading_state, page_shell, pagination_bar, section, table_head, table_panel,
-        table_row, td, td_mono, td_muted, th, toolbar,
+        table_row, td, td_mono, td_muted, text_tooltip, th, toolbar,
     },
 };
 
@@ -258,36 +265,6 @@ fn server_status_tone(status: &str) -> (&'static str, Tone) {
     }
 }
 
-fn humanize_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut val = bytes as f64;
-    let mut idx = 0;
-    while val >= 1024.0 && idx + 1 < UNITS.len() {
-        val /= 1024.0;
-        idx += 1;
-    }
-    format!("{val:.1} {}", UNITS[idx])
-}
-
-fn humanize_uptime(secs: u64) -> String {
-    let days = secs / 86_400;
-    let hours = (secs % 86_400) / 3600;
-    let mins = (secs % 3600) / 60;
-    let rem = secs % 60;
-    if days > 0 {
-        format!("{days} 天 {hours} 小时 {mins} 分")
-    } else if hours > 0 {
-        format!("{hours} 小时 {mins} 分")
-    } else if mins > 0 {
-        format!("{mins} 分钟")
-    } else {
-        format!("{rem} 秒")
-    }
-}
-
 fn humanize_interval(secs: i64) -> String {
     if secs == 0 {
         "关闭".into()
@@ -494,13 +471,13 @@ fn format_used_total(total: Option<u64>, avail: Option<u64>) -> String {
             let used = t.saturating_sub(a);
             format!(
                 "{} / {}（可用 {}）",
-                humanize_bytes(used),
-                humanize_bytes(t),
-                humanize_bytes(a)
+                fmt_bytes(used),
+                fmt_bytes(t),
+                fmt_bytes(a)
             )
         }
-        (Some(t), None) => format!("总计 {}", humanize_bytes(t)),
-        (None, Some(a)) => format!("可用 {}", humanize_bytes(a)),
+        (Some(t), None) => format!("总计 {}", fmt_bytes(t)),
+        (None, Some(a)) => format!("可用 {}", fmt_bytes(a)),
         (None, None) => "—".into(),
     }
 }
@@ -600,18 +577,26 @@ fn row_with_target(
     detail: String,
     kind_badge: Option<(&'static str, Tone)>,
     status: Option<(&'static str, Tone)>,
+    resource_id: Option<SharedString>,
 ) -> View {
     let (label, slug, icon) = target_info;
     let mut actions = action_group();
     if let Some((text, tone)) = status {
         actions = actions.child(status_badge(text, move || tone));
     }
+    if let Some(id) = resource_id {
+        actions = actions.child(copy_button(t!("settings.scope_resource_id"), move || {
+            id.clone()
+        }));
+    }
+    let title = SharedString::from(title);
+    let detail = SharedString::from(detail);
     let mut body = view()
         .flex_1()
         .min_w(px(122.0))
         .flex_col()
         .gap(px(3.0))
-        .child(paragraph(title));
+        .child(with_text_tooltip(td(title.clone()), title));
     if let Some((badge_label, tone)) = kind_badge {
         body = body.child(
             view()
@@ -622,17 +607,10 @@ fn row_with_target(
                 .items_center()
                 .gap(px(6.0))
                 .child(status_badge(badge_label, move || tone))
-                .child(
-                    text(detail)
-                        .min_w(px(0.0))
-                        .flex_1()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                ),
+                .child(with_text_tooltip(td_muted(detail.clone()), detail).flex_1()),
         );
     } else {
-        body = body.child(muted_text(detail));
+        body = body.child(with_text_tooltip(td_muted(detail.clone()), detail));
     }
     table_row()
         .flex_wrap()
@@ -648,7 +626,7 @@ fn row_with_target(
 }
 
 fn row(kind: &str, title: String, detail: String, status: Option<(&'static str, Tone)>) -> View {
-    row_with_target(target(kind), title, detail, None, status)
+    row_with_target(target(kind), title, detail, None, status, None)
 }
 
 fn resource_row(item: &Resource) -> View {
@@ -670,6 +648,7 @@ fn resource_row(item: &Resource) -> View {
         detail,
         Some((kind, Tone::Info)),
         Some(status),
+        (!item.id.is_empty()).then(|| SharedString::from(item.id.clone())),
     )
 }
 
@@ -894,6 +873,7 @@ impl State {
         }
         self.pending.set(true);
         self.error.set(None);
+        self.notice.set(None);
         crate::spawn_root(self.owner, async move {
             let result = crate::api_put_authed::<serde_json::Value>(
                 "/api/v1/events/daily-subscription",
@@ -901,11 +881,19 @@ impl State {
             )
             .await;
             match result {
-                Ok(_) => self.digest.update(|digest| {
-                    if let Some(value) = digest {
-                        value.subscribed = Some(enabled);
-                    }
-                }),
+                Ok(_) => {
+                    self.digest.update(|digest| {
+                        if let Some(value) = digest {
+                            value.subscribed = Some(enabled);
+                        }
+                    });
+                    let notice = if enabled {
+                        t!("core5_report_subscribed")
+                    } else {
+                        t!("core5_report_unsubscribed")
+                    };
+                    self.notice.set(Some((notice.into(), Tone::Success)));
+                }
                 Err(err) => self.error.set(Some(err.into())),
             }
             self.pending.set(false);
@@ -1276,11 +1264,16 @@ impl State {
         let mut controls = action_group();
         if let Some(on) = digest.subscribed {
             controls = controls.child(button_secondary_state(
-                if on {
-                    "取消站内订阅"
-                } else {
-                    "订阅站内日报"
-                },
+                busy_label(
+                    if on {
+                        "取消站内订阅"
+                    } else {
+                        "订阅站内日报"
+                    }
+                    .into(),
+                    t!("infra4_processing"),
+                    move || self.pending.get(),
+                ),
                 move || self.pending.get(),
                 move || self.subscribe(!on),
             ));
@@ -1392,22 +1385,23 @@ impl State {
             ));
         }
 
-        if let Some((msg, tone)) = self.notice.get() {
-            panel = panel.child(inline_alert(msg, move || tone));
-        }
-
         if !self.servers_loaded.get() && self.pending.get() {
             return panel.child(loading_state(t!("servers_ui.loading")));
         }
 
         if items.is_empty() {
+            if self.error.with(Option::is_some) {
+                return panel;
+            }
+            let next = if can_manage {
+                button_primary_state(t!("servers_ui.add"), busy, move || self.open_create())
+            } else {
+                button_secondary_state(t!("common.refresh"), busy, move || self.load_servers())
+            };
             return panel.child(empty_state(
                 t!("servers_ui.empty_title"),
                 Some(t!("servers_ui.empty_desc")),
-                can_manage.then(|| {
-                    button_primary_state(t!("servers_ui.add"), busy, move || self.open_create())
-                        .into_element()
-                }),
+                Some(next.into_element()),
             ));
         }
 
@@ -1509,7 +1503,9 @@ impl State {
                 .unwrap_or_else(|| t!("servers_ui.never_checked"));
             let interval = humanize_interval(item.inspect_interval_secs);
             let schedule = t!("servers_ui.schedule", interval = interval.as_str());
-            let host_port = format!("{}:{}", item.host, item.port);
+            let host_port = SharedString::from(format!("{}:{}", item.host, item.port));
+            let host = SharedString::from(item.host.clone());
+            let copy_host = copy_button(t!("servers_ui.col_host"), move || host.clone());
 
             let mut name_col = view()
                 .min_w(px(0.0))
@@ -1517,7 +1513,7 @@ impl State {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .child(td(item.name.clone()));
+                .child(with_text_tooltip(td(item.name.clone()), item.name.clone()));
             if !item.enabled {
                 name_col = name_col.child(status_badge(t!("servers_ui.status_disabled"), || {
                     Tone::Warning
@@ -1559,15 +1555,19 @@ impl State {
                         })
                     },
                 ))
-                .child(icon_button_danger(
-                    Icon::Trash2,
-                    t!("servers_ui.delete"),
-                    move || busy() || !can_manage,
-                    move || {
-                        self.dialog_error.set(None);
-                        self.dialog.set(Some(ServerDialog::Delete(id)));
-                    },
-                ));
+                .child(
+                    icon_button_danger(
+                        Icon::Trash2,
+                        t!("servers_ui.delete"),
+                        move || busy() || !can_manage,
+                        move || {
+                            self.dialog_error.set(None);
+                            self.dialog.set(Some(ServerDialog::Delete(id)));
+                        },
+                    )
+                    .disabled(move || busy() || !can_manage)
+                    .tooltip(text_tooltip(t!("servers_ui.delete"))),
+                );
 
             let row_el = if wide {
                 table_row()
@@ -1586,7 +1586,14 @@ impl State {
                             .min_w(px(0.0))
                             .flex_col()
                             .gap(px(3.0))
-                            .child(td_mono(host_port))
+                            .child(
+                                action_group()
+                                    .child(
+                                        with_text_tooltip(td_mono(host_port.clone()), host_port)
+                                            .flex_1(),
+                                    )
+                                    .child(copy_host),
+                            )
                             .child(td_muted(item.username.clone())),
                     )
                     .child(
@@ -1614,10 +1621,16 @@ impl State {
                             name_col,
                             status_badge(status_text, move || status_tone),
                         ))
-                        .child(muted_text(format!(
-                            "{}@{host_port} · {group_label}",
-                            item.username
-                        )))
+                        .child(toolbar(
+                            {
+                                let address = SharedString::from(format!(
+                                    "{}@{host_port} · {group_label}",
+                                    item.username
+                                ));
+                                with_text_tooltip(td_muted(address.clone()), address)
+                            },
+                            copy_host,
+                        ))
                         .child(muted_text(format!(
                             "{}：{last_check} · {schedule}",
                             t!("servers_ui.col_last_check")
@@ -1662,7 +1675,27 @@ impl State {
             if !data.points.is_empty() {
                 body = body.child(trend_panel(&data.points, wide));
             } else if latest.is_none() && data.error.is_none() {
-                body = body.child(muted_text(t!("servers_ui.inspect_empty")));
+                let id = server.id;
+                let name = server.name.clone();
+                body = body.child(empty_state(
+                    t!("servers_ui.inspect_history_title"),
+                    Some(t!("servers_ui.inspect_empty")),
+                    Some(if self.can_manage_servers.get() {
+                        button_secondary_state(
+                            t!("servers_ui.inspect"),
+                            move || self.pending.get(),
+                            move || self.inspect_server(id, name.clone()),
+                        )
+                        .into_element()
+                    } else {
+                        button_secondary_state(
+                            t!("common.refresh"),
+                            move || self.pending.get(),
+                            move || self.load_inspections(id),
+                        )
+                        .into_element()
+                    }),
+                ));
             }
         } else {
             body = body.child(loading_state(t!("core3_servers_inspect_loading")));
@@ -1687,7 +1720,6 @@ impl State {
                 body = body.child(error_state(ins.error.clone()));
             }
             if let Some(data) = parse_inspection_data(ins) {
-                let data = data.into_owned();
                 let load = |value: Option<f64>| {
                     value
                         .map(|v| format!("{v:.2}"))
@@ -1702,16 +1734,16 @@ impl State {
                 let grid = form_grid()
                     .child(form_cell(kv_row(
                         t!("servers_ui.inspect_hostname"),
-                        data.hostname.unwrap_or_else(|| "—".into()),
+                        data.hostname.clone().unwrap_or_else(|| "—".into()),
                     )))
                     .child(form_cell(kv_row(
                         t!("servers_ui.inspect_kernel"),
-                        data.kernel.unwrap_or_else(|| "—".into()),
+                        data.kernel.clone().unwrap_or_else(|| "—".into()),
                     )))
                     .child(form_cell(kv_row(
                         t!("servers_ui.inspect_uptime"),
                         data.uptime_secs
-                            .map(humanize_uptime)
+                            .map(format_uptime)
                             .unwrap_or_else(|| "—".into()),
                     )))
                     .child(form_cell(kv_row(
@@ -1731,7 +1763,7 @@ impl State {
                     )))
                     .child(form_cell(kv_row(
                         t!("servers_ui.inspect_systemd"),
-                        data.systemd_state.unwrap_or_else(|| "—".into()),
+                        data.systemd_state.clone().unwrap_or_else(|| "—".into()),
                     )));
                 body = body.child(grid);
             }
@@ -1755,7 +1787,11 @@ impl State {
                     .flex_wrap()
                     .child(status_badge(st_text, move || st_tone))
                     .child(td_muted(stamp(item.created_at)))
-                    .child(view().flex_1().min_w(px(120.0)).child(td(summary)))
+                    .child(
+                        with_text_tooltip(td(summary.clone()), summary)
+                            .flex_1()
+                            .min_w(px(120.0)),
+                    )
             });
             body = body
                 .child(muted_text(t!("servers_ui.inspect_history_title")))
@@ -1838,7 +1874,9 @@ impl State {
                             t!("servers_ui.field_username_ph"),
                             form.username,
                             move |v| form.username.set(v),
-                        ),
+                        )
+                        .readonly(busy)
+                        .on_submit(move |_: &str| self.submit_form(edit_id)),
                         None,
                     ))
                     .child(
@@ -1900,7 +1938,7 @@ impl State {
                         move || self.close_dialog(),
                     ))
                     .child(button_primary_state(
-                        t!("servers_ui.save"),
+                        busy_label(t!("servers_ui.save"), t!("core5_saving"), busy),
                         busy,
                         move || self.submit_form(edit_id),
                     ));
@@ -1955,9 +1993,12 @@ impl State {
                         busy,
                         move || self.close_dialog(),
                     ))
-                    .child(button_danger(t!("servers_ui.confirm_delete"), move || {
-                        self.confirm_delete(id, name.clone())
-                    }));
+                    .child(danger_confirm_button(
+                        t!("servers_ui.confirm_delete"),
+                        t!("infra4_deleting"),
+                        busy,
+                        move || self.confirm_delete(id, name.clone()),
+                    ));
                 modal_frame(
                     ModalFrame::new(t!("servers_ui.delete"), 440.0, close, body)
                         .subtitle(subtitle)
@@ -2104,6 +2145,23 @@ pub(crate) fn page(wide: Memo<bool>) -> View {
             .gap(px(PAGE_GAP))
             .child(toolbar(tabs, actions))
             .child(dynamic(move || st.error.get().map(error_state)))
+            .child(dynamic(move || {
+                st.notice
+                    .get()
+                    .map(|(msg, tone)| inline_alert(msg, move || tone))
+            }))
+            .child(when(
+                move || {
+                    busy()
+                        && st.dialog.with(Option::is_none)
+                        && match st.tab.get() {
+                            Tab::Servers => st.servers_loaded.get(),
+                            Tab::Report => st.digest.with(Option::is_some),
+                            Tab::Inventory => false,
+                        }
+                },
+                || status_badge(t!("infra4_processing"), || Tone::Info),
+            ))
             .child(dynamic(move || match st.tab.get() {
                 Tab::Servers => st.servers.with(|items| st.servers_panel(items, wide.get())),
                 Tab::Report => {
@@ -2156,20 +2214,6 @@ mod tests {
             last_detail: String::new(),
             latest_inspection: None,
         }
-    }
-
-    #[test]
-    fn humanizes_bytes_and_uptime() {
-        assert_eq!(humanize_bytes(0), "0 B");
-        assert_eq!(humanize_bytes(512), "512 B");
-        assert_eq!(humanize_bytes(1024), "1.0 KiB");
-        assert_eq!(humanize_bytes(1024 * 1024 * 5), "5.0 MiB");
-        assert_eq!(humanize_bytes(1024 * 1024 * 1024 * 2), "2.0 GiB");
-
-        assert_eq!(humanize_uptime(45), "45 秒");
-        assert_eq!(humanize_uptime(900), "15 分钟");
-        assert_eq!(humanize_uptime(7500), "2 小时 5 分");
-        assert_eq!(humanize_uptime(274_320), "3 天 4 小时 12 分");
     }
 
     #[test]

@@ -1,14 +1,17 @@
+use std::rc::Rc;
+
 use nsh_base::theme;
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::feedback::{busy_label, copy_button, danger_confirm_button, with_text_tooltip};
 use crate::{
     ui::{
-        Tone, button_primary_state, button_secondary_state, card, field_group, filter_chip,
-        inline_alert, status_badge, text_field,
+        ModalFrame, Tone, button_danger_outline, button_secondary_state, card, field_group,
+        filter_chip, inline_alert, modal_frame, status_badge, text_field,
     },
-    ui_layout::{action_group, chip_group, empty_state, loading_state},
+    ui_layout::{action_group, chip_group, empty_state, loading_state, td},
 };
 
 const USERS_API: &str = "/api/v1/users";
@@ -78,6 +81,8 @@ fn payload(rows: &[Row]) -> Result<Value, String> {
 struct Form {
     users: Signal<Vec<UserItem>>,
     users_loaded: Signal<bool>,
+    scopes_loaded: Signal<bool>,
+    confirm_open: Signal<bool>,
     selected: Signal<Option<i64>>,
     rows: Signal<Vec<Row>>,
     new_type: Signal<String>,
@@ -89,6 +94,11 @@ struct Form {
 
 impl Form {
     fn load_users(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.message.set(None);
+        self.users_loaded.set(false);
         self.busy.set(true);
         spawn(async move {
             let result: Result<UserList, _> = crate::api_get_authed(USERS_API).await;
@@ -110,6 +120,7 @@ impl Form {
         if self.busy.get_untracked() {
             return;
         }
+        self.scopes_loaded.set(false);
         self.selected.set(Some(id));
         self.rows.set(Vec::new());
         self.message.set(None);
@@ -119,15 +130,18 @@ impl Form {
                 crate::api_get_authed(&format!("{USERS_API}/{id}/scopes")).await;
             self.busy.set(false);
             match result {
-                Ok(data) => self.rows.set(
-                    data.items
-                        .into_iter()
-                        .map(|i| {
-                            let manage = i.actions.iter().any(|a| a == "manage");
-                            (i.resource_type, i.resource_id, manage)
-                        })
-                        .collect(),
-                ),
+                Ok(data) => {
+                    self.rows.set(
+                        data.items
+                            .into_iter()
+                            .map(|i| {
+                                let manage = i.actions.iter().any(|a| a == "manage");
+                                (i.resource_type, i.resource_id, manage)
+                            })
+                            .collect(),
+                    );
+                    self.scopes_loaded.set(true);
+                }
                 Err(error) => {
                     self.rows.set(Vec::new());
                     self.message.set(Some((true, error)));
@@ -137,6 +151,9 @@ impl Form {
     }
 
     fn add(self) {
+        if self.busy.get_untracked() || !self.scopes_loaded.get_untracked() {
+            return;
+        }
         let id = self.new_id.get_untracked().trim().to_string();
         if id.is_empty() {
             self.message.set(Some((true, t!("settings.scope_error"))));
@@ -147,13 +164,17 @@ impl Form {
             id,
             self.new_manage.get_untracked(),
         );
-        self.rows.update(|rows| {
-            if !rows.iter().any(|r| r.0 == row.0 && r.1 == row.1) {
-                rows.push(row);
-            }
-        });
+        if self
+            .rows
+            .with_untracked(|rows| rows.iter().any(|r| r.0 == row.0 && r.1 == row.1))
+        {
+            self.message.set(Some((true, t!("core5_scope_duplicate"))));
+            return;
+        }
+        self.rows.update(|rows| rows.push(row));
         self.new_id.set(String::new());
-        self.message.set(None);
+        self.message
+            .set(Some((false, t!("core5_scope_draft_added"))));
     }
 
     fn remove(self, index: usize) {
@@ -162,17 +183,21 @@ impl Form {
                 rows.remove(index);
             }
         });
-        self.message.set(None);
+        self.message
+            .set(Some((false, t!("core5_scope_draft_removed"))));
     }
 
     fn save(self) {
         let Some(id) = self.selected.get_untracked() else {
             return;
         };
-        if self.busy.get_untracked() {
+        if self.busy.get_untracked()
+            || !self.scopes_loaded.get_untracked()
+            || !self.confirm_open.get_untracked()
+        {
             return;
         }
-        let body = match payload(&self.rows.get_untracked()) {
+        let body = match self.rows.with_untracked(|rows| payload(rows)) {
             Ok(body) => body,
             Err(error) => {
                 self.message.set(Some((true, error)));
@@ -180,22 +205,75 @@ impl Form {
             }
         };
         self.busy.set(true);
+        self.message.set(None);
         spawn(async move {
             let result: Result<ScopesData, _> =
                 crate::api_put_authed(&format!("{USERS_API}/{id}/scopes"), &body).await;
             self.busy.set(false);
             match result {
-                Ok(_) => self.message.set(Some((false, t!("settings.scope_ok")))),
+                Ok(_) => {
+                    self.confirm_open.set(false);
+                    self.message.set(Some((false, t!("settings.scope_ok"))));
+                }
                 Err(error) => self.message.set(Some((true, error))),
             }
         });
     }
 }
 
+fn confirm_scopes(form: Form) -> impl IntoElement {
+    let name = form
+        .users
+        .with_untracked(|users| {
+            users
+                .iter()
+                .find(|user| Some(user.id) == form.selected.get_untracked())
+                .map(|user| user.username.clone())
+        })
+        .unwrap_or_default();
+    let busy = move || form.busy.get();
+    let close = move || {
+        if !form.busy.get_untracked() {
+            form.confirm_open.set(false);
+        }
+    };
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(inline_alert(
+            t!("core5_scope_replace_scope", name = name),
+            || Tone::Warning,
+        ))
+        .child(when(
+            move || form.rows.with(Vec::is_empty),
+            || inline_alert(t!("settings.scope_unrestricted"), || Tone::Warning),
+        ))
+        .child(dynamic(move || {
+            form.message
+                .get()
+                .map(|(_, error)| inline_alert(error, || Tone::Danger))
+        }));
+    let footer = action_group()
+        .child(button_secondary_state(t!("common.cancel"), busy, close))
+        .child(danger_confirm_button(
+            t!("settings.scope_save"),
+            t!("core5_saving"),
+            busy,
+            move || form.save(),
+        ));
+    modal_frame(
+        ModalFrame::new(t!("settings.scope_save"), 480.0, Rc::new(close), body).footer(footer),
+    )
+}
+
 pub(super) fn scopes_card() -> View {
     let form = Form {
         users: signal(Vec::new()),
         users_loaded: signal(false),
+        scopes_loaded: signal(false),
+        confirm_open: signal(false),
         selected: signal(None),
         rows: signal(Vec::new()),
         new_type: signal("website".to_string()),
@@ -234,7 +312,16 @@ pub(super) fn scopes_card() -> View {
                 empty_state(
                     t!("core3_scopes_no_users"),
                     Some(t!("core3_scopes_no_users_desc")),
-                    None,
+                    Some(
+                        button_secondary_state(
+                            busy_label(t!("common.refresh"), t!("core5_refreshing"), move || {
+                                form.busy.get()
+                            }),
+                            move || form.busy.get(),
+                            move || form.load_users(),
+                        )
+                        .into_element(),
+                    ),
                 )
             },
         ))
@@ -258,7 +345,36 @@ pub(super) fn scopes_card() -> View {
             Some(choices)
         }))
         .child(when(
-            move || form.selected.get().is_some(),
+            move || {
+                form.selected.with(Option::is_some) && !form.scopes_loaded.get() && form.busy.get()
+            },
+            || loading_state(t!("core5_scope_loading")),
+        ))
+        .child(when(
+            move || {
+                form.users_loaded.get()
+                    && !form.busy.get()
+                    && form
+                        .message
+                        .with(|message| message.as_ref().is_some_and(|(error, _)| *error))
+                    && (form.users.with(Vec::is_empty) || !form.scopes_loaded.get())
+            },
+            move || {
+                button_secondary_state(
+                    t!("common.retry"),
+                    move || form.busy.get(),
+                    move || {
+                        if let Some(id) = form.selected.get_untracked() {
+                            form.select(id);
+                        } else {
+                            form.load_users();
+                        }
+                    },
+                )
+            },
+        ))
+        .child(when(
+            move || form.scopes_loaded.get(),
             move || {
                 view()
                     .w_full()
@@ -292,14 +408,11 @@ pub(super) fn scopes_card() -> View {
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(status_badge(type_label, || Tone::Info))
-                                    .child(
-                                        text(id)
-                                            .min_w(px(0.0))
-                                            .flex_1()
-                                            .truncate()
-                                            .text_size(px(12.0))
-                                            .text_color(move || theme().foreground),
-                                    )
+                                    .child(with_text_tooltip(td(id.clone()), id.clone()).flex_1())
+                                    .child(copy_button(
+                                        t!("settings.scope_resource_id"),
+                                        move || id.clone().into(),
+                                    ))
                                     .child(status_badge(action, move || action_tone))
                                     .child(button_secondary_state(
                                         t!("settings.scope_remove"),
@@ -324,7 +437,8 @@ pub(super) fn scopes_card() -> View {
                     .child(field_group(
                         t!("settings.scope_resource_id"),
                         text_field("*".into(), form.new_id, move |v| form.new_id.set(v))
-                            .readonly(move || form.busy.get()),
+                            .readonly(move || form.busy.get())
+                            .on_submit(move |_: &str| form.add()),
                         Some(t!("settings.scope_id_hint")),
                     ))
                     .child(
@@ -347,15 +461,21 @@ pub(super) fn scopes_card() -> View {
                                 move || form.busy.get(),
                                 move || form.add(),
                             ))
-                            .child(button_primary_state(
+                            .child(button_danger_outline(
                                 t!("settings.scope_save"),
                                 move || form.busy.get(),
-                                move || form.save(),
+                                move || {
+                                    form.message.set(None);
+                                    form.confirm_open.set(true);
+                                },
                             )),
                     )
             },
         ))
         .child(dynamic(move || {
+            if form.confirm_open.get() {
+                return None;
+            }
             form.message.get().map(|(error, msg)| {
                 inline_alert(
                     msg,
@@ -363,6 +483,10 @@ pub(super) fn scopes_card() -> View {
                 )
             })
         }))
+        .child(when(
+            move || form.confirm_open.get(),
+            move || confirm_scopes(form),
+        ))
 }
 
 #[cfg(test)]

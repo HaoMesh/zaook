@@ -10,11 +10,12 @@ use serde_json::json;
 
 use crate::{
     AUDIT_ACTIONS, AuditLogItem, HealthData, SessionItem, SystemInfoData, ThemeMode,
+    icons::Icon,
     monitor::MonitorState,
     rbac_ui::{RoleItem, SettingsRbacState, api_keys_card, can, login_logs_card, roles_card},
     ui::{
-        self, Tone, button_danger, button_danger_outline, button_primary_state, button_secondary,
-        button_secondary_state, card, field_group, filter_chip, inline_alert, kv_row,
+        self, ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
+        button_secondary_state, card, field_group, filter_chip, inline_alert, kv_row, modal_frame,
         password_field, status_badge, text_field, theme_option,
     },
     ui_layout::{
@@ -22,6 +23,11 @@ use crate::{
         loading_state, page_shell, pagination_bar, side_nav_item, split_content, split_layout,
         table_head, table_panel, table_row, td, td_muted, th, toolbar,
     },
+};
+
+use feedback::{
+    busy_label, copy_button, copyable_row, danger_confirm_button, labeled_icon_button,
+    with_text_tooltip,
 };
 
 fn dash() -> String {
@@ -199,7 +205,9 @@ fn health_card(
 
 fn system_card(sysinfo: Signal<Option<SystemInfoData>>) -> View {
     let field = move |f: fn(&SystemInfoData) -> String| -> String {
-        sysinfo.get().map(|s| f(&s)).unwrap_or_else(dash)
+        sysinfo
+            .with(|current| current.as_ref().map(f))
+            .unwrap_or_else(dash)
     };
 
     card()
@@ -223,34 +231,25 @@ fn system_card(sysinfo: Signal<Option<SystemInfoData>>) -> View {
                     field(|s| s.arch.clone())
                 })),
         )
-        .child(
-            view()
-                .flex_col()
-                .child(kv_row(nsh_core::t!("overview.hostname"), move || {
-                    field(|s| s.hostname.clone())
-                })),
-        )
-        .child(
-            view()
-                .flex_col()
-                .child(kv_row(nsh_core::t!("overview.config_path"), move || {
-                    field(|s| s.config_path.clone())
-                })),
-        )
-        .child(
-            view()
-                .flex_col()
-                .child(kv_row(nsh_core::t!("overview.db_path"), move || {
-                    field(|s| s.db_path.clone())
-                })),
-        )
-        .child(
-            view()
-                .flex_col()
-                .child(kv_row(nsh_core::t!("overview.log_dir"), move || {
-                    field(|s| s.log_dir.clone())
-                })),
-        )
+        .child(copyable_row(nsh_core::t!("overview.hostname"), move || {
+            sysinfo.with(|s| s.as_ref().map(|s| s.hostname.clone()).unwrap_or_default())
+        }))
+        .child(copyable_row(
+            nsh_core::t!("overview.config_path"),
+            move || {
+                sysinfo.with(|s| {
+                    s.as_ref()
+                        .map(|s| s.config_path.clone())
+                        .unwrap_or_default()
+                })
+            },
+        ))
+        .child(copyable_row(nsh_core::t!("overview.db_path"), move || {
+            sysinfo.with(|s| s.as_ref().map(|s| s.db_path.clone()).unwrap_or_default())
+        }))
+        .child(copyable_row(nsh_core::t!("overview.log_dir"), move || {
+            sysinfo.with(|s| s.as_ref().map(|s| s.log_dir.clone()).unwrap_or_default())
+        }))
 }
 
 fn error_card(load_error: Signal<Option<SharedString>>) -> View {
@@ -796,13 +795,20 @@ fn backup_download_url(name: &str, file: &str) -> String {
     format!("{base}/api/v1/system/backups/{encoded}/download?file={file}")
 }
 
-fn load_backups(st: MaintState) {
+fn load_backups(st: MaintState, refresh: bool) {
+    if st.busy.get_untracked() {
+        return;
+    }
     st.busy.set(true);
+    st.msg.set(None);
     spawn(async move {
         match crate::api_get_authed::<BackupListData>("/api/v1/system/backups").await {
             Ok(data) => {
                 st.backups.set(data.items);
-                st.msg.set(None);
+                if refresh {
+                    st.msg
+                        .set(Some((false, t!("core5_maint_refreshed").into())));
+                }
             }
             Err(e) => st.msg.set(Some((true, SharedString::from(e)))),
         }
@@ -815,6 +821,7 @@ fn create_backup(st: MaintState) {
         return;
     }
     st.busy.set(true);
+    st.msg.set(None);
     spawn(async move {
         match crate::api_post_authed::<BackupCreateData>("/api/v1/system/backups", &json!({})).await
         {
@@ -823,10 +830,12 @@ fn create_backup(st: MaintState) {
                     false,
                     SharedString::from(t!("settings.maint_backup_created", name = data.name)),
                 )));
-                if let Ok(list) =
-                    crate::api_get_authed::<BackupListData>("/api/v1/system/backups").await
-                {
-                    st.backups.set(list.items);
+                match crate::api_get_authed::<BackupListData>("/api/v1/system/backups").await {
+                    Ok(list) => st.backups.set(list.items),
+                    Err(e) => st.msg.set(Some((
+                        true,
+                        t!("core5_maint_backup_refresh_failed", error = e).into(),
+                    ))),
                 }
             }
             Err(e) => st.msg.set(Some((true, SharedString::from(e)))),
@@ -840,6 +849,9 @@ fn run_system_check(st: MaintState) {
         return;
     }
     st.busy.set(true);
+    st.msg.set(None);
+    st.check_ok.set(None);
+    st.check_items.set(Vec::new());
     spawn(async move {
         match crate::api_get_authed::<CheckData>("/api/v1/system/check").await {
             Ok(data) => {
@@ -899,14 +911,7 @@ fn maintenance_card(state: &MaintState) -> View {
                             .flex_col()
                             .min_w(px(0.0))
                             .flex_1()
-                            .child(
-                                text(title)
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || theme().foreground),
-                            )
+                            .child(with_text_tooltip(td(title.clone()), title.clone()))
                             .child(
                                 view()
                                     .w_full()
@@ -929,6 +934,9 @@ fn maintenance_card(state: &MaintState) -> View {
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
+                            .child(copy_button(t!("core5_backup_name"), move || {
+                                title.clone().into()
+                            }))
                             .child(button_secondary_state(
                                 t!("settings.maint_download_db"),
                                 || false,
@@ -1026,9 +1034,11 @@ fn maintenance_card(state: &MaintState) -> View {
                     move || busy.get(),
                     move || run_system_check(st_check.clone()),
                 ))
-                .child(button_secondary(t!("settings.maint_refresh"), move || {
-                    load_backups(st_refresh.clone())
-                }))
+                .child(button_secondary_state(
+                    t!("settings.maint_refresh"),
+                    move || busy.get(),
+                    move || load_backups(st_refresh.clone(), true),
+                ))
                 .child(button_secondary(t!("settings.maint_open_repo"), || {
                     open_external("https://github.com/HaoMesh/zaook")
                 })),
@@ -1053,11 +1063,15 @@ fn maintenance_card(state: &MaintState) -> View {
                 )),
         )
         .child(when(
-            move || busy.get() && backups.with(Vec::is_empty),
-            move || loading_state(t!("core3_maint_loading")),
+            move || busy.get(),
+            move || loading_state(t!("infra4_processing")),
         ))
         .child(when(
-            move || !busy.get() && backups.with(Vec::is_empty),
+            move || {
+                !busy.get()
+                    && backups.with(Vec::is_empty)
+                    && !msg.with(|message| message.as_ref().is_some_and(|(error, _)| *error))
+            },
             move || {
                 let backup_state = st_empty.clone();
                 empty_state(
@@ -1100,6 +1114,7 @@ fn maintenance_card(state: &MaintState) -> View {
 }
 
 mod ext_auth;
+pub(crate) mod feedback;
 mod panel_access;
 mod resource_scopes;
 
@@ -1181,7 +1196,7 @@ pub fn settings_page(
     rbac: SettingsRbacState,
 ) -> impl IntoElement {
     let maint = MaintState::new();
-    load_backups(maint.clone());
+    load_backups(maint.clone(), false);
     let section = signal(0_usize);
     let permissions = rbac.permissions;
     let roles_state = rbac.roles.clone();
@@ -1506,6 +1521,72 @@ pub(crate) fn role_label(role: &str) -> String {
     }
 }
 
+fn settings_confirmations<T: Clone + PartialEq + 'static>(
+    message: Signal<SharedString>,
+    is_error: Signal<bool>,
+    api_busy: impl Fn() -> bool + Copy + 'static,
+    describe: impl Fn(&T) -> (String, String) + 'static,
+    execute: impl Fn(T) + Clone + 'static,
+) -> (Signal<Option<T>>, impl IntoElement) {
+    let target = signal(None::<T>);
+    let submitted = signal(false);
+    let error = signal(None::<SharedString>);
+    effect(move || {
+        if submitted.get() && !api_busy() {
+            let message = message.get();
+            if !message.is_empty() {
+                if is_error.get() {
+                    error.set(Some(message));
+                } else {
+                    target.set(None);
+                }
+                submitted.set(false);
+            }
+        }
+    });
+    let modal = dynamic(move || {
+        let action = target.get()?;
+        let (title, warning) = describe(&action);
+        let busy = move || submitted.get() || api_busy();
+        let close: Rc<dyn Fn()> = Rc::new(move || {
+            if !submitted.get_untracked() && !api_busy() {
+                target.set(None);
+                error.set(None);
+            }
+        });
+        let cancel = close.clone();
+        let submit = execute.clone();
+        let body = view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(8.0))
+            .child(inline_alert(warning, || Tone::Warning))
+            .child(dynamic(move || error.get().map(error_state)));
+        let footer = action_group()
+            .child(button_secondary_state(
+                t!("common.cancel"),
+                busy,
+                move || cancel(),
+            ))
+            .child(danger_confirm_button(
+                title.clone(),
+                t!("infra4_processing"),
+                busy,
+                move || {
+                    error.set(None);
+                    message.set(SharedString::default());
+                    submit(action.clone());
+                    submitted.set(true);
+                },
+            ));
+        Some(modal_frame(
+            ModalFrame::new(title, 460.0, close, body).footer(footer),
+        ))
+    });
+    (target, modal)
+}
+
 fn account_card(state: &AccountCardState) -> View {
     let role = state.role;
     let enabled = state.totp_enabled;
@@ -1518,6 +1599,13 @@ fn account_card(state: &AccountCardState) -> View {
     let on_setup = state.on_setup.clone();
     let on_enable = state.on_enable.clone();
     let on_disable = state.on_disable.clone();
+    let (disable_target, disable_dialog) = settings_confirmations(
+        message,
+        is_error,
+        move || busy.get(),
+        |_: &()| (t!("settings.totp_disable"), t!("core5_totp_disable_scope")),
+        move |()| on_disable(),
+    );
 
     card()
         .child(
@@ -1659,7 +1747,6 @@ fn account_card(state: &AccountCardState) -> View {
                 .child(when(
                     move || enabled.get(),
                     move || {
-                        let d = on_disable.clone();
                         view()
                             .w_full()
                             .flex_col()
@@ -1670,24 +1757,19 @@ fn account_card(state: &AccountCardState) -> View {
                                     nsh_core::t!("settings.password_current_placeholder"),
                                     disable_password,
                                     move |value| disable_password.set(value),
-                                ),
+                                )
+                                .readonly(move || busy.get()),
                                 None,
                             ))
-                            .child(button_secondary_state(
-                                move || {
-                                    if busy.get() {
-                                        nsh_core::t!("settings.totp_disable_busy")
-                                    } else {
-                                        nsh_core::t!("settings.totp_disable")
-                                    }
-                                },
-                                move || busy.get(),
-                                move || d(),
+                            .child(button_danger_outline(
+                                nsh_core::t!("settings.totp_disable"),
+                                move || busy.get() || disable_password.with(String::is_empty),
+                                move || disable_target.set(Some(())),
                             ))
                     },
                 ))
                 .child(when(
-                    move || !message.get().is_empty(),
+                    move || disable_target.with(Option::is_none) && !message.with(|m| m.is_empty()),
                     move || {
                         inline_alert(
                             move || message.get(),
@@ -1702,6 +1784,7 @@ fn account_card(state: &AccountCardState) -> View {
                     },
                 )),
         )
+        .child(disable_dialog)
 }
 
 fn role_chip(
@@ -1753,20 +1836,30 @@ fn role_chip(
         )
 }
 
-fn user_row(state: &UsersCardState, user: UserItem) -> View {
+#[derive(Clone, PartialEq)]
+struct UserChange {
+    id: i64,
+    username: String,
+    role: Option<String>,
+}
+
+fn user_row(state: &UsersCardState, user: UserItem, confirm: Signal<Option<UserChange>>) -> View {
     let id = user.id;
     let is_current = user.current;
     let role = user.role.clone();
     let role_for_badge = role.clone();
     let totp_on = user.totp_enabled;
-    let on_set_role = state.on_set_role.clone();
-    let on_delete = state.on_delete.clone();
+    let username = user.username;
+    let action_username = username.clone();
     let on_begin_reset = state.on_begin_reset.clone();
     let on_cancel_reset = state.on_cancel_reset.clone();
     let on_reset_password = state.on_reset_password.clone();
     let reset_target = state.reset_target;
     let reset_password = state.reset_password;
     let busy = state.busy;
+    let message = state.message;
+    let is_error = state.is_error;
+    let blocked = move || busy.get() || reset_target.with(Option::is_some);
 
     let info_row = view()
         .flex_row()
@@ -1774,7 +1867,7 @@ fn user_row(state: &UsersCardState, user: UserItem) -> View {
         .gap(px(8.0))
         .flex_wrap()
         .child(
-            text(SharedString::from(user.username))
+            text(username.clone())
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().foreground),
@@ -1790,7 +1883,10 @@ fn user_row(state: &UsersCardState, user: UserItem) -> View {
         .child(when(
             move || totp_on,
             move || status_badge(nsh_core::t!("settings.users_totp_on"), || Tone::Success),
-        ));
+        ))
+        .child(copy_button(t!("core5_user_id"), move || {
+            id.to_string().into()
+        }));
 
     let roles_signal = state.roles;
     let role_for_actions = role.clone();
@@ -1815,37 +1911,34 @@ fn user_row(state: &UsersCardState, user: UserItem) -> View {
             if name == role_for_actions {
                 continue;
             }
-            let setter = on_set_role.clone();
-            let value = name.clone();
-            row = row.child(button_secondary_state(
-                SharedString::from(nsh_core::t!(
-                    "settings.users_role_set",
-                    role = role_label(&name)
-                )),
-                move || busy.get(),
-                move || {
-                    let f = setter.clone();
-                    f(id, value.clone());
-                },
-            ));
+            let label = t!("settings.users_role_set", role = role_label(&name));
+            let change = UserChange {
+                id,
+                username: action_username.clone(),
+                role: Some(name),
+            };
+            row = row.child(button_secondary_state(label, blocked, move || {
+                confirm.set(Some(change.clone()))
+            }));
         }
         let begin = on_begin_reset.clone();
         row = row.child(button_secondary_state(
             nsh_core::t!("settings.users_reset"),
-            move || busy.get(),
+            blocked,
             move || {
                 let b = begin.clone();
                 b(id);
             },
         ));
-        let del = on_delete.clone();
-        row = row.child(button_secondary_state(
+        let change = UserChange {
+            id,
+            username: action_username.clone(),
+            role: None,
+        };
+        row = row.child(button_danger_outline(
             nsh_core::t!("settings.users_delete"),
-            move || busy.get(),
-            move || {
-                let d = del.clone();
-                d(id);
-            },
+            blocked,
+            move || confirm.set(Some(change.clone())),
         ));
         row
     });
@@ -1867,35 +1960,44 @@ fn user_row(state: &UsersCardState, user: UserItem) -> View {
             let submit_btn = on_reset_password.clone();
             view()
                 .w_full()
-                .flex_row()
-                .items_center()
+                .min_w(px(0.0))
+                .flex_col()
                 .gap(px(8.0))
-                .flex_wrap()
-                .child(view().flex_1().min_w(px(180.0)).child(field_group(
+                .child(inline_alert(
+                    t!("core5_users_reset_scope", name = username.as_str()),
+                    || Tone::Warning,
+                ))
+                .child(field_group(
                     nsh_core::t!("settings.users_password"),
                     password_field(
                         nsh_core::t!("settings.users_reset_password_placeholder"),
                         reset_password,
                         move |value| reset_password.set(value),
-                    ),
+                    )
+                    .readonly(move || busy.get()),
                     None,
-                )))
-                .child(button_primary_state(
-                    nsh_core::t!("settings.users_reset_confirm"),
-                    move || busy.get(),
-                    move || {
-                        let s = submit_btn.clone();
-                        s(id);
-                    },
                 ))
-                .child(button_secondary_state(
-                    nsh_core::t!("settings.users_reset_cancel"),
-                    move || busy.get(),
-                    move || {
-                        let c = cancel.clone();
-                        c();
-                    },
+                .child(when(
+                    move || is_error.get() && !message.with(|m| m.is_empty()),
+                    move || error_state(message),
                 ))
+                .child(
+                    action_group()
+                        .child(button_secondary_state(
+                            nsh_core::t!("settings.users_reset_cancel"),
+                            move || busy.get(),
+                            move || {
+                                message.set(SharedString::default());
+                                cancel();
+                            },
+                        ))
+                        .child(danger_confirm_button(
+                            nsh_core::t!("settings.users_reset_confirm"),
+                            t!("infra4_submitting"),
+                            move || busy.get(),
+                            move || submit_btn(id),
+                        )),
+                )
         },
     );
 
@@ -1921,7 +2023,33 @@ fn users_card(state: &UsersCardState) -> View {
     let new_role = state.new_role;
     let on_load = state.on_load.clone();
     let on_create = state.on_create.clone();
+    let on_delete = state.on_delete.clone();
+    let on_set_role = state.on_set_role.clone();
     let rows_state = state.clone();
+    let reset_target = state.reset_target;
+    let (confirm, confirm_dialog) = settings_confirmations(
+        message,
+        is_error,
+        move || busy.get(),
+        |change: &UserChange| match &change.role {
+            Some(role) => (
+                t!("settings.users_role_set", role = role_label(role)),
+                t!(
+                    "core5_users_role_scope",
+                    name = change.username.as_str(),
+                    role = role_label(role)
+                ),
+            ),
+            None => (
+                t!("settings.users_delete"),
+                t!("core5_users_delete_scope", name = change.username.as_str()),
+            ),
+        },
+        move |change| match change.role {
+            Some(role) => on_set_role(change.id, role),
+            None => on_delete(change.id),
+        },
+    );
 
     let roles_signal = state.roles;
     let role_chips = dynamic(move || {
@@ -1961,8 +2089,12 @@ fn users_card(state: &UsersCardState) -> View {
                         .text_color(move || theme().card_foreground),
                 )
                 .child(button_secondary_state(
-                    nsh_core::t!("settings.users_refresh"),
-                    move || loading.get(),
+                    busy_label(
+                        nsh_core::t!("settings.users_refresh"),
+                        t!("core5_refreshing"),
+                        move || loading.get(),
+                    ),
+                    move || loading.get() || busy.get(),
                     move || on_load(),
                 )),
         )
@@ -1992,15 +2124,18 @@ fn users_card(state: &UsersCardState) -> View {
                             ),
                             None,
                         )))
-                        .child(view().flex_1().min_w(px(160.0)).child(field_group(
-                            nsh_core::t!("settings.users_password"),
-                            password_field(
-                                nsh_core::t!("settings.users_password_placeholder"),
-                                new_password,
-                                move |value| new_password.set(value),
-                            ),
-                            None,
-                        )))
+                        .child(
+                            view().flex_1().min_w(px(160.0)).child(field_group(
+                                nsh_core::t!("settings.users_password"),
+                                password_field(
+                                    nsh_core::t!("settings.users_password_placeholder"),
+                                    new_password,
+                                    move |value| new_password.set(value),
+                                )
+                                .readonly(move || busy.get()),
+                                None,
+                            )),
+                        )
                         .child(
                             view()
                                 .flex_col()
@@ -2021,12 +2156,16 @@ fn users_card(state: &UsersCardState) -> View {
                                     nsh_core::t!("settings.users_create")
                                 }
                             },
-                            move || busy.get(),
+                            move || busy.get() || reset_target.with(Option::is_some),
                             move || on_create(),
                         )),
                 )
                 .child(when(
-                    move || !message.get().is_empty(),
+                    move || {
+                        confirm.with(Option::is_none)
+                            && reset_target.with(Option::is_none)
+                            && !message.with(|m| m.is_empty())
+                    },
                     move || {
                         inline_alert(
                             move || message.get(),
@@ -2063,10 +2202,17 @@ fn users_card(state: &UsersCardState) -> View {
             }
             let mut col = view().w_full().min_w(px(0.0)).flex_col();
             for user in list {
-                col = col.child(user_row(&rows_state, user));
+                col = col.child(user_row(&rows_state, user, confirm));
             }
             col.into_element()
         }))
+        .child(confirm_dialog)
+}
+
+#[derive(Clone, PartialEq)]
+enum SessionChange {
+    One { id: String, ip: String },
+    Others,
 }
 
 fn sessions_card(state: &SessionsCardState) -> View {
@@ -2080,6 +2226,25 @@ fn sessions_card(state: &SessionsCardState) -> View {
     let empty_refresh = state.on_refresh.clone();
     let revoke = state.on_revoke.clone();
     let revoke_others = state.on_revoke_others.clone();
+    let (confirm, confirm_dialog) = settings_confirmations(
+        message,
+        is_error,
+        move || revoking_others.get(),
+        |action: &SessionChange| match action {
+            SessionChange::One { ip, .. } => (
+                t!("settings.sessions_kick"),
+                t!("core5_session_revoke_scope", ip = ip.as_str()),
+            ),
+            SessionChange::Others => (
+                t!("settings.sessions_revoke_others"),
+                t!("core5_sessions_revoke_scope"),
+            ),
+        },
+        move |action| match action {
+            SessionChange::One { id, .. } => revoke(id),
+            SessionChange::Others => revoke_others(),
+        },
+    );
 
     card()
         .child(
@@ -2116,24 +2281,24 @@ fn sessions_card(state: &SessionsCardState) -> View {
                         .child({
                             let refresh = refresh.clone();
                             button_secondary_state(
-                                nsh_core::t!("common.refresh"),
-                                move || loading.get(),
+                                busy_label(
+                                    nsh_core::t!("common.refresh"),
+                                    t!("core5_refreshing"),
+                                    move || loading.get(),
+                                ),
+                                move || loading.get() || revoking_others.get(),
                                 move || refresh(),
                             )
                         })
-                        .child({
-                            let revoke_others = revoke_others.clone();
-                            button_danger(
-                                move || {
-                                    if revoking_others.get() {
-                                        nsh_core::t!("settings.sessions_revoking")
-                                    } else {
-                                        nsh_core::t!("settings.sessions_revoke_others")
-                                    }
-                                },
-                                move || revoke_others(),
-                            )
-                        }),
+                        .child(button_danger_outline(
+                            nsh_core::t!("settings.sessions_revoke_others"),
+                            move || {
+                                loading.get()
+                                    || revoking_others.get()
+                                    || !items.with(|items| items.iter().any(|item| !item.current))
+                            },
+                            move || confirm.set(Some(SessionChange::Others)),
+                        )),
                 ),
         )
         .child(when(
@@ -2168,11 +2333,11 @@ fn sessions_card(state: &SessionsCardState) -> View {
             },
         ))
         .child(when(
-            move || loading.get() && items.get().is_empty(),
+            move || loading.get() && items.with(Vec::is_empty),
             move || loading_state(nsh_core::t!("core3_sessions_loading")),
         ))
         .child(when(
-            move || !loading.get() && items.get().is_empty() && error.get().is_none(),
+            move || !loading.get() && items.with(Vec::is_empty) && error.with(Option::is_none),
             move || {
                 let refresh = empty_refresh.clone();
                 empty_state(
@@ -2192,29 +2357,23 @@ fn sessions_card(state: &SessionsCardState) -> View {
         .child(each(
             move || items.get(),
             |item: &SessionItem| item.id_text(),
-            move |item: ReadSignal<SessionItem>, _| session_row(item, revoke.clone()),
+            move |item: ReadSignal<SessionItem>, _| {
+                session_row(item, confirm, move || {
+                    loading.get() || revoking_others.get()
+                })
+            },
         ))
+        .child(confirm_dialog)
 }
 
-fn session_row(item: ReadSignal<SessionItem>, on_revoke: Rc<dyn Fn(String)>) -> View {
-    let id = item.get_untracked().id_text();
-    let current = move || item.get().current;
-    let ip = move || {
-        let value = item.get().ip;
-        if value.trim().is_empty() {
-            nsh_core::t!("common.unknown")
-        } else {
-            value
-        }
-    };
-    let user_agent = move || {
-        let value = item.get().user_agent;
-        if value.trim().is_empty() {
-            nsh_core::t!("common.unknown")
-        } else {
-            value
-        }
-    };
+fn session_row(
+    item: ReadSignal<SessionItem>,
+    confirm: Signal<Option<SessionChange>>,
+    busy: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    let current = move || item.with(|entry| entry.current);
+    let ip = move || item.with(|entry| audit_dash(entry.ip.clone()));
+    let user_agent = move || item.with(|entry| audit_dash(entry.user_agent.clone()));
     let created = move || item.get().created_at.format();
     let last_active = move || item.get().last_active_at.format();
     let expires = move || item.get().expires_at.format();
@@ -2248,6 +2407,14 @@ fn session_row(item: ReadSignal<SessionItem>, on_revoke: Rc<dyn Fn(String)>) -> 
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().foreground),
                         )
+                        .child(when(
+                            move || item.with(|entry| !entry.ip.trim().is_empty()),
+                            move || {
+                                copy_button(t!("core5_ip_address"), move || {
+                                    item.with_untracked(|entry| entry.ip.clone().into())
+                                })
+                            },
+                        ))
                         .child(when(current, move || {
                             status_badge(nsh_core::t!("settings.sessions_current"), || {
                                 Tone::Success
@@ -2257,24 +2424,20 @@ fn session_row(item: ReadSignal<SessionItem>, on_revoke: Rc<dyn Fn(String)>) -> 
                 .child(when(
                     move || !current(),
                     move || {
-                        let revoke = on_revoke.clone();
-                        let id = id.clone();
                         button_danger_outline(
                             nsh_core::t!("settings.sessions_kick"),
-                            || false,
-                            move || revoke(id.clone()),
+                            busy,
+                            move || {
+                                confirm.set(Some(SessionChange::One {
+                                    id: item.with_untracked(SessionItem::id_text),
+                                    ip: ip(),
+                                }))
+                            },
                         )
                     },
                 )),
         )
-        .child(
-            text(user_agent)
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground)
-                .w_full()
-                .max_w_full()
-                .overflow_hidden(),
-        )
+        .child(with_text_tooltip(td_muted(user_agent), user_agent))
         .child(
             view()
                 .w_full()
@@ -2401,7 +2564,46 @@ fn audit_dash(value: String) -> String {
     }
 }
 
-fn audit_row(item: ReadSignal<AuditLogItem>) -> View {
+fn audit_detail(selected: Signal<Option<AuditLogItem>>) -> impl IntoElement {
+    let value = move |field: fn(&AuditLogItem) -> String| {
+        selected.with(|item| item.as_ref().map(field).unwrap_or_default())
+    };
+    let detail = value(|item| audit_dash(item.detail.clone()));
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(copyable_row(t!("core5_audit_id"), move || {
+            value(AuditLogItem::id_text)
+        }))
+        .child(kv_row(
+            t!("audit.col_time"),
+            value(|item| item.created_at.format()),
+        ))
+        .child(kv_row(
+            t!("audit.col_action"),
+            value(|item| audit_action_label(&item.action)),
+        ))
+        .child(kv_row(
+            t!("audit.col_actor"),
+            value(|item| audit_dash(item.actor.clone())),
+        ))
+        .child(copyable_row(t!("audit.col_ip"), move || {
+            value(|item| item.ip.clone())
+        }))
+        .child(copyable_row(t!("audit.col_target"), move || {
+            value(|item| item.target.clone())
+        }))
+        .child(crate::hub_ui::pre_text(detail));
+    let close = move || selected.set(None);
+    let footer = action_group().child(button_secondary_state(t!("common.close"), || false, close));
+    modal_frame(
+        ModalFrame::new(t!("core5_audit_detail"), 640.0, Rc::new(close), body).footer(footer),
+    )
+}
+
+fn audit_row(item: ReadSignal<AuditLogItem>, selected: Signal<Option<AuditLogItem>>) -> View {
     let created = move || item.get().created_at.format();
     let action = move || audit_action_label(&item.get().action);
     let target = move || audit_dash(item.get().target);
@@ -2415,10 +2617,28 @@ fn audit_row(item: ReadSignal<AuditLogItem>) -> View {
     table_row()
         .child(view().w(px(148.0)).flex_none().child(td(created)))
         .child(view().w(px(96.0)).flex_none().child(td(action)))
-        .child(view().w(px(96.0)).flex_none().child(td(actor)))
-        .child(view().w(px(112.0)).flex_none().child(td_muted(ip)))
-        .child(view().flex_1().min_w(px(120.0)).child(td(target)))
-        .child(view().flex_1().min_w(px(120.0)).child(td_muted(detail)))
+        .child(
+            view()
+                .w(px(96.0))
+                .flex_none()
+                .child(with_text_tooltip(td(actor), actor)),
+        )
+        .child(
+            view()
+                .w(px(112.0))
+                .flex_none()
+                .child(with_text_tooltip(td_muted(ip), ip)),
+        )
+        .child(
+            with_text_tooltip(td(target), target)
+                .flex_1()
+                .min_w(px(120.0)),
+        )
+        .child(
+            with_text_tooltip(td_muted(detail), detail)
+                .flex_1()
+                .min_w(px(120.0)),
+        )
         .child(
             view()
                 .w(px(84.0))
@@ -2433,6 +2653,13 @@ fn audit_row(item: ReadSignal<AuditLogItem>) -> View {
                 .justify_end()
                 .child(td_muted(duration)),
         )
+        .child(labeled_icon_button(
+            Icon::ChevronRight,
+            t!("core5_audit_detail"),
+            || false,
+            || false,
+            move || selected.set(Some(item.get_untracked())),
+        ))
 }
 
 pub fn audit_logs_page(state: AuditPageState) -> impl IntoElement {
@@ -2443,6 +2670,7 @@ pub fn audit_logs_page(state: AuditPageState) -> impl IntoElement {
     let action = state.action;
     let loading = state.loading;
     let error = state.error;
+    let selected = signal(None::<AuditLogItem>);
 
     let total_pages = move || {
         let size = page_size.get().max(1);
@@ -2503,16 +2731,17 @@ pub fn audit_logs_page(state: AuditPageState) -> impl IntoElement {
                 .w(px(64.0))
                 .flex_none()
                 .child(th(nsh_core::t!("audit.col_duration"))),
-        );
+        )
+        .child(view().w(px(28.0)).flex_none());
 
     let table = table_panel()
         .child(header)
         .child(when(
-            move || loading.get() && items.get().is_empty(),
+            move || loading.get() && items.with(Vec::is_empty),
             move || loading_state(nsh_core::t!("audit.loading")),
         ))
         .child(when(
-            move || !loading.get() && items.get().is_empty() && error.get().is_none(),
+            move || !loading.get() && items.with(Vec::is_empty) && error.with(Option::is_none),
             move || {
                 let loader = empty_loader.clone();
                 empty_state(
@@ -2536,7 +2765,7 @@ pub fn audit_logs_page(state: AuditPageState) -> impl IntoElement {
         .child(each(
             move || items.get(),
             |item: &AuditLogItem| item.id_text(),
-            move |item: ReadSignal<AuditLogItem>, _| audit_row(item),
+            move |item: ReadSignal<AuditLogItem>, _| audit_row(item, selected),
         ));
 
     page_shell(
@@ -2559,7 +2788,11 @@ pub fn audit_logs_page(state: AuditPageState) -> impl IntoElement {
                 action_group().child({
                     let loader = refresh_loader.clone();
                     button_secondary_state(
-                        nsh_core::t!("common.refresh"),
+                        busy_label(
+                            nsh_core::t!("common.refresh"),
+                            t!("core5_refreshing"),
+                            move || loading.get(),
+                        ),
                         move || loading.get(),
                         move || {
                             let current_action = action.get_untracked();
@@ -2614,7 +2847,7 @@ pub fn audit_logs_page(state: AuditPageState) -> impl IntoElement {
                     .horizontal()
                     .w_full()
                     .min_w(px(0.0))
-                    .child(view().w_full().min_w(px(960.0)).child(table)),
+                    .child(view().w_full().min_w(px(1000.0)).child(table)),
             )
             .child(pagination_bar(
                 move || nsh_core::t!("audit.total", total = total.get()),
@@ -2660,6 +2893,10 @@ pub fn audit_logs_page(state: AuditPageState) -> impl IntoElement {
                             },
                         )
                     }),
+            ))
+            .child(when(
+                move || selected.with(Option::is_some),
+                move || audit_detail(selected),
             )),
     )
 }

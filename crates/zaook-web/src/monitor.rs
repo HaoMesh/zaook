@@ -11,10 +11,11 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 
+use crate::pages::feedback::{busy_label, copy_button, danger_confirm_button, with_text_tooltip};
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state,
-    button_secondary_state, card, field_group, filter_chip, inline_alert, modal_frame,
-    password_field, status_badge, text_field, tone_fg,
+    ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state, card,
+    field_group, filter_chip, inline_alert, modal_frame, password_field, status_badge, text_field,
+    tone_fg,
 };
 use crate::ui_layout::{self, empty_state, loading_state};
 use serde_json::json;
@@ -524,6 +525,9 @@ pub struct Inner {
     pub notify_open: Signal<bool>,
     pub notify_saving: Signal<bool>,
     pub notify_testing: Signal<bool>,
+    notify_loading: Signal<bool>,
+    notify_loaded: Signal<bool>,
+    notify_draft_notice: Signal<Option<SharedString>>,
     pub notify_error: Signal<Option<SharedString>>,
     pub notify_test_result: Signal<Option<SharedString>>,
     pub notify_test_ok: Signal<bool>,
@@ -583,6 +587,8 @@ pub struct Inner {
     pub channel_test_ok: Signal<bool>,
     pub events: Signal<Vec<AlertEventItem>>,
     pub events_loading: Signal<bool>,
+    events_request: Signal<u64>,
+    event_acknowledging: Signal<Option<i64>>,
     pub events_error: Signal<Option<SharedString>>,
     pub events_notice: Signal<Option<SharedString>>,
     pub events_status: Signal<SharedString>,
@@ -592,6 +598,8 @@ pub struct Inner {
     pub snapshots_loading: Signal<bool>,
     pub snapshots_error: Signal<Option<SharedString>>,
     pub delete_confirm: Signal<Option<DeleteTarget>>,
+    delete_busy: Signal<bool>,
+    delete_error: Signal<Option<SharedString>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -650,6 +658,9 @@ impl MonitorState {
                 notify_open: signal::<bool>(false),
                 notify_saving: signal::<bool>(false),
                 notify_testing: signal::<bool>(false),
+                notify_loading: signal(false),
+                notify_loaded: signal(false),
+                notify_draft_notice: signal(None),
                 notify_error: signal::<Option<SharedString>>(None),
                 notify_test_result: signal::<Option<SharedString>>(None),
                 notify_test_ok: signal::<bool>(false),
@@ -709,11 +720,15 @@ impl MonitorState {
                 channel_test_ok: signal::<bool>(false),
                 events: signal::<Vec<AlertEventItem>>(Vec::new()),
                 events_loading: signal::<bool>(false),
+                events_request: signal(0),
+                event_acknowledging: signal(None),
                 events_error: signal::<Option<SharedString>>(None),
                 events_notice: signal::<Option<SharedString>>(None),
                 events_status: signal::<SharedString>(SharedString::from("all")),
                 events_level: signal::<SharedString>(SharedString::from("all")),
                 delete_confirm: signal::<Option<DeleteTarget>>(None),
+                delete_busy: signal(false),
+                delete_error: signal(None),
                 events_metric: signal::<SharedString>(SharedString::from("all")),
                 snapshots: signal::<Vec<SnapshotGroup>>(Vec::new()),
                 snapshots_loading: signal::<bool>(false),
@@ -1071,6 +1086,9 @@ impl MonitorState {
     }
 
     pub fn close_history_cfg_modal(&self) {
+        if self.history_cfg_saving.get_untracked() {
+            return;
+        }
         self.history_cfg_open.set(false);
         self.history_cfg_error.set(None);
     }
@@ -1184,6 +1202,9 @@ impl MonitorState {
     // -----------------------------------------------------------------------
 
     pub fn open_notify_modal(&self) {
+        self.alert_notice.set(None);
+        self.notify_loaded.set(false);
+        self.notify_draft_notice.set(None);
         self.notify_channels.set(Vec::new());
         self.notify_events.set(Vec::new());
         self.notify_recovery.set(true);
@@ -1197,11 +1218,11 @@ impl MonitorState {
         self.notify_test_result.set(None);
         self.notify_reset_form();
         self.notify_open.set(true);
-        self.refresh_notify(true);
+        self.refresh_notify();
     }
 
     pub fn close_notify_modal(&self) {
-        if self.notify_saving.get_untracked() {
+        if self.notify_saving.get_untracked() || self.notify_testing.get_untracked() {
             return;
         }
         self.notify_open.set(false);
@@ -1216,14 +1237,18 @@ impl MonitorState {
         self.notify_form_target.set(String::new());
     }
 
-    fn refresh_notify(&self, apply_draft: bool) {
+    fn refresh_notify(&self) {
+        if self.notify_loading.get_untracked() {
+            return;
+        }
+        self.notify_loading.set(true);
+        self.notify_error.set(None);
         let st = self.clone();
         crate::spawn_root(self.owner, async move {
-            if let Ok(data) =
-                crate::api_get_authed::<NotifyData>("/api/v1/system/metrics/alerts/notify").await
+            match crate::api_get_authed::<NotifyData>("/api/v1/system/metrics/alerts/notify").await
             {
-                st.notify_events.set(data.events);
-                if apply_draft && !st.notify_saving.get_untracked() {
+                Ok(data) => {
+                    st.notify_events.set(data.events);
                     st.notify_channels.set(data.config.channels);
                     st.notify_recovery.set(data.config.recovery);
                     st.notify_duration
@@ -1244,8 +1269,11 @@ impl MonitorState {
                         });
                     st.notify_daily_limit
                         .set(data.config.daily_limit.to_string());
+                    st.notify_loaded.set(true);
                 }
+                Err(error) => st.notify_error.set(Some(error.into())),
             }
+            st.notify_loading.set(false);
         });
     }
 
@@ -1287,6 +1315,8 @@ impl MonitorState {
             list.push(channel.clone());
         });
         self.notify_error.set(None);
+        self.notify_draft_notice
+            .set(Some(t!("core5_monitor_channel_draft").into()));
         self.notify_reset_form();
     }
 
@@ -1320,10 +1350,15 @@ impl MonitorState {
         if self.notify_editing.get_untracked() >= index as i32 {
             self.notify_reset_form();
         }
+        self.notify_draft_notice
+            .set(Some(t!("core5_monitor_channel_removal_draft").into()));
     }
 
     pub fn notify_save(&self) {
-        if self.notify_saving.get_untracked() {
+        if self.notify_saving.get_untracked()
+            || self.notify_testing.get_untracked()
+            || !self.notify_loaded.get_untracked()
+        {
             return;
         }
         let duration = parse_secs(&self.notify_duration.get_untracked(), 3600);
@@ -1534,6 +1569,8 @@ impl MonitorState {
         }
         let st = self.clone();
         st.events_loading.set(true);
+        let request = st.events_request.get_untracked().wrapping_add(1);
+        st.events_request.set(request);
         let status = st.events_status.get_untracked().to_string();
         let level = st.events_level.get_untracked().to_string();
         let metric = st.events_metric.get_untracked().to_string();
@@ -1551,7 +1588,11 @@ impl MonitorState {
                 path.push_str("&metric=");
                 path.push_str(&metric);
             }
-            match crate::api_get_authed::<AlertEventList>(&path).await {
+            let result = crate::api_get_authed::<AlertEventList>(&path).await;
+            if st.events_request.get_untracked() != request {
+                return;
+            }
+            match result {
                 Ok(data) => {
                     st.events.set(data.items);
                     st.events_error.set(None);
@@ -1719,6 +1760,9 @@ impl MonitorState {
     }
 
     pub fn toggle_rule(&self, id: i64) {
+        if self.rule_saving.get_untracked() || self.rules_loading.get_untracked() {
+            return;
+        }
         let Some(rule) = self
             .rules
             .get_untracked()
@@ -1728,6 +1772,9 @@ impl MonitorState {
         else {
             return;
         };
+        self.rule_saving.set(true);
+        self.rules_notice.set(None);
+        self.rules_error.set(None);
         let st = self.clone();
         crate::spawn_root(self.owner, async move {
             let body = json!({
@@ -1754,18 +1801,30 @@ impl MonitorState {
                 }
                 Err(e) => st.rules_error.set(Some(SharedString::from(e))),
             }
+            st.rule_saving.set(false);
         });
     }
 
     pub fn delete_rule(&self, id: i64) {
-        self.delete_confirm.set(Some(DeleteTarget::Rule(id)));
+        self.prepare_delete(DeleteTarget::Rule(id));
+    }
+
+    fn prepare_delete(&self, target: DeleteTarget) {
+        if !self.delete_busy.get_untracked() {
+            self.delete_error.set(None);
+            self.delete_confirm.set(Some(target));
+        }
     }
 
     pub fn execute_delete(&self) {
+        if self.delete_busy.get_untracked() {
+            return;
+        }
         let Some(target) = self.delete_confirm.get_untracked() else {
             return;
         };
-        self.delete_confirm.set(None);
+        self.delete_busy.set(true);
+        self.delete_error.set(None);
         let st = self.clone();
         let path = match target {
             DeleteTarget::Rule(id) => format!("/api/v1/alerts/rules/{id}"),
@@ -1773,33 +1832,34 @@ impl MonitorState {
             DeleteTarget::Event(id) => format!("/api/v1/alerts/events/{id}"),
         };
         crate::spawn_root(self.owner, async move {
-            match crate::api_delete_ok_authed(&path).await {
-                Ok(()) => match target {
-                    DeleteTarget::Rule(_) => {
-                        st.rules_notice.set(Some(SharedString::from(
-                            t!("monitor.rules_deleted").to_string(),
-                        )));
-                        st.refresh_rules();
+            let result = crate::api_delete_ok_authed(&path).await;
+            st.delete_busy.set(false);
+            match result {
+                Ok(()) => {
+                    st.delete_confirm.set(None);
+                    match target {
+                        DeleteTarget::Rule(_) => {
+                            st.rules_notice.set(Some(SharedString::from(
+                                t!("monitor.rules_deleted").to_string(),
+                            )));
+                            st.refresh_rules();
+                        }
+                        DeleteTarget::Channel(_) => {
+                            st.channels_notice.set(Some(SharedString::from(
+                                t!("monitor.channels_deleted").to_string(),
+                            )));
+                            st.refresh_channels();
+                            st.refresh_rules();
+                        }
+                        DeleteTarget::Event(_) => {
+                            st.events_notice.set(Some(SharedString::from(
+                                t!("monitor.events_deleted").to_string(),
+                            )));
+                            st.refresh_events();
+                        }
                     }
-                    DeleteTarget::Channel(_) => {
-                        st.channels_notice.set(Some(SharedString::from(
-                            t!("monitor.channels_deleted").to_string(),
-                        )));
-                        st.refresh_channels();
-                        st.refresh_rules();
-                    }
-                    DeleteTarget::Event(_) => {
-                        st.events_notice.set(Some(SharedString::from(
-                            t!("monitor.events_deleted").to_string(),
-                        )));
-                        st.refresh_events();
-                    }
-                },
-                Err(e) => match target {
-                    DeleteTarget::Rule(_) => st.rules_error.set(Some(SharedString::from(e))),
-                    DeleteTarget::Channel(_) => st.channels_error.set(Some(SharedString::from(e))),
-                    DeleteTarget::Event(_) => st.events_error.set(Some(SharedString::from(e))),
-                },
+                }
+                Err(e) => st.delete_error.set(Some(e.into())),
             }
         });
     }
@@ -1940,6 +2000,12 @@ impl MonitorState {
     }
 
     pub fn toggle_channel(&self, id: i64) {
+        if self.channel_saving.get_untracked()
+            || self.channels_loading.get_untracked()
+            || self.channel_testing.get_untracked() != 0
+        {
+            return;
+        }
         let Some(channel) = self
             .channels
             .get_untracked()
@@ -1961,6 +2027,10 @@ impl MonitorState {
             "webhook" => json!({ "url": channel.config.url }),
             _ => json!({}),
         };
+        self.channel_saving.set(true);
+        self.channels_notice.set(None);
+        self.channels_error.set(None);
+        self.channel_test_result.set(None);
         let st = self.clone();
         crate::spawn_root(self.owner, async move {
             let body = json!({
@@ -1983,15 +2053,16 @@ impl MonitorState {
                 }
                 Err(e) => st.channels_error.set(Some(SharedString::from(e))),
             }
+            st.channel_saving.set(false);
         });
     }
 
     pub fn delete_channel(&self, id: i64) {
-        self.delete_confirm.set(Some(DeleteTarget::Channel(id)));
+        self.prepare_delete(DeleteTarget::Channel(id));
     }
 
     pub fn test_channel(&self, id: i64) {
-        if self.channel_testing.get_untracked() != 0 {
+        if self.channel_testing.get_untracked() != 0 || self.channel_saving.get_untracked() {
             return;
         }
         self.channel_testing.set(id);
@@ -2052,6 +2123,13 @@ impl MonitorState {
     }
 
     pub fn ack_event(&self, id: i64) {
+        if self.event_acknowledging.get_untracked().is_some() || self.events_loading.get_untracked()
+        {
+            return;
+        }
+        self.event_acknowledging.set(Some(id));
+        self.events_notice.set(None);
+        self.events_error.set(None);
         let st = self.clone();
         crate::spawn_root(self.owner, async move {
             match crate::api_post_ok_authed(&format!("/api/v1/alerts/events/{id}/ack"), &json!({}))
@@ -2065,11 +2143,12 @@ impl MonitorState {
                 }
                 Err(e) => st.events_error.set(Some(SharedString::from(e))),
             }
+            st.event_acknowledging.set(None);
         });
     }
 
     pub fn delete_event(&self, id: i64) {
-        self.delete_confirm.set(Some(DeleteTarget::Event(id)));
+        self.prepare_delete(DeleteTarget::Event(id));
     }
 }
 
@@ -2718,6 +2797,15 @@ fn disks_card(latest: Signal<Option<Sample>>) -> View {
 fn filesystems_card(latest: Signal<Option<Sample>>) -> View {
     let mut rows: Vec<View> = Vec::with_capacity(MAX_ROWS);
     for i in 0..MAX_ROWS {
+        let label = move || {
+            latest.with(|sample| {
+                sample
+                    .as_ref()
+                    .and_then(|sample| sample.filesystems.get(i))
+                    .map(|fs| format!("{}  ({})", fs.mount_point, fs.device))
+                    .unwrap_or_else(dash)
+            })
+        };
         rows.push(view().w_full().flex_col().child(when(
             move || {
                 latest
@@ -2742,23 +2830,27 @@ fn filesystems_card(latest: Signal<Option<Sample>>) -> View {
                             .justify_between()
                             .gap(px(6.0))
                             .child(
-                                text(move || {
-                                    latest
-                                        .get()
-                                        .and_then(|s| {
-                                            s.filesystems.get(i).map(|f| {
-                                                format!("{}  ({})", f.mount_point, f.device)
-                                            })
-                                        })
-                                        .unwrap_or_else(dash)
-                                })
-                                .min_w(px(0.0))
-                                .max_w_full()
-                                .truncate()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().foreground),
+                                with_text_tooltip(
+                                    text(label)
+                                        .min_w(px(0.0))
+                                        .max_w_full()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().foreground),
+                                    label,
+                                )
+                                .flex_1(),
                             )
+                            .child(copy_button(t!("core5_monitor_mount_path"), move || {
+                                latest.with_untracked(|sample| {
+                                    sample
+                                        .as_ref()
+                                        .and_then(|sample| sample.filesystems.get(i))
+                                        .map(|fs| SharedString::from(fs.mount_point.clone()))
+                                        .unwrap_or_default()
+                                })
+                            }))
                             .child(
                                 text(move || {
                                     latest
@@ -3317,6 +3409,7 @@ fn alerts_modal(state: MonitorState) -> impl IntoElement {
     let save_state = state.clone();
     let cancel_state = state.clone();
     let notify_state = state.clone();
+    let notice = state.alert_notice;
 
     let mut recent_rows: Vec<View> = Vec::with_capacity(20);
     for i in 0..20 {
@@ -3417,6 +3510,9 @@ fn alerts_modal(state: MonitorState) -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
         )
+        .child(dynamic(move || {
+            notice.get().map(|msg| inline_alert(msg, || Tone::Success))
+        }))
         .child(when(
             move || alerts.get().map(|a| a.recent.is_empty()).unwrap_or(true),
             move || {
@@ -3446,7 +3542,9 @@ fn alerts_modal(state: MonitorState) -> impl IntoElement {
             move || cancel_state.close_alert_modal(),
         ))
         .child(button_primary_state(
-            t!("monitor.alerts_save"),
+            busy_label(t!("monitor.alerts_save"), t!("core5_saving"), move || {
+                saving.get()
+            }),
             move || saving.get(),
             move || save_state.save_alerts(),
         ));
@@ -3515,7 +3613,9 @@ fn history_cfg_modal(state: MonitorState) -> impl IntoElement {
             move || cancel_state.close_history_cfg_modal(),
         ))
         .child(button_primary_state(
-            t!("monitor.alerts_save"),
+            busy_label(t!("monitor.alerts_save"), t!("core5_saving"), move || {
+                saving.get()
+            }),
             move || saving.get(),
             move || save_state.save_history_config(),
         ));
@@ -3549,6 +3649,11 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
     let close_state = state.clone();
     let saving = state.notify_saving;
     let testing = state.notify_testing;
+    let loading = state.notify_loading;
+    let loaded = state.notify_loaded;
+    let draft_notice = state.notify_draft_notice;
+    let retry = state.clone();
+    let blocked = move || saving.get() || testing.get() || !loaded.get();
     let error = state.notify_error;
     let result = state.notify_test_result;
     let result_ok = state.notify_test_ok;
@@ -3815,12 +3920,16 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                                 .gap(px(8.0))
                                 .child(button_primary_state(
                                     t!("monitor.notify_save_channel"),
-                                    move || saving.get(),
+                                    blocked,
                                     move || save_form_state.notify_save_channel(),
                                 ))
                                 .child(button_secondary_state(
-                                    t!("monitor.notify_test_draft"),
-                                    move || testing.get(),
+                                    busy_label(
+                                        t!("monitor.notify_test_draft"),
+                                        t!("core5_testing"),
+                                        move || testing.get(),
+                                    ),
+                                    blocked,
                                     move || draft_test_state.notify_test_draft(),
                                 ))
                                 .child(button_secondary_state(
@@ -3861,8 +3970,28 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
         )
+        .child(dynamic(move || {
+            draft_notice
+                .get()
+                .map(|msg| inline_alert(msg, || Tone::Info))
+        }))
         .child(when(
-            move || events.get().is_empty(),
+            move || loading.get(),
+            || loading_state(t!("core5_monitor_notify_loading")),
+        ))
+        .child(when(
+            move || !loading.get() && !loaded.get() && error.with(Option::is_some),
+            move || {
+                let retry = retry.clone();
+                button_secondary_state(
+                    t!("common.retry"),
+                    move || loading.get(),
+                    move || retry.refresh_notify(),
+                )
+            },
+        ))
+        .child(when(
+            move || loaded.get() && events.with(Vec::is_empty),
             move || {
                 empty_state(
                     t!("monitor.notify_events_empty"),
@@ -3888,12 +4017,14 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
         .gap(px(8.0))
         .child(button_secondary_state(
             t!("monitor.notify_cancel"),
-            move || saving.get(),
+            move || saving.get() || testing.get(),
             move || close_state.close_notify_modal(),
         ))
         .child(button_primary_state(
-            t!("monitor.notify_save"),
-            move || saving.get(),
+            busy_label(t!("monitor.notify_save"), t!("core5_saving"), move || {
+                saving.get()
+            }),
+            blocked,
             move || final_save_state.notify_save(),
         ));
     modal_frame(ModalFrame::new(t!("monitor.notify_title"), 620.0, on_close, body).footer(footer))
@@ -4065,13 +4196,15 @@ fn channel_row(state: MonitorState, index: usize) -> View {
                     move || edit_state.notify_edit_channel(index),
                 ))
                 .child(button_secondary_state(
-                    t!("monitor.notify_test"),
-                    move || testing.get(),
+                    busy_label(t!("monitor.notify_test"), t!("core5_testing"), move || {
+                        testing.get()
+                    }),
+                    move || saving.get() || testing.get(),
                     move || test_state.notify_test_channel(index),
                 ))
                 .child(button_danger_outline(
-                    t!("monitor.notify_remove"),
-                    move || saving.get(),
+                    t!("core5_monitor_remove_draft"),
+                    move || saving.get() || testing.get(),
                     move || remove_state.notify_remove_channel(index),
                 )),
         )
@@ -4238,6 +4371,9 @@ fn rule_row(state: MonitorState, rule: AlertRuleItem) -> View {
     let toggle_state = state.clone();
     let edit_state = state.clone();
     let delete_state = state.clone();
+    let saving = state.rule_saving;
+    let loading = state.rules_loading;
+    let busy = move || saving.get() || loading.get();
     view()
         .w_full()
         .min_w(px(0.0))
@@ -4315,20 +4451,23 @@ fn rule_row(state: MonitorState, rule: AlertRuleItem) -> View {
                 .items_center()
                 .gap(px(6.0))
                 .child(button_secondary_state(
-                    t!("monitor.rules_toggle").to_string(),
-                    || false,
+                    busy_label(t!("monitor.rules_toggle"), t!("infra4_processing"), busy),
+                    busy,
                     move || toggle_state.toggle_rule(id),
                 ))
                 .child(button_secondary_state(
-                    t!("monitor.rules_edit").to_string(),
-                    || false,
+                    t!("monitor.rules_edit"),
+                    busy,
                     move || edit_state.open_rule_modal(Some(edit_rule.clone())),
                 ))
                 .child(button_danger_outline(
-                    t!("monitor.rules_delete").to_string(),
-                    || false,
+                    t!("monitor.rules_delete"),
+                    busy,
                     move || delete_state.delete_rule(id),
-                )),
+                ))
+                .child(copy_button(t!("core5_monitor_rule_id"), move || {
+                    id.to_string().into()
+                })),
         )
 }
 
@@ -4475,6 +4614,9 @@ fn alert_channel_row(state: MonitorState, channel: AlertChannelItem) -> View {
         Tone::Warning
     };
     let testing = state.channel_testing;
+    let saving = state.channel_saving;
+    let loading = state.channels_loading;
+    let busy = move || saving.get() || testing.get() != 0 || loading.get();
     let toggle_state = state.clone();
     let edit_state = state.clone();
     let test_state = state.clone();
@@ -4510,11 +4652,10 @@ fn alert_channel_row(state: MonitorState, channel: AlertChannelItem) -> View {
                     move || enabled_tone,
                 )),
         )
-        .child(
-            text(summary)
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
-        )
+        .child(with_text_tooltip(
+            ui_layout::td_muted(summary.clone()),
+            summary,
+        ))
         .child(status_badge(password_text, move || {
             if has_password {
                 Tone::Info
@@ -4531,25 +4672,36 @@ fn alert_channel_row(state: MonitorState, channel: AlertChannelItem) -> View {
                 .items_center()
                 .gap(px(6.0))
                 .child(button_secondary_state(
-                    t!("monitor.channels_toggle").to_string(),
-                    || false,
+                    busy_label(
+                        t!("monitor.channels_toggle"),
+                        t!("infra4_processing"),
+                        move || saving.get() || loading.get(),
+                    ),
+                    busy,
                     move || toggle_state.toggle_channel(id),
                 ))
                 .child(button_secondary_state(
-                    t!("monitor.channels_edit").to_string(),
-                    || false,
+                    t!("monitor.channels_edit"),
+                    busy,
                     move || edit_state.open_channel_modal(Some(edit_channel.clone())),
                 ))
                 .child(button_secondary_state(
-                    t!("monitor.channels_test").to_string(),
-                    move || testing.get() == id,
+                    busy_label(
+                        t!("monitor.channels_test"),
+                        t!("core5_testing"),
+                        move || testing.get() == id,
+                    ),
+                    busy,
                     move || test_state.test_channel(id),
                 ))
                 .child(button_danger_outline(
-                    t!("monitor.channels_delete").to_string(),
-                    || false,
+                    t!("monitor.channels_delete"),
+                    busy,
                     move || delete_state.delete_channel(id),
-                )),
+                ))
+                .child(copy_button(t!("core5_monitor_channel_id"), move || {
+                    id.to_string().into()
+                })),
         )
 }
 
@@ -4720,6 +4872,9 @@ fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
     };
     let ack_state = state.clone();
     let delete_state = state.clone();
+    let acknowledging = state.event_acknowledging;
+    let loading = state.events_loading;
+    let busy = move || acknowledging.with(Option::is_some) || loading.get();
     view()
         .w_full()
         .min_w(px(0.0))
@@ -4773,12 +4928,7 @@ fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
                         .text_color(move || theme().muted_foreground),
                 ),
         )
-        .child(
-            text(message)
-                .text_size(px(12.0))
-                .line_height(px(18.0))
-                .text_color(move || theme().foreground),
-        )
+        .child(with_text_tooltip(ui_layout::td(message.clone()), message))
         .child(status_badge(delivery, move || delivery_tone))
         .child(
             view()
@@ -4793,17 +4943,24 @@ fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
                     move || {
                         let ack_state = ack_state.clone();
                         button_secondary_state(
-                            t!("monitor.events_ack").to_string(),
-                            || false,
+                            busy_label(
+                                t!("monitor.events_ack"),
+                                t!("infra4_processing"),
+                                move || acknowledging.get() == Some(id),
+                            ),
+                            busy,
                             move || ack_state.ack_event(id),
                         )
                     },
                 ))
                 .child(button_danger_outline(
-                    t!("monitor.events_delete").to_string(),
-                    || false,
+                    t!("monitor.events_delete"),
+                    busy,
                     move || delete_state.delete_event(id),
-                )),
+                ))
+                .child(copy_button(t!("core5_event_id"), move || {
+                    id.to_string().into()
+                })),
         )
 }
 
@@ -5337,7 +5494,9 @@ fn rule_modal(state: MonitorState) -> impl IntoElement {
             move || cancel_state.close_rule_modal(),
         ))
         .child(button_primary_state(
-            t!("monitor.alerts_save").to_string(),
+            busy_label(t!("monitor.alerts_save"), t!("core5_saving"), move || {
+                saving.get()
+            }),
             move || saving.get(),
             move || save_state.save_rule(),
         ));
@@ -5556,7 +5715,9 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
             move || cancel_state.close_channel_modal(),
         ))
         .child(button_primary_state(
-            t!("monitor.alerts_save").to_string(),
+            busy_label(t!("monitor.alerts_save"), t!("core5_saving"), move || {
+                saving.get()
+            }),
             move || saving.get(),
             move || save_state.save_channel(),
         ));
@@ -5786,46 +5947,72 @@ pub fn monitor_page_with_history(
             move || channel_open.get(),
             move || channel_modal(channel_modal_state.clone()),
         ))
-        .child(when(
-            move || delete_confirm_state.delete_confirm.get().is_some(),
-            move || delete_confirm_modal(delete_confirm_open.clone()),
-        ))
+        .child(dynamic(move || {
+            delete_confirm_state
+                .delete_confirm
+                .get()
+                .map(|target| delete_confirm_modal(delete_confirm_open.clone(), target))
+        }))
 }
 
-fn delete_confirm_modal(state: MonitorState) -> impl IntoElement {
-    let st_close = state.clone();
-    let on_close: Rc<dyn Fn()> = Rc::new(move || st_close.delete_confirm.set(None));
+fn delete_confirm_modal(state: MonitorState, target: DeleteTarget) -> impl IntoElement {
+    let description = match target {
+        DeleteTarget::Rule(id) => {
+            let name = state
+                .rules
+                .with_untracked(|items| {
+                    items
+                        .iter()
+                        .find(|item| item.id == id)
+                        .map(|item| item.name.clone())
+                })
+                .unwrap_or_else(|| format!("#{id}"));
+            t!("core5_monitor_delete_rule_scope", name = name)
+        }
+        DeleteTarget::Channel(id) => {
+            let name = state
+                .channels
+                .with_untracked(|items| {
+                    items
+                        .iter()
+                        .find(|item| item.id == id)
+                        .map(|item| item.name.clone())
+                })
+                .unwrap_or_else(|| format!("#{id}"));
+            t!("core5_monitor_delete_channel_scope", name = name)
+        }
+        DeleteTarget::Event(id) => t!("core5_monitor_delete_event_scope", id = id),
+    };
+    let confirm = state.delete_confirm;
+    let error = state.delete_error;
+    let pending = state.delete_busy;
+    let on_close: Rc<dyn Fn()> = Rc::new(move || {
+        if !pending.get_untracked() {
+            confirm.set(None);
+        }
+    });
     let cancel = on_close.clone();
-    let st_exec = state.clone();
     let body = view()
         .w_full()
         .flex_col()
         .gap(px(8.0))
-        .child(status_badge(t!("chrome2_command_danger"), || Tone::Danger))
-        .child(
-            text(t!("monitor.delete_confirm_desc"))
-                .text_size(px(12.0))
-                .line_height(px(19.0))
-                .text_color(move || theme().foreground),
-        )
-        .child(inline_alert(t!("monitor.delete_confirm_warning"), || {
-            Tone::Danger
-        }));
-    let footer = crate::ui_layout::action_group()
-        .w_full()
-        .justify_end()
+        .child(inline_alert(description, || Tone::Warning))
+        .child(dynamic(move || error.get().map(ui_layout::error_state)));
+    let busy = move || pending.get();
+    let footer = ui_layout::action_group()
         .child(button_secondary_state(
             t!("common.cancel"),
-            || false,
+            busy,
             move || cancel(),
         ))
-        .child(button_danger(t!("monitor.delete_confirm_btn"), move || {
-            st_exec.execute_delete()
-        }));
+        .child(danger_confirm_button(
+            t!("monitor.delete_confirm_btn"),
+            t!("infra4_deleting"),
+            busy,
+            move || state.execute_delete(),
+        ));
     modal_frame(
-        ModalFrame::new(t!("monitor.delete_confirm_title"), 440.0, on_close, body)
-            .subtitle(t!("core3_monitor_delete_subtitle"))
-            .footer(footer),
+        ModalFrame::new(t!("monitor.delete_confirm_title"), 440.0, on_close, body).footer(footer),
     )
 }
 

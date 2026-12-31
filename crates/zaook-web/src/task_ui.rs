@@ -13,11 +13,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::icons::{Icon, icon, ui_icon};
+use crate::pages::feedback::{busy_label, copy_button, danger_confirm_button, with_text_tooltip};
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_secondary_state, card, inline_alert,
     modal_frame, status_badge,
 };
-use crate::ui_layout::{action_group, empty_state, loading_state};
+use crate::ui_layout::{action_group, empty_state, loading_state, text_tooltip};
 
 /// 轮询间隔：4 秒
 const POLL_INTERVAL: Duration = Duration::from_secs(4);
@@ -144,6 +145,12 @@ pub fn has_finished_tasks(items: &[TaskItem]) -> bool {
 // 状态管理器
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, PartialEq)]
+enum TaskAction {
+    Cancel { id: String, target: String },
+    ClearFinished,
+}
+
 #[derive(Clone, Copy)]
 pub struct TaskCenterState {
     pub open: Signal<bool>,
@@ -151,9 +158,12 @@ pub struct TaskCenterState {
     pub running_count: Signal<usize>,
     pub total_count: Signal<usize>,
     pub error_msg: Signal<Option<String>>,
+    notice: Signal<Option<String>>,
+    confirm: Signal<Option<TaskAction>>,
     pub action_busy: Signal<bool>,
     pub alive: Signal<bool>,
     pub loaded: Signal<bool>,
+    loading: Signal<bool>,
     pub poll_gen: Signal<u64>,
     pub owner: Owner,
 }
@@ -167,9 +177,12 @@ impl TaskCenterState {
             running_count: signal(0),
             total_count: signal(0),
             error_msg: signal(None),
+            notice: signal(None),
+            confirm: signal(None),
             action_busy: signal(false),
             alive: signal(true),
             loaded: signal(false),
+            loading: signal(false),
             poll_gen: signal(0),
             owner,
         }
@@ -182,104 +195,102 @@ impl TaskCenterState {
     }
 
     pub fn fetch_tasks(self, silent: bool) {
-        let st = self;
-        crate::spawn_root(st.owner, async move {
-            if !st.alive.get_untracked() {
+        if !self.alive.get_untracked()
+            || self.loading.get_untracked()
+            || self.action_busy.get_untracked()
+        {
+            return;
+        }
+        self.loading.set(true);
+        if !silent {
+            self.error_msg.set(None);
+        }
+        let generation = self.poll_gen.get_untracked();
+        crate::spawn_root(self.owner, async move {
+            let result = crate::api_get_authed::<TaskList>("/api/v1/tasks").await;
+            if self.poll_gen.get_untracked() != generation {
                 return;
             }
-            match crate::api_get_authed::<TaskList>("/api/v1/tasks").await {
+            self.loading.set(false);
+            match result {
                 Ok(list) => {
-                    if !st.alive.get_untracked() {
-                        return;
-                    }
-                    st.items.set(list.items);
-                    st.running_count.set(list.running);
-                    st.total_count.set(list.total);
-                    st.loaded.set(true);
-                    if !silent {
-                        st.error_msg.set(None);
-                    }
+                    self.items.set(list.items);
+                    self.running_count.set(list.running);
+                    self.total_count.set(list.total);
+                    self.loaded.set(true);
                 }
-                Err(err) => {
-                    if !st.alive.get_untracked() {
-                        return;
-                    }
-                    st.loaded.set(true);
-                    if !silent {
-                        st.error_msg
-                            .set(Some(nsh_core::t!("task_ui.load_failed", err = err)));
-                    }
+                Err(err)
+                    if !silent || (self.open.get_untracked() && !self.loaded.get_untracked()) =>
+                {
+                    self.error_msg
+                        .set(Some(nsh_core::t!("task_ui.load_failed", err = err)));
                 }
+                Err(_) => {}
             }
         });
     }
 
-    pub fn cancel_task(self, id: String) {
-        let st = self;
-        if st.action_busy.get_untracked() {
-            return;
-        }
-        st.action_busy.set(true);
-        st.error_msg.set(None);
-
-        crate::spawn_root(st.owner, async move {
-            let path = format!("/api/v1/tasks/{}/cancel", urlencoding_path(&id));
-            match crate::api_post_authed::<CancelTaskResp>(&path, &json!({})).await {
-                Ok(_) => {
-                    if !st.alive.get_untracked() {
-                        return;
-                    }
-                    st.action_busy.set(false);
-                    st.fetch_tasks(false);
-                }
-                Err(err) => {
-                    if !st.alive.get_untracked() {
-                        return;
-                    }
-                    st.action_busy.set(false);
-                    st.error_msg
-                        .set(Some(nsh_core::t!("task_ui.cancel_failed", err = err)));
-                }
-            }
-        });
+    fn request_action(self, action: TaskAction) {
+        self.error_msg.set(None);
+        self.notice.set(None);
+        self.confirm.set(Some(action));
     }
 
-    pub fn clear_finished(self) {
-        let st = self;
-        if st.action_busy.get_untracked() {
+    fn close_confirmation(self) {
+        if !self.action_busy.get_untracked() {
+            self.confirm.set(None);
+            self.error_msg.set(None);
+        }
+    }
+
+    fn submit_action(self) {
+        if self.action_busy.get_untracked() {
             return;
         }
-        st.action_busy.set(true);
-        st.error_msg.set(None);
-
-        crate::spawn_root(st.owner, async move {
-            match crate::api_post_authed::<ClearTasksResp>("/api/v1/tasks/clear", &json!({})).await
-            {
-                Ok(_) => {
-                    if !st.alive.get_untracked() {
-                        return;
-                    }
-                    st.action_busy.set(false);
-                    // 本地先行过滤保留 running 项，提升响应感并同步刷新
-                    let current_items = st.items.get_untracked();
-                    let remaining: Vec<TaskItem> = current_items
-                        .into_iter()
-                        .filter(|i| i.status == "running")
-                        .collect();
-                    let run_cnt = remaining.len();
-                    st.items.set(remaining);
-                    st.running_count.set(run_cnt);
-                    st.total_count.set(run_cnt);
-                    st.fetch_tasks(true);
+        let Some(action) = self.confirm.get_untracked() else {
+            return;
+        };
+        self.action_busy.set(true);
+        self.error_msg.set(None);
+        self.poll_gen
+            .update(|generation| *generation = generation.wrapping_add(1));
+        self.loading.set(false);
+        crate::spawn_root(self.owner, async move {
+            let result = match &action {
+                TaskAction::Cancel { id, target } => {
+                    let path = format!("/api/v1/tasks/{}/cancel", urlencoding_path(id));
+                    crate::api_post_authed::<CancelTaskResp>(&path, &json!({}))
+                        .await
+                        .map(|_| nsh_core::t!("core5_task_cancelled", task = target.as_str()))
+                        .map_err(|err| nsh_core::t!("task_ui.cancel_failed", err = err))
                 }
-                Err(err) => {
-                    if !st.alive.get_untracked() {
-                        return;
-                    }
-                    st.action_busy.set(false);
-                    st.error_msg
-                        .set(Some(nsh_core::t!("task_ui.clear_failed", err = err)));
+                TaskAction::ClearFinished => {
+                    crate::api_post_authed::<ClearTasksResp>("/api/v1/tasks/clear", &json!({}))
+                        .await
+                        .map(|response| {
+                            nsh_core::t!("core5_tasks_cleared", count = response.cleared)
+                        })
+                        .map_err(|err| nsh_core::t!("task_ui.clear_failed", err = err))
                 }
+            };
+            if !self.alive.get_untracked() {
+                return;
+            }
+            self.action_busy.set(false);
+            match result {
+                Ok(notice) => {
+                    if matches!(action, TaskAction::ClearFinished) {
+                        self.items
+                            .update(|items| items.retain(|item| item.status == "running"));
+                        let running = self.items.with_untracked(Vec::len);
+                        self.running_count.set(running);
+                        self.total_count.set(running);
+                    }
+                    self.confirm.set(None);
+                    self.notice.set(Some(notice));
+                    self.fetch_tasks(false);
+                }
+                Err(error) => self.error_msg.set(Some(error)),
             }
         });
     }
@@ -340,6 +351,7 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
                 .bg(move || theme().background)
                 .hover(move |s| s.bg(move || theme().accent))
                 .accessibility_label("后台任务")
+                .tooltip(text_tooltip("后台任务"))
                 .on_press(move || {
                     st_btn.open.set(true);
                     st_btn.fetch_tasks(false);
@@ -381,23 +393,74 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
         .child(when(
             move || st_panel.open.get(),
             move || {
-                let close = Rc::new(move || st_panel.open.set(false));
-                let content_view = render_task_panel_content(st_panel);
-                let footer = action_group().child(button_secondary_state(
-                    nsh_core::t!("task_ui.clear_finished"),
-                    move || {
-                        let items = st_panel.items.get();
-                        st_panel.action_busy.get() || !has_finished_tasks(&items)
-                    },
-                    move || st_panel.clear_finished(),
-                ));
-                modal_frame(
-                    ModalFrame::new("后台任务", 460.0, close, content_view)
+                dynamic(move || {
+                    if let Some(action) = st_panel.confirm.get() {
+                        return task_confirmation(st_panel, action).into_element();
+                    }
+                    let close = Rc::new(move || st_panel.open.set(false));
+                    let footer = action_group().child(button_danger_outline(
+                        nsh_core::t!("task_ui.clear_finished"),
+                        move || {
+                            st_panel.action_busy.get()
+                                || !st_panel.items.with(|items| has_finished_tasks(items))
+                        },
+                        move || st_panel.request_action(TaskAction::ClearFinished),
+                    ));
+                    modal_frame(
+                        ModalFrame::new(
+                            "后台任务",
+                            460.0,
+                            close,
+                            render_task_panel_content(st_panel),
+                        )
                         .subtitle(nsh_core::t!("core3_task_subtitle"))
                         .footer(footer),
-                )
+                    )
+                    .into_element()
+                })
             },
         ))
+}
+
+fn task_confirmation(st: TaskCenterState, action: TaskAction) -> impl IntoElement {
+    let (title, warning) = match action {
+        TaskAction::Cancel { target, .. } => (
+            nsh_core::t!("core5_task_cancel"),
+            nsh_core::t!("core5_task_cancel_scope", task = target),
+        ),
+        TaskAction::ClearFinished => (
+            nsh_core::t!("task_ui.clear_finished"),
+            nsh_core::t!("core5_tasks_clear_scope"),
+        ),
+    };
+    let busy = move || st.action_busy.get();
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(inline_alert(warning, || Tone::Warning))
+        .child(dynamic(move || {
+            st.error_msg
+                .get()
+                .map(|error| inline_alert(error, || Tone::Danger))
+        }));
+    let footer = action_group()
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            busy,
+            move || st.close_confirmation(),
+        ))
+        .child(danger_confirm_button(
+            title.clone(),
+            nsh_core::t!("infra4_processing"),
+            busy,
+            move || st.submit_action(),
+        ));
+    modal_frame(
+        ModalFrame::new(title, 460.0, Rc::new(move || st.close_confirmation()), body)
+            .footer(footer),
+    )
 }
 
 /// 渲染后台任务弹出面板内部主体
@@ -436,6 +499,11 @@ fn render_task_panel_content(st: TaskCenterState) -> View {
                     || Tone::Info,
                 )),
         )
+        .child(dynamic(move || {
+            st.notice
+                .get()
+                .map(|msg| inline_alert(msg, || Tone::Success))
+        }))
         .child(when(
             move || st_alert.error_msg.get().is_some(),
             move || {
@@ -444,15 +512,16 @@ fn render_task_panel_content(st: TaskCenterState) -> View {
             },
         ))
         .child(when(
-            move || {
-                st_empty.items.with(Vec::is_empty)
-                    && !st_empty.loaded.get()
-                    && st_empty.error_msg.get().is_none()
-            },
+            move || st_empty.items.with(Vec::is_empty) && st_empty.loading.get(),
             move || loading_state(nsh_core::t!("core3_task_loading")),
         ))
         .child(when(
-            move || st_empty.items.with(Vec::is_empty) && st_empty.loaded.get(),
+            move || {
+                st_empty.items.with(Vec::is_empty)
+                    && !st_empty.loading.get()
+                    && st_empty.loaded.get()
+                    && st_empty.error_msg.with(Option::is_none)
+            },
             move || {
                 let refresh_state = st_empty;
                 empty_state(
@@ -461,11 +530,25 @@ fn render_task_panel_content(st: TaskCenterState) -> View {
                     Some(
                         button_secondary_state(
                             nsh_core::t!("common.refresh"),
-                            move || refresh_state.action_busy.get(),
+                            move || refresh_state.loading.get() || refresh_state.action_busy.get(),
                             move || refresh_state.fetch_tasks(false),
                         )
                         .into_element(),
                     ),
+                )
+            },
+        ))
+        .child(when(
+            move || st.error_msg.with(Option::is_some),
+            move || {
+                button_secondary_state(
+                    busy_label(
+                        nsh_core::t!("common.retry"),
+                        nsh_core::t!("core5_refreshing"),
+                        move || st.loading.get(),
+                    ),
+                    move || st.loading.get(),
+                    move || st.fetch_tasks(false),
                 )
             },
         ))
@@ -504,8 +587,15 @@ fn task_kind_label(kind: &str) -> &'static str {
 
 /// 渲染单条任务卡片（接收 ReadSignal<TaskItem> 确保响应式）
 fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
-    let st_cancel = st;
-    let task_id_for_cancel = item;
+    let title = move || {
+        item.with(|task| {
+            if task.title.is_empty() {
+                task.id.clone()
+            } else {
+                task.title.clone()
+            }
+        })
+    };
 
     card().mb(px(8.0)).p(px(12.0)).child(
         view()
@@ -530,18 +620,17 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                                     .text_color(move || theme().muted_foreground)
                             }))
                             .child(
-                                view().flex_1().min_w(px(0.0)).child(
-                                    text(move || {
-                                        let t = item.get();
-                                        if t.title.is_empty() { t.id } else { t.title }
-                                    })
-                                    .min_w(px(0.0))
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(move || theme().foreground),
-                                ),
+                                with_text_tooltip(
+                                    text(title)
+                                        .min_w(px(0.0))
+                                        .max_w_full()
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().foreground),
+                                    title,
+                                )
+                                .flex_1(),
                             ),
                     )
                     .child(
@@ -585,15 +674,13 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                     .child(when(
                         move || !item.with(|t| t.target.is_empty()),
                         move || {
-                            let target_sig = item;
-                            text(move || target_sig.with(|t| t.target.clone()))
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(move || theme().muted_foreground)
+                            let target = move || item.with(|t| t.target.clone());
+                            with_text_tooltip(crate::ui_layout::td_muted(target), target).flex_1()
                         },
-                    )),
+                    ))
+                    .child(copy_button(nsh_core::t!("core5_task_id"), move || {
+                        item.with_untracked(|task| task.id.clone().into())
+                    })),
             )
             .child(when(
                 move || item.with(|t| t.progress.is_some()),
@@ -641,29 +728,25 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
             .child(when(
                 move || !item.with(|t| t.detail.is_empty()),
                 move || {
-                    let detail_sig = item;
-                    text(move || detail_sig.with(|t| t.detail.clone()))
-                        .w_full()
-                        .min_w(px(0.0))
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground)
+                    let detail = move || item.with(|t| t.detail.clone());
+                    with_text_tooltip(crate::ui_layout::td_muted(detail), detail)
                 },
             ))
             .child(when(
                 move || item.with(|t| t.cancellable && t.status == "running"),
                 move || {
-                    let st_c = st_cancel;
-                    let tid_sig = task_id_for_cancel;
                     view()
                         .flex_row()
                         .justify_end()
                         .mt(px(4.0))
                         .child(button_danger_outline(
-                            "取消",
-                            move || st_c.action_busy.get(),
+                            nsh_core::t!("core5_task_cancel"),
+                            move || st.action_busy.get(),
                             move || {
-                                let tid = tid_sig.get_untracked().id;
-                                st_c.cancel_task(tid);
+                                st.request_action(TaskAction::Cancel {
+                                    id: item.with_untracked(|task| task.id.clone()),
+                                    target: title(),
+                                })
                             },
                         ))
                 },

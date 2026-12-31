@@ -6,8 +6,8 @@ use crate::{
     modules_ui::ModulesState,
     pages::{AuditPageState, audit_logs_page},
     syslog_ui,
-    ui::filter_chip,
-    ui_layout::chip_group,
+    ui::{button_secondary_state, filter_chip},
+    ui_layout::{chip_group, empty_state},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -17,13 +17,13 @@ enum LogTab {
 }
 
 impl LogTab {
-    fn available(self, syslog: bool, can_audit: bool) -> Self {
-        if syslog {
-            self
-        } else if can_audit {
-            Self::Audit
+    fn available(self, syslog: bool, can_audit: bool) -> Option<Self> {
+        if can_audit && (self == Self::Audit || !syslog) {
+            Some(Self::Audit)
+        } else if syslog {
+            Some(Self::System)
         } else {
-            Self::System
+            None
         }
     }
 }
@@ -41,8 +41,6 @@ pub fn logs_page(
             .get()
             .available(syslog_enabled.get(), can_audit.get())
     });
-    let audit_loader = audit.on_load.clone();
-
     let body = view()
         .flex_1()
         .w_full()
@@ -51,8 +49,29 @@ pub fn logs_page(
         .overflow_hidden()
         .flex_col()
         .child(dynamic(move || match tab.get() {
-            LogTab::System => syslog_ui::syslog_page(wide).into_element(),
-            LogTab::Audit => audit_logs_page(audit.clone()).into_element(),
+            Some(LogTab::System) => syslog_ui::syslog_page(wide).into_element(),
+            Some(LogTab::Audit) => {
+                if !audit.loading.get_untracked() {
+                    (audit.on_load)(
+                        audit.action.get_untracked(),
+                        audit.page.get_untracked().max(1),
+                    );
+                }
+                audit_logs_page(audit.clone()).into_element()
+            }
+            None => empty_state(
+                nsh_core::t!("core5_logs_unavailable"),
+                Some(nsh_core::t!("core5_logs_unavailable_desc")),
+                Some(
+                    button_secondary_state(
+                        nsh_core::t!("nav.apps"),
+                        || false,
+                        || crate::navigate("apps"),
+                    )
+                    .into_element(),
+                ),
+            )
+            .into_element(),
         }));
 
     view()
@@ -71,7 +90,7 @@ pub fn logs_page(
                         move || {
                             filter_chip(
                                 nsh_core::t!("nav.syslog"),
-                                move || tab.get() == LogTab::System,
+                                move || tab.get() == Some(LogTab::System),
                                 move || requested.set(LogTab::System),
                             )
                         },
@@ -79,14 +98,10 @@ pub fn logs_page(
                     .child(when(
                         move || can_audit.get(),
                         move || {
-                            let loader = audit_loader.clone();
                             filter_chip(
                                 nsh_core::t!("nav.audit_logs"),
-                                move || tab.get() == LogTab::Audit,
-                                move || {
-                                    requested.set(LogTab::Audit);
-                                    (loader)(0, 1);
-                                },
+                                move || tab.get() == Some(LogTab::Audit),
+                                move || requested.set(LogTab::Audit),
                             )
                         },
                     )),
@@ -101,15 +116,16 @@ mod tests {
 
     #[test]
     fn disabling_syslog_redirects_only_the_system_tab() {
-        assert_eq!(System.available(false, true), Audit);
-        assert_eq!(System.available(true, true), System);
-        assert_eq!(Audit.available(false, true), Audit);
-        assert_eq!(Audit.available(true, true), Audit);
+        assert_eq!(System.available(false, true), Some(Audit));
+        assert_eq!(System.available(true, true), Some(System));
+        assert_eq!(Audit.available(false, true), Some(Audit));
+        assert_eq!(Audit.available(true, true), Some(Audit));
     }
 
     #[test]
     fn audit_tab_hidden_without_permission() {
-        assert_eq!(System.available(false, false), System);
-        assert_eq!(Audit.available(false, false), System);
+        assert_eq!(System.available(false, false), None);
+        assert_eq!(Audit.available(false, false), None);
+        assert_eq!(Audit.available(true, false), Some(System));
     }
 }
