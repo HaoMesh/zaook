@@ -14,7 +14,7 @@ use nsh_core::prelude::*;
 use crate::Page;
 use crate::icons::{Icon, icon, icon_sized};
 use crate::modules_ui::ModulesState;
-use crate::ui::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
+use crate::ui::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, Tone, status_badge};
 
 // ---------------------------------------------------------------------------
 // 菜单声明模型（单一数据源）
@@ -52,12 +52,14 @@ pub(crate) enum NavEntry {
 #[derive(Clone, Copy)]
 pub(crate) struct NavSection {
     pub label_key: &'static str,
+    pub tone: Tone,
     pub entries: &'static [NavEntry],
 }
 
 pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
     NavSection {
         label_key: "nav.section_core",
+        tone: Tone::Info,
         entries: &[
             NavEntry::Leaf(Page::Overview),
             NavEntry::Leaf(Page::Monitor),
@@ -68,6 +70,7 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
     },
     NavSection {
         label_key: "nav.section_workspace",
+        tone: Tone::Info,
         entries: &[
             NavEntry::Leaf(Page::Connections),
             NavEntry::Leaf(Page::Bots),
@@ -100,6 +103,7 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
     },
     NavSection {
         label_key: "nav.section_system",
+        tone: Tone::Info,
         entries: &[
             NavEntry::Leaf(Page::Terminal),
             NavEntry::Leaf(Page::Files),
@@ -110,6 +114,7 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
     },
     NavSection {
         label_key: "nav.section_apps",
+        tone: Tone::Success,
         entries: &[
             NavEntry::Leaf(Page::Docker),
             NavEntry::Leaf(Page::Website),
@@ -120,10 +125,12 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
     },
     NavSection {
         label_key: "nav.section_security",
+        tone: Tone::Warning,
         entries: &[NavEntry::Leaf(Page::Firewall), NavEntry::Leaf(Page::Ssh)],
     },
     NavSection {
         label_key: "nav.section_maint",
+        tone: Tone::Muted,
         entries: &[
             NavEntry::Leaf(Page::Logs),
             NavEntry::Leaf(Page::Backups),
@@ -132,6 +139,7 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
     },
     NavSection {
         label_key: "nav.section_platform",
+        tone: Tone::Info,
         entries: &[
             NavEntry::Leaf(Page::Connectors),
             NavEntry::Leaf(Page::Channels),
@@ -238,7 +246,12 @@ fn brand_logo() -> View {
         )
 }
 
-fn section_heading(label: String, is_rail: impl Fn() -> bool + Copy + 'static) -> View {
+fn section_heading(
+    label: String,
+    tone: Tone,
+    count: usize,
+    is_rail: impl Fn() -> bool + Copy + 'static,
+) -> View {
     view()
         .h(move || px(if is_rail() { 0.0 } else { 30.0 }))
         .mt(px(6.0))
@@ -246,12 +259,30 @@ fn section_heading(label: String, is_rail: impl Fn() -> bool + Copy + 'static) -
         .px(px(12.0))
         .flex_row()
         .items_center()
-        .child(
-            text(label)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().muted_foreground),
-        )
+        .justify_between()
+        .gap(px(6.0))
+        .child(when(
+            move || !is_rail(),
+            move || {
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        text(label.clone())
+                            .min_w(px(0.0))
+                            .max_w_full()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(status_badge(count.to_string(), move || tone).flex_none())
+            },
+        ))
 }
 
 fn leaf_item(
@@ -614,8 +645,26 @@ pub(crate) fn sidebar_panel(
             if visible_entries.is_empty() {
                 continue;
             }
-            nav_children
-                .push(section_heading(nsh_core::t!(section.label_key), is_rail).into_element());
+            let visible_count: usize = visible_entries
+                .iter()
+                .map(|entry| match entry {
+                    NavEntry::Leaf(_) => 1,
+                    NavEntry::Group(group) => group
+                        .children
+                        .iter()
+                        .filter(|page| modules.is_page_enabled(page.slug()))
+                        .count(),
+                })
+                .sum();
+            nav_children.push(
+                section_heading(
+                    nsh_core::t!(section.label_key),
+                    section.tone,
+                    visible_count,
+                    is_rail,
+                )
+                .into_element(),
+            );
             for entry in visible_entries {
                 match entry {
                     NavEntry::Leaf(page) => {

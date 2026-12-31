@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 
 use crate::ui::{
     Tone, button_primary_state, button_secondary_state, field_group, inline_alert, kv_row,
-    password_field, status_badge, text_field, theme_option,
+    password_field, status_badge, text_field, theme_option, tone_fg,
 };
 use crate::{HealthData, ThemeMode};
 
@@ -50,6 +50,23 @@ fn auth_logo(size: f32) -> View {
         )
 }
 
+/// 错误提示：语义标签在上，详情在下，形成清晰层级。
+fn auth_error_block(message: impl IntoReactive<SharedString> + 'static) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .child(status_badge(nsh_core::t!("chrome2_error"), || Tone::Danger)),
+        )
+        .child(inline_alert(message, || Tone::Danger))
+}
+
 /// Shown while `/api/v1/auth/status` is being checked on startup.
 pub fn auth_loading_view() -> impl IntoElement {
     view()
@@ -59,12 +76,7 @@ pub fn auth_loading_view() -> impl IntoElement {
         .justify_center()
         .gap(px(12.0))
         .child(auth_logo(46.0))
-        .child(
-            text(nsh_core::t!("auth.checking"))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().foreground),
-        )
+        .child(status_badge(nsh_core::t!("auth.checking"), || Tone::Info))
         .child(
             text(nsh_core::t!("auth.checking_hint"))
                 .text_size(px(12.0))
@@ -251,9 +263,7 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                         ))
                                         .child(when(
                                             move || !error.get().is_empty(),
-                                            move || {
-                                                inline_alert(move || error.get(), || Tone::Danger)
-                                            },
+                                            move || auth_error_block(move || error.get()),
                                         ))
                                         .child(
                                             button_primary_state(
@@ -274,73 +284,68 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                     move || dev,
                                     move || {
                                         view()
-                                        .w_full()
-                                        .flex_col()
-                                        .gap(px(8.0))
-                                        .p(px(12.0))
-                                        .rounded(px(12.0))
-                                        .bg(move || theme().muted.opacity(0.55))
-                                        .border_1()
-                                        .border_color(move || theme().border)
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .w_full()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    view()
-                                                        .flex_none()
-                                                        .rounded(px(6.0))
-                                                        .px(px(6.0))
-                                                        .py(px(2.0))
-                                                        .bg(move || theme().primary.opacity(0.15))
-                                                        .child(
-                                                            text(nsh_core::t!(
-                                                                "auth.login.dev_badge"
-                                                            ))
-                                                            .text_size(px(11.0))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(move || theme().primary),
-                                                        ),
-                                                )
-                                                .child(
-                                                    text(nsh_core::t!(
-                                                        "auth.login.dev_credentials"
-                                                    ))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().foreground),
-                                                ),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .w_full()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    text(nsh_core::t!("auth.login.dev_note"))
-                                                        .text_size(px(11.0))
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        }),
-                                                )
-                                                .child(
-                                                    button_secondary_state(
-                                                        nsh_core::t!("auth.login.dev_one_click"),
-                                                        move || busy.get(),
-                                                        move || {
-                                                            username.set("admin".to_string());
-                                                            password.set("passw0rd!".to_string());
-                                                            error.set(SharedString::from(""));
-                                                            on_submit();
-                                                        },
+                                            .w_full()
+                                            .flex_col()
+                                            .gap(px(8.0))
+                                            .p(px(12.0))
+                                            .rounded(px(12.0))
+                                            .bg(move || theme().muted.opacity(0.55))
+                                            .border_1()
+                                            .border_color(move || theme().border)
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        status_badge(
+                                                            nsh_core::t!("auth.login.dev_badge"),
+                                                            || Tone::Warning,
+                                                        )
+                                                        .flex_none(),
                                                     )
-                                                    .h(px(30.0))
-                                                    .flex_none(),
-                                                ),
-                                        )
+                                                    .child(
+                                                        text(nsh_core::t!(
+                                                            "auth.login.dev_credentials"
+                                                        ))
+                                                        .text_size(px(12.0))
+                                                        .text_color(move || theme().foreground),
+                                                    ),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        text(nsh_core::t!("auth.login.dev_note"))
+                                                            .text_size(px(11.0))
+                                                            .text_color(move || {
+                                                                theme().muted_foreground
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        button_secondary_state(
+                                                            nsh_core::t!(
+                                                                "auth.login.dev_one_click"
+                                                            ),
+                                                            move || busy.get(),
+                                                            move || {
+                                                                username.set("admin".to_string());
+                                                                password
+                                                                    .set("passw0rd!".to_string());
+                                                                error.set(SharedString::from(""));
+                                                                on_submit();
+                                                            },
+                                                        )
+                                                        .h(px(30.0))
+                                                        .flex_none(),
+                                                    ),
+                                            )
                                     },
                                 )),
                         )
@@ -434,10 +439,12 @@ fn onboarding_brand() -> View {
                 .flex_col()
                 .gap(px(2.0))
                 .child(
-                    text(nsh_core::t!("auth.onboarding.badge"))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().primary),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .child(status_badge(nsh_core::t!("auth.onboarding.badge"), || {
+                            Tone::Info
+                        })),
                 )
                 .child(
                     text(nsh_core::t!("auth.onboarding.title"))
@@ -454,17 +461,34 @@ fn onboarding_brand() -> View {
 }
 
 fn step_indicator(step: Signal<u8>) -> View {
-    let title = move || match step.get() {
-        1 => nsh_core::t!("auth.onboarding.steps.check"),
-        2 => nsh_core::t!("auth.onboarding.steps.admin"),
-        3 => nsh_core::t!("auth.onboarding.steps.theme"),
-        _ => nsh_core::t!("auth.onboarding.steps.done"),
-    };
+    const STEP_KEYS: [(&str, u8); 4] = [
+        ("auth.onboarding.steps.check", 1),
+        ("auth.onboarding.steps.admin", 2),
+        ("auth.onboarding.steps.theme", 3),
+        ("auth.onboarding.steps.done", 4),
+    ];
+    let mut badges: Vec<View> = Vec::new();
     let mut bars: Vec<View> = Vec::new();
-    for n in 1..=4u8 {
+    for (key, n) in STEP_KEYS {
+        badges.push(
+            status_badge(nsh_core::t!(key), move || {
+                let current = step.get();
+                if current > n {
+                    Tone::Success
+                } else if current == n {
+                    Tone::Info
+                } else {
+                    Tone::Muted
+                }
+            })
+            .flex_none(),
+        );
         bars.push(view().flex_1().h(px(4.0)).rounded(px(999.0)).bg(move || {
-            if step.get() >= n {
-                theme().primary
+            let current = step.get();
+            if current > n {
+                tone_fg(Tone::Success)
+            } else if current == n {
+                tone_fg(Tone::Info)
             } else {
                 theme().muted
             }
@@ -475,13 +499,13 @@ fn step_indicator(step: Signal<u8>) -> View {
         .flex_col()
         .gap(px(8.0))
         .child(
-            text(move || {
-                let current = step.get().clamp(1, 4);
-                nsh_core::t!("auth.onboarding.step_of", step = current, title = title())
-            })
-            .text_size(px(11.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || theme().muted_foreground),
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .children(badges),
         )
         .child(
             view()
@@ -545,7 +569,7 @@ fn step_check(
     };
     let service_tone = move || {
         if checking.get() {
-            Tone::Muted
+            Tone::Info
         } else {
             match health.get() {
                 Some(h) if h.status == "ok" => Tone::Success,
@@ -567,7 +591,7 @@ fn step_check(
     };
     let db_tone = move || {
         if checking.get() {
-            Tone::Muted
+            Tone::Info
         } else {
             match health.get() {
                 Some(h) if h.database == "ok" => Tone::Success,
@@ -646,18 +670,15 @@ fn step_check(
         .child(when(
             move || health_error.get().is_some(),
             move || {
-                inline_alert(
-                    move || {
-                        nsh_core::t!(
-                            "auth.onboarding.check.failed",
-                            detail = health_error
-                                .get()
-                                .map(|s| s.to_string())
-                                .unwrap_or_default()
-                        )
-                    },
-                    || Tone::Danger,
-                )
+                auth_error_block(move || {
+                    nsh_core::t!(
+                        "auth.onboarding.check.failed",
+                        detail = health_error
+                            .get()
+                            .map(|s| s.to_string())
+                            .unwrap_or_default()
+                    )
+                })
             },
         ))
         .child(when(
@@ -764,7 +785,7 @@ fn step_admin(
         ))
         .child(when(
             move || !error.get().is_empty(),
-            move || inline_alert(move || error.get(), || Tone::Danger),
+            move || auth_error_block(move || error.get()),
         ))
         .child(
             view()
@@ -859,15 +880,19 @@ fn step_theme(
             nsh_core::t!("auth.onboarding.theme.desc"),
         ))
         .child(
-            text(move || {
-                nsh_core::t!(
-                    "auth.onboarding.theme.current",
-                    theme = selected_theme.get().label()
-                )
-            })
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || theme().foreground),
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .child(status_badge(
+                    move || {
+                        nsh_core::t!(
+                            "auth.onboarding.theme.current",
+                            theme = selected_theme.get().label()
+                        )
+                    },
+                    || Tone::Info,
+                )),
         )
         .child(pick_theme_tile(
             ThemeMode::System,
@@ -959,7 +984,7 @@ fn step_confirm(
         )
         .child(when(
             move || !error.get().is_empty(),
-            move || inline_alert(move || error.get(), || Tone::Danger),
+            move || auth_error_block(move || error.get()),
         ))
         .child(
             view()

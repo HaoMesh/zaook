@@ -3,11 +3,13 @@
 
 use std::time::Duration;
 
-use nsh_base::{CommandItem, ToastTransitionStatus, button, command, dialog, theme, toast};
+use nsh_base::{
+    CommandEntry, CommandItem, ToastTransitionStatus, button, command, dialog, theme, toast,
+};
 use nsh_core::PointerEvents;
 use nsh_core::prelude::*;
 
-use crate::ui::{Tone, tone_fg};
+use crate::ui::{Tone, status_badge, tone_fg};
 
 #[derive(Clone, Copy)]
 pub(super) struct PaletteState {
@@ -114,6 +116,95 @@ pub(super) fn build_items(enabled: impl Fn(&str) -> bool, theme_label: String) -
     items
 }
 
+/// 结果项来源分组的语义色调与文案 key。
+fn command_section(slug: &str) -> (&'static str, Tone) {
+    match slug {
+        "terminal" | "files" | "processes" | "services" | "cron" => {
+            ("nav.section_system", Tone::Info)
+        }
+        "docker" | "website" | "certificate" | "database" | "ftp" => {
+            ("nav.section_apps", Tone::Success)
+        }
+        "firewall" | "ssh" => ("nav.section_security", Tone::Warning),
+        "logs" | "backups" | "toolbox" => ("nav.section_maint", Tone::Muted),
+        "connectors" | "channels" | "apps" | "settings" => ("nav.section_platform", Tone::Info),
+        "connections" | "bots" | "approvals" => ("nav.section_workspace", Tone::Info),
+        slug if slug.starts_with("agents/") || slug.starts_with("mail/") => {
+            ("nav.section_workspace", Tone::Info)
+        }
+        _ => ("nav.section_core", Tone::Info),
+    }
+}
+
+/// 高风险命令的风险级别标签（Danger）。
+fn command_risk(slug: &str) -> Option<(&'static str, Tone)> {
+    match slug {
+        "firewall" | "ssh" => Some(("chrome2_command_danger", Tone::Danger)),
+        _ => None,
+    }
+}
+
+/// 快捷操作的语义标签。
+fn action_tag(id: &str) -> (&'static str, Tone) {
+    match id {
+        "action:desktop" => ("desktop_ui.experimental_badge", Tone::Warning),
+        "action:refresh" => ("nav.section_system", Tone::Info),
+        _ => ("command_palette.group_actions", Tone::Info),
+    }
+}
+
+/// 自定义结果项：命令名称 + 类型/风险/来源彩色标签。
+fn command_row(entry: &CommandEntry) -> View {
+    let id = entry.id.as_ref();
+    let (tag_key, tag_tone, risk) = if let Some(slug) = id.strip_prefix("page:") {
+        let (key, tone) = command_section(slug);
+        (key, tone, command_risk(slug))
+    } else {
+        let (key, tone) = action_tag(id);
+        (key, tone, None)
+    };
+    let mut right = view()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(status_badge(nsh_core::t!(tag_key), move || tag_tone).flex_none());
+    if let Some((risk_key, risk_tone)) = risk {
+        right = right.child(status_badge(nsh_core::t!(risk_key), move || risk_tone).flex_none());
+    }
+    if let Some(shortcut) = entry.shortcut_label.clone() {
+        right = right.child(
+            view()
+                .flex_none()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(move || theme().muted)
+                .child(
+                    text(shortcut)
+                        .text_size(px(10.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        );
+    }
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            text(entry.label.clone())
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(13.0))
+                .text_color(move || theme().foreground),
+        )
+        .child(right)
+}
+
 pub(super) fn overlay(
     state: PaletteState,
     on_page: impl Fn(&str) + Copy + 'static,
@@ -189,6 +280,19 @@ pub(super) fn overlay(
                                         .item_class(Some(SharedString::from(
                                             "group rounded-md border border-transparent px-2 py-1.5 transition-colors duration-100 hover:bg-muted focus:bg-accent active:opacity-70 disabled:opacity-50",
                                         )))
+                                        .render_item(command_row)
+                                        .empty(
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_center()
+                                                .py(px(18.0))
+                                                .child(status_badge(
+                                                    nsh_core::t!("chrome2_command_empty"),
+                                                    || Tone::Muted,
+                                                )),
+                                        )
                                         .on_select(move |id: &SharedString| {
                                             let raw = id.to_string();
                                             close_select.close();

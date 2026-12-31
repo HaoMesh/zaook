@@ -43,13 +43,14 @@ use crate::{
     Page,
     desktop_ui::{load_flag, save_flag},
     icons::{Icon, icon, icon_sized},
+    ui::{Tone, status_badge, tone_fg},
 };
 
 const SPLIT_KEY: &str = "zaook.workspace.split";
 const RATIO_KEY: &str = "zaook.workspace.ratio";
 const SECONDARY_KEY: &str = "zaook.workspace.secondary";
 const MAX_TABS: usize = 8;
-const TAB_GAP: f32 = 4.0;
+const TAB_GAP: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tab {
@@ -336,8 +337,14 @@ fn divider(state: WorkspaceState, kind: DragKind) -> View {
     let st = state;
     let base = view()
         .flex_none()
-        .bg(move || theme().border)
-        .hover(|s| s.bg(move || theme().primary))
+        .bg(move || {
+            if st.drag.get() == Some(kind) {
+                tone_fg(Tone::Info)
+            } else {
+                theme().border
+            }
+        })
+        .hover(|s| s.bg(move || tone_fg(Tone::Info)))
         .on_press_down(move |_: &PressEvent| st.start_drag(kind));
     if vertical {
         base.w(px(6.0)).h_full()
@@ -362,18 +369,18 @@ fn tab_drag_preview(tab: Tab) -> View {
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(5.0))
-        .px(px(8.0))
+        .gap(px(6.0))
+        .px(px(9.0))
         .rounded(px(7.0))
         .bg(move || theme().card)
         .border_1()
-        .border_color(move || theme().primary.opacity(0.85))
+        .border_color(move || tone_fg(Tone::Info).opacity(0.85))
         .shadow_md()
         .child(
             svg(move || ImageSrc::svg_markup(tab.page.icon().markup()))
                 .w(px(13.0))
                 .h(px(13.0))
-                .text_color(move || theme().primary),
+                .text_color(move || tone_fg(Tone::Info)),
         )
         .child(
             text(SharedString::from(tab.page.title()))
@@ -409,8 +416,8 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                     .flex_none()
                     .flex_row()
                     .items_center()
-                    .gap(px(5.0))
-                    .px(px(8.0))
+                    .gap(px(6.0))
+                    .px(px(9.0))
                     .rounded(px(7.0))
                     .cursor(move || {
                         if state.dragging_tab.get() == Some(tab_id) {
@@ -441,9 +448,9 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                         let is_active = state.active.get() == tab_id;
                         let is_hovered = state.hovered_tab.get() == Some(tab_id);
                         if is_source {
-                            theme().primary.opacity(0.10)
+                            tone_fg(Tone::Warning).opacity(0.10)
                         } else if is_over {
-                            theme().primary.opacity(0.16)
+                            tone_fg(Tone::Success).opacity(0.16)
                         } else if is_active {
                             theme().card
                         } else if is_hovered {
@@ -459,11 +466,11 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                         let is_active = state.active.get() == tab_id;
                         let is_hovered = state.hovered_tab.get() == Some(tab_id);
                         if is_over {
-                            theme().primary.opacity(0.85)
+                            tone_fg(Tone::Success).opacity(0.85)
                         } else if is_source {
-                            theme().primary.opacity(0.35)
+                            tone_fg(Tone::Warning).opacity(0.40)
                         } else if is_active {
-                            theme().primary.opacity(0.45)
+                            tone_fg(Tone::Info).opacity(0.45)
                         } else if is_hovered {
                             theme().border.opacity(0.6)
                         } else {
@@ -528,10 +535,10 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                                     }
                                 })
                                 .child(icon_sized(Icon::GripVertical, 12.0).text_color(move || {
-                                    let active_drag = state.dragging_tab.get() == Some(tab_id)
-                                        || state.drag_over_tab.get() == Some(tab_id);
-                                    if active_drag {
-                                        theme().primary
+                                    if state.dragging_tab.get() == Some(tab_id) {
+                                        tone_fg(Tone::Warning)
+                                    } else if state.drag_over_tab.get() == Some(tab_id) {
+                                        tone_fg(Tone::Success)
                                     } else {
                                         theme().muted_foreground
                                     }
@@ -544,7 +551,7 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                             .h(px(13.0))
                             .text_color(move || {
                                 if state.active.get() == tab_id {
-                                    theme().primary
+                                    tone_fg(Tone::Info)
                                 } else {
                                     theme().muted_foreground
                                 }
@@ -598,6 +605,7 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
     let new_tab = state;
     row.child(
         button()
+            .ml(px(2.0))
             .h(px(26.0))
             .w(px(26.0))
             .flex_none()
@@ -619,58 +627,69 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
     )
 }
 
-/// 合并顶栏右侧的分屏开关（图标按钮，激活时高亮）。
+/// 合并顶栏右侧的分屏开关（图标按钮，激活时高亮并显示语义状态标签）。
 pub(super) fn split_toggle(state: WorkspaceState) -> impl IntoElement {
     let split = computed(move || state.split.get());
-    button()
-        .h(px(30.0))
-        .w(px(30.0))
+    view()
         .flex_none()
         .flex_row()
         .items_center()
-        .justify_center()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || {
-            if split.get() {
-                theme().primary.opacity(0.5)
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if split.get() {
-                theme().primary.opacity(0.14)
-            } else {
-                theme().background
-            }
-        })
-        .hover(move |s| s.bg(move || theme().accent))
-        .accessibility_label(nsh_core::t!("workspace_ui.split"))
-        .on_press(move || state.toggle_split())
+        .gap(px(6.0))
         .child(
-            icon(Icon::Columns)
-                .w(px(15.0))
-                .h(px(15.0))
-                .text_color(move || {
+            button()
+                .h(px(30.0))
+                .w(px(30.0))
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || {
                     if split.get() {
-                        theme().primary
+                        tone_fg(Tone::Info).opacity(0.5)
                     } else {
-                        theme().foreground
+                        theme().border
                     }
-                }),
+                })
+                .bg(move || {
+                    if split.get() {
+                        tone_fg(Tone::Info).opacity(0.14)
+                    } else {
+                        theme().background
+                    }
+                })
+                .hover(move |s| s.bg(move || theme().accent))
+                .accessibility_label(nsh_core::t!("workspace_ui.split"))
+                .on_press(move || state.toggle_split())
+                .child(
+                    icon(Icon::Columns)
+                        .w(px(15.0))
+                        .h(px(15.0))
+                        .text_color(move || {
+                            if split.get() {
+                                tone_fg(Tone::Info)
+                            } else {
+                                theme().foreground
+                            }
+                        }),
+                ),
         )
+        .child(when(
+            move || split.get(),
+            move || status_badge(nsh_core::t!("workspace_ui.split"), || Tone::Info),
+        ))
 }
 
 fn secondary_bar(state: WorkspaceState) -> View {
     let current = state.secondary.get();
     let mut row = view()
-        .h(px(30.0))
+        .h(px(32.0))
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
-        .px(px(10.0))
+        .gap(px(6.0))
+        .px(px(12.0))
         .border_b_1()
         .border_color(move || theme().border);
     for page in SECONDARY_CHOICES {
@@ -678,20 +697,21 @@ fn secondary_bar(state: WorkspaceState) -> View {
         let set = state;
         row = row.child(
             button()
-                .h(px(22.0))
-                .px(px(8.0))
+                .h(px(24.0))
+                .px(px(9.0))
                 .rounded(px(5.0))
                 .bg(move || {
                     if active {
-                        theme().primary.opacity(0.16)
+                        tone_fg(Tone::Info).opacity(0.16)
                     } else {
                         theme().muted.opacity(0.0)
                     }
                 })
+                .hover(move |s| s.bg(move || theme().accent.opacity(0.6)))
                 .on_press(move || set.set_secondary(page))
                 .child(text(page.title()).text_size(px(11.0)).text_color(move || {
                     if active {
-                        theme().primary
+                        tone_fg(Tone::Info)
                     } else {
                         theme().muted_foreground
                     }
@@ -700,9 +720,10 @@ fn secondary_bar(state: WorkspaceState) -> View {
     }
     row.child(view().flex_1().min_w(px(0.0))).child(
         button()
-            .h(px(22.0))
-            .px(px(8.0))
+            .h(px(24.0))
+            .px(px(9.0))
             .rounded(px(5.0))
+            .hover(move |s| s.bg(move || theme().accent.opacity(0.6)))
             .accessibility_label(nsh_core::t!("workspace_ui.close_split"))
             .on_press(move || {
                 let st = state;
