@@ -312,6 +312,8 @@ pub struct WebsiteState {
     pub runtimes: Signal<RuntimeInventory>,
     pub kind_filter: Signal<String>,
     pub nginx_busy: Signal<bool>,
+    pub search: Signal<String>,
+    pub seed_index: Signal<bool>,
 }
 
 impl WebsiteState {
@@ -332,6 +334,8 @@ impl WebsiteState {
             runtimes: signal(RuntimeInventory::default()),
             kind_filter: signal("traditional".to_string()),
             nginx_busy: signal(false),
+            search: signal(String::new()),
+            seed_index: signal(true),
         }
     }
 
@@ -518,6 +522,10 @@ impl WebsiteState {
                 return;
             }
         };
+        let mut body = body;
+        if ed.id.is_none() {
+            body["seed_index"] = json!(self.seed_index.get_untracked());
+        }
         ed.busy.set(true);
         ed.error.set(None);
         let id = ed.id;
@@ -567,6 +575,34 @@ fn kind_label(kind: &str) -> SharedString {
         _ => "website.kind_static",
     };
     SharedString::from(nsh_core::t!(key))
+}
+
+fn site_url(item: &WebsiteItem) -> Option<String> {
+    let domain = item.domains.first()?.trim();
+    if domain.is_empty() || domain.contains('*') {
+        return None;
+    }
+    let https = !item.ssl_cert.is_empty();
+    let scheme = if https { "https" } else { "http" };
+    let default_port = if https { 443 } else { 80 };
+    if item.listen_port == 0 || item.listen_port == default_port {
+        Some(format!("{scheme}://{domain}"))
+    } else {
+        Some(format!("{scheme}://{domain}:{}", item.listen_port))
+    }
+}
+
+fn open_url(url: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(win) = web_sys::window() {
+            let _ = win.open_with_url_and_target(url, "_blank");
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = url;
+    }
 }
 
 fn kind_description(kind: &str) -> SharedString {
@@ -834,7 +870,7 @@ fn body_view(state: WebsiteState) -> View {
                 )
                 .child(
                     view()
-                        .w(px(252.0))
+                        .w(px(336.0))
                         .flex_none()
                         .child(th(nsh_core::t!("website.col_actions"))),
                 )
@@ -843,16 +879,33 @@ fn body_view(state: WebsiteState) -> View {
 
     let table = table_panel().child(header).child(dynamic(move || {
         let kind = state.kind_filter.get();
+        let keyword = state.search.get().trim().to_ascii_lowercase();
         let all = items.get();
         let list: Vec<WebsiteItem> = all
             .into_iter()
-            .filter(|item| normalize_kind(&item.kind) == kind)
+            .filter(|item| {
+                normalize_kind(&item.kind) == kind
+                    && (keyword.is_empty()
+                        || item.name.to_lowercase().contains(&keyword)
+                        || item
+                            .domains
+                            .iter()
+                            .any(|d| d.to_lowercase().contains(&keyword))
+                        || item.root_dir.to_lowercase().contains(&keyword))
+            })
             .collect();
         if list.is_empty() {
             if loading.get() {
                 return loading_state(nsh_core::t!("website.loading"));
             }
             if loaded.get() {
+                if !keyword.is_empty() {
+                    return empty_state(
+                        nsh_core::t!("website.search_empty_title"),
+                        Some(nsh_core::t!("website.search_empty_desc").to_string()),
+                        None,
+                    );
+                }
                 return empty_state(
                     nsh_core::t!("website.empty_title_kind", kind = kind_label(&kind)),
                     Some(nsh_core::t!("website.empty_desc_kind").to_string()),
@@ -879,7 +932,20 @@ fn body_view(state: WebsiteState) -> View {
         .gap(px(12.0))
         .child(kind_tabs(state))
         .child(toolbar(
-            nginx_strip,
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(nginx_strip)
+                .child(
+                    text_field(t!("website.search_placeholder"), state.search, move |v| {
+                        state.search.set(v)
+                    })
+                    .w(px(210.0)),
+                ),
             action_group()
                 .child(button_secondary_state(
                     t!("website.nginx_test_btn"),
@@ -936,7 +1002,13 @@ fn site_row(
         id,
         name: item.name.clone(),
     });
-    let mut actions = action_group().child(button_secondary_state(
+    let mut actions = action_group();
+    if enabled && let Some(url) = site_url(&item) {
+        actions = actions.child(button_secondary(t!("website.btn_visit"), move || {
+            open_url(&url)
+        }));
+    }
+    actions = actions.child(button_secondary_state(
         if enabled {
             t!("website.btn_disable")
         } else {
@@ -1037,7 +1109,7 @@ fn site_row(
                 .child(td(format!(":{}", item.listen_port))),
         )
         .child(status_col)
-        .child(view().w(px(252.0)).flex_none().child(actions))
+        .child(view().w(px(336.0)).flex_none().child(actions))
 }
 
 fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
@@ -1399,6 +1471,16 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                     ))
             },
         ))
+        .child(when(
+            move || ed.id.is_none() && is_traditional_kind(&ed.kind.get()),
+            move || {
+                chip_group().child(filter_chip(
+                    t!("website.seed_index"),
+                    move || state.seed_index.get(),
+                    move || state.seed_index.update(|v| *v = !*v),
+                ))
+            },
+        ))
         .child(chip_group().child(filter_chip(
             t!("website.field_enabled"),
             move || ed.enabled.get(),
@@ -1606,6 +1688,40 @@ mod tests {
                 nsh_core::t!("website.kind_node").to_string()
             );
         });
+    }
+
+    #[test]
+    fn site_url_respects_scheme_port_and_wildcards() {
+        let base = WebsiteItem {
+            domains: vec!["blog.test".into()],
+            listen_port: 80,
+            ..WebsiteItem::default()
+        };
+        assert_eq!(site_url(&base).as_deref(), Some("http://blog.test"));
+        assert_eq!(
+            site_url(&WebsiteItem {
+                listen_port: 18100,
+                ..base.clone()
+            })
+            .as_deref(),
+            Some("http://blog.test:18100")
+        );
+        assert_eq!(
+            site_url(&WebsiteItem {
+                ssl_cert: "/etc/ssl/fullchain.pem".into(),
+                listen_port: 443,
+                ..base.clone()
+            })
+            .as_deref(),
+            Some("https://blog.test")
+        );
+        assert_eq!(
+            site_url(&WebsiteItem {
+                domains: vec!["*.test".into()],
+                ..base
+            }),
+            None
+        );
     }
 
     #[test]

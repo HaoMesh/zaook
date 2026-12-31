@@ -188,6 +188,8 @@ pub struct WebsiteInput {
     #[serde(default)]
     pub id: i64,
     #[serde(default)]
+    pub seed_index: bool,
+    #[serde(default)]
     pub settings: Option<Settings>,
     pub name: String,
     #[serde(default)]
@@ -673,6 +675,41 @@ fn unlink(path: &Path) -> Result<(), AppError> {
     }
 }
 
+/// Best-effort default landing page for newly created traditional sites.
+/// Never overwrites an existing file or follows symlinks.
+fn seed_index_file(site: &Website) -> std::io::Result<()> {
+    use std::io::Write;
+    let filename = if site.kind == "php" {
+        "index.php"
+    } else if site.kind == "static" {
+        "index.html"
+    } else {
+        return Ok(());
+    };
+    let path = Path::new(&site.root_dir).join(filename);
+    if let Ok(meta) = path.symlink_metadata()
+        && (meta.file_type().is_symlink() || meta.is_file())
+    {
+        return Ok(());
+    }
+    let body = if site.kind == "php" {
+        format!(
+            "<?php echo '<!doctype html><html lang=\"zh\"><meta charset=\"utf-8\"><title>zaook · {}</title><h1>{}</h1><p>PHP-FPM 已连接，编辑 index.php 开始构建站点。</p></html>';\n",
+            site.name, site.name
+        )
+    } else {
+        format!(
+            "<!doctype html>\n<html lang=\"zh\">\n<meta charset=\"utf-8\">\n<title>zaook · {}</title>\n<h1>{}</h1>\n<p>由 zaook 面板托管的静态站点，编辑 index.html 即可发布内容。</p>\n</html>\n",
+            site.name, site.name
+        )
+    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.write_all(body.as_bytes())
+}
+
 struct Snapshot {
     path: PathBuf,
     bytes: Option<Vec<u8>>,
@@ -1156,6 +1193,9 @@ async fn create(
                 ));
             }
         }
+        if input.seed_index {
+            let _ = seed_index_file(&site);
+        }
         let db = access.state.db.clone();
         let paths = WebsitePaths::from_env();
         let _guard = SITE_CHANGES.lock().await;
@@ -1606,6 +1646,7 @@ mod tests {
 
     fn app_input(dir: &Path, name: &str, kind: &str, port: u16) -> WebsiteInput {
         WebsiteInput {
+            seed_index: false,
             settings: Some(Settings {
                 app: App {
                     runtime: "/usr/bin/node".into(),
@@ -1629,6 +1670,7 @@ mod tests {
     fn sample_input() -> WebsiteInput {
         WebsiteInput {
             id: 0,
+            seed_index: false,
             settings: None,
             name: "blog".into(),
             domains: vec!["Example.com".into(), "www.example.com".into()],
@@ -2402,6 +2444,37 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "website_root_unavailable");
         assert!(list_sites(&db).await.unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_index_file_creates_default_page_without_overwriting() {
+        let dir = temp_dir("seed-index");
+        let mut input = sample_input();
+        input.root_dir = dir.to_string_lossy().into_owned();
+        let site = validate_input(&input).unwrap();
+        assert!(seed_index_file(&site).is_ok());
+        let path = dir.join("index.html");
+        let first = fs::read_to_string(&path).unwrap();
+        assert!(first.contains("zaook · blog"));
+        fs::write(&path, "custom content").unwrap();
+        assert!(seed_index_file(&site).is_ok());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "custom content");
+
+        let mut php = sample_input();
+        php.kind = "php".into();
+        php.root_dir = dir.to_string_lossy().into_owned();
+        php.settings = Some(Settings {
+            php_fpm: "127.0.0.1:9000".into(),
+            ..Default::default()
+        });
+        let php_site = validate_input(&php).unwrap();
+        assert!(seed_index_file(&php_site).is_ok());
+        assert!(
+            fs::read_to_string(dir.join("index.php"))
+                .unwrap()
+                .starts_with("<?php")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
