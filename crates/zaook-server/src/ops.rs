@@ -513,6 +513,10 @@ async fn stat_checked(
     Ok(parsed)
 }
 
+fn is_protected_pid(pid: u32) -> bool {
+    pid <= 1 || pid == std::process::id()
+}
+
 async fn signal_pid(
     pid: u32,
     start_ticks: u64,
@@ -532,7 +536,7 @@ async fn signal_pid(
         serde_json::json!({"signal": signal}),
     )
     .await?;
-    if pid <= 1 {
+    if is_protected_pid(pid) {
         return Err(AppError::api(
             StatusCode::FORBIDDEN,
             "process_protected",
@@ -541,10 +545,16 @@ async fn signal_pid(
     }
     let rc = unsafe { libc::kill(pid as libc::pid_t, signal_number) };
     let ok = rc == 0;
+    // Capture errno immediately after kill(), before any await can clobber it.
+    let errno = (!ok).then(std::io::Error::last_os_error);
     let detail = if ok {
         serde_json::json!({"signal": signal, "name": st.comm})
     } else {
-        serde_json::json!({"signal": signal, "name": st.comm, "errno": std::io::Error::last_os_error().raw_os_error()})
+        serde_json::json!({
+            "signal": signal,
+            "name": st.comm,
+            "errno": errno.as_ref().and_then(|e| e.raw_os_error())
+        })
     };
     let _ = crate::audit::write_audit(
         &state.db,
@@ -557,15 +567,11 @@ async fn signal_pid(
         0,
     )
     .await;
-    if !ok {
+    if let Some(errno) = errno {
         return Err(AppError::api(
             StatusCode::FORBIDDEN,
             "signal_failed",
-            rust_i18n::t!(
-                "ops.signal_failed",
-                detail = std::io::Error::last_os_error().to_string()
-            )
-            .to_string(),
+            rust_i18n::t!("ops.signal_failed", detail = errno.to_string()).to_string(),
         ));
     }
     Ok(serde_json::json!({ "ok": true, "pid": pid, "signal": signal }))
@@ -2823,6 +2829,14 @@ mod tests {
         assert_eq!(parse_signal("KILL").unwrap(), libc::SIGKILL);
         assert_eq!(parse_signal("HUP").unwrap_err().code(), "invalid_signal");
         assert!(available_cpu_count() >= 1);
+    }
+
+    #[test]
+    fn protects_init_and_panel_process_from_signals() {
+        assert!(is_protected_pid(0));
+        assert!(is_protected_pid(1));
+        assert!(is_protected_pid(std::process::id()));
+        assert!(!is_protected_pid(std::process::id().saturating_add(1)));
     }
 
     #[test]

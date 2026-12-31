@@ -94,24 +94,28 @@ pub fn fmt_elapsed(ms: u64) -> String {
     }
 }
 
-/// 状态元数据映射：返回 `(文案, Tone)`
+/// 状态元数据映射：返回 `(i18n key, Tone)`
 pub fn status_meta(status: &str) -> (&'static str, Tone) {
     match status {
-        "running" => ("运行中", Tone::Info),
-        "done" => ("已完成", Tone::Success),
-        "failed" => ("失败", Tone::Danger),
-        "cancelled" => ("已取消", Tone::Muted),
-        _ => ("已取消", Tone::Muted),
+        "running" => ("task_ui.status_running", Tone::Info),
+        "done" => ("task_ui.status_done", Tone::Success),
+        "failed" => ("task_ui.status_failed", Tone::Danger),
+        "cancelled" => ("task_ui.status_cancelled", Tone::Muted),
+        _ => ("task_ui.status_cancelled", Tone::Muted),
     }
 }
 
-/// 根据任务 `kind` 选择对应的图标
+/// 根据任务 `kind` 选择对应的图标，覆盖后端 `tasks.start` 实际发出的全部 kind。
 pub fn task_kind_icon(kind: &str) -> Icon {
     match kind {
-        "archive" | "compress" | "extract" => Icon::FileArchive,
-        "upload" => Icon::Upload,
+        "backup" | "file_archive" | "file_extract" | "archive" | "compress" | "extract" => {
+            Icon::FileArchive
+        }
+        "file_upload" | "upload" => Icon::Upload,
         "download" => Icon::Download,
-        "docker" => Icon::Docker,
+        "docker_pull" | "docker" | "app_docker" => Icon::Docker,
+        "app_action" | "app_system" | "app_plugin" => Icon::Modules,
+        "disk_scan" => Icon::HardDrive,
         "copy" => Icon::Copy,
         "delete" | "remove" => Icon::Trash2,
         _ => Icon::Refresh,
@@ -196,7 +200,8 @@ impl TaskCenterState {
                         return;
                     }
                     if !silent {
-                        st.error_msg.set(Some(format!("加载后台任务失败: {}", err)));
+                        st.error_msg
+                            .set(Some(nsh_core::t!("task_ui.load_failed", err = err)));
                     }
                 }
             }
@@ -226,7 +231,8 @@ impl TaskCenterState {
                         return;
                     }
                     st.action_busy.set(false);
-                    st.error_msg.set(Some(format!("取消任务失败: {}", err)));
+                    st.error_msg
+                        .set(Some(nsh_core::t!("task_ui.cancel_failed", err = err)));
                 }
             }
         });
@@ -266,7 +272,7 @@ impl TaskCenterState {
                     }
                     st.action_busy.set(false);
                     st.error_msg
-                        .set(Some(format!("清空已完成任务失败: {}", err)));
+                        .set(Some(nsh_core::t!("task_ui.clear_failed", err = err)));
                 }
             }
         });
@@ -421,7 +427,7 @@ fn render_task_panel_content(st: TaskCenterState) -> View {
                         .child(
                             text(move || {
                                 let run = st_head.running_count.get();
-                                format!("运行中 {} 项", run)
+                                nsh_core::t!("task_ui.running_count", count = run)
                             })
                             .text_size(px(12.0))
                             .text_color(move || theme().muted_foreground),
@@ -435,7 +441,7 @@ fn render_task_panel_content(st: TaskCenterState) -> View {
                         .child(
                             // 清空已完成按钮
                             button_secondary_state(
-                                "清空已完成",
+                                nsh_core::t!("task_ui.clear_finished"),
                                 move || {
                                     let items = st_clear.items.get();
                                     let busy = st_clear.action_busy.get();
@@ -562,7 +568,7 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                             .child(status_badge(
                                 move || {
                                     let st_str = item.with(|t| t.status.clone());
-                                    status_meta(&st_str).0
+                                    nsh_core::t!(status_meta(&st_str).0)
                                 },
                                 move || {
                                     let st_str = item.with(|t| t.status.clone());
@@ -592,7 +598,7 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                             view().flex_row().items_center().justify_between().child(
                                 text(move || {
                                     let pct = prog_sig.with(|t| t.progress.unwrap_or(0).min(100));
-                                    format!("进度: {}%", pct)
+                                    nsh_core::t!("task_ui.progress", pct = pct)
                                 })
                                 .text_size(px(11.0))
                                 .text_color(move || theme().muted_foreground),
@@ -676,24 +682,49 @@ mod tests {
     #[test]
     fn test_status_meta() {
         let (lbl_r, tone_r) = status_meta("running");
-        assert_eq!(lbl_r, "运行中");
+        assert_eq!(lbl_r, "task_ui.status_running");
         assert!(tone_r == Tone::Info);
 
         let (lbl_d, tone_d) = status_meta("done");
-        assert_eq!(lbl_d, "已完成");
+        assert_eq!(lbl_d, "task_ui.status_done");
         assert!(tone_d == Tone::Success);
 
         let (lbl_f, tone_f) = status_meta("failed");
-        assert_eq!(lbl_f, "失败");
+        assert_eq!(lbl_f, "task_ui.status_failed");
         assert!(tone_f == Tone::Danger);
 
         let (lbl_c, tone_c) = status_meta("cancelled");
-        assert_eq!(lbl_c, "已取消");
+        assert_eq!(lbl_c, "task_ui.status_cancelled");
         assert!(tone_c == Tone::Muted);
 
         let (lbl_u, tone_u) = status_meta("unknown_val");
-        assert_eq!(lbl_u, "已取消");
+        assert_eq!(lbl_u, "task_ui.status_cancelled");
         assert!(tone_u == Tone::Muted);
+    }
+
+    #[test]
+    fn test_task_kind_icons_cover_backend_kinds() {
+        for kind in [
+            "backup",
+            "file_upload",
+            "file_archive",
+            "file_extract",
+            "disk_scan",
+            "docker_pull",
+            "app_action",
+            "app_system",
+            "app_docker",
+            "app_plugin",
+        ] {
+            assert_ne!(
+                task_kind_icon(kind),
+                Icon::Refresh,
+                "kind {kind} has no icon"
+            );
+        }
+        assert_eq!(task_kind_icon("backup"), Icon::FileArchive);
+        assert_eq!(task_kind_icon("docker_pull"), Icon::Docker);
+        assert_eq!(task_kind_icon("disk_scan"), Icon::HardDrive);
     }
 
     #[test]

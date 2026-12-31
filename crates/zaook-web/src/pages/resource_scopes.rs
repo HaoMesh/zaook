@@ -98,6 +98,7 @@ impl Form {
             return;
         }
         self.selected.set(Some(id));
+        self.rows.set(Vec::new());
         self.message.set(None);
         self.busy.set(true);
         spawn(async move {
@@ -114,7 +115,10 @@ impl Form {
                         })
                         .collect(),
                 ),
-                Err(error) => self.message.set(Some((true, error))),
+                Err(error) => {
+                    self.rows.set(Vec::new());
+                    self.message.set(Some((true, error)));
+                }
             }
         });
     }

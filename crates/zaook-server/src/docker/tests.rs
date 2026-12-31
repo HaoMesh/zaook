@@ -611,6 +611,18 @@ fn validates_backup_files_under_backup_dir() {
     assert_eq!(resolved, backup);
     assert_eq!(meta.len(), 1);
 
+    // Frontend passes the bare name returned by list_backups.
+    let (by_name, meta) =
+        super::compose::validate_backup_file(backup.file_name().unwrap().to_str().unwrap(), &dir)
+            .unwrap();
+    assert_eq!(by_name, backup);
+    assert_eq!(meta.len(), 1);
+    rejected(
+        super::compose::validate_backup_file("..", &dir),
+        StatusCode::BAD_REQUEST,
+        "compose_invalid_path",
+    );
+
     let evil = format!("{}/../evil.txt", dir.display());
     rejected(
         super::compose::validate_backup_file(&evil, &dir),

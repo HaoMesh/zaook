@@ -17,8 +17,14 @@ enum LogTab {
 }
 
 impl LogTab {
-    fn available(self, syslog: bool) -> Self {
-        if syslog { self } else { Self::Audit }
+    fn available(self, syslog: bool, can_audit: bool) -> Self {
+        if syslog {
+            self
+        } else if can_audit {
+            Self::Audit
+        } else {
+            Self::System
+        }
     }
 }
 
@@ -26,10 +32,16 @@ pub fn logs_page(
     audit: AuditPageState,
     wide: Memo<bool>,
     modules: ModulesState,
+    can_audit: Memo<bool>,
 ) -> impl IntoElement {
     let requested = signal(LogTab::System);
     let syslog_enabled = modules.module_enabled("syslog");
-    let tab = computed(move || requested.get().available(syslog_enabled.get()));
+    let tab = computed(move || {
+        requested
+            .get()
+            .available(syslog_enabled.get(), can_audit.get())
+    });
+    let audit_loader = audit.on_load.clone();
 
     let body = view()
         .flex_1()
@@ -40,10 +52,7 @@ pub fn logs_page(
         .flex_col()
         .child(dynamic(move || match tab.get() {
             LogTab::System => syslog_ui::syslog_page(wide).into_element(),
-            LogTab::Audit => {
-                (audit.on_load)(0, 1);
-                audit_logs_page(audit.clone()).into_element()
-            }
+            LogTab::Audit => audit_logs_page(audit.clone()).into_element(),
         }));
 
     view()
@@ -67,10 +76,19 @@ pub fn logs_page(
                             )
                         },
                     ))
-                    .child(filter_chip(
-                        nsh_core::t!("nav.audit_logs"),
-                        move || tab.get() == LogTab::Audit,
-                        move || requested.set(LogTab::Audit),
+                    .child(when(
+                        move || can_audit.get(),
+                        move || {
+                            let loader = audit_loader.clone();
+                            filter_chip(
+                                nsh_core::t!("nav.audit_logs"),
+                                move || tab.get() == LogTab::Audit,
+                                move || {
+                                    requested.set(LogTab::Audit);
+                                    (loader)(0, 1);
+                                },
+                            )
+                        },
                     )),
             ),
         )
@@ -83,9 +101,15 @@ mod tests {
 
     #[test]
     fn disabling_syslog_redirects_only_the_system_tab() {
-        assert_eq!(System.available(false), Audit);
-        assert_eq!(System.available(true), System);
-        assert_eq!(Audit.available(false), Audit);
-        assert_eq!(Audit.available(true), Audit);
+        assert_eq!(System.available(false, true), Audit);
+        assert_eq!(System.available(true, true), System);
+        assert_eq!(Audit.available(false, true), Audit);
+        assert_eq!(Audit.available(true, true), Audit);
+    }
+
+    #[test]
+    fn audit_tab_hidden_without_permission() {
+        assert_eq!(System.available(false, false), System);
+        assert_eq!(Audit.available(false, false), System);
     }
 }

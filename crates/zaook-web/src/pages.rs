@@ -851,26 +851,21 @@ fn maintenance_card(state: &MaintState) -> View {
     let st_check = state.clone();
     let st_refresh = state.clone();
 
-    let mut rows = view().w_full().flex_col();
-    for i in 0..50 {
-        rows = rows.child(when(
-            move || backups.with(|v| v.len() > i),
-            move || -> AnyElement {
-                let list = backups.get();
-                let Some(b) = list.get(i).cloned() else {
-                    return view().into_element();
-                };
-                let name_db = b.name.clone();
-                let name_cfg = b.name.clone();
-                let has_cfg = b.has_config;
-                let created = format_datetime_utc8(b.created_at.max(0) as u64 * 1000);
-                let meta = format!(
-                    "{} · {} · {}",
-                    backup_kind_label(&b.kind),
-                    created,
-                    crate::monitor::fmt_bytes(b.db_size)
-                );
-                let title = b.name.clone();
+    let rows = dynamic(move || {
+        let mut col = view().w_full().flex_col();
+        for b in backups.get().into_iter().take(50) {
+            let name_db = b.name.clone();
+            let name_cfg = b.name.clone();
+            let has_cfg = b.has_config;
+            let created = format_datetime_utc8(b.created_at.max(0) as u64 * 1000);
+            let meta = format!(
+                "{} · {} · {}",
+                backup_kind_label(&b.kind),
+                created,
+                crate::monitor::fmt_bytes(b.db_size)
+            );
+            let title = b.name.clone();
+            col = col.child(
                 view()
                     .w_full()
                     .min_w(px(0.0))
@@ -923,28 +918,23 @@ fn maintenance_card(state: &MaintState) -> View {
                                     )
                                 },
                             )),
-                    )
-                    .into_element()
-            },
-        ));
-    }
+                    ),
+            );
+        }
+        col
+    });
 
-    let mut check_rows = view().w_full().flex_col();
-    for i in 0..24 {
-        check_rows = check_rows.child(when(
-            move || check_items.with(|v| v.len() > i),
-            move || -> AnyElement {
-                let list = check_items.get();
-                let Some(item) = list.get(i).cloned() else {
-                    return view().into_element();
-                };
-                let tone = match item.level.as_str() {
-                    "ok" => Tone::Success,
-                    "warn" => Tone::Warning,
-                    _ => Tone::Danger,
-                };
-                let level = item.level.clone();
-                let message = item.message.clone();
+    let check_rows = dynamic(move || {
+        let mut col = view().w_full().flex_col();
+        for item in check_items.get().into_iter().take(24) {
+            let tone = match item.level.as_str() {
+                "ok" => Tone::Success,
+                "warn" => Tone::Warning,
+                _ => Tone::Danger,
+            };
+            let level = item.level.clone();
+            let message = item.message.clone();
+            col = col.child(
                 view()
                     .w_full()
                     .min_w(px(0.0))
@@ -963,11 +953,11 @@ fn maintenance_card(state: &MaintState) -> View {
                             .max_w_full()
                             .text_size(px(12.0))
                             .text_color(move || theme().foreground),
-                    )
-                    .into_element()
-            },
-        ));
-    }
+                    ),
+            );
+        }
+        col
+    });
 
     card()
         .child(

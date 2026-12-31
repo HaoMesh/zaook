@@ -674,31 +674,37 @@ pub(super) fn validate_backup_file(
     if raw.is_empty() || raw.contains('\0') {
         return Err(bad("compose_invalid_path"));
     }
-    let path = Path::new(raw);
-    for component in path.components() {
-        if !matches!(
-            component,
-            Component::RootDir | Component::Normal(_) | Component::CurDir
-        ) {
-            return Err(bad("compose_invalid_path"));
-        }
-    }
-    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        return Err(bad("compose_invalid_path"));
-    };
-    let Some(parent) = path.parent() else {
-        return Err(bad("compose_invalid_path"));
-    };
     let Ok(canon_dir) = fs::canonicalize(backups) else {
         return Err(error(StatusCode::NOT_FOUND, "compose_backup_not_found"));
     };
-    let Ok(canon_parent) = fs::canonicalize(parent) else {
-        return Err(bad("compose_invalid_path"));
+    // The UI submits the backup's filename from `list_backups`; accept either
+    // that bare filename or a full path inside the backup directory.
+    let candidate = if !raw.contains('/') && !raw.contains('\\') && raw != "." && raw != ".." {
+        canon_dir.join(raw)
+    } else {
+        let path = Path::new(raw);
+        for component in path.components() {
+            if !matches!(
+                component,
+                Component::RootDir | Component::Normal(_) | Component::CurDir
+            ) {
+                return Err(bad("compose_invalid_path"));
+            }
+        }
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            return Err(bad("compose_invalid_path"));
+        };
+        let Some(parent) = path.parent() else {
+            return Err(bad("compose_invalid_path"));
+        };
+        let Ok(canon_parent) = fs::canonicalize(parent) else {
+            return Err(bad("compose_invalid_path"));
+        };
+        if canon_parent != canon_dir {
+            return Err(bad("compose_invalid_path"));
+        }
+        canon_parent.join(name)
     };
-    if canon_parent != canon_dir {
-        return Err(bad("compose_invalid_path"));
-    }
-    let candidate = canon_parent.join(name);
     let meta = match fs::symlink_metadata(&candidate) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {

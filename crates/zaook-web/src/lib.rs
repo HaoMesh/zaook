@@ -1632,8 +1632,17 @@ fn authed_shell(
                 )
                 .into_element()
             }
-            Page::Logs => logs_ui::logs_page(audit_state.clone(), wide, content_modules.clone())
-                .into_element(),
+            Page::Logs => logs_ui::logs_page(
+                audit_state.clone(),
+                wide,
+                content_modules.clone(),
+                computed(move || {
+                    rbac_for_pages
+                        .permissions
+                        .with(|perms| perms.iter().any(|p| p == "*" || p == "audit.read"))
+                }),
+            )
+            .into_element(),
             Page::Monitor => monitor::monitor_page_with_history(
                 monitor_state.clone(),
                 wide,

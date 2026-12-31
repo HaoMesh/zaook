@@ -605,21 +605,21 @@ fn expand_macro(schedule: &str) -> Option<&'static str> {
     match schedule {
         "@hourly" => Some("0 * * * *"),
         "@daily" => Some("0 0 * * *"),
-        "@weekly" => Some("0 0 * 0"),
+        "@weekly" => Some("0 0 * * 0"),
         "@monthly" => Some("0 0 1 * *"),
         "@yearly" | "@annually" => Some("0 0 1 1 *"),
         _ => None,
     }
 }
 
-fn parse_field_value(token: &str, names: &[&str]) -> Option<u32> {
+fn parse_field_value(token: &str, names: &[&str], min: u32) -> Option<u32> {
     if let Ok(value) = token.parse::<u32>() {
         return Some(value);
     }
     names
         .iter()
         .position(|name| name.eq_ignore_ascii_case(token))
-        .map(|idx| idx as u32)
+        .map(|idx| idx as u32 + min)
 }
 
 fn parse_field(field: &str, min: u32, max: u32, names: &[&str]) -> Vec<u32> {
@@ -647,10 +647,10 @@ fn parse_field(field: &str, min: u32, max: u32, names: &[&str]) -> Vec<u32> {
         if base == "*" {
             // 保持全范围
         } else if let Some((a, b)) = base.split_once('-') {
-            start = parse_field_value(a, names).unwrap_or(min);
-            end = parse_field_value(b, names).unwrap_or(max);
+            start = parse_field_value(a, names, min).unwrap_or(min);
+            end = parse_field_value(b, names, min).unwrap_or(max);
         } else {
-            start = parse_field_value(base, names).unwrap_or(min);
+            start = parse_field_value(base, names, min).unwrap_or(min);
             end = if item.contains('/') { max } else { start };
         }
         let mut value = start;
@@ -1373,8 +1373,40 @@ mod tests {
         assert_eq!(iso_from_unix(daily), "2026-01-02 00:00");
         let weekly = next_run_after("0 3 * * 1", base).unwrap();
         assert_eq!(iso_from_unix(weekly), "2026-01-05 03:00");
+        // @weekly must expand to a valid 5-field Sunday midnight expression.
+        let macro_weekly = next_run_after("@weekly", base).unwrap();
+        assert_eq!(iso_from_unix(macro_weekly), "2026-01-04 00:00");
+        assert_eq!(
+            iso_from_unix(next_run_after("@monthly", base).unwrap()),
+            "2026-02-01 00:00"
+        );
+        assert_eq!(
+            iso_from_unix(next_run_after("@yearly", base).unwrap()),
+            "2027-01-01 00:00"
+        );
         assert_eq!(next_run_after("@reboot", base), None);
         assert_eq!(next_run_after("0 0 31 2 *", base), None);
+    }
+
+    #[test]
+    fn month_names_map_to_calendar_months() {
+        let base = local_to_unix(2026, 1, 1, 0, 0).unwrap();
+        assert_eq!(
+            iso_from_unix(next_run_after("0 0 1 jan *", base).unwrap()),
+            "2027-01-01 00:00"
+        );
+        assert_eq!(
+            iso_from_unix(next_run_after("0 0 1 feb *", base).unwrap()),
+            "2026-02-01 00:00"
+        );
+        assert_eq!(
+            iso_from_unix(next_run_after("0 0 1 dec *", base).unwrap()),
+            "2026-12-01 00:00"
+        );
+        assert_eq!(
+            iso_from_unix(next_run_after("0 0 1 jun-aug *", base).unwrap()),
+            "2026-06-01 00:00"
+        );
     }
 
     #[test]
