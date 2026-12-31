@@ -5,13 +5,16 @@ mod intercept;
 use std::time::Duration;
 
 use nsh_base::theme;
-use nsh_core::prelude::*;
+use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
     api_get_authed, api_post_authed,
-    hub_ui::{approval_status, classification_view, clip, run_status, stamp},
+    hub_ui::{
+        approval_status, classification_view, clip, copyable_value, danger_confirmation,
+        run_status, stamp,
+    },
     icons::Icon,
     ui::{
         Tone, button_danger_outline, button_primary_state, button_secondary_state, card,
@@ -562,7 +565,6 @@ impl State {
             return;
         }
         self.deciding.set(Some(id));
-        self.confirm.set(None);
         self.error.set(None);
         self.outcome.set(None);
         let classification = approval.classification;
@@ -738,10 +740,8 @@ fn pending_card(st: State, approval: Approval, now: i64) -> View {
                 .justify_between()
                 .gap(px(8.0))
                 .child(badges)
-                .child(td_muted(format!(
-                    "#{} · 运行 #{}",
-                    approval.id, approval.run_id
-                ))),
+                .child(td_muted(format!("运行 #{}", approval.run_id)))
+                .child(copyable_value(id.to_string(), &t!("platform5_id"))),
         )
         .child(
             text(bot_name(&approval))
@@ -828,7 +828,11 @@ fn pending_card(st: State, approval: Approval, now: i64) -> View {
         if sensitive && st.confirm.get() == Some(id) {
             Some(
                 inline_alert(
-                    "敏感写入会直接影响系统服务或数据，确认后将立即执行。",
+                    t!(
+                        "platform5_approval_scope",
+                        tool = approval.tool_id.as_str(),
+                        target = approval.destination.as_str()
+                    ),
                     || Tone::Danger,
                 )
                 .into_element(),
@@ -840,6 +844,11 @@ fn pending_card(st: State, approval: Approval, now: i64) -> View {
     let actions = dynamic(move || {
         let disabled = move || st.deciding.with(Option::is_some) || blocked;
         let mut row = action_group().max_w_full();
+        if st.deciding.get() == Some(id) {
+            return row
+                .child(status_badge(t!("infra4_processing"), || Tone::Info))
+                .into_element();
+        }
         if blocked {
             return row
                 .child(status_badge("已过期或失效", || Tone::Danger))
@@ -860,7 +869,7 @@ fn pending_card(st: State, approval: Approval, now: i64) -> View {
                             st.confirm.set(None);
                         }
                     }))
-                    .child(button_danger_outline(
+                    .child(danger_confirmation(
                         "确认批准敏感操作",
                         disabled,
                         move || {

@@ -13,15 +13,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::app_icons;
-use crate::hub_ui::permitted as allowed;
+use crate::hub_ui::{copyable_value, danger_confirmation, permitted as allowed, working_label};
 use crate::icons::{Icon, ui_icon};
 use crate::modules_ui::ModulesState;
 use crate::ui::{
-    ModalFrame, Tone, button_danger_outline, button_primary, button_primary_state,
-    button_secondary, button_secondary_state, field_group, filter_chip, inline_alert, kv_row,
-    modal_frame, password_field, status_badge, text_field, tone_fg,
+    ModalFrame, Tone, button_primary_state, button_secondary, button_secondary_state, field_group,
+    filter_chip, inline_alert, kv_row, modal_frame, password_field, status_badge, text_field,
+    tone_fg,
 };
-use crate::ui_layout::empty_state;
+use crate::ui_layout::{empty_state, loading_state};
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct AppHealth {
@@ -555,11 +555,13 @@ impl AppsState {
         if i.busy.get_untracked() || i.plan.with_untracked(Option::is_some) {
             return;
         }
-        // 连续点击列表时只接受最后一次请求，不能用旧详情盖住操作计划。
         let modal_seq = i.modal_seq;
         let seq = modal_seq.get_untracked() + 1;
         modal_seq.set(seq);
         i.plan_error.set(None);
+        i.error.set(None);
+        let busy = i.busy;
+        busy.set(true);
         let detail = i.detail;
         let error = i.error;
         let detail_tab = i.detail_tab;
@@ -573,6 +575,7 @@ impl AppsState {
             if modal_seq.get_untracked() != seq {
                 return;
             }
+            busy.set(false);
             match result {
                 Ok((status, text)) => match crate::decode_api::<AppDetailView>(status, &text) {
                     Ok(data) => {
@@ -946,7 +949,12 @@ fn management_actions(state: &AppsState, app: &AppSummary, on_update: impl Fn() 
         .flex_wrap()
         .gap(px(6.0));
     if can_update(app) {
-        row = row.child(button_primary(t!("apps_ui.action_update"), on_update));
+        let busy = state.inner.busy;
+        row = row.child(button_primary_state(
+            t!("apps_ui.action_update"),
+            move || busy.get(),
+            on_update,
+        ));
     }
     let actions: &[&'static str] = if is_system_app(app) {
         &["start", "restart", "stop", "uninstall", "remove"]
@@ -1026,6 +1034,12 @@ fn plan_modal(state: AppsState, plan: PlanView) -> impl IntoElement {
         _ => format!("{}: {}", t!("apps_ui.plan_confirm_title"), plan.app_id),
     };
     let plan_driver_label = deployment_label(&plan.driver);
+    let impact = match action_kind {
+        "uninstall" | "remove" => Some(t!("platform5_app_remove_scope")),
+        "stop" | "restart" | "disable" => Some(t!("platform5_app_interrupt_scope")),
+        _ => None,
+    };
+    let disruptive = impact.is_some();
 
     let mut body = view()
         .w_full()
@@ -1055,6 +1069,10 @@ fn plan_modal(state: AppsState, plan: PlanView) -> impl IntoElement {
             )
         },
     ));
+
+    if let Some(impact) = impact {
+        body = body.child(inline_alert(impact, || Tone::Danger));
+    }
 
     if !plan.conflicts.is_empty() {
         body = body.child(
@@ -1097,35 +1115,28 @@ fn plan_modal(state: AppsState, plan: PlanView) -> impl IntoElement {
                     .text_color(move || theme().foreground)
             })),
     );
-    body = body.child(
-        text(SharedString::from(format!(
-            "{}: {}  ·  {}: {}",
+    body = body
+        .child(field_group(
             t!("apps_ui.plan_plan_id"),
-            plan.plan_id,
-            t!("apps_ui.plan_expires"),
-            t!("apps_ui.plan_expires_secs", secs = plan.expires_in)
-        )))
-        .text_size(px(11.0))
-        .text_color(move || theme().muted_foreground),
-    );
-    let confirm_label = move || {
-        if busy.get() {
-            t!("apps_ui.applying")
-        } else {
-            match action_kind {
-                "enable" => t!("apps_ui.btn_confirm_enable"),
-                "disable" => t!("apps_ui.btn_confirm_disable"),
-                "install" => t!("apps_ui.btn_confirm_install"),
-                "uninstall" => t!("apps_ui.btn_confirm_uninstall"),
-                "update" => t!("apps_ui.btn_confirm_update"),
-                "deploy" => t!("apps_ui.btn_confirm_deploy"),
-                "remove" => t!("apps_ui.btn_confirm_remove"),
-                "start" => t!("apps_ui.btn_confirm_start"),
-                "stop" => t!("apps_ui.btn_confirm_stop"),
-                "restart" => t!("apps_ui.btn_confirm_restart"),
-                _ => t!("apps_ui.btn_confirm_enable"),
-            }
-        }
+            copyable_value(plan.plan_id, &t!("apps_ui.plan_plan_id")),
+            None,
+        ))
+        .child(
+            text(t!("apps_ui.plan_expires_secs", secs = plan.expires_in))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    let confirm_label = match action_kind {
+        "disable" => t!("apps_ui.btn_confirm_disable"),
+        "install" => t!("apps_ui.btn_confirm_install"),
+        "uninstall" => t!("apps_ui.btn_confirm_uninstall"),
+        "update" => t!("apps_ui.btn_confirm_update"),
+        "deploy" => t!("apps_ui.btn_confirm_deploy"),
+        "remove" => t!("apps_ui.btn_confirm_remove"),
+        "start" => t!("apps_ui.btn_confirm_start"),
+        "stop" => t!("apps_ui.btn_confirm_stop"),
+        "restart" => t!("apps_ui.btn_confirm_restart"),
+        _ => t!("apps_ui.btn_confirm_enable"),
     };
     let mut footer = view()
         .flex_row()
@@ -1136,15 +1147,21 @@ fn plan_modal(state: AppsState, plan: PlanView) -> impl IntoElement {
             move || busy.get(),
             move || cancel_click(),
         ));
-    if matches!(action_kind, "uninstall" | "remove") {
-        footer = footer.child(button_danger_outline(
+    if disruptive && plan.executable {
+        footer = footer.child(danger_confirmation(
             confirm_label,
-            move || busy.get() || !plan.executable,
+            move || busy.get(),
             move || confirm_state.confirm_plan(),
         ));
     } else {
         footer = footer.child(button_primary_state(
-            confirm_label,
+            move || {
+                if busy.get() {
+                    t!("apps_ui.applying")
+                } else {
+                    confirm_label.clone()
+                }
+            },
             move || busy.get() || !plan.executable,
             move || confirm_state.confirm_plan(),
         ));
@@ -2226,18 +2243,20 @@ fn detail_versions_tab(state: &AppsState, app: &AppSummary, picker: &VersionPick
 fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement {
     let detail_sig = state.inner.detail;
     let detail_tab = state.inner.detail_tab;
-    let on_close: Rc<dyn Fn()> = Rc::new(move || detail_sig.set(None));
+    let busy = state.inner.busy;
+    let on_close: Rc<dyn Fn()> = Rc::new(move || {
+        if !busy.get_untracked() {
+            detail_sig.set(None);
+        }
+    });
 
     let app = &detail.app;
     let title = SharedString::from(app.name.clone());
     let (status_text, status_tone) = app_status(app);
     let category_text = category_label(&app.category);
     let delivery_text = delivery_names(app);
-    let subtitle = if app.version.is_empty() {
-        app.id.clone()
-    } else {
-        format!("{} · {}", app.id, format_version(&app.version))
-    };
+    let version = (!app.version.is_empty()).then(|| format_version(&app.version));
+    let app_id = app.id.clone();
 
     let header = view()
         .w_full()
@@ -2339,7 +2358,12 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
         .flex_col()
         .gap(px(10.0))
         .child(header)
+        .child(copyable_value(app_id, &t!("platform5_id")))
         .child(sidebar)
+        .child(when(
+            move || busy.get(),
+            || loading_state(t!("infra4_processing")),
+        ))
         .child(when(
             move || plan_error.with(Option::is_some),
             move || {
@@ -2357,11 +2381,11 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
                 .child(view().w_full().min_w(px(0.)).flex_col().child(content)),
         );
 
-    modal_frame(
-        ModalFrame::new(title, 800.0, on_close, body)
-            .height(540.0)
-            .subtitle(SharedString::from(subtitle)),
-    )
+    let frame = ModalFrame::new(title, 800.0, on_close, body).height(540.0);
+    modal_frame(match version {
+        Some(version) => frame.subtitle(version),
+        None => frame,
+    })
 }
 
 fn ownership_label(owner: &str) -> String {
@@ -2389,7 +2413,7 @@ fn state_label(state: &str) -> String {
 
 fn plugin_ui_panel(plugin_id: &str, ui: &Value) -> View {
     let owner = Owner::current();
-    let msg: Signal<Option<String>> = signal(None);
+    let msg: Signal<Option<(String, Tone)>> = signal(None);
     let busy: Signal<bool> = signal(false);
     let mut panel = view()
         .w_full()
@@ -2489,7 +2513,7 @@ fn plugin_ui_panel(plugin_id: &str, ui: &Value) -> View {
             }
             let pid = plugin_id.to_owned();
             row = row.child(button_secondary_state(
-                SharedString::from(label),
+                working_label(label, move || busy.get()),
                 move || busy.get(),
                 move || {
                     if busy.get_untracked() {
@@ -2521,11 +2545,13 @@ fn plugin_ui_panel(plugin_id: &str, ui: &Value) -> View {
                                         .unwrap_or_else(|| {
                                             t!("apps_ui.plugin_action_done").to_string()
                                         });
-                                    msg.set(Some(message));
+                                    msg.set(Some((message, Tone::Success)));
                                 }
-                                Err(_) => msg.set(Some(error_message(status, &text))),
+                                Err(_) => {
+                                    msg.set(Some((error_message(status, &text), Tone::Danger)))
+                                }
                             },
-                            Err(e) => msg.set(Some(e)),
+                            Err(e) => msg.set(Some((e, Tone::Danger))),
                         }
                     });
                 },
@@ -2533,10 +2559,10 @@ fn plugin_ui_panel(plugin_id: &str, ui: &Value) -> View {
         }
         panel = panel.child(row);
     }
-    panel = panel.child(when(
-        move || msg.with(Option::is_some),
-        move || inline_alert(move || msg.get().unwrap_or_default(), || Tone::Info),
-    ));
+    panel = panel.child(dynamic(move || {
+        msg.get()
+            .map(|(message, tone)| inline_alert(message, move || tone))
+    }));
     panel
 }
 

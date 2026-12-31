@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use nsh_base::{SelectItem, checkbox, theme};
-use nsh_core::prelude::*;
+use nsh_core::{prelude::*, t};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -16,8 +16,9 @@ use crate::approvals_ui::{
     pending_expiry, preview_block, render_approval_params, reviewable_write,
 };
 use crate::hub_ui::{
-    ConnectionChoice, Connector, Skill, Tool, classification_label, classification_tone, is_write,
-    muted_text, paragraph, pre_text, run_status, stamp,
+    ConnectionChoice, Connector, Skill, Tool, classification_label, classification_tone,
+    copyable_value, danger_confirmation, is_write, muted_text, paragraph, pre_text, run_status,
+    stamp, working_label,
 };
 use crate::icons::{Icon, ui_icon};
 use crate::ui::{
@@ -27,7 +28,8 @@ use crate::ui::{
 };
 use crate::ui_layout::{
     PAGE_GAP, SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell,
-    form_grid, loading_state, page_shell, section, table_panel, table_row, td_muted, toolbar,
+    form_grid, loading_state, page_shell, section, table_panel, table_row, td_muted, text_tooltip,
+    toolbar,
 };
 
 const BOTS: &str = "/api/v1/bots";
@@ -405,6 +407,7 @@ enum Dialog {
     SessionCreate(i64),
     SessionRename(Session),
     SessionDelete(Session),
+    RunCancel(i64),
     MemoryEdit(Memory),
     MemoryDelete(Memory),
     TriggerEdit(Option<Trigger>),
@@ -440,6 +443,7 @@ struct Console {
     param_fields: Stored<Vec<(String, Signal<String>)>>,
     dialog: Signal<Option<Dialog>>,
     error: Signal<Option<String>>,
+    notice: Signal<Option<String>>,
     busy: Signal<bool>,
     polling: Signal<bool>,
     revision: Signal<u64>,
@@ -477,6 +481,7 @@ impl Console {
             param_fields: stored(Vec::new()),
             dialog: signal(None),
             error: signal(None),
+            notice: signal(None),
             busy: signal(false),
             polling: signal(false),
             revision: signal(0),
@@ -492,6 +497,7 @@ impl Console {
         }
         self.busy.set(true);
         self.error.set(None);
+        self.notice.set(None);
         self.revision.update(|r| *r = r.wrapping_add(1));
         crate::spawn_root(self.owner, async move {
             if let Err(error) = action.await {
@@ -762,6 +768,7 @@ impl Console {
             };
             let selected = saved.id;
             self.dialog.set(None);
+            self.notice.set(Some(t!("platform5_bot_saved")));
             self.catalog.update(move |catalog| {
                 if let Some(bot) = catalog.items.iter_mut().find(|b| b.id == selected) {
                     *bot = saved;
@@ -777,6 +784,7 @@ impl Console {
         self.request(async move {
             crate::api_delete_ok_authed(&format!("{BOTS}/{id}")).await?;
             self.dialog.set(None);
+            self.notice.set(Some(t!("platform5_bot_deleted")));
             self.catalog.update(|c| c.items.retain(|b| b.id != id));
             let selected = self
                 .catalog
@@ -1123,14 +1131,23 @@ impl Console {
         self.request(async move {
             let run: Run = crate::api_post_authed(&path, &json!({})).await?;
             self.upsert_run(run);
+            self.notice.set(Some(t!("platform5_bot_approval_updated")));
             Ok(())
         });
     }
 
-    fn change_run(self, path: String) {
+    fn change_run(self, id: i64, cancel: bool) {
         self.request(async move {
-            let run: Run = crate::api_post_authed(&path, &json!({})).await?;
+            let action = if cancel { "cancel" } else { "retry" };
+            let run: Run =
+                crate::api_post_authed(&format!("{RUNS}/{id}/{action}"), &json!({})).await?;
             self.upsert_run(run);
+            if cancel {
+                self.dialog.set(None);
+                self.notice.set(Some(t!("platform5_bot_run_canceled")));
+            } else {
+                self.notice.set(Some(t!("platform5_bot_run_restarted")));
+            }
             Ok(())
         });
     }
@@ -1226,6 +1243,7 @@ impl Console {
             self.upsert_memory(saved);
             self.mem_content.set(String::new());
             self.mem_pinned.set(false);
+            self.notice.set(Some(t!("platform5_bot_memory_saved")));
             Ok(())
         });
     }
@@ -1236,6 +1254,7 @@ impl Console {
                 crate::api_put_authed(&format!("{MEMORY}/{id}"), &json!({"pinned": !pinned}))
                     .await?;
             self.upsert_memory(saved);
+            self.notice.set(Some(t!("platform5_bot_memory_saved")));
             Ok(())
         });
     }
@@ -1267,6 +1286,7 @@ impl Console {
             let saved: Trigger = crate::api_put_authed(&format!("{TRIGGERS}/{id}"), &body).await?;
             self.upsert_trigger(saved);
             self.trigger_note.set(None);
+            self.notice.set(Some(t!("platform5_bot_trigger_saved")));
             Ok(())
         });
     }
@@ -1295,6 +1315,7 @@ impl Console {
     fn show(self, dialog: Dialog) {
         if !self.busy.get_untracked() {
             self.error.set(None);
+            self.notice.set(None);
             self.dialog.set(Some(dialog));
         }
     }
@@ -1650,13 +1671,17 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                 move || st.busy.get(),
                 move || crate::navigate("connections"),
             ))
-            .child(icon_button(
-                Icon::Refresh,
-                "刷新 Bot 和会话".into(),
-                || false,
-                move || st.busy.get(),
-                move || st.refresh(),
-            ))
+            .child(
+                icon_button(
+                    Icon::Refresh,
+                    "刷新 Bot 和会话".into(),
+                    || false,
+                    move || st.busy.get(),
+                    move || st.refresh(),
+                )
+                .disabled(move || st.busy.get())
+                .tooltip(text_tooltip("刷新 Bot 和会话")),
+            )
             .child(button_primary_state(
                 "新建 Bot",
                 move || st.busy.get(),
@@ -1666,6 +1691,15 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
     let body = column()
         .gap(px(PAGE_GAP))
         .child(controls)
+        .child(dynamic(move || {
+            st.notice
+                .get()
+                .map(|notice| inline_alert(notice, || Tone::Success))
+        }))
+        .child(when(
+            move || st.loaded.get() && st.busy.get() && st.dialog.with(Option::is_none),
+            || status_badge(t!("infra4_processing"), || Tone::Info),
+        ))
         .child(dynamic(move || {
             if st.dialog.get().is_some() {
                 return None;
@@ -1724,6 +1758,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             Dialog::SessionCreate(bot) => session_create_dialog(st, bot).into_element(),
             Dialog::SessionRename(session) => session_rename_dialog(st, session).into_element(),
             Dialog::SessionDelete(session) => session_delete_dialog(st, session).into_element(),
+            Dialog::RunCancel(id) => run_cancel_dialog(st, id).into_element(),
             Dialog::MemoryEdit(memory) => memory_editor(st, memory).into_element(),
             Dialog::MemoryDelete(memory) => memory_delete_dialog(st, memory).into_element(),
             Dialog::TriggerEdit(trigger) => {
@@ -2353,24 +2388,28 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
     let time = stamp(run.created_at);
     let trigger = trigger_label(run);
     let busy = move || st.busy.get();
-    let mut actions = action_group().child(icon_button(
-        Icon::Refresh,
-        "刷新本次运行".into(),
-        || false,
-        busy,
-        move || {
-            st.confirm_approval.set(None);
-            st.tick.set(now_secs());
-            st.request(async move {
-                let updated: Run = crate::api_get_authed(&format!("{RUNS}/{id}")).await?;
-                st.upsert_run(updated);
-                Ok(())
-            })
-        },
-    ));
+    let mut actions = action_group().child(
+        icon_button(
+            Icon::Refresh,
+            "刷新本次运行".into(),
+            || false,
+            busy,
+            move || {
+                st.confirm_approval.set(None);
+                st.tick.set(now_secs());
+                st.request(async move {
+                    let updated: Run = crate::api_get_authed(&format!("{RUNS}/{id}")).await?;
+                    st.upsert_run(updated);
+                    Ok(())
+                })
+            },
+        )
+        .disabled(busy)
+        .tooltip(text_tooltip("刷新本次运行")),
+    );
     if run.active() {
         actions = actions.child(button_danger_outline("取消运行", busy, move || {
-            st.change_run(format!("{RUNS}/{id}/cancel"))
+            st.show(Dialog::RunCancel(id));
         }));
     }
     if run.retryable() {
@@ -2382,7 +2421,7 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
         actions = actions.child(button_secondary_state(
             label,
             move || busy() || st.runs.with(|runs| runs.iter().any(|r| r.pending())),
-            move || st.change_run(format!("{RUNS}/{id}/retry")),
+            move || st.change_run(id, false),
         ));
     }
     let mut badges = action_group()
@@ -2405,7 +2444,9 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
         });
         badges = badges.child(td_muted(label));
     }
-    badges = badges.child(td_muted(format!("#{id} · {time}")));
+    badges = badges
+        .child(copyable_value(id.to_string(), &t!("platform5_run_id")))
+        .child(td_muted(time));
     let header = if wide.get() {
         toolbar(badges, actions)
     } else {
@@ -2819,7 +2860,7 @@ fn approval(st: Console, run: &Run) -> View {
                             }
                         },
                     ))
-                    .child(button_danger_outline(
+                    .child(danger_confirmation(
                         "确认批准敏感操作",
                         move || st.busy.get(),
                         move || st.decide_approval(run_id, approval_id, true),
@@ -2951,30 +2992,43 @@ fn memory_row(st: Console, memory: &Memory) -> View {
             ))
             .child(td_muted(format!("#{id}"))),
         action_group()
-            .child(icon_button(
-                Icon::Bookmark,
-                if pinned {
-                    "取消固定".to_string()
+            .child(
+                icon_button(
+                    Icon::Bookmark,
+                    if pinned {
+                        "取消固定".to_string()
+                    } else {
+                        "固定".to_string()
+                    },
+                    move || pinned,
+                    busy,
+                    move || st.toggle_memory(id, pinned),
+                )
+                .disabled(busy)
+                .tooltip(text_tooltip(if pinned {
+                    "取消固定"
                 } else {
-                    "固定".to_string()
-                },
-                move || pinned,
-                busy,
-                move || st.toggle_memory(id, pinned),
-            ))
-            .child(icon_button(
-                Icon::Pencil,
-                "编辑记忆".into(),
-                || false,
-                busy,
-                move || st.show(Dialog::MemoryEdit(edit.clone())),
-            ))
-            .child(icon_button_danger(
-                Icon::Trash2,
-                "删除记忆".into(),
-                busy,
-                move || st.show(Dialog::MemoryDelete(remove.clone())),
-            )),
+                    "固定"
+                })),
+            )
+            .child(
+                icon_button(
+                    Icon::Pencil,
+                    "编辑记忆".into(),
+                    || false,
+                    busy,
+                    move || st.show(Dialog::MemoryEdit(edit.clone())),
+                )
+                .disabled(busy)
+                .tooltip(text_tooltip("编辑记忆")),
+            )
+            .child(
+                icon_button_danger(Icon::Trash2, "删除记忆".into(), busy, move || {
+                    st.show(Dialog::MemoryDelete(remove.clone()))
+                })
+                .disabled(busy)
+                .tooltip(text_tooltip("删除记忆")),
+            ),
     );
     table_row().child(
         column()
@@ -3132,19 +3186,24 @@ fn trigger_row(st: Console, wide: Memo<bool>, trigger: &Trigger, catalog: &Catal
             busy,
             move || st.toggle_trigger(toggle_source.clone()),
         ))
-        .child(icon_button(
-            Icon::Pencil,
-            "编辑触发器".into(),
-            || false,
-            busy,
-            move || st.show(Dialog::TriggerEdit(Some(edit_source.clone()))),
-        ))
-        .child(icon_button_danger(
-            Icon::Trash2,
-            "删除触发器".into(),
-            busy,
-            move || st.show(Dialog::TriggerDelete(delete_source.clone())),
-        ));
+        .child(
+            icon_button(
+                Icon::Pencil,
+                "编辑触发器".into(),
+                || false,
+                busy,
+                move || st.show(Dialog::TriggerEdit(Some(edit_source.clone()))),
+            )
+            .disabled(busy)
+            .tooltip(text_tooltip("编辑触发器")),
+        )
+        .child(
+            icon_button_danger(Icon::Trash2, "删除触发器".into(), busy, move || {
+                st.show(Dialog::TriggerDelete(delete_source.clone()))
+            })
+            .disabled(busy)
+            .tooltip(text_tooltip("删除触发器")),
+        );
     let note = st.trigger_note;
     let mut info = column()
         .gap(px(3.0))
@@ -3242,10 +3301,28 @@ fn bot_delete_dialog(st: Console, id: i64, name: String) -> impl IntoElement {
         column().child(paragraph(format!(
             "删除“{name}”及其所有会话、运行记录、记忆和触发器？此操作无法撤销。"
         ))),
-        button_danger_outline(
+        danger_confirmation(
             "确认删除 Bot",
             move || st.busy.get(),
             move || st.delete_bot(id),
+        ),
+    )
+}
+
+fn run_cancel_dialog(st: Console, id: i64) -> impl IntoElement {
+    dialog_frame(
+        st,
+        "确认取消运行",
+        None,
+        440.0,
+        column().child(inline_alert(
+            t!("platform5_bot_cancel_run_scope", id = id),
+            || Tone::Danger,
+        )),
+        danger_confirmation(
+            t!("platform5_bot_cancel_run"),
+            move || st.busy.get(),
+            move || st.change_run(id, true),
         ),
     )
 }
@@ -3266,6 +3343,7 @@ fn session_create_dialog(st: Console, bot: i64) -> impl IntoElement {
             st.create_session(bot, &value).await?;
             st.reset_draft();
             st.dialog.set(None);
+            st.notice.set(Some(t!("platform5_bot_session_created")));
             Ok(())
         });
     };
@@ -3281,7 +3359,7 @@ fn session_create_dialog(st: Console, bot: i64) -> impl IntoElement {
             None,
         )),
         button_primary_state(
-            "创建会话",
+            working_label("创建会话", move || st.busy.get()),
             move || st.busy.get() || title.with(|v| v.trim().is_empty()),
             save,
         ),
@@ -3306,6 +3384,7 @@ fn session_rename_dialog(st: Console, session: Session) -> impl IntoElement {
                 crate::api_put_authed(&format!("{SESSIONS}/{id}"), &json!({"title": value}))
                     .await?;
             st.dialog.set(None);
+            st.notice.set(Some(t!("platform5_bot_session_renamed")));
             st.sessions.update(|list| {
                 list.retain(|s| s.id != id);
                 list.insert(0, saved.clone());
@@ -3330,7 +3409,7 @@ fn session_rename_dialog(st: Console, session: Session) -> impl IntoElement {
             None,
         )),
         button_primary_state(
-            "保存名称",
+            working_label("保存名称", move || st.busy.get()),
             move || st.busy.get() || title.with(|v| v.trim().is_empty()),
             save,
         ),
@@ -3348,13 +3427,14 @@ fn session_delete_dialog(st: Console, session: Session) -> impl IntoElement {
         column().child(paragraph(format!(
             "删除会话“{title}”及其全部运行记录？此操作无法撤销。"
         ))),
-        button_danger_outline(
+        danger_confirmation(
             "确认删除会话",
             move || st.busy.get(),
             move || {
                 st.request(async move {
                     crate::api_delete_ok_authed(&format!("{SESSIONS}/{id}")).await?;
                     st.dialog.set(None);
+                    st.notice.set(Some(t!("platform5_bot_session_deleted")));
                     let was_current = st
                         .current
                         .with_untracked(|s| s.as_ref().is_some_and(|s| s.id == id));
@@ -3410,6 +3490,7 @@ fn memory_editor(st: Console, memory: Memory) -> impl IntoElement {
             .await?;
             st.dialog.set(None);
             st.upsert_memory(saved);
+            st.notice.set(Some(t!("platform5_bot_memory_saved")));
             Ok(())
         });
     };
@@ -3435,7 +3516,11 @@ fn memory_editor(st: Console, memory: Memory) -> impl IntoElement {
                 move || st.busy.get(),
                 move |on| form.pinned.set(on),
             )),
-        button_primary_state("保存修改", move || st.busy.get(), save),
+        button_primary_state(
+            working_label("保存修改", move || st.busy.get()),
+            move || st.busy.get(),
+            save,
+        ),
     )
 }
 
@@ -3450,7 +3535,7 @@ fn memory_delete_dialog(st: Console, memory: Memory) -> impl IntoElement {
         column()
             .child(paragraph("删除这条记忆？此操作无法撤销。"))
             .child(muted_text(content)),
-        button_danger_outline(
+        danger_confirmation(
             "确认删除",
             move || st.busy.get(),
             move || {
@@ -3458,6 +3543,7 @@ fn memory_delete_dialog(st: Console, memory: Memory) -> impl IntoElement {
                     crate::api_delete_ok_authed(&format!("{MEMORY}/{id}")).await?;
                     st.dialog.set(None);
                     st.memories.update(|list| list.retain(|m| m.id != id));
+                    st.notice.set(Some(t!("platform5_bot_memory_deleted")));
                     Ok(())
                 });
             },
@@ -3841,11 +3927,14 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
         620.0,
         body,
         button_primary_state(
-            if id.is_some() {
-                "保存修改"
-            } else {
-                "创建 Bot"
-            },
+            working_label(
+                if id.is_some() {
+                    "保存修改"
+                } else {
+                    "创建 Bot"
+                },
+                busy,
+            ),
             busy,
             move || ed.submit(st),
         ),
@@ -3966,6 +4055,7 @@ impl TriggerForm {
             st.dialog.set(None);
             st.trigger_note.set(None);
             st.upsert_trigger(saved);
+            st.notice.set(Some(t!("platform5_bot_trigger_saved")));
             Ok(())
         });
     }
@@ -4109,11 +4199,14 @@ fn trigger_editor(
         620.0,
         body,
         button_primary_state(
-            if editing {
-                "保存修改"
-            } else {
-                "创建触发器"
-            },
+            working_label(
+                if editing {
+                    "保存修改"
+                } else {
+                    "创建触发器"
+                },
+                busy,
+            ),
             busy,
             move || form.submit(st, bot),
         ),
@@ -4131,7 +4224,7 @@ fn trigger_delete_dialog(st: Console, trigger: Trigger) -> impl IntoElement {
         column().child(paragraph(format!(
             "删除触发器“{name}”？此操作无法撤销，已发起的运行不受影响。"
         ))),
-        button_danger_outline(
+        danger_confirmation(
             "确认删除",
             move || st.busy.get(),
             move || {
@@ -4140,6 +4233,7 @@ fn trigger_delete_dialog(st: Console, trigger: Trigger) -> impl IntoElement {
                     st.dialog.set(None);
                     st.trigger_note.set(None);
                     st.triggers.update(|list| list.retain(|t| t.id != id));
+                    st.notice.set(Some(t!("platform5_bot_trigger_deleted")));
                     Ok(())
                 });
             },

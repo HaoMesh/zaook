@@ -1,7 +1,7 @@
 //! 应用市场：基于同一份目录做本地筛选，卡片和列表共用状态与入口。
 use super::*;
 use crate::ui::icon_button;
-use crate::ui_layout::{action_group, empty_state, loading_state, toolbar};
+use crate::ui_layout::{action_group, empty_state, text_tooltip, toolbar};
 
 const SOURCES: &[(&str, &str)] = &[
     ("", "apps_ui.section_all"),
@@ -367,20 +367,26 @@ fn filters(inner: &Rc<AppsInner>) -> View {
                 ))
                 .child(
                     action_group()
-                        .child(icon_button(
-                            Icon::LayoutGrid,
-                            t!("apps_ui.grid_view"),
-                            move || !compact.get(),
-                            || false,
-                            move || compact.set(false),
-                        ))
-                        .child(icon_button(
-                            Icon::List,
-                            t!("apps_ui.list_view"),
-                            move || compact.get(),
-                            || false,
-                            move || compact.set(true),
-                        )),
+                        .child(
+                            icon_button(
+                                Icon::LayoutGrid,
+                                t!("apps_ui.grid_view"),
+                                move || !compact.get(),
+                                || false,
+                                move || compact.set(false),
+                            )
+                            .tooltip(text_tooltip(t!("apps_ui.grid_view"))),
+                        )
+                        .child(
+                            icon_button(
+                                Icon::List,
+                                t!("apps_ui.list_view"),
+                                move || compact.get(),
+                                || false,
+                                move || compact.set(true),
+                            )
+                            .tooltip(text_tooltip(t!("apps_ui.list_view"))),
+                        ),
                 ),
         )
 }
@@ -437,6 +443,9 @@ pub(super) fn body(state: AppsState) -> View {
     let inner = &state.inner;
     let caps = inner.caps;
     let loading = inner.loading;
+    let busy = inner.busy;
+    let plan = inner.plan;
+    let detail = inner.detail;
     let error = inner.error;
     let notice = inner.notice;
     let show_caps = signal(false);
@@ -475,7 +484,7 @@ pub(super) fn body(state: AppsState) -> View {
                     move || show_caps.update(|v| *v = !*v),
                 ))
                 .child(button_secondary_state(
-                    t!("common.refresh"),
+                    working_label(t!("common.refresh"), move || loading.get()),
                     move || loading.get(),
                     move || refresh.load(),
                 )),
@@ -486,6 +495,10 @@ pub(super) fn body(state: AppsState) -> View {
             move || dynamic(move || caps.with(|v| v.as_ref().map(environment))),
         ))
         .child(filters(inner))
+        .child(when(
+            move || busy.get() && plan.with(Option::is_none) && detail.with(Option::is_none),
+            || loading_state(t!("infra4_processing")),
+        ))
         .child(when(
             move || error.with(Option::is_some),
             move || inline_alert(move || error.get().unwrap_or_default(), || Tone::Danger),
@@ -580,22 +593,23 @@ fn gallery(state: &AppsState, list: &[&AppSummary], columns: usize) -> View {
     grid
 }
 
-fn app_heading(state: &AppsState, app: &AppSummary, size: f32) -> View {
+fn app_heading(state: &AppsState, app: &AppSummary, size: f32) -> impl IntoElement {
     let open = state.clone();
     let id = app.id.clone();
+    let busy = state.inner.busy;
     let subtitle = format!(
         "{}  ·  {}",
         category_label(&app.category),
         delivery_names(app)
     );
-    view()
+    button()
         .flex_1()
         .min_w(px(0.))
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .cursor_pointer()
-        .accessible(true)
+        .disabled(move || busy.get())
+        .accessibility_label(format!("{} · {}", t!("apps_ui.btn_detail"), app.name))
         .on_press(move || open.open_detail(id.clone(), "overview"))
         .child(app_icon(&app.id, &app.name, &app.category, size))
         .child(
@@ -609,7 +623,8 @@ fn app_heading(state: &AppsState, app: &AppSummary, size: f32) -> View {
                         .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground)
-                        .truncate(),
+                        .truncate()
+                        .tooltip(text_tooltip(app.name.clone())),
                 )
                 .child(
                     text(subtitle)
@@ -644,19 +659,26 @@ fn caption(app: &AppSummary, driver: &str) -> View {
         app.id.clone()
     };
     view().flex_1().min_w(px(0.)).child(
-        text(info)
+        text(info.clone())
             .text_size(px(11.5))
             .text_color(move || theme().muted_foreground)
-            .truncate(),
+            .truncate()
+            .tooltip(text_tooltip(info)),
     )
 }
 
 fn quick_actions(state: &AppsState, app: &AppSummary) -> View {
     let open = state.clone();
     let id = app.id.clone();
-    let mut actions = action_group().child(button_secondary(t!("apps_ui.btn_detail"), move || {
-        open.open_detail(id.clone(), "overview");
-    }));
+    let busy_signal = state.inner.busy;
+    let busy = move || busy_signal.get();
+    let mut actions = action_group().child(button_secondary_state(
+        t!("apps_ui.btn_detail"),
+        busy,
+        move || {
+            open.open_detail(id.clone(), "overview");
+        },
+    ));
     if app.enabled
         && app.id.starts_with("panel.")
         && let Some(slug) = app.page_slugs.first()
@@ -672,9 +694,11 @@ fn quick_actions(state: &AppsState, app: &AppSummary) -> View {
     let open = state.clone();
     let id = app.id.clone();
     if can_update(app) {
-        actions = actions.child(button_primary(t!("apps_ui.action_update"), move || {
-            open.open_detail(id.clone(), "versions")
-        }));
+        actions = actions.child(button_primary_state(
+            t!("apps_ui.action_update"),
+            busy,
+            move || open.open_detail(id.clone(), "versions"),
+        ));
     } else if !is_installed_system(app) && (action_has(app, "install") || action_has(app, "deploy"))
     {
         let deploy = !action_has(app, "install") || state.inner.driver.get_untracked() == "docker";
@@ -683,7 +707,7 @@ fn quick_actions(state: &AppsState, app: &AppSummary) -> View {
         } else {
             t!("apps_ui.action_install")
         };
-        actions = actions.child(button_primary(label, move || {
+        actions = actions.child(button_primary_state(label, busy, move || {
             open.open_detail(id.clone(), "overview")
         }));
     } else if action_has(app, "enable") {

@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::{
     ApiTime,
+    hub_ui::{copyable_value, danger_confirmation, working_label},
     pages::role_label,
     ui::{
         ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
@@ -446,10 +447,9 @@ impl RoleConfirm {
         self.save_pending.set(false);
     }
 
-    fn take_delete(&self) -> Option<RoleItem> {
-        let target = self.delete_target.get_untracked();
-        self.delete_target.set(None);
-        target
+    fn delete_id(&self) -> Option<i64> {
+        self.delete_target
+            .with_untracked(|target| target.as_ref().map(|role| role.id))
     }
 
     fn take_save(&self) -> bool {
@@ -779,14 +779,20 @@ fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
     } else {
         nsh_core::t!("rbac.roles_new_title")
     };
-    let on_close = state.on_close_modal.clone();
-    let cancel = on_close.clone();
+    let cancel = state.on_close_modal.clone();
+    let busy = state.busy;
     let close_confirm = Rc::new(move || {
-        confirm.cancel();
-        cancel();
+        if !busy.get_untracked() {
+            confirm.cancel();
+            cancel();
+        }
     });
     let cancel_btn = close_confirm.clone();
-    let busy = state.busy;
+    let review_save = move || {
+        if !busy.get_untracked() {
+            confirm.request_save();
+        }
+    };
     let name = state.form_name;
     let desc = state.form_desc;
     let perms = state.form_perms;
@@ -814,7 +820,8 @@ fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
                         nsh_core::t!("rbac.roles_name_placeholder"),
                         name,
                         move |value| name.set(value),
-                    ),
+                    )
+                    .on_submit(move |_: &str| review_save()),
                     Some(nsh_core::t!("rbac.roles_name_hint").to_string()),
                 )))
                 .child(form_cell(field_group(
@@ -823,7 +830,8 @@ fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
                         nsh_core::t!("rbac.roles_desc_placeholder"),
                         desc,
                         move |value| desc.set(value),
-                    ),
+                    )
+                    .on_submit(move |_: &str| review_save()),
                     None,
                 ))),
         )
@@ -864,7 +872,7 @@ fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
                 }
             },
             move || busy.get(),
-            move || confirm.request_save(),
+            review_save,
         ));
     modal_frame(
         ModalFrame::new(title, 680.0, close_confirm, body)
@@ -876,10 +884,20 @@ fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
 fn role_delete_confirm_modal(
     role: RoleItem,
     confirm: RoleConfirm,
-    busy: Signal<bool>,
-    on_delete: Rc<dyn Fn(i64)>,
+    state: &RolesCardState,
 ) -> impl IntoElement {
     let id = role.id;
+    let busy = state.busy;
+    let message = state.message;
+    let is_error = state.is_error;
+    let on_delete = state.on_delete.clone();
+    let submitted = signal(false);
+    effect(move || {
+        if submitted.get() && !busy.get() && !is_error.get() && message.with(|msg| !msg.is_empty())
+        {
+            confirm.cancel();
+        }
+    });
     let permissions = if role.permissions.iter().any(|p| p == "*") {
         nsh_core::t!("rbac.roles_all_perms").to_string()
     } else {
@@ -919,19 +937,24 @@ fn role_delete_confirm_modal(
                 .child(status_badge(SharedString::from(users), || Tone::Muted)),
         )
         .child(inline_alert(
-            SharedString::from(format!(
-                "{}：{}",
-                nsh_core::t!("rbac.roles_delete"),
-                role.name
-            )),
+            nsh_core::t!("platform5_role_delete_scope", name = role.name),
             || Tone::Danger,
+        ))
+        .child(when(
+            move || submitted.get() && is_error.get(),
+            move || inline_alert(move || message.get(), || Tone::Danger),
         ));
-    let cancel = move || confirm.cancel();
+    let cancel = move || {
+        if !busy.get_untracked() {
+            confirm.cancel();
+        }
+    };
     let cancel_close = Rc::new(cancel);
     let cancel_btn = cancel_close.clone();
     let confirm_btn = move || {
-        if confirm.take_delete().is_some() {
+        if !busy.get_untracked() && confirm.delete_id() == Some(id) {
             on_delete(id);
+            submitted.set(true);
         }
     };
     let footer = action_group()
@@ -942,7 +965,7 @@ fn role_delete_confirm_modal(
             move || busy.get(),
             move || cancel_btn(),
         ))
-        .child(button_danger_outline(
+        .child(danger_confirmation(
             nsh_core::t!("monitor.delete_confirm_btn"),
             move || busy.get(),
             confirm_btn,
@@ -1016,7 +1039,6 @@ pub fn roles_card(state: &RolesCardState) -> View {
     let on_open_create = state.on_open_create.clone();
     let on_open_create_empty = state.on_open_create.clone();
     let on_save = state.on_save.clone();
-    let on_delete = state.on_delete.clone();
     let rows_state = state.clone();
     let modal_state = state.clone();
     let confirm = RoleConfirm::new();
@@ -1029,7 +1051,7 @@ pub fn roles_card(state: &RolesCardState) -> View {
             nsh_core::t!("rbac.roles_desc").to_string(),
             action_group()
                 .child(button_secondary_state(
-                    nsh_core::t!("rbac.refresh"),
+                    working_label(nsh_core::t!("rbac.refresh"), move || loading.get()),
                     move || loading.get(),
                     move || on_load(),
                 ))
@@ -1108,7 +1130,7 @@ pub fn roles_card(state: &RolesCardState) -> View {
                 Some(role_modal(modal_state.clone(), modal_confirm).into_element())
             } else {
                 confirm.delete_target.get().map(|role| {
-                    role_delete_confirm_modal(role, confirm, busy, on_delete.clone()).into_element()
+                    role_delete_confirm_modal(role, confirm, &modal_state).into_element()
                 })
             }
         }))
@@ -1188,12 +1210,7 @@ fn api_key_row(state: &ApiKeysCardState, item: ApiKeyItem) -> View {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().foreground),
                         )
-                        .child(
-                            text(SharedString::from(prefix))
-                                .font_family(crate::ui::mono_font)
-                                .text_size(px(12.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
+                        .child(copyable_value(prefix, &nsh_core::t!("rbac.api_key_prefix")))
                         .child(status_badge(SharedString::from(status_label), move || {
                             status_tone
                         }))
@@ -1215,16 +1232,28 @@ fn api_key_row(state: &ApiKeysCardState, item: ApiKeyItem) -> View {
 }
 
 fn api_key_create_modal(state: ApiKeysCardState) -> impl IntoElement {
-    let on_close = state.on_close_create.clone();
-    let cancel = on_close.clone();
+    let close = state.on_close_create.clone();
     let busy = state.busy;
+    let on_close = Rc::new(move || {
+        if !busy.get_untracked() {
+            close();
+        }
+    });
+    let cancel = on_close.clone();
     let name = state.form_name;
     let role = state.form_role;
     let scopes = state.form_scopes;
     let expiry_days = state.form_expiry_days;
     let catalog = state.catalog;
     let roles_sig = state.roles;
-    let submit = state.on_create.clone();
+    let create = state.on_create.clone();
+    let submit = move || {
+        if !busy.get_untracked() {
+            create();
+        }
+    };
+    let submit_name = submit.clone();
+    let submit_expiry = submit.clone();
     let role_items = role_select_items(roles_sig);
     let message = state.message;
     let is_error = state.is_error;
@@ -1248,7 +1277,8 @@ fn api_key_create_modal(state: ApiKeysCardState) -> impl IntoElement {
                         nsh_core::t!("rbac.api_key_name_placeholder"),
                         name,
                         move |value| name.set(value),
-                    ),
+                    )
+                    .on_submit(move |_: &str| submit_name()),
                     None,
                 )))
                 .child(form_cell(field_group(
@@ -1257,7 +1287,8 @@ fn api_key_create_modal(state: ApiKeysCardState) -> impl IntoElement {
                         nsh_core::t!("rbac.api_key_expiry_placeholder"),
                         expiry_days,
                         move |value| expiry_days.set(value),
-                    ),
+                    )
+                    .on_submit(move |_: &str| submit_expiry()),
                     Some(nsh_core::t!("rbac.api_key_expiry_hint").to_string()),
                 ))),
         )
@@ -1322,10 +1353,7 @@ fn api_key_create_modal(state: ApiKeysCardState) -> impl IntoElement {
                 }
             },
             move || busy.get(),
-            move || {
-                let f = submit.clone();
-                f();
-            },
+            submit,
         ));
     modal_frame(
         ModalFrame::new(
@@ -1375,9 +1403,10 @@ fn api_key_created_modal(state: ApiKeysCardState) -> impl IntoElement {
                     ),
                 Some(nsh_core::t!("rbac.api_key_plaintext_hint").to_string()),
             ))
-            .child(kv_row(
+            .child(field_group(
                 nsh_core::t!("rbac.api_key_prefix"),
-                SharedString::from(item.key_prefix.clone()),
+                copyable_value(item.key_prefix, &nsh_core::t!("rbac.api_key_prefix")),
+                None,
             ))
             .child(kv_row(
                 nsh_core::t!("rbac.api_key_field_role"),
@@ -1404,7 +1433,11 @@ fn api_key_created_modal(state: ApiKeysCardState) -> impl IntoElement {
     )
 }
 
-fn api_key_confirm_modal(state: ApiKeysCardState, action: ApiKeyConfirm) -> impl IntoElement {
+fn api_key_confirm_modal(
+    state: ApiKeysCardState,
+    displayed: Signal<Option<ApiKeyConfirm>>,
+    action: ApiKeyConfirm,
+) -> impl IntoElement {
     let (title, desc, danger_label, subtitle, role_badge, status_label, status_tone) = match &action
     {
         ApiKeyConfirm::Revoke(item) => (
@@ -1426,10 +1459,20 @@ fn api_key_confirm_modal(state: ApiKeysCardState, action: ApiKeyConfirm) -> impl
             api_key_status_tone(&item.status),
         ),
     };
-    let on_close = state.on_cancel_confirm.clone();
-    let cancel = on_close.clone();
+    let close = state.on_cancel_confirm.clone();
     let busy = state.busy;
+    let on_close = Rc::new(move || {
+        if !busy.get_untracked() {
+            displayed.set(None);
+            close();
+        }
+    });
+    let cancel = on_close.clone();
     let confirm = state.on_confirm_action.clone();
+    let request_confirm = state.on_request_confirm.clone();
+    let requested = state.confirm;
+    let is_error = state.is_error;
+    let message = state.message;
     let body = view()
         .w_full()
         .min_w(px(0.0))
@@ -1448,7 +1491,11 @@ fn api_key_confirm_modal(state: ApiKeysCardState, action: ApiKeyConfirm) -> impl
                     status_tone
                 })),
         )
-        .child(inline_alert(SharedString::from(desc), || Tone::Danger));
+        .child(inline_alert(SharedString::from(desc), || Tone::Danger))
+        .child(when(
+            move || is_error.get(),
+            move || inline_alert(move || message.get(), || Tone::Danger),
+        ));
     let footer = action_group()
         .w_full()
         .justify_end()
@@ -1457,12 +1504,16 @@ fn api_key_confirm_modal(state: ApiKeysCardState, action: ApiKeyConfirm) -> impl
             move || busy.get(),
             move || cancel(),
         ))
-        .child(button_danger_outline(
-            SharedString::from(danger_label),
+        .child(danger_confirmation(
+            danger_label,
             move || busy.get(),
             move || {
-                let f = confirm.clone();
-                f();
+                if !busy.get_untracked() {
+                    if requested.with_untracked(Option::is_none) {
+                        request_confirm(action.clone());
+                    }
+                    confirm();
+                }
             },
         ));
     modal_frame(
@@ -1484,6 +1535,18 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
     let on_open_create_empty = state.on_open_create.clone();
     let rows_state = state.clone();
     let modal_state = state.clone();
+    let requested = state.confirm;
+    let displayed = signal(None::<ApiKeyConfirm>);
+    effect(move || {
+        let action = requested.get();
+        // The request callback clears its target after either outcome.
+        // Keep the confirmation visible while the user can review and retry a failure.
+        if (action.is_some() || (!busy.get() && !is_error.get()))
+            && displayed.with_untracked(|current| current != &action)
+        {
+            displayed.set(action);
+        }
+    });
 
     let card_view = card()
         .child(card_head(
@@ -1491,7 +1554,7 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
             nsh_core::t!("rbac.api_keys_desc").to_string(),
             action_group()
                 .child(button_secondary_state(
-                    nsh_core::t!("rbac.refresh"),
+                    working_label(nsh_core::t!("rbac.refresh"), move || loading.get()),
                     move || loading.get(),
                     move || on_load(),
                 ))
@@ -1569,10 +1632,9 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
             } else if modal_state.created.get().is_some() {
                 Some(api_key_created_modal(modal_state.clone()).into_element())
             } else {
-                modal_state
-                    .confirm
-                    .get()
-                    .map(|action| api_key_confirm_modal(modal_state.clone(), action).into_element())
+                displayed.get().map(|action| {
+                    api_key_confirm_modal(modal_state.clone(), displayed, action).into_element()
+                })
             }
         }))
 }
@@ -1609,16 +1671,10 @@ fn login_log_row(item: LoginLogItem) -> View {
                 .flex_none()
                 .child(td(SharedString::from(username))),
         )
-        .child(
-            view().w(px(120.0)).flex_none().child(
-                text(SharedString::from(item.ip.clone()))
-                    .max_w_full()
-                    .truncate()
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
-                    .tooltip(text(SharedString::from(item.ip))),
-            ),
-        )
+        .child(view().w(px(146.0)).flex_none().child(copyable_value(
+            item.ip,
+            &nsh_core::t!("platform5_ip_address"),
+        )))
         .child(
             view()
                 .w(px(80.0))
@@ -1733,7 +1789,7 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
         )
         .child(
             view()
-                .w(px(120.0))
+                .w(px(146.0))
                 .flex_none()
                 .child(th(nsh_core::t!("rbac.col_ip"))),
         )
@@ -1925,6 +1981,9 @@ mod tests {
         let saved = Rc::new(Cell::new(0));
         let deleted_cb = deleted.clone();
         let saved_cb = saved.clone();
+        let message = signal(SharedString::from(""));
+        let is_error = signal(false);
+        let modal_open = signal(false);
         let state = RolesCardState {
             items: signal(vec![RoleItem {
                 id: 42,
@@ -1946,21 +2005,25 @@ mod tests {
             ]),
             loading: signal(false),
             error: signal(None),
-            message: signal(SharedString::from("")),
-            is_error: signal(false),
+            message,
+            is_error,
             busy: signal(false),
-            modal_open: signal(false),
+            modal_open,
             editing_id: signal(None),
             form_name: signal(String::new()),
             form_desc: signal(String::new()),
             form_perms: signal(Vec::new()),
             on_load: Rc::new(|| {}),
-            on_open_create: Rc::new(|| {}),
+            on_open_create: Rc::new(move || modal_open.set(true)),
             on_open_edit: Rc::new(|_| {}),
             on_open_copy: Rc::new(|_| {}),
             on_close_modal: Rc::new(|| {}),
             on_save: Rc::new(move || saved_cb.set(saved_cb.get() + 1)),
-            on_delete: Rc::new(move |id| deleted_cb.set(Some(id))),
+            on_delete: Rc::new(move |id| {
+                deleted_cb.set(Some(id));
+                is_error.set(true);
+                message.set("角色仍分配给用户".into());
+            }),
         };
         (state, deleted, saved)
     }
@@ -2046,8 +2109,78 @@ mod tests {
         assert!(has_text(&after_click, &confirm_title));
         assert!(has_text(&after_click, "dev-team"));
 
-        let _after_confirm = press(&mut core, &after_click, &confirm_btn);
+        let dialog = after_click
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Events { id, events } if events.contains(EventKind::RequestClose) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("role confirmation dialog");
+        core.component_event(dialog, EventKind::RequestClose, &EventPayload::None);
+        core.commit();
+        assert!(core.measure(dialog).is_none());
+        assert_eq!(deleted(), None);
+
+        let reopened = press(&mut core, &init, &delete_label);
+        let title = node_for(&reopened, &confirm_title);
+        let after_confirm = press(&mut core, &reopened, &confirm_btn);
         assert_eq!(deleted(), Some(42));
+        assert!(core.measure(title).is_some());
+        assert!(has_text(&after_confirm, "角色仍分配给用户"));
+    }
+
+    #[component]
+    fn RoleEditSurface() -> impl IntoElement {
+        let (state, _, saved) = test_roles_state();
+        state.form_name.set("ops-team".into());
+        state.modal_open.set(true);
+        ROLE_SAVE_CALLS.with(|slot| *slot.borrow_mut() = Some(saved));
+        ROLE_SAVE_TITLE.with(|slot| {
+            *slot.borrow_mut() = nsh_core::t!("platform3_rbac_save_role_title").to_string();
+        });
+        roles_card(&state)
+    }
+
+    thread_local! {
+        static ROLE_SAVE_CALLS: std::cell::RefCell<Option<Rc<Cell<usize>>>> = const { std::cell::RefCell::new(None) };
+        static ROLE_SAVE_TITLE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+
+    #[test]
+    fn enter_opens_role_save_review_without_saving() {
+        let size = Size::new(Points(1280.), Points(800.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<RoleEditSurface>(|| ()));
+        let initial = core.commit().unwrap().items;
+        let input = initial
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Events { id, events } if events.contains(EventKind::SubmitEditing) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("role form input");
+        core.component_event(
+            input,
+            EventKind::SubmitEditing,
+            &EventPayload::Text {
+                text: "ops-team".into(),
+                count: 1,
+            },
+        );
+        let review = core.commit().unwrap().items;
+        let save_title = ROLE_SAVE_TITLE.with(|slot| slot.borrow().clone());
+        assert!(!save_title.is_empty());
+        assert!(has_text(&review, &save_title));
+        ROLE_SAVE_CALLS.with(|slot| assert_eq!(slot.borrow().as_ref().unwrap().get(), 0));
     }
 
     #[test]
@@ -2147,8 +2280,9 @@ mod tests {
                 ..Default::default()
             };
             confirm.request_delete(role.clone());
-            assert_eq!(confirm.take_delete().map(|r| r.id), Some(7));
-            assert_eq!(confirm.take_delete(), None);
+            assert_eq!(confirm.delete_id(), Some(7));
+            confirm.cancel();
+            assert_eq!(confirm.delete_id(), None);
 
             confirm.request_save();
             assert!(confirm.take_save());

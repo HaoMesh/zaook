@@ -7,7 +7,9 @@ use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::hub_ui::{copyable_value, danger_confirmation, working_label};
 use crate::icons::Icon;
+use crate::monitor::fmt_bytes;
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
     button_secondary_state, field_group, filter_chip, icon_button, inline_alert, modal_frame,
@@ -15,7 +17,7 @@ use crate::ui::{
 };
 use crate::ui_layout::{
     SECTION_GAP, action_group, chip_group, empty_state, error_state, loading_state, page_shell,
-    table_head, table_panel, table_row, td, td_muted, th, toolbar,
+    table_head, table_panel, table_row, td, td_muted, text_tooltip, th, toolbar,
 };
 
 const API: &str = "/api/v1/mail";
@@ -241,7 +243,27 @@ fn t(key: &str) -> String {
 pub enum AggDialog {
     Account(AccountEditor),
     Compose(ComposeEditor),
+    Confirm(MailAction),
+}
+
+#[derive(Clone, PartialEq)]
+pub enum MailAction {
     DeleteAccount(i64, String),
+    DeleteMessage(i64, String),
+    DeleteDraft(i64, String),
+    CancelOutbox(i64, String),
+    ResetDemo,
+}
+
+impl MailAction {
+    fn allowed(&self, state: AggState) -> bool {
+        match self {
+            Self::DeleteAccount(..) => can_manage(),
+            Self::DeleteMessage(..) | Self::DeleteDraft(..) => can_write(),
+            Self::CancelOutbox(..) => can_send(),
+            Self::ResetDemo => can_manage() && state.fixtures.get_untracked(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -739,9 +761,12 @@ impl AggState {
     }
 
     fn set_flags(self, id: i64, seen: Option<bool>, flagged: Option<bool>) {
-        if !can_write() {
+        if self.busy.get_untracked() || !can_write() {
             return;
         }
+        self.busy.set(true);
+        self.error.set(None);
+        self.notice.set(None);
         spawn(async move {
             match crate::api_post_ok_authed(
                 &format!("{API}/messages/{id}/flags"),
@@ -750,8 +775,9 @@ impl AggState {
             .await
             {
                 Ok(()) => {
-                    self.notice
-                        .set(Some(SharedString::from(t("mailagg_ui.mark_read_done"))));
+                    self.notice.set(Some(SharedString::from(nsh_core::t!(
+                        "platform5_mail_flags_saved"
+                    ))));
                     if let Some(mut detail) = self.selected.get_untracked()
                         && detail.item.id == id
                     {
@@ -762,47 +788,93 @@ impl AggState {
                 }
                 Err(e) => self.error.set(Some(e.into())),
             }
+            self.busy.set(false);
         });
     }
 
-    fn delete_message(self, id: i64) {
-        if !can_write() {
+    fn open_confirmation(self, action: MailAction) {
+        if !self.busy.get_untracked() && action.allowed(self) {
+            self.error.set(None);
+            self.notice.set(None);
+            self.dialog.set(Some(AggDialog::Confirm(action)));
+        }
+    }
+
+    fn confirm(self, action: MailAction) {
+        if self.busy.get_untracked() || !action.allowed(self) {
             return;
         }
+        self.busy.set(true);
+        self.error.set(None);
         spawn(async move {
-            match crate::api_delete_ok_authed(&format!("{API}/messages/{id}")).await {
-                Ok(()) => {
-                    self.selected.set(None);
-                    self.notice
-                        .set(Some(SharedString::from(t("mailagg_ui.delete_done"))));
-                    self.refresh();
-                }
-                Err(e) => self.error.set(Some(e.into())),
+            let (path, delete, notice) = match &action {
+                MailAction::DeleteAccount(id, _) => (
+                    format!("{API}/accounts/{id}"),
+                    true,
+                    t("mailagg_ui.account_deleted"),
+                ),
+                MailAction::DeleteMessage(id, _) => (
+                    format!("{API}/messages/{id}"),
+                    true,
+                    t("mailagg_ui.delete_done"),
+                ),
+                MailAction::DeleteDraft(id, _) => (
+                    format!("{API}/drafts/{id}"),
+                    true,
+                    DRAFT_DELETED_LABEL.into(),
+                ),
+                MailAction::CancelOutbox(id, _) => (
+                    format!("{API}/outbox/{id}/cancel"),
+                    false,
+                    t("mailagg_ui.canceled"),
+                ),
+                MailAction::ResetDemo => (
+                    format!("{API}/fixtures/reset"),
+                    false,
+                    t("mailagg_ui.demo_reset_done"),
+                ),
+            };
+            let result = if delete {
+                crate::api_delete_ok_authed(&path).await
+            } else {
+                crate::api_post_ok_authed(&path, &json!({})).await
+            };
+            self.busy.set(false);
+            if let Err(message) = result {
+                self.error.set(Some(message.into()));
+                return;
             }
-        });
-    }
-
-    fn delete_draft(self, id: i64) {
-        if !can_write() {
-            return;
-        }
-        spawn(async move {
-            match crate::api_delete_ok_authed(&format!("{API}/drafts/{id}")).await {
-                Ok(()) => {
-                    self.notice
-                        .set(Some(SharedString::from(DRAFT_DELETED_LABEL)));
+            self.dialog.set(None);
+            self.notice.set(Some(notice.into()));
+            match action {
+                MailAction::ResetDemo => {
+                    self.selected.set(None);
+                    self.account_id.set(0);
+                    self.folder_id.set(0);
+                    self.page.set(1);
+                    self.load();
+                }
+                MailAction::DeleteAccount(..) => {
+                    self.account_id.set(0);
+                    self.selected.set(None);
+                    self.load();
+                }
+                MailAction::DeleteMessage(..) => {
+                    self.selected.set(None);
                     self.refresh();
                 }
-                Err(e) => self.error.set(Some(e.into())),
+                MailAction::DeleteDraft(..) | MailAction::CancelOutbox(..) => self.refresh(),
             }
         });
     }
 
     fn sync(self, id: i64) {
-        if !can_manage() {
+        if self.busy.get_untracked() || !can_manage() {
             return;
         }
         self.busy.set(true);
+        self.error.set(None);
+        self.notice.set(None);
         spawn(async move {
             let result =
                 crate::api_post_ok_authed(&format!("{API}/accounts/{id}/sync"), &json!({})).await;
@@ -820,9 +892,12 @@ impl AggState {
     }
 
     fn test_connection(self, id: i64) {
-        if !can_manage() {
+        if self.busy.get_untracked() || !can_manage() {
             return;
         }
+        self.busy.set(true);
+        self.error.set(None);
+        self.notice.set(None);
         spawn(async move {
             match crate::api_post_authed::<TestResult>(
                 &format!("{API}/accounts/{id}/test"),
@@ -838,15 +913,20 @@ impl AggState {
                         t("mailagg_ui.smtp_ok"),
                         if r.smtp_ok { "OK" } else { &r.smtp_error }
                     );
-                    self.notice.set(Some(SharedString::from(msg)));
+                    if r.imap_ok && r.smtp_ok {
+                        self.notice.set(Some(msg.into()));
+                    } else {
+                        self.error.set(Some(msg.into()));
+                    }
                 }
                 Err(e) => self.error.set(Some(e.into())),
             }
+            self.busy.set(false);
         });
     }
 
     fn submit_account(self, ed: AccountEditor) {
-        if !can_manage() {
+        if self.busy.get_untracked() || !can_manage() {
             return;
         }
         let body = match ed.payload() {
@@ -857,6 +937,7 @@ impl AggState {
             }
         };
         self.busy.set(true);
+        ed.error.set(None);
         spawn(async move {
             let result = match ed.id {
                 Some(id) => {
@@ -876,28 +957,6 @@ impl AggState {
                     self.load();
                 }
                 Err(e) => ed.error.set(Some(e.into())),
-            }
-        });
-    }
-
-    fn delete_account(self, id: i64) {
-        if !can_manage() {
-            return;
-        }
-        self.busy.set(true);
-        spawn(async move {
-            let result = crate::api_delete_ok_authed(&format!("{API}/accounts/{id}")).await;
-            self.busy.set(false);
-            self.dialog.set(None);
-            match result {
-                Ok(()) => {
-                    self.account_id.set(0);
-                    self.selected.set(None);
-                    self.notice
-                        .set(Some(SharedString::from(t("mailagg_ui.account_deleted"))));
-                    self.load();
-                }
-                Err(e) => self.error.set(Some(e.into())),
             }
         });
     }
@@ -1002,7 +1061,7 @@ impl AggState {
     }
 
     fn send(self, ed: ComposeEditor) {
-        if !can_send() {
+        if self.busy.get_untracked() || !can_send() {
             return;
         }
         ed.cancel_autosave();
@@ -1014,6 +1073,7 @@ impl AggState {
             }
         };
         self.busy.set(true);
+        ed.error.set(None);
         spawn(async move {
             let result = crate::api_post_authed::<Value>(&format!("{API}/send"), &body).await;
             self.busy.set(false);
@@ -1029,51 +1089,24 @@ impl AggState {
         });
     }
 
-    fn cancel_outbox(self, id: i64) {
-        if !can_send() {
+    fn retry_outbox(self, id: i64) {
+        if self.busy.get_untracked() || !can_send() {
             return;
         }
+        self.busy.set(true);
+        self.error.set(None);
+        self.notice.set(None);
         spawn(async move {
-            match crate::api_post_ok_authed(&format!("{API}/outbox/{id}/cancel"), &json!({})).await
-            {
+            let result =
+                crate::api_post_ok_authed(&format!("{API}/outbox/{id}/retry"), &json!({})).await;
+            self.busy.set(false);
+            match result {
                 Ok(()) => {
                     self.notice
-                        .set(Some(SharedString::from(t("mailagg_ui.canceled"))));
+                        .set(Some(nsh_core::t!("platform5_mail_requeued").into()));
                     self.refresh();
                 }
-                Err(e) => self.error.set(Some(e.into())),
-            }
-        });
-    }
-
-    fn retry_outbox(self, id: i64) {
-        if !can_send() {
-            return;
-        }
-        spawn(async move {
-            match crate::api_post_ok_authed(&format!("{API}/outbox/{id}/retry"), &json!({})).await {
-                Ok(()) => self.refresh(),
-                Err(e) => self.error.set(Some(e.into())),
-            }
-        });
-    }
-
-    fn reset_demo(self) {
-        if !self.fixtures.get_untracked() || !can_manage() {
-            return;
-        }
-        spawn(async move {
-            match crate::api_post_ok_authed(&format!("{API}/fixtures/reset"), &json!({})).await {
-                Ok(()) => {
-                    self.selected.set(None);
-                    self.account_id.set(0);
-                    self.folder_id.set(0);
-                    self.page.set(1);
-                    self.notice
-                        .set(Some(SharedString::from(t("mailagg_ui.demo_reset_done"))));
-                    self.load();
-                }
-                Err(e) => self.error.set(Some(e.into())),
+                Err(message) => self.error.set(Some(message.into())),
             }
         });
     }
@@ -1250,9 +1283,7 @@ fn subpage_shell(state: AggState, body: View) -> View {
             state.dialog.get().map(|dialog| match dialog {
                 AggDialog::Account(ed) => account_modal(state, ed).into_element(),
                 AggDialog::Compose(ed) => compose_modal(state, ed).into_element(),
-                AggDialog::DeleteAccount(id, name) => {
-                    delete_account_modal(state, id, name).into_element()
-                }
+                AggDialog::Confirm(action) => confirm_modal(state, action).into_element(),
             })
         }))
 }
@@ -1377,10 +1408,12 @@ fn refresh_button(state: AggState) -> nsh_base::ButtonElement {
         move || state.loading.get() || state.busy.get(),
         move || state.load(),
     )
+    .disabled(move || state.loading.get() || state.busy.get())
+    .tooltip(text_tooltip(nsh_core::t!("common.refresh")))
 }
 
 fn open_compose(state: AggState) {
-    if !can_compose() || state.accounts.get_untracked().is_empty() {
+    if state.busy.get_untracked() || !can_compose() || state.accounts.get_untracked().is_empty() {
         return;
     }
     let account_id = state.account_id.get_untracked();
@@ -1392,7 +1425,7 @@ fn open_compose(state: AggState) {
 fn compose_button(state: AggState) -> nsh_base::ButtonElement {
     button_primary_state(
         t("mailagg_ui.compose"),
-        move || !can_compose() || state.accounts.get().is_empty(),
+        move || state.busy.get() || !can_compose() || state.accounts.get().is_empty(),
         move || open_compose(state),
     )
 }
@@ -1811,9 +1844,10 @@ fn reader(state: AggState) -> View {
             let seen = detail.item.flags.contains("\\Seen");
             let starred = detail.item.flags.contains("\\Flagged");
             let subject = detail.item.subject.clone();
+            let delete_subject = subject.clone();
             let from = detail.item.from_addr.clone();
             let to = detail.item.to_addrs.clone();
-            let when = format_mail_time(detail.item.date_ts);
+            let sent_at = format_mail_time(detail.item.date_ts);
             let body = detail.body_text;
             let attachments = detail.attachments;
             view()
@@ -1832,12 +1866,13 @@ fn reader(state: AggState) -> View {
                         .border_b_1()
                         .border_color(move || theme().border)
                         .child(
-                            text(SharedString::from(subject))
+                            text(SharedString::from(subject.clone()))
                                 .w_full()
                                 .truncate()
                                 .text_size(px(16.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().foreground),
+                                .text_color(move || theme().foreground)
+                                .tooltip(text_tooltip(subject)),
                         )
                         .child(
                             view()
@@ -1861,7 +1896,7 @@ fn reader(state: AggState) -> View {
                                         .child(truncated_line(to, 12.0, FontWeight::NORMAL, true)),
                                 )
                                 .child(
-                                    text(SharedString::from(when))
+                                    text(SharedString::from(sent_at))
                                         .text_size(px(11.0))
                                         .text_color(move || theme().muted_foreground),
                                 ),
@@ -1870,20 +1905,22 @@ fn reader(state: AggState) -> View {
                             action_group()
                                 .w_full()
                                 .min_w(px(0.0))
-                                .child(button_secondary(
+                                .child(button_secondary_state(
                                     if seen {
                                         t("mailagg_ui.mark_unread")
                                     } else {
                                         t("mailagg_ui.mark_read")
                                     },
+                                    move || state.busy.get() || !can_write(),
                                     move || state.set_flags(id, Some(!seen), None),
                                 ))
-                                .child(button_secondary(
+                                .child(button_secondary_state(
                                     if starred {
                                         t("mailagg_ui.unstar")
                                     } else {
                                         t("mailagg_ui.star")
                                     },
+                                    move || state.busy.get() || !can_write(),
                                     move || state.set_flags(id, None, Some(!starred)),
                                 ))
                                 .child(button_secondary(t("mailagg_ui.reply"), move || {
@@ -1898,9 +1935,23 @@ fn reader(state: AggState) -> View {
                                         item.as_ref(),
                                     ))));
                                 }))
-                                .child(button_secondary(
+                                .child(button_danger_outline(
                                     t("mailagg_ui.delete_message"),
-                                    move || state.delete_message(id),
+                                    move || state.busy.get() || !can_write(),
+                                    move || {
+                                        state.open_confirmation(MailAction::DeleteMessage(
+                                            id,
+                                            delete_subject.clone(),
+                                        ))
+                                    },
+                                ))
+                                .child(when(
+                                    move || state.busy.get() && state.dialog.with(Option::is_none),
+                                    || {
+                                        status_badge(nsh_core::t!("infra4_processing"), || {
+                                            Tone::Info
+                                        })
+                                    },
                                 )),
                         ),
                 )
@@ -1940,7 +1991,11 @@ fn reader(state: AggState) -> View {
                                             .flex_wrap()
                                             .items_center()
                                             .child(col().child(truncated_line(
-                                                format!("{} ({} B)", att.filename, att.size),
+                                                format!(
+                                                    "{} ({})",
+                                                    att.filename,
+                                                    fmt_bytes(att.size.max(0) as u64)
+                                                ),
                                                 12.0,
                                                 FontWeight::NORMAL,
                                                 false,
@@ -2010,6 +2065,7 @@ fn draft_row(state: AggState, d: Draft) -> View {
         d.subject.clone()
     };
     let to = d.to_addrs.clone();
+    let delete_subject = subject.clone();
     let downloads = attachment_downloads(&d.attachments_json);
     table_row()
         .child(
@@ -2050,8 +2106,10 @@ fn draft_row(state: AggState, d: Draft) -> View {
                 ))
                 .child(button_danger_outline(
                     t("mailagg_ui.delete_draft"),
-                    move || !can_write(),
-                    move || state.delete_draft(id),
+                    move || state.busy.get() || !can_write(),
+                    move || {
+                        state.open_confirmation(MailAction::DeleteDraft(id, delete_subject.clone()))
+                    },
                 )),
         )
 }
@@ -2127,6 +2185,7 @@ fn outbox_row(state: AggState, item: OutboxItem) -> View {
         item.subject.clone()
     };
     let to = item.to_addrs.clone();
+    let cancel_subject = subject.clone();
     let last_error = item.last_error.clone();
     let downloads = attachment_downloads(&item.attachments_json);
     let mut subject_cell = col()
@@ -2157,14 +2216,19 @@ fn outbox_row(state: AggState, item: OutboxItem) -> View {
                 .max_w(px(190.0))
                 .justify_end()
                 .child(button_secondary_state(
-                    t("mailagg_ui.retry_send"),
-                    move || !is_failed || !can_send(),
+                    working_label(t("mailagg_ui.retry_send"), move || {
+                        state.busy.get() && state.dialog.with(Option::is_none)
+                    }),
+                    move || state.busy.get() || !is_failed || !can_send(),
                     move || state.retry_outbox(id),
                 ))
                 .child(button_danger_outline(
                     t("mailagg_ui.cancel_send"),
-                    move || !can_cancel || !can_send(),
-                    move || state.cancel_outbox(id),
+                    move || state.busy.get() || !can_cancel || !can_send(),
+                    move || {
+                        state
+                            .open_confirmation(MailAction::CancelOutbox(id, cancel_subject.clone()))
+                    },
                 )),
         )
 }
@@ -2172,7 +2236,7 @@ fn outbox_row(state: AggState, item: OutboxItem) -> View {
 fn add_account_button(state: AggState) -> nsh_base::ButtonElement {
     button_secondary_state(
         t("mailagg_ui.add_account"),
-        move || !can_manage(),
+        move || state.busy.get() || !can_manage(),
         move || {
             let providers = state.providers.get_untracked();
             state.dialog.set(Some(AggDialog::Account(AccountEditor::new(
@@ -2195,10 +2259,10 @@ fn accounts_body(state: AggState) -> View {
                 .child(add_account_button(state))
                 .child(dynamic(move || {
                     state.fixtures.get().then(|| {
-                        button_secondary_state(
+                        button_danger_outline(
                             t("mailagg_ui.reset_demo"),
-                            move || !can_manage(),
-                            move || state.reset_demo(),
+                            move || state.busy.get() || !can_manage(),
+                            move || state.open_confirmation(MailAction::ResetDemo),
                         )
                     })
                 }))
@@ -2253,7 +2317,7 @@ fn account_row(state: AggState, acc: Account) -> View {
     let enabled = acc.enabled;
     let edit_acc = acc.clone();
     let delete_name = acc.name.clone();
-    let title = format!("{name} <{email}>");
+    let title = name;
     let mut sync_cell = view()
         .min_w(px(0.0))
         .max_w(px(260.0))
@@ -2280,6 +2344,10 @@ fn account_row(state: AggState, acc: Account) -> View {
                         .text_color(move || theme().foreground)
                         .tooltip(text(title)),
                 )
+                .child(copyable_value(
+                    email,
+                    &nsh_core::t!("platform5_email_address"),
+                ))
                 .child(status_badge(
                     if provider_empty {
                         "-".to_string()
@@ -2307,7 +2375,7 @@ fn account_row(state: AggState, acc: Account) -> View {
                 .justify_end()
                 .child(button_secondary_state(
                     t("mailagg_ui.edit_account"),
-                    move || !can_manage(),
+                    move || state.busy.get() || !can_manage(),
                     move || {
                         state.dialog.set(Some(AggDialog::Account(AccountEditor::new(
                             Some(&edit_acc),
@@ -2316,22 +2384,22 @@ fn account_row(state: AggState, acc: Account) -> View {
                     },
                 ))
                 .child(button_secondary_state(
-                    t("mailagg_ui.sync_now"),
+                    working_label(t("mailagg_ui.sync_now"), move || {
+                        state.busy.get() && state.dialog.with(Option::is_none)
+                    }),
                     move || state.busy.get() || !can_manage(),
                     move || state.sync(id),
                 ))
                 .child(button_secondary_state(
                     t("mailagg_ui.test_connection"),
-                    move || !can_manage(),
+                    move || state.busy.get() || !can_manage(),
                     move || state.test_connection(id),
                 ))
                 .child(button_danger_outline(
                     nsh_core::t!("common.delete"),
-                    move || !can_manage(),
+                    move || state.busy.get() || !can_manage(),
                     move || {
-                        state
-                            .dialog
-                            .set(Some(AggDialog::DeleteAccount(id, delete_name.clone())));
+                        state.open_confirmation(MailAction::DeleteAccount(id, delete_name.clone()))
                     },
                 )),
         )
@@ -2492,7 +2560,7 @@ fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
                     .find(|a| a.id == id)
                     .map(|a| a.name)
                     .unwrap_or_default();
-                state.dialog.set(Some(AggDialog::DeleteAccount(id, name)));
+                state.open_confirmation(MailAction::DeleteAccount(id, name));
             },
         ));
     }
@@ -2553,7 +2621,12 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(label(format!("{} ({} B)", att.filename, att.size)))
+                    .child(truncated_line(
+                        format!("{} ({})", att.filename, fmt_bytes(att.size.max(0) as u64)),
+                        12.0,
+                        FontWeight::NORMAL,
+                        true,
+                    ))
                     .child(button_secondary(t("mailagg_ui.remove"), move || {
                         let mut current = remove_ed.attachments.get_untracked();
                         current.retain(|a| a.token != token);
@@ -2621,16 +2694,18 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
     let footer = action_group()
         .w_full()
         .justify_end()
-        .child(button_secondary(nsh_core::t!("common.cancel"), move || {
-            cancel_close()
-        }))
         .child(button_secondary_state(
-            t("mailagg_ui.save_draft"),
+            nsh_core::t!("common.cancel"),
+            move || state.busy.get(),
+            move || cancel_close(),
+        ))
+        .child(button_secondary_state(
+            working_label(t("mailagg_ui.save_draft"), move || state.busy.get()),
             move || state.busy.get() || !can_write(),
             move || state.save_draft(ed),
         ))
         .child(button_primary_state(
-            t("mailagg_ui.compose"),
+            working_label(t("mailagg_ui.compose"), move || state.busy.get()),
             move || state.busy.get() || !can_send(),
             move || state.send(ed),
         ));
@@ -2657,47 +2732,72 @@ fn attachment_downloads(raw: &str) -> View {
         .children(refs.into_iter().map(|att| {
             let url = format!("{}/api/v1/mail/uploads/{}", crate::api_base(), att.token);
             button_secondary(
-                format!("📎 {} ({} B)", att.filename, att.size),
+                format!(
+                    "📎 {} ({})",
+                    att.filename,
+                    fmt_bytes(att.size.max(0) as u64)
+                ),
                 move || open_url(&url),
             )
         }))
 }
 
-fn delete_account_modal(state: AggState, id: i64, name: String) -> impl IntoElement {
+fn confirm_modal(state: AggState, action: MailAction) -> impl IntoElement {
+    let (title, target, scope) = match &action {
+        MailAction::DeleteAccount(_, name) => (
+            t("mailagg_ui.delete_account_title"),
+            nsh_core::t!("mailagg_ui.delete_account_desc", name = name.as_str()),
+            t("platform3_mailagg_delete_account_subtitle"),
+        ),
+        MailAction::DeleteMessage(_, subject) => (
+            t("mailagg_ui.delete_message"),
+            subject.clone(),
+            nsh_core::t!("platform5_mail_message_scope"),
+        ),
+        MailAction::DeleteDraft(_, subject) => (
+            t("mailagg_ui.delete_draft"),
+            subject.clone(),
+            nsh_core::t!("platform5_mail_draft_scope"),
+        ),
+        MailAction::CancelOutbox(_, subject) => (
+            t("mailagg_ui.cancel_send"),
+            subject.clone(),
+            nsh_core::t!("platform5_mail_cancel_scope"),
+        ),
+        MailAction::ResetDemo => (
+            t("mailagg_ui.reset_demo"),
+            String::new(),
+            nsh_core::t!("platform5_mail_demo_scope"),
+        ),
+    };
+    let busy = move || state.busy.get();
+    let close = Rc::new(move || {
+        if !state.busy.get_untracked() {
+            state.error.set(None);
+            state.dialog.set(None);
+        }
+    });
+    let cancel = close.clone();
     let body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
-        .child(status_badge(t("mailagg_ui.accounts"), || Tone::Danger))
-        .child(inline_alert(
-            SharedString::from(nsh_core::t!(
-                "mailagg_ui.delete_account_desc",
-                name = name.clone()
-            )),
-            || Tone::Danger,
-        ));
+        .when(!target.is_empty(), |v| {
+            v.child(truncated_line(target, 13.0, FontWeight::MEDIUM, false))
+        })
+        .child(inline_alert(scope, || Tone::Danger))
+        .child(dynamic(move || state.error.get().map(error_state)));
     let footer = action_group()
-        .w_full()
-        .justify_end()
         .child(button_secondary_state(
             nsh_core::t!("common.cancel"),
-            move || state.busy.get(),
-            move || state.dialog.set(None),
+            busy,
+            move || cancel(),
         ))
-        .child(button_danger_outline(
-            nsh_core::t!("common.delete"),
-            move || state.busy.get(),
-            move || state.delete_account(id),
-        ));
-    modal_shell(
-        state,
-        t("mailagg_ui.delete_account_title"),
-        Some(t("platform3_mailagg_delete_account_subtitle")),
-        440.0,
-        body,
-        footer,
-    )
+        .child(danger_confirmation(title.clone(), busy, move || {
+            state.confirm(action.clone())
+        }));
+    modal_frame(ModalFrame::new(title, 440.0, close, body).footer(footer))
 }
 
 fn form_cell(control: impl IntoElement) -> View {

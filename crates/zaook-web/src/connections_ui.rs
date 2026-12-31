@@ -1,23 +1,23 @@
 use std::rc::Rc;
 
 use nsh_base::{SelectItem, theme};
-use nsh_core::prelude::*;
+use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
     api_delete_ok_authed, api_get_authed, api_post_ok_authed, api_put_authed,
-    hub_ui::{muted_text, stamp},
+    hub_ui::{copyable_value, danger_confirmation, muted_text, stamp, working_label},
     icons::Icon,
     ui::{
-        ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
-        button_secondary_state, choice_field, field_group, filter_chip, icon_button,
-        icon_button_danger, inline_alert, modal_frame, password_field, status_badge, text_field,
+        ModalFrame, Tone, button_primary_state, button_secondary, button_secondary_state,
+        choice_field, field_group, filter_chip, icon_button, icon_button_danger, inline_alert,
+        modal_frame, password_field, status_badge, text_field,
     },
     ui_layout::{
         PAGE_GAP, SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell,
-        form_grid, loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, th,
-        toolbar,
+        form_grid, loading_state, page_shell, table_head, table_panel, table_row, td, td_muted,
+        text_tooltip, th, toolbar,
     },
 };
 
@@ -137,6 +137,7 @@ struct State {
     busy: Signal<bool>,
     checking: Signal<Option<i64>>,
     error: Signal<String>,
+    notice: Signal<Option<String>>,
     dialog: Signal<Option<Dialog>>,
     expanded: Signal<Option<i64>>,
     checks: Signal<Option<Rc<ChecksData>>>,
@@ -176,6 +177,7 @@ impl State {
 
     fn open(self, dialog: Dialog) {
         self.error.set(String::new());
+        self.notice.set(None);
         self.dialog.set(Some(dialog));
     }
 
@@ -186,13 +188,14 @@ impl State {
         }
     }
 
-    fn complete(self, result: Result<(), String>) {
+    fn complete(self, result: Result<(), String>, notice: String) {
         self.busy.set(false);
         self.checking.set(None);
         match result {
             Err(message) => self.error.set(message),
             Ok(()) => {
                 self.close();
+                self.notice.set(Some(notice));
                 self.refresh();
             }
         }
@@ -204,13 +207,14 @@ impl State {
         }
         self.busy.set(true);
         self.error.set(String::new());
+        self.notice.set(None);
         self.checking.set(Some(id));
         crate::spawn_root(self.owner, async move {
             let result = api_post_ok_authed(&format!("{API}/{id}/test"), &json!({})).await;
             if result.is_err() && self.expanded.get_untracked() == Some(id) {
                 self.load_checks(id);
             }
-            self.complete(result);
+            self.complete(result, t!("platform5_connection_tested"));
         });
     }
 
@@ -256,6 +260,7 @@ impl State {
             return;
         }
         self.busy.set(true);
+        self.error.set(String::new());
         crate::spawn_root(self.owner, async move {
             let result = api_delete_ok_authed(&format!("{API}/{id}")).await;
             if result.is_ok() && self.expanded.get_untracked() == Some(id) {
@@ -264,7 +269,7 @@ impl State {
                 self.checks.set(None);
                 self.checks_error.set(String::new());
             }
-            self.complete(result);
+            self.complete(result, t!("platform5_connection_deleted"));
         });
     }
 }
@@ -335,6 +340,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         busy: signal(false),
         checking: signal(None),
         error: signal(String::new()),
+        notice: signal(None),
         dialog: signal(None),
         expanded: signal(None),
         checks: signal(None),
@@ -373,13 +379,17 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             ))
         });
     let actions = action_group()
-        .child(icon_button(
-            Icon::Refresh,
-            "刷新连接".into(),
-            || false,
-            move || state.busy.get(),
-            move || state.refresh(),
-        ))
+        .child(
+            icon_button(
+                Icon::Refresh,
+                "刷新连接".into(),
+                || false,
+                move || state.busy.get(),
+                move || state.refresh(),
+            )
+            .disabled(move || state.busy.get())
+            .tooltip(text_tooltip("刷新连接")),
+        )
         .child(button_primary_state(
             "添加连接",
             move || {
@@ -413,12 +423,21 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             move || error_state(move || state.error.get()),
         ))
         .child(dynamic(move || {
-            let Some(data) = state.data.get() else {
-                return state
-                    .busy
-                    .get()
-                    .then(|| loading_state("正在读取连接…").into_element());
-            };
+            state
+                .notice
+                .get()
+                .map(|notice| inline_alert(notice, || Tone::Success))
+        }))
+        .child(when(
+            move || {
+                state.busy.get()
+                    && state.dialog.with(Option::is_none)
+                    && state.checking.with(Option::is_none)
+            },
+            || loading_state("正在读取连接…"),
+        ))
+        .child(dynamic(move || {
+            let data = state.data.get()?;
             let filter = state.filter.get();
             let wide = wide.get();
             let mut body = view()
@@ -609,11 +628,6 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
         .iter()
         .find(|(k, _)| *k == a.kind)
         .map_or("服务", |(_, label)| *label);
-    let mut detail = format!("#{id}");
-    if !a.account.is_empty() {
-        detail.push_str(" · ");
-        detail.push_str(&a.account);
-    }
     let mut identity = column()
         .child(
             view()
@@ -626,14 +640,13 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
                 .child(td(a.name.clone()))
                 .child(status_badge(kind, || Tone::Info)),
         )
-        .child(
-            text(detail.clone())
-                .max_w_full()
-                .truncate()
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground)
-                .tooltip(text(detail)),
-        );
+        .child(copyable_value(id.to_string(), &t!("platform5_id")));
+    if !a.account.is_empty() {
+        identity = identity.child(copyable_value(
+            a.account.clone(),
+            &t!("platform5_account_id"),
+        ));
+    }
     if !a.resource_scope.is_empty() {
         identity = identity.child(
             text(format!("范围：{}", a.resource_scope))
@@ -762,20 +775,27 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
             move || state.open(Dialog::Import(id)),
         ));
     }
+    let edit = format!("编辑 {}", a.name);
+    let delete = format!("删除 {}", a.name);
     actions = actions
-        .child(icon_button(
-            Icon::Pencil,
-            format!("编辑 {}", a.name),
-            || false,
-            disabled,
-            move || state.open(Dialog::Edit(Some(id))),
-        ))
-        .child(icon_button_danger(
-            Icon::Trash2,
-            format!("删除 {}", a.name),
-            disabled,
-            move || state.open(Dialog::Remove(id)),
-        ));
+        .child(
+            icon_button(
+                Icon::Pencil,
+                edit.clone(),
+                || false,
+                disabled,
+                move || state.open(Dialog::Edit(Some(id))),
+            )
+            .disabled(disabled)
+            .tooltip(text_tooltip(edit)),
+        )
+        .child(
+            icon_button_danger(Icon::Trash2, delete.clone(), disabled, move || {
+                state.open(Dialog::Remove(id))
+            })
+            .disabled(disabled)
+            .tooltip(text_tooltip(delete)),
+        );
     let row = if wide {
         table_row()
             .child(identity)
@@ -951,7 +971,10 @@ fn mail_table(accounts: &[Mailbox], wide: bool) -> View {
                     .child(td(m.name.clone()))
                     .child(status_badge(m.provider.clone(), || Tone::Info)),
             )
-            .child(td_muted(m.email.clone()));
+            .child(copyable_value(
+                m.email.clone(),
+                &t!("platform5_email_address"),
+            ));
         let mut status = column().child(status_badge(label, move || tone));
         if let Some(ts) = m.last_sync_at {
             status = status.child(td_muted(format!("最近同步 {}", stamp(ts))));
@@ -1092,7 +1115,7 @@ impl Form {
                     state.filter.set("");
                 }
             }
-            state.complete(result);
+            state.complete(result, t!("platform5_connection_saved"));
         });
     }
 }
@@ -1203,10 +1226,13 @@ fn rotate_dialog(state: State, item: &Account) -> impl IntoElement {
         }
         state.busy.set(true);
         state.error.set(String::new());
-        token.set(String::new());
         crate::spawn_root(state.owner, async move {
             let body = json!({"revision":revision,"token":new_token});
-            state.complete(api_post_ok_authed(&format!("{API}/{id}/rotate"), &body).await);
+            let result = api_post_ok_authed(&format!("{API}/{id}/rotate"), &body).await;
+            if result.is_ok() {
+                token.set(String::new());
+            }
+            state.complete(result, t!("platform5_connection_rotated"));
         });
     };
     let note = if item.kind == "cloudflare" {
@@ -1222,17 +1248,13 @@ fn rotate_dialog(state: State, item: &Account) -> impl IntoElement {
     modal_frame(
         ModalFrame::new("轮换令牌", 460.0, Rc::new(move || state.close()), body)
             .subtitle("替换后需重新测试；原令牌的验证与限流快照将清除。")
-            .footer(dialog_actions(state).child(button_primary_state(
-                move || {
-                    if state.busy.get() {
-                        "替换中…".to_string()
-                    } else {
-                        "确认替换".to_string()
-                    }
-                },
-                move || state.busy.get() || token.with(String::is_empty),
-                save,
-            ))),
+            .footer(dialog_actions(state).child(dynamic(move || {
+                if !state.busy.get() && token.with(String::is_empty) {
+                    button_secondary_state("确认替换", || true, || {}).into_element()
+                } else {
+                    danger_confirmation("确认替换", move || state.busy.get(), save).into_element()
+                }
+            }))),
     )
 }
 
@@ -1320,7 +1342,10 @@ fn muse_dialog(state: State, item: &Account) -> impl IntoElement {
         state.error.set(String::new());
         let body = json!({"revision":revision,"allowance":usage});
         crate::spawn_root(state.owner, async move {
-            state.complete(api_post_ok_authed(&format!("{API}/{id}/usage/muse"), &body).await);
+            state.complete(
+                api_post_ok_authed(&format!("{API}/{id}/usage/muse"), &body).await,
+                t!("platform5_connection_imported"),
+            );
         });
     };
     let body=view().w_full().min_w(px(0.0)).flex_col().gap(px(SECTION_GAP))
@@ -1342,7 +1367,7 @@ fn muse_dialog(state: State, item: &Account) -> impl IntoElement {
         )
         .subtitle("仅导入 CLI 返回的两段用量快照，不覆盖个人助手额度。")
         .footer(dialog_actions(state).child(button_primary_state(
-            "确认导入",
+            working_label("确认导入", move || state.busy.get()),
             move || state.busy.get() || raw.with(String::is_empty),
             save,
         ))),
@@ -1384,7 +1409,10 @@ fn import_dialog(state: State, item: &Account) -> impl IntoElement {
         state.busy.set(true);
         state.error.set(String::new());
         crate::spawn_root(state.owner, async move {
-            state.complete(api_post_ok_authed(&format!("{API}/{id}/usage/import"), &body).await);
+            state.complete(
+                api_post_ok_authed(&format!("{API}/{id}/usage/import"), &body).await,
+                t!("platform5_connection_imported"),
+            );
         });
     };
     let field = |label: &str, hint: &str, value: Signal<String>| {
@@ -1410,7 +1438,11 @@ fn import_dialog(state: State, item: &Account) -> impl IntoElement {
     modal_frame(
         ModalFrame::new("离线导入额度", 560.0, Rc::new(move || state.close()), body)
             .subtitle("从供应商导出的 JSON 映射额度字段；仅发送数值、单位、周期与重置日。")
-            .footer(dialog_actions(state).child(button_primary_state("确认导入", busy, save))),
+            .footer(dialog_actions(state).child(button_primary_state(
+                working_label("确认导入", busy),
+                busy,
+                save,
+            ))),
     )
 }
 
@@ -1439,7 +1471,7 @@ fn confirm_remove(state: State, item: &Account) -> impl IntoElement {
     modal_frame(
         ModalFrame::new("删除连接", 420.0, Rc::new(move || state.close()), body)
             .subtitle("删除后无法恢复，请确认连接名称与类型。")
-            .footer(dialog_actions(state).child(button_danger_outline(
+            .footer(dialog_actions(state).child(danger_confirmation(
                 "删除连接",
                 move || state.busy.get(),
                 move || state.remove(id),
