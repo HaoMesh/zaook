@@ -119,6 +119,44 @@ Nginx 渲染顺序与规则（位于 `auth_basic` / `allow` / `deny` 之后、�
 - 启用 WAF 会输出 `server_tokens off;`，请勿在 `settings.extra` 中再写 `server_tokens`，避免 Nginx 报重复指令错误。
 - 内置规则是站点级基线防护，不替代应用自身鉴权、输入校验与补丁管理。
 
+## `settings.rate_limit` 字段（请求速率限制 / 防 CC）
+
+对标 2026 Nginx 安全基线的请求速率限制（`limit_req_zone` + `limit_req`），用于缓解暴力探测与 CC 冲击；网页端位于「配置」标签的「WAF 与安全响应头」区块内的「请求速率限制」控件（开关 + `5 / 10 / 30 / 60 rps` 快捷芯片 + 自定义 rps 与 burst 输入）。
+
+| 字段 | 类型 | 默认 | 说明 / 校验 |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | 仅当此项与站点 `enabled` 同时为真时渲染站点级 `limit_req` 指令 |
+| `requests_per_sec` | u16 | `10` | 启用时须为 `1..=1000`，对应全局 `rate=<N>r/s`；非法返回 400 `website_rate_limit` |
+| `burst` | u16 | `20` | 启用时须为 `0..=1000`，对应 `burst=<N> nodelay`；非法返回 400 `website_rate_limit` |
+
+关闭时的归一化：`enabled == false` 时整个 `rate_limit` 重置为默认值（`requests_per_sec = 10`、`burst = 20`），不因禁用状态残留脏配置报错或渲染。
+
+### 站点级指令渲染
+
+在所有已启用且开启速率限制的站点 server 块内（`auth_basic` / `allow` / `deny` / WAF / 安全响应头之后、正文 location 之前）输出：
+
+```nginx
+limit_req zone=zaook_rl_<name> burst=<burst> nodelay;
+limit_req_status 429;
+```
+
+zone 名为 `zaook_rl_<site_name>`，由已通过 `valid_name` 校验（`[a-z0-9-]`）的站点名将 `-` 替换为 `_` 得到，适配 Nginx zone 标识符；`nodelay` 表示突发请求立即处理而不排队，超过 `burst` 的请求直接返回 `429`。预览新站接口 `/website/preview` 使用同一渲染函数，可在保存前看到最终指令。
+
+### 全局 zone 文件与回滚
+
+Debian/Ubuntu 默认 `/etc/nginx/nginx.conf` 的 `http { include /etc/nginx/conf.d/*.conf; }` 会加载全局 zone 文件 `<ZAOOK_WEBSITE_CONF_DIR>/zaook-rate-limits.conf`（默认 `/etc/nginx/conf.d/zaook-rate-limits.conf`）：
+
+```nginx
+# Managed by zaook website module (global limit_req_zone). Do not edit by hand.
+limit_req_zone $binary_remote_addr zone=zaook_rl_blog:1m rate=10r/s;
+limit_req_zone $binary_remote_addr zone=zaook_rl_api:1m rate=30r/s;
+```
+
+- 由面板根据数据库中最新站点集合（含本次候选站点）自动生成，按 zone 名排序去重；以 `$binary_remote_addr` 为键、每 IP 1 MiB 共享内存区。
+- 写入采用同目录临时文件 + `rename` 原子替换（`0644`），捕获前拒绝软链接与非普通文件；全程在 `SITE_CHANGES` 锁内执行。
+- `create` / `update` / `set_enabled`（启用、停用）/ `remove` 均先捕获 `zaook-rate-limits.conf` 与站点 conf 快照，再写全局 zone 文件、写站点 conf、`nginx -t`、`nginx -s reload`；任一步失败同时恢复全局 zone 文件与站点 conf 快照并回滚数据库事务（若已 reload 则对恢复后的配置再次校验并重载），保证 `nginx -t` 始终通过。
+- 即使没有任何启用速率限制的站点，仍保留仅含注释头的空文件，绝不删除 nginx.conf 的 include 文件，避免 reload 风险。
+
 ### 规则自测与 403/405 命中统计
 
 - **规则自测**：网页端「配置」标签的 WAF 区块下新增「规则自测」卡片，默认方法 `GET`、URI `/`，可填写查询串与 User-Agent；点击「测试规则」时以当前草稿的 `waf` 配置快照调用 `POST /api/v1/website/waf/test`，展示放行（`Tone::Success`）或拦截（`Tone::Danger` + 状态码 + 规则 key 文案，如 `website.waf_rule_injection`）。后端 `rules::evaluate_waf` 是纯函数，仅按与 `render_protection` 一致的固定规则本地计算首个命中项，**不发起真实 HTTP 请求**，也不编译用户提供的正则。
@@ -222,6 +260,8 @@ export KEY='VALUE'
 | `website_waf_query_len` | 查询串长度上限不是 `0` 且不在 `64..=8192` |
 | `website_waf_header_kb` | 请求头缓冲区不是 `0` 且不在 `4..=64` |
 | `website_waf_test_invalid` | WAF 自测请求字段超长、含控制字符或 `method` 不匹配 `[A-Za-z]{3,16}` |
+| `website_rate_limit` | 启用速率限制时 `requests_per_sec` 不在 `1..=1000` 或 `burst` 不在 `0..=1000` |
+| `website_rate_limit_path` | 全局 `zaook-rate-limits.conf` 或其临时文件为软链接/非普通文件 |
 | `app_invalid_action` | 应用操作不是 start/stop/restart |
 | `website_not_runtime` | 对非托管应用站点执行应用操作或读取应用日志 |
 | `website_disabled` | 站点已禁用时执行应用启停 |
