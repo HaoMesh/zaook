@@ -467,6 +467,31 @@ fn actions() -> View {
     action_group().w(px(124.0)).flex_none().justify_end()
 }
 
+fn account_header() -> View {
+    table_head()
+        .child(col().child(th(nsh_core::t!("ftp.username"))))
+        .child(col().child(th(nsh_core::t!("ftp.home_dir"))))
+        .child(
+            view()
+                .w(px(80.0))
+                .flex_none()
+                .child(th(nsh_core::t!("ftp.permissions"))),
+        )
+        .child(
+            view()
+                .w(px(150.0))
+                .flex_none()
+                .child(th(nsh_core::t!("ftp.allowed_ips"))),
+        )
+        .child(
+            view()
+                .w(px(76.0))
+                .flex_none()
+                .child(th(nsh_core::t!("ftp.status"))),
+        )
+        .child(actions().child(th(nsh_core::t!("ftp.actions"))))
+}
+
 fn section_label(label: String) -> View {
     view().w_full().child(
         text(SharedString::from(label))
@@ -506,30 +531,7 @@ fn body_view(state: FtpState) -> View {
     let disabled = move || state.loading.get() || state.busy.get() || read_only();
     let status_section = dynamic(move || state.status.get().map(|st| status_card(state, st)));
     let accounts_table = table_panel()
-        .child(
-            table_head()
-                .child(col().child(th(nsh_core::t!("ftp.username"))))
-                .child(col().child(th(nsh_core::t!("ftp.home_dir"))))
-                .child(
-                    view()
-                        .w(px(80.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("ftp.permissions"))),
-                )
-                .child(
-                    view()
-                        .w(px(150.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("ftp.allowed_ips"))),
-                )
-                .child(
-                    view()
-                        .w(px(76.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("ftp.status"))),
-                )
-                .child(actions().child(th(nsh_core::t!("ftp.actions")))),
-        )
+        .child(when(|| window().width.0 >= 720.0, account_header))
         .child(dynamic(move || {
             if state.loading.get() {
                 return loading_state(nsh_core::t!("ftp.loading"));
@@ -540,15 +542,23 @@ fn body_view(state: FtpState) -> View {
                         return view();
                     }
                     return empty_state(
-                        nsh_core::t!("ftp.empty_accounts"),
+                        nsh_core::t!("infra3_ftp_empty_accounts_title"),
                         Some(nsh_core::t!("ftp.empty_accounts_desc")),
-                        None,
+                        Some(
+                            button_primary_state(
+                                nsh_core::t!("ftp.create_account"),
+                                disabled,
+                                move || state.edit(None),
+                            )
+                            .into_element(),
+                        ),
                     );
                 }
+                let narrow = window().width.0 < 720.0;
                 view()
                     .w_full()
                     .flex_col()
-                    .children(items.iter().map(|item| account_row(state, item)))
+                    .children(items.iter().map(|item| account_row(state, item, narrow)))
             })
         }));
 
@@ -702,13 +712,76 @@ fn permissions_badge(permissions: &str) -> View {
     status_badge(permissions_label(permissions), move || tone)
 }
 
-fn account_row(state: FtpState, item: &FtpAccount) -> View {
+fn account_row(state: FtpState, item: &FtpAccount, narrow: bool) -> View {
     let id = item.id;
     let name = item.username.clone();
     let data = Rc::new(item.clone());
     let edit = data.clone();
     let del_name = name.clone();
     let toggle_name = name.clone();
+    let allowed = if item.allowed_ips.is_empty() {
+        nsh_core::t!("ftp.all_ips")
+    } else {
+        item.allowed_ips.join(", ")
+    };
+    let controls = action_group()
+        .child(icon_button(
+            Icon::Pencil,
+            nsh_core::t!("ftp.edit"),
+            || false,
+            read_only,
+            move || state.edit(Some(&edit)),
+        ))
+        .child(icon_button(
+            if item.enabled {
+                Icon::EyeOff
+            } else {
+                Icon::Check
+            },
+            if item.enabled {
+                nsh_core::t!("ftp.disable")
+            } else {
+                nsh_core::t!("ftp.enable")
+            },
+            || false,
+            read_only,
+            move || {
+                state.notice.set(None);
+                let target = if data.enabled {
+                    ActionTarget::Disable(id, toggle_name.clone())
+                } else {
+                    ActionTarget::Enable(id, toggle_name.clone())
+                };
+                state.dialog.set(Some(Dialog::Confirm(target)));
+            },
+        ))
+        .child(icon_button_danger(
+            Icon::Trash2,
+            nsh_core::t!("ftp.delete"),
+            read_only,
+            move || {
+                state.notice.set(None);
+                state.dialog.set(Some(Dialog::Confirm(ActionTarget::Delete(
+                    id,
+                    del_name.clone(),
+                ))));
+            },
+        ));
+    if narrow {
+        return table_row()
+            .flex_col()
+            .items_start()
+            .gap(px(6.0))
+            .child(
+                action_group()
+                    .child(td(item.username.clone()))
+                    .child(enabled_badge(item.enabled))
+                    .child(permissions_badge(&item.permissions)),
+            )
+            .child(td_muted(item.home_dir.clone()))
+            .child(td_muted(allowed))
+            .child(controls);
+    }
     table_row()
         .child(col().child(td(item.username.clone())))
         .child(col().child(td_muted(item.home_dir.clone())))
@@ -718,67 +791,14 @@ fn account_row(state: FtpState, item: &FtpAccount) -> View {
                 .flex_none()
                 .child(permissions_badge(&item.permissions)),
         )
-        .child(
-            view()
-                .w(px(150.0))
-                .flex_none()
-                .child(td_muted(if item.allowed_ips.is_empty() {
-                    nsh_core::t!("ftp.all_ips")
-                } else {
-                    item.allowed_ips.join(", ")
-                })),
-        )
+        .child(view().w(px(150.0)).flex_none().child(td_muted(allowed)))
         .child(
             view()
                 .w(px(76.0))
                 .flex_none()
                 .child(enabled_badge(item.enabled)),
         )
-        .child(
-            actions()
-                .child(icon_button(
-                    Icon::Pencil,
-                    nsh_core::t!("ftp.edit"),
-                    || false,
-                    read_only,
-                    move || state.edit(Some(&edit)),
-                ))
-                .child(icon_button(
-                    if item.enabled {
-                        Icon::EyeOff
-                    } else {
-                        Icon::Check
-                    },
-                    if item.enabled {
-                        nsh_core::t!("ftp.disable")
-                    } else {
-                        nsh_core::t!("ftp.enable")
-                    },
-                    || false,
-                    read_only,
-                    move || {
-                        state.notice.set(None);
-                        let target = if data.enabled {
-                            ActionTarget::Disable(id, toggle_name.clone())
-                        } else {
-                            ActionTarget::Enable(id, toggle_name.clone())
-                        };
-                        state.dialog.set(Some(Dialog::Confirm(target)));
-                    },
-                ))
-                .child(icon_button_danger(
-                    Icon::Trash2,
-                    nsh_core::t!("ftp.delete"),
-                    read_only,
-                    move || {
-                        state.notice.set(None);
-                        state.dialog.set(Some(Dialog::Confirm(ActionTarget::Delete(
-                            id,
-                            del_name.clone(),
-                        ))));
-                    },
-                )),
-        )
+        .child(actions().child(controls))
 }
 
 fn permission_chips(selected: Signal<String>, state: FtpState) -> View {
@@ -949,21 +969,34 @@ fn confirm_modal(state: FtpState, target: ActionTarget) -> impl IntoElement {
             .text_size(px(13.0))
             .text_color(move || theme().foreground),
     );
-    let footer = action_group()
+    let deleting = matches!(&target, ActionTarget::Delete(..));
+    let delete_target = target.clone();
+    let normal_target = target;
+    let mut footer = action_group()
         .w_full()
         .justify_end()
         .child(button_secondary_state(
             nsh_core::t!("common.cancel"),
             move || state.busy.get(),
             move || cancel(),
-        ))
-        .child(
+        ));
+    if deleting {
+        footer = footer.child(
             view()
                 .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
                 .child(button_danger(title.clone(), move || {
-                    state.confirm_action(target.clone())
+                    if !state.busy.get_untracked() {
+                        state.confirm_action(delete_target.clone());
+                    }
                 })),
         );
+    } else {
+        footer = footer.child(button_primary_state(
+            title.clone(),
+            move || state.busy.get(),
+            move || state.confirm_action(normal_target.clone()),
+        ));
+    }
     modal_frame(ModalFrame::new(title, 440.0, on_close, body).footer(footer))
 }
 

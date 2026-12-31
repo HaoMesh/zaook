@@ -126,7 +126,11 @@ fn f2b_body(st: F2b, data: Rc<F2bStatus>, disabled: impl Fn() -> bool + Copy + '
     } else {
         (t!("firewall.inactive"), Tone::Danger)
     };
-    let mut actions = action_group();
+    let mut actions = action_group().child(button_secondary_state(
+        t!("common.refresh"),
+        move || st.busy.get(),
+        move || st.load(),
+    ));
     if data.available {
         actions = actions.child(button_secondary_state(
             t!("firewall.f2b_reload"),
@@ -264,7 +268,11 @@ fn jail_view(st: F2b, jail: &Jail, disabled: impl Fn() -> bool + Copy + 'static)
         });
         body = body.child(
             table_panel()
-                .child(table_head().child(col().child(th(t!("firewall.f2b_banned_ips")))))
+                .child(
+                    table_head()
+                        .child(col().child(th(t!("firewall.f2b_banned_ips"))))
+                        .child(fixed(80.0).justify_end().child(th(t!("firewall.actions")))),
+                )
                 .child(view().w_full().flex_col().children(rows)),
         );
     }

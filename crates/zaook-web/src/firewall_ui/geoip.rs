@@ -282,7 +282,14 @@ fn geo_body(st: Geo, data: Rc<GeoStatus>, disabled: impl Fn() -> bool + Copy + '
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
-        .child(toolbar(head, action_group()))
+        .child(toolbar(
+            head,
+            action_group().child(button_secondary_state(
+                t!("common.refresh"),
+                move || st.busy.get(),
+                move || st.load(),
+            )),
+        ))
         .child(inline_alert(t!("firewall.geoip_hint"), || Tone::Info));
     if !data.detail.is_empty() {
         panel = panel.child(inline_alert(data.detail.clone(), move || tone));

@@ -10,13 +10,13 @@ use serde_json::{Value, json};
 use crate::icons::Icon;
 use crate::ui::choice_field;
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state,
-    button_secondary_state, card, field_group, filter_chip, icon_button, icon_button_danger,
-    inline_alert, modal_frame, status_badge, text_field,
+    ModalFrame, Tone, button_danger, button_primary_state, button_secondary_state, card,
+    field_group, filter_chip, icon_button, icon_button_danger, inline_alert, modal_frame,
+    status_badge, text_field,
 };
 use crate::ui_layout::{
     SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
-    page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
+    loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
 };
 
 mod drill;
@@ -247,6 +247,15 @@ fn kind_label(kind: &str) -> String {
         "website" => nsh_core::t!("backups.kind_website").to_string(),
         "database" => nsh_core::t!("backups.kind_database").to_string(),
         other => other.to_string(),
+    }
+}
+
+fn kind_tone(kind: &str) -> Tone {
+    match kind {
+        "system" => Tone::Info,
+        "website" => Tone::Success,
+        "database" => Tone::Warning,
+        _ => Tone::Muted,
     }
 }
 
@@ -568,6 +577,9 @@ fn body_view(state: BackupState) -> View {
                 .child(actions().child(th(nsh_core::t!("backups.th_actions")))),
         )
         .child(dynamic(move || {
+            if state.loading.get() && state.items.with(Vec::is_empty) {
+                return loading_state(nsh_core::t!("infra3_backups_loading")).into_element();
+            }
             let filter = state.filter.get();
             let rows: Vec<BackupJob> = state
                 .items
@@ -576,10 +588,32 @@ fn body_view(state: BackupState) -> View {
                 .filter(|job| filter.is_empty() || job.kind == filter.as_str())
                 .collect();
             if rows.is_empty() {
+                if state.items.with(Vec::is_empty) {
+                    return empty_state(
+                        nsh_core::t!("infra3_backup_empty_title"),
+                        Some(nsh_core::t!("backups.empty_desc")),
+                        Some(
+                            button_primary_state(
+                                nsh_core::t!("backups.create"),
+                                disabled,
+                                move || state.dialog.set(Some(Dialog::Create(CreateForm::new()))),
+                            )
+                            .into_element(),
+                        ),
+                    )
+                    .into_element();
+                }
                 return empty_state(
-                    nsh_core::t!("backups.empty"),
-                    Some(nsh_core::t!("backups.empty_desc")),
-                    None,
+                    nsh_core::t!("infra3_backup_filter_empty_title"),
+                    Some(nsh_core::t!("infra3_backup_filter_empty_desc")),
+                    Some(
+                        button_secondary_state(
+                            nsh_core::t!("infra3_backup_filter_clear"),
+                            || false,
+                            move || state.filter.set("".into()),
+                        )
+                        .into_element(),
+                    ),
                 )
                 .into_element();
             }
@@ -606,7 +640,7 @@ fn body_view(state: BackupState) -> View {
                     move || state.load(),
                 ))
                 .child(button_secondary_state(
-                    "演练记录与计划",
+                    nsh_core::t!("infra3_backup_drill_button"),
                     move || state.busy.get(),
                     move || drill::open(state, None),
                 ))
@@ -673,7 +707,7 @@ fn body_view(state: BackupState) -> View {
                         .text_color(move || theme().muted_foreground),
                 ),
         )
-        .child(scroll().w_full().min_w(px(0.0)).child(table));
+        .child(scroll().horizontal().w_full().min_w(px(0.0)).child(table));
 
     view()
         .w_full()
@@ -728,6 +762,7 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
     let created = format_time(job.created_at);
     let status = job.status.clone();
     let tone = status_tone(&status);
+    let kind_tone = kind_tone(&kind);
     let note = job.note.clone();
     let detail_job = job.clone();
     let upload_job = job.clone();
@@ -747,7 +782,7 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
             view()
                 .w(px(96.0))
                 .flex_none()
-                .child(status_badge(kind_label(&kind), || Tone::Info)),
+                .child(status_badge(kind_label(&kind), move || kind_tone)),
         )
         .child(view().w(px(150.0)).flex_none().child(td_muted(target)))
         .child(view().w(px(88.0)).flex_none().child(td(size)))
@@ -783,7 +818,7 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
                     move || targets::open_upload(state, upload_job.clone()),
                 ))
                 .child(button_secondary_state(
-                    "演练",
+                    nsh_core::t!("infra3_backup_drill_action"),
                     move || state.busy.get(),
                     move || drill::open(state, Some(id)),
                 ))
@@ -873,13 +908,30 @@ fn create_modal(state: BackupState, form: CreateForm) -> impl IntoElement {
                     })
                     .collect()
             });
-            Some(form_grid().child(form_cell(choice_field(
+            let missing = items.is_empty();
+            let select = form_grid().child(form_cell(choice_field(
                 nsh_core::t!("backups.field_target"),
                 form.target_id,
                 items,
                 busy,
                 |_| {},
-            ))))
+            )));
+            Some(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(select)
+                    .child(if missing {
+                        inline_alert(nsh_core::t!("infra3_backup_targets_none_kind"), || {
+                            Tone::Warning
+                        })
+                        .into_element()
+                    } else {
+                        view().into_element()
+                    }),
+            )
         }))
         .child(form_grid().child(form_cell(field_group(
             nsh_core::t!("backups.field_name"),
@@ -959,9 +1011,15 @@ fn delete_modal(state: BackupState, job: BackupJob) -> impl IntoElement {
             move || state.busy.get(),
             move || cancel(),
         ))
-        .child(button_danger(title.clone(), move || {
-            state.remove(job.clone())
-        }));
+        .child(
+            view()
+                .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
+                .child(button_danger(title.clone(), move || {
+                    if !state.busy.get_untracked() {
+                        state.remove(job.clone());
+                    }
+                })),
+        );
     modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
 }
 
@@ -983,6 +1041,7 @@ fn inspect_modal(
     let pages = count.div_ceil(PAGE_SIZE).max(1);
     let rows = detail.clone();
     let job_kind_label = kind_label(&job.kind);
+    let job_kind_tone = kind_tone(&job.kind);
     let job_status_label = status_label(&job.status);
     let job_status_tone = status_tone(&job.status);
     let mut body = view()
@@ -993,7 +1052,7 @@ fn inspect_modal(
         .child(toolbar(
             td(job.filename.clone()),
             action_group()
-                .child(status_badge(job_kind_label, || Tone::Info))
+                .child(status_badge(job_kind_label, move || job_kind_tone))
                 .child(status_badge(job_status_label, move || job_status_tone)),
         ))
         .child(
@@ -1042,6 +1101,13 @@ fn inspect_modal(
                 )),
         ))
         .child(dynamic(move || {
+            if rows.entries.is_empty() {
+                return empty_state(
+                    nsh_core::t!("infra3_backup_entries_empty_title"),
+                    Some(nsh_core::t!("infra3_backup_entries_empty_desc")),
+                    None,
+                );
+            }
             let start = page.get() * PAGE_SIZE;
             table_panel().children(
                 rows.entries
@@ -1090,6 +1156,17 @@ fn inspect_modal(
     }
     let mut frame = ModalFrame::new(title, 580.0, close.clone(), body);
     if restore {
+        let restore_disabled =
+            move || !can_restore || state.busy.get() || !ack.get() || read_only();
+        let restore_label = move || {
+            if state.busy.get() {
+                nsh_core::t!("backups.restoring")
+            } else {
+                nsh_core::t!("backups.restore_confirm")
+            }
+        };
+        let restore_detail = detail.clone();
+        let job_id = job.id;
         frame = frame.footer(
             action_group()
                 .w_full()
@@ -1099,17 +1176,15 @@ fn inspect_modal(
                     move || state.busy.get(),
                     move || close(),
                 ))
-                .child(button_danger_outline(
-                    move || {
-                        if state.busy.get() {
-                            nsh_core::t!("backups.restoring")
-                        } else {
-                            nsh_core::t!("backups.restore_confirm")
-                        }
-                    },
-                    move || !can_restore || state.busy.get() || !ack.get() || read_only(),
-                    move || state.restore(job.id, &detail, ack),
-                )),
+                .child(
+                    view()
+                        .opacity(move || if restore_disabled() { 0.5_f32 } else { 1.0_f32 })
+                        .child(button_danger(restore_label, move || {
+                            if !restore_disabled() {
+                                state.restore(job_id, &restore_detail, ack);
+                            }
+                        })),
+                ),
         );
     } else {
         let upload_job = job.clone();

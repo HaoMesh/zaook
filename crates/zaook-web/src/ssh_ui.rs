@@ -476,7 +476,18 @@ fn page_view(state: SshState) -> View {
             state.info.with(|info| {
                 let Some(info) = info else { return view() };
                 if info.keys.is_empty() {
-                    return empty_state(t!("ssh.empty"), Some(t!("ssh.empty_desc")), None);
+                    return empty_state(
+                        t!("ssh.empty"),
+                        Some(t!("ssh.empty_desc")),
+                        Some(
+                            button_primary_state(
+                                t!("ssh.add"),
+                                move || state.disabled(),
+                                move || state.open(Dialog::Add),
+                            )
+                            .into_element(),
+                        ),
+                    );
                 }
                 let narrow = window().width.0 < 680.0;
                 view()
@@ -505,7 +516,11 @@ fn login_stats_section(state: SshState) -> View {
             return loading_state(t!("ssh.loading"));
         }
         let Some(data) = state.failures.get() else {
-            return empty_state(t!("ssh.login_no_data"), None, None);
+            return empty_state(
+                t!("infra3_ssh_login_empty_title"),
+                Some(t!("infra3_ssh_login_empty_desc")),
+                None,
+            );
         };
         let mut summary = action_group()
             .w_full()
@@ -534,7 +549,11 @@ fn login_stats_section(state: SshState) -> View {
                 .flex_col()
                 .gap(px(SECTION_GAP))
                 .child(summary)
-                .child(empty_state(t!("ssh.login_no_data"), None, None));
+                .child(empty_state(
+                    t!("infra3_ssh_login_empty_title"),
+                    Some(t!("infra3_ssh_login_empty_desc")),
+                    None,
+                ));
         }
         let narrow = window().width.0 < 680.0;
         view()
