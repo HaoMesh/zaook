@@ -538,7 +538,10 @@ fn listening_badge(status: &ComponentStatus) -> impl IntoElement {
             || Tone::Success,
         )
     } else {
-        status_badge(nsh_core::t!("ftp.not_listening"), || Tone::Warning)
+        let installed = status.installed;
+        status_badge(nsh_core::t!("ftp.not_listening"), move || {
+            if installed { Tone::Danger } else { Tone::Muted }
+        })
     }
 }
 
@@ -689,13 +692,13 @@ fn status_card(state: FtpState, st: FtpStatus) -> View {
         .flex_col()
         .gap(px(10.0))
         .child(card_header(nsh_core::t!("ftp.service_status")))
-        .child(
-            action_group()
-                .max_w_full()
-                .child(status_badge_for(&st.vsftpd, "vsftpd"))
-                .child(listening_badge(&st.vsftpd))
-                .child(status_badge_for(&st.sftp, "sftp-server"))
-                .child(listening_badge(&st.sftp)),
+        .children(
+            [(&st.vsftpd, "vsftpd"), (&st.sftp, "sftp-server")].map(|(status, name)| {
+                action_group()
+                    .max_w_full()
+                    .child(status_badge_for(status, name))
+                    .child(listening_badge(status))
+            }),
         )
         .child(copyable(
             td_muted(nsh_core::t!("ftp.allowed_root", root = allowed_root)),
@@ -719,20 +722,12 @@ fn enabled_badge(enabled: bool) -> impl IntoElement {
     }
 }
 
-fn permissions_label(permissions: &str) -> String {
+fn permissions_label(permissions: &str) -> (String, Tone) {
     match permissions {
-        "write" => nsh_core::t!("ftp.write"),
-        _ => nsh_core::t!("ftp.read"),
+        "read" => (nsh_core::t!("ftp.read"), Tone::Info),
+        "write" => (nsh_core::t!("ftp.write"), Tone::Warning),
+        _ => (nsh_core::t!("common.unknown"), Tone::Muted),
     }
-}
-
-fn permissions_badge(permissions: &str) -> View {
-    let tone = if permissions == "write" {
-        Tone::Warning
-    } else {
-        Tone::Info
-    };
-    status_badge(permissions_label(permissions), move || tone)
 }
 
 fn account_row(state: FtpState, item: &FtpAccount, narrow: bool) -> View {
@@ -744,11 +739,10 @@ fn account_row(state: FtpState, item: &FtpAccount, narrow: bool) -> View {
     let toggle_name = name.clone();
     let ips = item.allowed_ips.join(", ");
     let allowed = if ips.is_empty() {
-        nsh_core::t!("ftp.all_ips")
+        status_badge(nsh_core::t!("ftp.all_ips"), || Tone::Muted)
     } else {
-        ips.clone()
+        copyable(td_muted(ips.clone()), nsh_core::t!("ftp.allowed_ips"), ips)
     };
-    let allowed = copyable(td_muted(allowed), nsh_core::t!("ftp.allowed_ips"), ips);
     let home = copyable(
         td_muted(item.home_dir.clone()),
         nsh_core::t!("ftp.home_dir"),
@@ -804,6 +798,8 @@ fn account_row(state: FtpState, item: &FtpAccount, narrow: bool) -> View {
             .disabled(disabled)
             .tooltip(tip(nsh_core::t!("ftp.delete"))),
         );
+    let (label, tone) = permissions_label(&item.permissions);
+    let permissions = status_badge(label, move || tone);
     if narrow {
         return table_row()
             .flex_col()
@@ -813,7 +809,7 @@ fn account_row(state: FtpState, item: &FtpAccount, narrow: bool) -> View {
                 action_group()
                     .child(with_tip(td(item.username.clone()), item.username.clone()))
                     .child(enabled_badge(item.enabled))
-                    .child(permissions_badge(&item.permissions)),
+                    .child(permissions),
             )
             .child(home)
             .child(allowed)
@@ -822,12 +818,7 @@ fn account_row(state: FtpState, item: &FtpAccount, narrow: bool) -> View {
     table_row()
         .child(col().child(with_tip(td(item.username.clone()), item.username.clone())))
         .child(col().child(home))
-        .child(
-            view()
-                .w(px(80.0))
-                .flex_none()
-                .child(permissions_badge(&item.permissions)),
-        )
+        .child(view().w(px(80.0)).flex_none().child(permissions))
         .child(view().w(px(150.0)).flex_none().child(allowed))
         .child(
             view()
@@ -1194,8 +1185,18 @@ mod tests {
         assert!(valid_ip_or_cidr("10.0.0.0/8"));
         assert!(!valid_ip_or_cidr("10.0.0.0/40"));
         crate::with_page_owner(|| {
-            assert!(permissions_label("write").ends_with("ftp.write"));
-            assert!(permissions_label("read").ends_with("ftp.read"));
+            assert_eq!(
+                permissions_label("write"),
+                (nsh_core::t!("ftp.write"), Tone::Warning)
+            );
+            assert_eq!(
+                permissions_label("read"),
+                (nsh_core::t!("ftp.read"), Tone::Info)
+            );
+            assert_eq!(
+                permissions_label(""),
+                (nsh_core::t!("common.unknown"), Tone::Muted)
+            );
         });
     }
 

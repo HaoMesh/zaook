@@ -48,13 +48,15 @@ struct CertItem {
 }
 
 impl CertItem {
-    fn source_label(&self) -> String {
-        match self.source.as_str() {
-            "acme" => t!("certificate.acme"),
-            "selfsigned" => t!("certificate.selfsigned"),
-            _ if self.discovered => t!("certificate.local"),
-            _ => t!("certificate.manual"),
-        }
+    fn source_badge(&self) -> View {
+        let (label, tone) = match self.source.as_str() {
+            "acme" => (t!("certificate.acme"), Tone::Info),
+            "selfsigned" => (t!("certificate.selfsigned"), Tone::Info),
+            _ if self.discovered => (t!("certificate.local"), Tone::Info),
+            "upload" => (t!("certificate.manual"), Tone::Info),
+            _ => (t!("common.unknown"), Tone::Muted),
+        };
+        status_badge(label, move || tone)
     }
     fn renewable(&self) -> bool {
         self.managed || self.source == "acme"
@@ -89,9 +91,10 @@ impl CertItem {
         let (label, tone) = match self.status.as_str() {
             "expired" => (t!("certificate.expired"), Tone::Danger),
             "expiring" => (t!("certificate.expiring"), Tone::Warning),
-            _ => (t!("certificate.valid"), Tone::Success),
+            "ok" => (t!("certificate.valid"), Tone::Success),
+            _ => (t!("common.unknown"), Tone::Muted),
         };
-        let caption = if self.status == "expired" {
+        let caption = if matches!(tone, Tone::Danger | Tone::Muted) {
             label
         } else {
             let days = if self.days_left == 0 {
@@ -103,24 +106,21 @@ impl CertItem {
         };
         status_badge(caption, move || tone)
     }
-    fn source_tone(&self) -> Tone {
-        match self.source.as_str() {
-            "" if !self.discovered => Tone::Muted,
-            _ => Tone::Info,
+    fn key_badge(&self) -> View {
+        if self.key_type.is_empty() {
+            status_badge(t!("common.unknown"), || Tone::Muted)
+        } else {
+            status_badge(self.key_type.clone(), || Tone::Info)
         }
-    }
-    fn source_badge(&self) -> View {
-        let tone = self.source_tone();
-        status_badge(self.source_label(), move || tone)
     }
     fn auto_badge(&self) -> View {
         let label = self.auto_label();
         let tone = if !self.renewable() {
-            Tone::Muted
+            Tone::Info
         } else if self.auto_renew {
             Tone::Success
         } else {
-            Tone::Warning
+            Tone::Danger
         };
         status_badge(label, move || tone)
     }
@@ -726,7 +726,8 @@ pub fn certificate_page() -> impl IntoElement {
 }
 
 fn page_view(state: State) -> impl IntoElement {
-    let mut actions = action_group().child(button_secondary_state(
+    let busy = move || state.loading.get() || state.busy.get();
+    let mut actions = action_group().max_w_full().child(button_secondary_state(
         move || {
             if state.loading.get() {
                 t!("certificate.loading")
@@ -734,7 +735,7 @@ fn page_view(state: State) -> impl IntoElement {
                 t!("common.refresh")
             }
         },
-        move || state.loading.get() || state.busy.get(),
+        busy,
         move || {
             state.notice.set(None);
             state.load();
@@ -742,15 +743,19 @@ fn page_view(state: State) -> impl IntoElement {
     ));
     if state.manage {
         actions = actions
-            .child(button_secondary(t!("certificate.upload"), move || {
-                state.open(Dialog::Upload)
-            }))
-            .child(button_secondary(t!("certificate.acme_issue"), move || {
-                state.open(Dialog::Acme)
-            }))
+            .child(button_secondary_state(
+                t!("certificate.upload"),
+                busy,
+                move || state.open(Dialog::Upload),
+            ))
+            .child(button_secondary_state(
+                t!("certificate.acme_issue"),
+                busy,
+                move || state.open(Dialog::Acme),
+            ))
             .child(button_primary_state(
                 t!("certificate.issue"),
-                move || state.loading.get(),
+                busy,
                 move || state.open(Dialog::Issue),
             ));
     }
@@ -761,7 +766,8 @@ fn page_view(state: State) -> impl IntoElement {
                 |(total, valid, expiring, expired), item| match item.status.as_str() {
                     "expired" => (total, valid, expiring, expired + 1),
                     "expiring" => (total, valid, expiring + 1, expired),
-                    _ => (total, valid + 1, expiring, expired),
+                    "ok" => (total, valid + 1, expiring, expired),
+                    _ => (total, valid, expiring, expired),
                 },
             )
         });
@@ -799,6 +805,13 @@ fn page_view(state: State) -> impl IntoElement {
                     }
                 },
             ));
+        let unknown = total - valid - expiring - expired;
+        if unknown > 0 {
+            row = row.child(status_badge(
+                format!("{} {unknown}", t!("common.unknown")),
+                || Tone::Muted,
+            ));
+        }
         if let Some(version) = state.openssl.get() {
             row = row.child(status_badge(
                 version
@@ -961,7 +974,7 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
                 .child(
                     action_group()
                         .child(item.source_badge())
-                        .child(status_badge(item.key_type.clone(), || Tone::Info)),
+                        .child(item.key_badge()),
                 )
                 .child(with_tip(td_muted(item.issuer.clone()), item.issuer.clone())),
         )
@@ -976,32 +989,34 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
                 .child(with_tip(td_muted(item.name.clone()), item.name.clone())),
         );
     let details = item.clone();
-    let mut actions = action_group()
-        .child(button_secondary(t!("certificate.details"), move || {
-            state.open(Dialog::Details(details.clone()))
-        }));
-    let mut auto = action_group();
+    let busy = move || state.loading.get() || state.busy.get();
+    let mut actions = action_group().max_w_full().child(button_secondary_state(
+        t!("certificate.details"),
+        busy,
+        move || state.open(Dialog::Details(details.clone())),
+    ));
     if state.manage && item.renewable() {
+        let auto = Dialog::Auto(item.clone());
+        let label = auto.title();
+        let open = move || state.open(auto.clone());
+        actions = if item.auto_renew {
+            actions.child(button_danger_outline(label, busy, open))
+        } else {
+            actions.child(button_secondary_state(label, busy, open))
+        };
         let c = item.clone();
-        let enabled = c.auto_renew;
-        auto = auto.child(filter_chip(
-            item.auto_label(),
-            move || enabled,
-            move || state.open(Dialog::Auto(c.clone())),
+        actions = actions.child(button_secondary_state(
+            t!("certificate.renew"),
+            busy,
+            move || state.open(Dialog::Renew(c.clone())),
         ));
-        let c = item.clone();
-        actions = actions.child(button_secondary(t!("certificate.renew"), move || {
-            state.open(Dialog::Renew(c.clone()))
-        }));
-    } else {
-        auto = auto.child(item.auto_badge());
     }
     if state.manage {
         let c = item.clone();
         let disabled = !item.has_key || item.status == "expired";
         actions = actions.child(button_secondary_state(
             t!("certificate.bind"),
-            move || disabled,
+            move || disabled || busy(),
             move || state.open(Dialog::Bind(c.clone())),
         ));
         if item.deletable() {
@@ -1009,7 +1024,7 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
             let bound = !c.website_ids.is_empty();
             actions = actions.child(button_danger_outline(
                 t!("certificate.delete"),
-                move || bound,
+                move || bound || busy(),
                 move || state.open(Dialog::Delete(c.clone())),
             ));
         }
@@ -1018,7 +1033,7 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
         .flex_col()
         .items_start()
         .child(data)
-        .child(toolbar(auto, actions))
+        .child(toolbar(item.auto_badge(), actions))
 }
 
 fn editor(state: State, upload: bool) -> View {
@@ -1145,10 +1160,7 @@ fn details(state: State, c: &CertItem) -> View {
         .child(row_tip(t!("certificate.subject"), c.subject.clone()))
         .child(row_tip(t!("certificate.issuer"), c.issuer.clone()))
         .child(badge_kv_row(t!("certificate.source"), c.source_badge()))
-        .child(badge_kv_row(
-            t!("certificate.algorithm"),
-            status_badge(c.key_type.clone(), || Tone::Info),
-        ))
+        .child(badge_kv_row(t!("certificate.algorithm"), c.key_badge()))
         .child(row_tip(t!("certificate.col_validity"), c.validity()))
         .child(row_tip(t!("certificate.created"), fmt_date(c.created_at)))
         .child(row_tip(t!("certificate.col_sites"), state.site_names(c)))
@@ -1839,7 +1851,7 @@ mod tests {
                 ("certificate.details", "certificate.ca_hint"),
                 ("certificate.bind", "new-site"),
                 ("certificate.renew", "certificate.renew_desc"),
-                ("certificate.auto_off", "certificate.auto_desc"),
+                ("certificate.auto_enable", "certificate.auto_desc"),
             ] {
                 let mut core = Core::new(ApproxTextEngine, size);
                 core.set_environment(Environment {
@@ -1860,6 +1872,7 @@ mod tests {
                     "Zaook Local Root CA",
                     "bound",
                     "certificate.reminder",
+                    "certificate.auto_off",
                 ] {
                     assert!(has(&mounted, label), "missing {label} at {width}");
                 }
@@ -1889,6 +1902,24 @@ mod tests {
                     has(&changes, expected),
                     "missing {expected} after {action} at {width}"
                 );
+                if action == "certificate.auto_enable" {
+                    let dialog = changes
+                        .iter()
+                        .find_map(|item| match item {
+                            MountItem::Events { id, events }
+                                if events.contains(EventKind::RequestClose) =>
+                            {
+                                Some(*id)
+                            }
+                            _ => None,
+                        })
+                        .expect("renewal confirmation accepts Escape");
+                    core.component_event(dialog, EventKind::RequestClose, &EventPayload::None);
+                    let dismissed = core.commit().unwrap().items;
+                    assert!(dismissed.iter().any(|item| {
+                        matches!(item, MountItem::Remove { id } | MountItem::Delete { id } if *id == dialog)
+                    }));
+                }
             }
         }
     }

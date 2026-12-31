@@ -46,11 +46,6 @@ impl Driver {
             Self::PostgreSql => 5432,
         }
     }
-
-    fn tone(self) -> Tone {
-        let _ = self;
-        Tone::Info
-    }
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
@@ -547,12 +542,16 @@ fn actions() -> View {
     action_group().w(px(225.0)).flex_none().justify_end()
 }
 
+fn page_busy(state: DatabaseState) -> bool {
+    state.testing.with(Option::is_some) || state.loading.get() || state.busy.get()
+}
+
 fn test_disabled(state: DatabaseState) -> bool {
-    state.testing.with(Option::is_some) || state.loading.get() || state.busy.get() || read_only()
+    page_busy(state) || read_only()
 }
 
 fn body_view(state: DatabaseState) -> View {
-    let disabled = move || state.loading.get() || state.busy.get() || read_only();
+    let disabled = move || test_disabled(state);
     let status = dynamic(move || {
         let count = state.items.with(|items| items.len());
         let mut row = action_group().max_w_full().child(status_badge(
@@ -627,11 +626,7 @@ fn body_view(state: DatabaseState) -> View {
                             nsh_core::t!("common.refresh")
                         }
                     },
-                    move || {
-                        state.loading.get()
-                            || state.busy.get()
-                            || state.testing.with(Option::is_some)
-                    },
+                    move || page_busy(state),
                     move || state.load(),
                 ))
                 .child(button_primary_state(
@@ -649,9 +644,8 @@ fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> View {
     let name = item.name.clone();
     let data = Rc::new(item.clone());
     let edit = data.clone();
-    let busy =
-        move || state.loading.get() || state.busy.get() || state.testing.with(Option::is_some);
-    let edit_disabled = move || busy() || read_only();
+    let busy = move || page_busy(state);
+    let edit_disabled = move || test_disabled(state);
     let controls = actions()
         .child(button_secondary_state(
             nsh_core::t!("database.databases"),
@@ -690,8 +684,7 @@ fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> View {
             .disabled(edit_disabled)
             .tooltip(tip(nsh_core::t!("database.delete"))),
         );
-    let driver_tone = item.driver.tone();
-    let driver = status_badge(item.driver.label(), move || driver_tone);
+    let driver = status_badge(item.driver.label(), || Tone::Info);
     let address_text = item.address();
     let address = copyable(
         td_muted(address_text.clone()),
@@ -849,7 +842,6 @@ fn databases_modal(state: DatabaseState, browser: Rc<Browser>) -> impl IntoEleme
     let add = browser.clone();
     let refresh = browser.clone();
     let driver = browser.driver.label();
-    let driver_tone = browser.driver.tone();
     let id = browser.id.to_string();
     let controls = toolbar(
         view()
@@ -859,7 +851,7 @@ fn databases_modal(state: DatabaseState, browser: Rc<Browser>) -> impl IntoEleme
             .gap(px(6.0))
             .child(
                 action_group()
-                    .child(status_badge(driver, move || driver_tone))
+                    .child(status_badge(driver, || Tone::Info))
                     .child(copyable(
                         td_muted(format!("#{id}")),
                         nsh_core::t!("infra5_id"),

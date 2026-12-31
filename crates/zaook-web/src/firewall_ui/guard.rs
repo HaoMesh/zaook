@@ -198,7 +198,7 @@ pub(super) fn guard_view(state: State) -> View {
         }));
         let sources = if status.allowlist.is_empty() {
             chip_group().child(status_badge(t!("firewall.guard_block_all"), || {
-                Tone::Warning
+                Tone::Danger
             }))
         } else {
             let sources = status.allowlist.join(", ");

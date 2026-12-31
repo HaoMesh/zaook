@@ -4290,3 +4290,6 @@ infra5_firewall_forward_delete_scope: "删除该端口转发规则后，对应�
 infra5_f2b_ban_scope: "在 %{jail} 中封禁 %{ip} 后，该地址会被立即拒绝访问受保护的端口。"
 infra5_f2b_unban_scope: "在 %{jail} 中解除对 %{ip} 的封禁后，该地址可以重新访问受保护的端口。"
 infra5_f2b_reload_scope: "重新加载 Fail2ban 配置会重启防护服务，期间新的封禁判定可能延迟生效。"
+infra6_website_runtime_placeholder: "可选的解释器路径或版本标识"
+infra6_website_waf_ban_reason: "WAF 命中封禁"
+infra6_ssh_ban_reason: "SSH 登录失败 %{failed} 次，疑似爆破"

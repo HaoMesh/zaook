@@ -139,7 +139,7 @@ pub(super) fn severity_badge(severity: &str) -> (String, Tone) {
         "medium" => (t!("firewall.scan_severity_medium"), Tone::Warning),
         "low" => (t!("firewall.scan_severity_low"), Tone::Info),
         "info" => (t!("firewall.scan_severity_info"), Tone::Info),
-        _ => (t!("firewall.scan_severity_info"), Tone::Muted),
+        _ => (t!("common.unknown"), Tone::Muted),
     }
 }
 
@@ -166,7 +166,8 @@ pub(super) fn finding_status_badge(status: &str) -> (String, Tone) {
         "fixed" => (t!("firewall.finding_status_fixed"), Tone::Success),
         "cannot_confirm" => (t!("firewall.finding_status_cannot_confirm"), Tone::Warning),
         "ignored" => (t!("firewall.finding_status_ignored"), Tone::Muted),
-        _ => (t!("firewall.finding_status_open"), Tone::Warning),
+        "open" => (t!("firewall.finding_status_open"), Tone::Warning),
+        _ => (t!("common.unknown"), Tone::Muted),
     }
 }
 
@@ -177,7 +178,8 @@ pub(super) fn outcome_badge(outcome: &str) -> (String, Tone) {
             Tone::Danger,
         ),
         "fixed" => (t!("firewall.finding_outcome_fixed"), Tone::Success),
-        _ => (t!("firewall.finding_outcome_cannot_confirm"), Tone::Warning),
+        "cannot_confirm" => (t!("firewall.finding_outcome_cannot_confirm"), Tone::Warning),
+        _ => (t!("common.unknown"), Tone::Muted),
     }
 }
 
@@ -581,9 +583,9 @@ fn finding_row(
     let latest_view = match &finding.latest_retest {
         Some(latest) => {
             let (out_label, out_tone) = outcome_badge(&latest.outcome);
-            view().child(status_badge(out_label, move || out_tone))
+            status_badge(out_label, move || out_tone)
         }
-        None => view().child(td_muted(t!("firewall.finding_retest_none"))),
+        None => status_badge(t!("firewall.finding_retest_none"), || Tone::Muted),
     };
     let detail_item = finding.clone();
     let actions = action_group()
@@ -607,6 +609,10 @@ fn finding_row(
     let code = finding.code.clone();
 
     if narrow {
+        let meta = format!(
+            "{code} · {} {retest_count}",
+            t!("firewall.finding_col_retests")
+        );
         return table_row()
             .flex_wrap()
             .child(
@@ -620,10 +626,7 @@ fn finding_row(
                             .child(status_badge(poe_label, move || poe_tone)),
                     )
                     .child(with_tip(td(title.clone()), title.clone()))
-                    .child(td_muted(format!(
-                        "{code} · {} {retest_count}",
-                        t!("firewall.finding_col_retests")
-                    )))
+                    .child(with_tip(td_muted(meta.clone()), meta))
                     .child(action_group().child(latest_view)),
             )
             .child(actions);

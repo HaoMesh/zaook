@@ -272,6 +272,14 @@ fn geo_body(st: Geo, data: Rc<GeoStatus>, disabled: impl Fn() -> bool + Copy + '
     let mut head = action_group()
         .child(status_badge(t!("firewall.geoip_title"), || Tone::Info))
         .child(status_badge(label, move || tone));
+    if data.enabled {
+        let (label, tone) = match data.mode.as_str() {
+            "allow" => (t!("firewall.geoip_mode_allow"), Tone::Success),
+            "deny" => (t!("firewall.geoip_mode_deny"), Tone::Danger),
+            _ => (t!("common.unknown"), Tone::Muted),
+        };
+        head = head.child(status_badge(label, move || tone));
+    }
     if let Some(at) = data.updated_at.filter(|&a| a > 0) {
         head = head.child(status_badge(
             t!("firewall.geoip_updated", time = format_time(at)),
