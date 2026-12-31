@@ -51,32 +51,6 @@ pub(crate) fn decrypt_password(secrets: &SecretStore, stored: &str) -> Result<St
     }
 }
 
-/// 启动时把旧版本明文数据库密码加密，保证静态存储不再出现明文。
-pub(crate) async fn encrypt_legacy_passwords(
-    db: &Db,
-    secrets: &SecretStore,
-) -> Result<(), AppError> {
-    let secrets = secrets.clone();
-    db.with_conn(move |conn| {
-        let rows: Vec<(i64, String)> = {
-            let mut stmt = conn.prepare(
-                "SELECT id, password FROM database_instances WHERE password <> '' AND password NOT LIKE 'v1:%'",
-            )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        for (id, plain) in rows {
-            let encrypted = secrets.encrypt(&plain)?;
-            conn.execute(
-                "UPDATE database_instances SET password = ?1 WHERE id = ?2",
-                params![encrypted, id],
-            )?;
-        }
-        Ok(())
-    })
-    .await
-}
-
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/databases", get(list).post(create))
@@ -1361,7 +1335,7 @@ mod tests {
         assert_eq!(list[0]["name"], "new_name");
         assert!(list[0].get("password").is_none());
         assert_eq!(list[0]["has_password"], true);
-        // 静态存储中只能是密文，且旧明文会在启动迁移时加密。
+        // 静态存储中只能是密文。
         let stored: String = db
             .with_conn(move |conn| {
                 Ok(conn.query_row(
@@ -1373,31 +1347,6 @@ mod tests {
             .await
             .unwrap();
         assert!(stored.starts_with("v1:") && !stored.contains("private$'value"));
-        db.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE database_instances SET password = 'legacy-plain' WHERE id = ?1",
-                [saved.id],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        encrypt_legacy_passwords(&db, &secrets).await.unwrap();
-        let migrated: String = db
-            .with_conn(move |conn| {
-                Ok(conn.query_row(
-                    "SELECT password FROM database_instances WHERE id = ?1",
-                    [saved.id],
-                    |r| r.get(0),
-                )?)
-            })
-            .await
-            .unwrap();
-        assert!(migrated.starts_with("v1:") && !migrated.contains("legacy-plain"));
-        assert_eq!(
-            decrypt_password(&secrets, &migrated).unwrap(),
-            "legacy-plain"
-        );
         delete_instance(&db, saved.id).await.unwrap();
         assert_eq!(
             get_instance(&db, saved.id, &secrets)

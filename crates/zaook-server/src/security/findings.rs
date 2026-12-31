@@ -1327,41 +1327,6 @@ mod tests {
             })
             .await;
         assert!(bad_outcome.is_err(), "invalid outcome CHECK must fail");
-
-        // Reopening an existing epoch-1 DB without these tables must recreate them via FEATURE_SCHEMA.
-        let db_path = app.root.join("data").join("zaook.db");
-        let db_path = if db_path.exists() {
-            db_path
-        } else {
-            let cfg = Config::load_or_init(
-                Some(&app.root.join("panel.toml")),
-                Some(&app.root.join("data")),
-            )
-            .unwrap();
-            cfg.config.storage.db_path
-        };
-        db.with_conn(|c| {
-            c.execute_batch("DROP TABLE security_finding_retests; DROP TABLE security_findings;")
-                .map_err(Into::into)
-        })
-        .await
-        .unwrap();
-        let reopened = Db::open(&db_path).unwrap();
-        let count: i64 = reopened
-            .with_conn(|c| {
-                c.query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('security_findings', 'security_finding_retests')",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(Into::into)
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            count, 2,
-            "FEATURE_SCHEMA must recreate additive tables on reopen"
-        );
     }
 
     #[tokio::test]

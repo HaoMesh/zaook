@@ -511,7 +511,7 @@ pub async fn restore(
         Some(manifest.db_size),
         timestamp,
     )?;
-    crate::db::require_current_schema(&open_source(&db_file.temp)?)?;
+    crate::db::ensure_current_schema(&open_source(&db_file.temp)?)?;
     keys::preflight(
         db_path,
         &db_file.temp,
@@ -574,7 +574,7 @@ pub async fn restore(
 
 fn check_database(path: &Path) -> Result<u64, AppError> {
     let db = open_source(path)?;
-    crate::db::require_current_schema(&db)?;
+    crate::db::ensure_current_schema(&db)?;
     let result: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if result != "ok" {
         return Err(AppError::Validation("数据库完整性检查失败".into()));

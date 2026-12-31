@@ -88,10 +88,6 @@ impl AppState {
         db.set_data_dir(data_dir);
         let diskscan = crate::diskscan::ScanManager::with_data_dir(data_dir)?;
         let secrets = crate::secret::SecretStore::open(data_dir)?;
-        crate::database::encrypt_legacy_passwords(&db, &secrets).await?;
-        encrypt_legacy_totp(&db, &secrets).await?;
-        crate::alert::encrypt_legacy_channel_passwords(&db, &secrets).await?;
-        crate::notify::encrypt_legacy_notify_config(&db, &secrets).await?;
         crate::bots::recover(&db).await?;
         let modules = Arc::new(ModuleRegistry::new(&db).await?);
         let mail_worker = Arc::new(crate::mailagg::sync::MailWorker::new(
@@ -153,31 +149,6 @@ fn decrypt_totp(state: &AppState, stored: &str) -> Result<String, AppError> {
     } else {
         Ok(stored.to_string())
     }
-}
-
-async fn encrypt_legacy_totp(
-    db: &Db,
-    secrets: &crate::secret::SecretStore,
-) -> Result<(), AppError> {
-    let secrets = secrets.clone();
-    db.with_conn(move |conn| {
-        let rows: Vec<(i64, String)> = {
-            let mut stmt = conn.prepare(
-                "SELECT id, totp_secret FROM users WHERE totp_secret <> '' AND totp_secret NOT LIKE 'v1:%'",
-            )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        for (id, plain) in rows {
-            let encrypted = secrets.encrypt(&plain)?;
-            conn.execute(
-                "UPDATE users SET totp_secret = ?1 WHERE id = ?2",
-                rusqlite::params![encrypted, id],
-            )?;
-        }
-        Ok(())
-    })
-    .await
 }
 
 #[derive(Debug, Serialize, Deserialize)]

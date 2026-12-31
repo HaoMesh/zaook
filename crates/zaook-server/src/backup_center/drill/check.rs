@@ -202,7 +202,7 @@ fn system(
         _ => return Err(INVALID),
     };
     let db = integrity(&path)?;
-    crate::db::require_current_schema(&db).map_err(|_| "系统库架构与当前面板不兼容")?;
+    crate::db::ensure_current_schema(&db).map_err(|_| "系统库架构与当前面板不兼容")?;
     let mut fk = db.prepare("PRAGMA foreign_key_check").map_err(|_| SQL)?;
     if fk.exists([]).map_err(|_| SQL)? {
         return Err("系统库外键检查失败");

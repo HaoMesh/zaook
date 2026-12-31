@@ -26,16 +26,17 @@ pub const DEFAULT_THEME_KEY: &str = "ui.theme";
 pub const DEFAULT_THEME_VALUE: &str = "system";
 pub const ONBOARDING_KEY: &str = "onboarding.completed";
 
-/// Current schema epoch. A database without this marker is not compatible.
+/// Marker of the current schema snapshot. Incompatible databases are archived
+/// and rebuilt from scratch; there is no incremental migration path.
 pub(crate) const SCHEMA_EPOCH: i64 = 1;
 
-const BASE_SCHEMA: &str = include_str!("schema.sql");
-const CONNECTIONS_SCHEMA: &str = include_str!("connections.sql");
-const HUB_SCHEMA: &str = include_str!("hub.sql");
-
-// Independent, additive tables use the same definitions on fresh and existing
-// epoch databases. Never change an older epoch or reset a database here.
-const FEATURE_SCHEMA: &str = concat!(
+const SCHEMA: &str = concat!(
+    include_str!("schema.sql"),
+    "\n",
+    include_str!("connections.sql"),
+    "\n",
+    include_str!("hub.sql"),
+    "\n",
     include_str!("tooling/intercept.sql"),
     "\n",
     include_str!("connections/extra.sql"),
@@ -123,21 +124,6 @@ const REQUIRED_TABLES: &[&str] = &[
     "bot_approvals",
 ];
 
-fn schema_reset_required(found: i64, detail: &str) -> AppError {
-    AppError::api(
-        axum::http::StatusCode::CONFLICT,
-        "schema_reset_required",
-        format!(
-            "数据库结构不兼容（发现版本 {found}，需要版本 {SCHEMA_EPOCH}）：{detail}。请停止服务后运行 `zaook-server db reset --yes`；旧数据库及 WAL 文件将被归档保留，不会删除。"
-        ),
-    )
-    .with_detail(serde_json::json!({
-        "found_schema_epoch": found,
-        "required_schema_epoch": SCHEMA_EPOCH,
-        "command": "zaook-server db reset --yes",
-    }))
-}
-
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
@@ -154,10 +140,10 @@ fn open_read_only(path: &Path) -> Result<Connection, AppError> {
     Ok(conn)
 }
 
-pub(crate) fn require_current_schema(conn: &Connection) -> Result<(), AppError> {
+pub(crate) fn matches_current_schema(conn: &Connection) -> Result<bool, AppError> {
     let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if found != SCHEMA_EPOCH {
-        return Err(schema_reset_required(found, "未找到当前数据库结构标记"));
+        return Ok(false);
     }
     for table in REQUIRED_TABLES {
         let exists: i64 = conn.query_row(
@@ -166,10 +152,22 @@ pub(crate) fn require_current_schema(conn: &Connection) -> Result<(), AppError> 
             |row| row.get(0),
         )?;
         if exists == 0 {
-            return Err(schema_reset_required(found, &format!("缺少表 {table}")));
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Rejects an incompatible database during backup restore; the live database
+/// itself is rebuilt on open instead of migrated.
+pub(crate) fn ensure_current_schema(conn: &Connection) -> Result<(), AppError> {
+    if matches_current_schema(conn)? {
+        Ok(())
+    } else {
+        Err(AppError::Validation(
+            "数据库结构与当前快照不兼容，无法恢复此备份".into(),
+        ))
+    }
 }
 
 fn database_file_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, AppError> {
@@ -184,45 +182,26 @@ fn database_file_metadata(path: &Path) -> Result<Option<std::fs::Metadata>, AppE
     }
 }
 
-fn preflight_existing(path: &Path) -> Result<(), AppError> {
+fn schema_incompatible(path: &Path) -> Result<bool, AppError> {
     let Some(meta) = database_file_metadata(path)? else {
-        return Ok(());
+        return Ok(false);
     };
     if meta.len() == 0 {
-        return Ok(());
+        return Ok(false);
     }
     let conn = open_read_only(path)?;
-    require_current_schema(&conn)
+    Ok(!matches_current_schema(&conn)?)
 }
 
-fn initialize_current_schema(conn: &mut Connection) -> Result<(), AppError> {
-    let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if found == SCHEMA_EPOCH {
-        require_current_schema(conn)?;
-        let tx = conn.transaction()?;
-        tx.execute_batch(FEATURE_SCHEMA)?;
-        tx.commit()?;
+fn initialize_fresh(conn: &mut Connection) -> Result<(), AppError> {
+    if matches_current_schema(conn)? {
         return Ok(());
     }
-    if found != 0 {
-        return Err(schema_reset_required(found, "数据库结构标记不是当前版本"));
-    }
-    let objects: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'index', 'trigger', 'view')",
-        [],
-        |row| row.get(0),
-    )?;
-    if objects != 0 {
-        return Err(schema_reset_required(found, "数据库非空但没有当前结构标记"));
-    }
     let tx = conn.transaction()?;
-    tx.execute_batch(BASE_SCHEMA)?;
-    tx.execute_batch(CONNECTIONS_SCHEMA)?;
-    tx.execute_batch(HUB_SCHEMA)?;
-    tx.execute_batch(FEATURE_SCHEMA)?;
+    tx.execute_batch(SCHEMA)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_EPOCH};"))?;
     tx.commit()?;
-    require_current_schema(conn)
+    Ok(())
 }
 
 fn db_lock_path(path: &Path) -> PathBuf {
@@ -399,7 +378,7 @@ fn reset_sync(path: &Path) -> Result<ResetSummary, AppError> {
     };
 
     {
-        let staged = Db::open(&stage)?;
+        let staged = Db::open_unchecked(&stage)?;
         let busy: i64 = {
             let conn = Db::lock_conn(&staged.conn)?;
             conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?
@@ -704,7 +683,12 @@ pub fn check_database(path: &Path) -> Result<DbCheckReport, AppError> {
     let meta = database_file_metadata(path)?
         .ok_or_else(|| AppError::Validation(format!("数据库不存在：{}", path.display())))?;
     let conn = open_read_only(path)?;
-    require_current_schema(&conn)?;
+    if !matches_current_schema(&conn)? {
+        return Err(AppError::Validation(format!(
+            "数据库结构与当前快照不兼容：{}",
+            path.display()
+        )));
+    }
     let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if integrity != "ok" {
         return Err(AppError::Validation(format!(
@@ -728,16 +712,35 @@ pub fn check_database(path: &Path) -> Result<DbCheckReport, AppError> {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self, AppError> {
+        if path != Path::new(":memory:") {
+            ensure_dir(parent_dir(path), 0o750)?;
+            // Old or partial databases are not migrated: archive them and build
+            // a fresh database from the current snapshot.
+            if schema_incompatible(path)? {
+                reset_sync(path)?;
+            }
+        }
+        Self::open_unchecked(path)
+    }
+
+    fn open_unchecked(path: &Path) -> Result<Self, AppError> {
         let is_memory = path == Path::new(":memory:");
         let lock = if is_memory {
             None
         } else {
-            ensure_dir(parent_dir(path), 0o750)?;
-            preflight_existing(path)?;
+            if schema_incompatible(path)? {
+                return Err(AppError::Validation(format!(
+                    "数据库结构与当前快照不兼容：{}",
+                    path.display()
+                )));
+            }
             let lock = acquire_shared_lock(path)?;
-            // Recheck after taking the shared lock so a concurrent reset cannot
-            // swap in a legacy or partial database between inspection and use.
-            preflight_existing(path)?;
+            if schema_incompatible(path)? {
+                return Err(AppError::Validation(format!(
+                    "数据库在打开期间被替换，请重试：{}",
+                    path.display()
+                )));
+            }
             Some(lock)
         };
         let mut conn = if is_memory {
@@ -755,7 +758,7 @@ impl Db {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        initialize_current_schema(&mut conn)?;
+        initialize_fresh(&mut conn)?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         let data_dir = parent_dir(path).to_path_buf();
         Ok(Self {
@@ -2934,48 +2937,6 @@ mod tests {
     }
 
     #[test]
-    fn extending_current_epoch_keeps_existing_users_and_module_choices() {
-        let path = temp_db("current-extensions");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let c = Connection::open(&path).unwrap();
-        for schema in [BASE_SCHEMA, CONNECTIONS_SCHEMA, HUB_SCHEMA] {
-            c.execute_batch(schema).unwrap();
-        }
-        c.pragma_update(None, "user_version", SCHEMA_EPOCH).unwrap();
-        c.execute("INSERT INTO users(username,password_hash,created_at,updated_at) VALUES ('keeper','!',0,0)",[]).unwrap();
-        c.execute(
-            "INSERT INTO module_states(id,enabled,updated_at) VALUES('agents',1,0)",
-            [],
-        )
-        .unwrap();
-        drop(c);
-        for _ in 0..2 {
-            let db = Db::open(&path).unwrap();
-            let conn = db.conn.lock().unwrap();
-            assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('tool_intercept_rules','tool_gate_decisions')", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
-            conn.execute("INSERT OR IGNORE INTO daily_subscriptions(user_id,next_day) SELECT id,123 FROM users WHERE username='keeper'",[]).unwrap();
-            assert_eq!(
-                conn.query_row(
-                    "SELECT next_day FROM daily_subscriptions WHERE user_id=1",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap(),
-                123
-            );
-            assert!(
-                conn.query_row(
-                    "SELECT enabled FROM module_states WHERE id='agents'",
-                    [],
-                    |r| r.get::<_, bool>(0)
-                )
-                .unwrap()
-            );
-        }
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    }
-
-    #[test]
     fn fresh_snapshot_seeds_roles_and_hub_tables() {
         block_on(async {
             let path = temp_db("roles");
@@ -3008,7 +2969,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_nonempty_database_is_refused_without_modification() {
+    fn incompatible_database_is_archived_and_rebuilt() {
         let path = temp_db("legacy");
         let parent = path.parent().unwrap();
         fs::create_dir_all(parent).unwrap();
@@ -3022,23 +2983,28 @@ mod tests {
             .unwrap();
         }
         let before = fs::read(&path).unwrap();
-        let error = Db::open(&path)
-            .err()
-            .expect("legacy database must be refused");
-        assert_eq!(error.code(), "schema_reset_required");
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert!(!with_suffix(&path, "-wal").exists());
-        assert!(!with_suffix(&path, "-shm").exists());
-        assert!(!db_lock_path(&path).exists());
+        assert!(check_database(&path).is_err());
 
-        let check_error = check_database(&path).unwrap_err();
-        assert_eq!(check_error.code(), "schema_reset_required");
-        assert_eq!(fs::read(&path).unwrap(), before);
+        let db = Db::open(&path).expect("incompatible database is rebuilt");
+        assert!(matches_current_schema(&db.conn.lock().unwrap()).unwrap());
+        drop(db);
+        assert!(check_database(&path).is_ok());
+        let archived = fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.path().join("zaook.db").exists()
+                    && fs::read(e.path().join("zaook.db")).unwrap() == before
+            });
+        assert!(
+            archived,
+            "original database must be archived before rebuild"
+        );
         let _ = fs::remove_dir_all(parent);
     }
 
     #[test]
-    fn epoch_mismatch_with_missing_table_is_refused() {
+    fn missing_table_triggers_full_rebuild() {
         let path = temp_db("missing-table");
         let db = Db::open(&path).unwrap();
         drop(db);
@@ -3046,11 +3012,11 @@ mod tests {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch("DROP TABLE bot_approvals;").unwrap();
         }
-        let error = Db::open(&path)
-            .err()
-            .expect("legacy database must be refused");
-        assert_eq!(error.code(), "schema_reset_required");
-        assert!(error.to_string().contains("缺少表 bot_approvals"));
+        assert!(check_database(&path).is_err());
+        let db = Db::open(&path).expect("partial database is rebuilt");
+        assert!(matches_current_schema(&db.conn.lock().unwrap()).unwrap());
+        drop(db);
+        assert!(check_database(&path).is_ok());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

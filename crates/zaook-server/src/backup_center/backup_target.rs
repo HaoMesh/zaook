@@ -1072,21 +1072,7 @@ mod tests {
         }
 
         async fn json(&self, method: &str, path: &str, status: u16, body: &str) -> Value {
-            for attempt in 0..3 {
-                let value = self.json_as(SESSION, method, path, status, body).await;
-                // Local mock HTTP listeners can drop a connection under heavy parallel
-                // test load; retry only that transport-level error, never a status result.
-                if attempt < 2
-                    && status == 502
-                    && path.starts_with("/backup-targets/")
-                    && value["error"]["code"] == "remote_connection_failed"
-                {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    continue;
-                }
-                return value;
-            }
-            unreachable!("retry loop always returns")
+            self.json_as(SESSION, method, path, status, body).await
         }
     }
 
@@ -1133,13 +1119,50 @@ mod tests {
                 headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
             }
         }
-        let content_length = headers
-            .get("content-length")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0);
-        let mut body = vec![0u8; content_length];
-        if content_length > 0 {
-            reader.read_exact(&mut body).ok()?;
+        let chunked = headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+        let mut body = Vec::new();
+        if chunked {
+            // ureq streams request bodies from readers as chunked frames; the mock
+            // must consume them before replying or the client sees a broken pipe.
+            loop {
+                let mut size_line = String::new();
+                if reader.read_line(&mut size_line).ok()? == 0 {
+                    return None;
+                }
+                let size_hex = size_line.trim().split(';').next().unwrap_or("");
+                let size = usize::from_str_radix(size_hex, 16).ok()?;
+                if size == 0 {
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).ok()? == 0 {
+                            return None;
+                        }
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                let mut chunk = vec![0u8; size];
+                reader.read_exact(&mut chunk).ok()?;
+                body.extend_from_slice(&chunk);
+                let mut crlf = [0u8; 2];
+                reader.read_exact(&mut crlf).ok()?;
+                if &crlf != b"\r\n" {
+                    return None;
+                }
+            }
+        } else {
+            let content_length = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            body.resize(content_length, 0);
+            if content_length > 0 {
+                reader.read_exact(&mut body).ok()?;
+            }
         }
         Some(MockRequest {
             method,
@@ -1840,34 +1863,5 @@ mod tests {
             &json!({"key": "zaook/file.tar.gz"}).to_string(),
         )
         .await;
-    }
-
-    #[test]
-    fn existing_epoch_db_gains_target_tables_via_feature_schema() {
-        let dir = std::env::temp_dir().join(format!("zaook-epoch-{}", random_hex(10)));
-        ensure_dir(&dir, 0o700).unwrap();
-        let db_path = dir.join("zaook.db");
-        {
-            let _db = Db::open(&db_path).unwrap();
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch("DROP TABLE backup_remote_copies; DROP TABLE backup_targets;")
-                .unwrap();
-        }
-        let _reopened = Db::open(&db_path).unwrap();
-        let conn = Connection::open(&db_path).unwrap();
-        for table in ["backup_targets", "backup_remote_copies"] {
-            let exists: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                    [table],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(
-                exists, 1,
-                "table {table} should be recreated by FEATURE_SCHEMA"
-            );
-        }
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -275,55 +275,6 @@ async fn load_channels_decrypted(db: &Db) -> Result<Vec<NotifyChannel>, AppError
     Ok(channels)
 }
 
-/// 启动时将历史明文 SMTP 密码原地迁移为加密格式；幂等。
-pub(crate) async fn encrypt_legacy_channel_passwords(
-    db: &Db,
-    secrets: &crate::secret::SecretStore,
-) -> Result<(), AppError> {
-    let rows: Vec<(i64, String)> = db
-        .with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT id, config_json FROM notify_channels")?;
-            let rows = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })
-        .await?;
-    let mut updates = Vec::new();
-    for (id, raw) in rows {
-        let Ok(mut config) = serde_json::from_str::<ChannelConfig>(&raw) else {
-            continue;
-        };
-        let needs_pass = !config.pass.is_empty() && !config.pass.starts_with("v1:");
-        let needs_url = !config.url.is_empty() && !config.url.starts_with("v1:");
-        if !needs_pass && !needs_url {
-            continue;
-        }
-        if needs_pass {
-            config.pass = secrets.encrypt(&config.pass)?;
-        }
-        if needs_url {
-            config.url = secrets.encrypt(&config.url)?;
-        }
-        let encoded = serde_json::to_string(&config)
-            .map_err(|e| AppError::Internal(format!("serialize channel config: {e}")))?;
-        updates.push((id, encoded));
-    }
-    if updates.is_empty() {
-        return Ok(());
-    }
-    db.with_conn(move |conn| {
-        for (id, encoded) in updates {
-            conn.execute(
-                "UPDATE notify_channels SET config_json = ?2 WHERE id = ?1",
-                rusqlite::params![id, encoded],
-            )?;
-        }
-        Ok(())
-    })
-    .await
-}
-
 fn masked_config(kind: &str, config: &ChannelConfig) -> Value {
     match kind {
         "smtp" => json!({
@@ -2215,41 +2166,6 @@ mod tests {
         assert_eq!(db.delete_process_snapshots(Some(3000)).await.unwrap(), 1);
         assert!(db.delete_alert_rule(rule.id).await.unwrap());
         assert!(db.delete_alert_event(event_id).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn legacy_plaintext_channel_passwords_are_encrypted_in_place() {
-        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
-        let config = ChannelConfig {
-            host: "smtp.example.com".into(),
-            port: 25,
-            user: "ops".into(),
-            pass: "legacy-smtp-pass".into(),
-            from: "ops@example.com".into(),
-            to: "a@example.com".into(),
-            url: String::new(),
-        };
-        let channel = db
-            .insert_notify_channel("legacy", "smtp", true, &config)
-            .await
-            .unwrap();
-        let secrets = crate::secret::SecretStore::from_hex(&"11".repeat(32)).unwrap();
-        encrypt_legacy_channel_passwords(&db, &secrets)
-            .await
-            .unwrap();
-        let stored = db.get_notify_channel(channel.id).await.unwrap().unwrap();
-        assert!(stored.config.pass.starts_with("v1:"));
-        assert!(!stored.config.pass.contains("legacy-smtp-pass"));
-        assert_eq!(
-            secrets.decrypt(&stored.config.pass).unwrap(),
-            "legacy-smtp-pass"
-        );
-        // 再次迁移应保持幂等。
-        encrypt_legacy_channel_passwords(&db, &secrets)
-            .await
-            .unwrap();
-        let again = db.get_notify_channel(channel.id).await.unwrap().unwrap();
-        assert_eq!(again.config.pass, stored.config.pass);
     }
 
     #[tokio::test]

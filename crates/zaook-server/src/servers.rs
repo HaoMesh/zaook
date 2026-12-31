@@ -2211,47 +2211,6 @@ degraded
         assert!(garbage.load15.is_none());
     }
 
-    #[test]
-    fn existing_epoch_db_auto_creates_server_tables() {
-        let dir = std::env::temp_dir().join(format!("zaook-srv-schema-{}", random_hex(8)));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("zaook.db");
-        drop(Db::open(&path).unwrap());
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("DROP TABLE server_inspections; DROP TABLE servers;")
-                .unwrap();
-        }
-        let reopened = Db::open(&path).unwrap();
-        let count: i64 = reopened.conn_count_tables(&["servers", "server_inspections"]);
-        assert_eq!(count, 2);
-        drop(reopened);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    // Small helper used only by the schema auto-create test above.
-    trait TableCheck {
-        fn conn_count_tables(&self, names: &[&str]) -> i64;
-    }
-    impl TableCheck for Db {
-        fn conn_count_tables(&self, names: &[&str]) -> i64 {
-            let names: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            rt.block_on(self.with_conn(move |conn| {
-                let mut total = 0i64;
-                for name in names {
-                    total += conn.query_row(
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                        [name],
-                        |r| r.get::<_, i64>(0),
-                    )?;
-                }
-                Ok(total)
-            }))
-            .unwrap()
-        }
-    }
-
     #[tokio::test]
     async fn fake_ssh_verifies_argv_permissions_cleanup_and_timeout() {
         let _lock = ENV_LOCK.lock().await;
