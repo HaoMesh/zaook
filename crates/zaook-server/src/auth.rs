@@ -181,6 +181,8 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "firewalls.manage",
             "ssh.read",
             "ssh.manage",
+            "servers.read",
+            "servers.manage",
             "syslog.read",
             "syslog.manage",
             "mail.read",
@@ -223,6 +225,7 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "databases.read",
             "firewalls.read",
             "ssh.read",
+            "servers.read",
             "syslog.read",
             "mail.read",
             "agents.read",
@@ -281,6 +284,8 @@ pub const PERMISSION_CATALOG: &[(&str, &str)] = &[
     ("databases.manage", "database"),
     ("ssh.read", "ssh"),
     ("ssh.manage", "ssh"),
+    ("servers.read", "servers"),
+    ("servers.manage", "servers"),
     ("syslog.read", "syslog"),
     ("syslog.manage", "syslog"),
     ("mail.read", "mail"),
@@ -651,6 +656,13 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
         } else {
             Permission("ssh.manage")
         };
+    }
+    if path == "/servers" || path.starts_with("/servers/") {
+        return Permission(if read {
+            "servers.read"
+        } else {
+            "servers.manage"
+        });
     }
     if path == "/syslogs" || path.starts_with("/syslogs/") {
         return if method == Method::GET {
@@ -1412,6 +1424,12 @@ mod tests {
         assert!(has_permission("operator", "ssh.manage"));
         assert!(has_permission("viewer", "ssh.read"));
         assert!(!has_permission("viewer", "ssh.manage"));
+        assert!(has_permission("admin", "servers.read"));
+        assert!(has_permission("admin", "servers.manage"));
+        assert!(has_permission("operator", "servers.read"));
+        assert!(has_permission("operator", "servers.manage"));
+        assert!(has_permission("viewer", "servers.read"));
+        assert!(!has_permission("viewer", "servers.manage"));
         assert!(has_permission("operator", "syslog.read"));
         assert!(has_permission("operator", "syslog.manage"));
         assert!(has_permission("viewer", "syslog.read"));
@@ -1637,6 +1655,19 @@ mod tests {
             ("/ssh/keys/0", &Method::DELETE),
         ] {
             assert_eq!(route_access(path, method), Permission("ssh.manage"));
+        }
+        for path in ["/servers", "/servers/1/inspections"] {
+            assert_eq!(route_access(path, &get), Permission("servers.read"));
+        }
+        for (path, method) in [
+            ("/servers", &post),
+            ("/servers/1", &put),
+            ("/servers/1", &Method::DELETE),
+            ("/servers/1/test", &post),
+            ("/servers/1/inspect", &post),
+            ("/servers/inspect-all", &post),
+        ] {
+            assert_eq!(route_access(path, method), Permission("servers.manage"));
         }
         for path in ["/syslogs", "/syslogs/sources", "/syslogs/query"] {
             assert_eq!(route_access(path, &get), Permission("syslog.read"));
