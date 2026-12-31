@@ -330,11 +330,11 @@ pub(super) fn view(state: Files, report: Rc<scan::Report>) -> View {
             .flex_1()
             .min_w(px(320.0))
             .max_w_full()
-            .child(
-                card()
-                    .w_full()
-                    .child(hint(nsh_core::t!("files_ui.cleanup_empty"))),
-            )
+            .child(card().w_full().child(crate::ui_layout::empty_state(
+                nsh_core::t!("files_ui.cleanup_empty"),
+                None,
+                None,
+            )))
     } else {
         nsh_core::prelude::view()
             .flex_1()
@@ -678,7 +678,11 @@ fn inventory(state: Files, list: Rc<Inventory>) -> View {
         );
     }
     if list.items.is_empty() {
-        return panel.child(hint("暂无隔离记录。"));
+        return panel.child(crate::ui_layout::empty_state(
+            nsh_core::t!("system3_files_quarantine_title"),
+            Some(nsh_core::t!("system3_files_quarantine_empty").to_string()),
+            None,
+        ));
     }
     panel.child(
         scroll().w_full().min_w(px(0.0)).max_h(px(440.0)).child(

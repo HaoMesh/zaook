@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 use crate::encode_segment;
 use crate::ui::mono_font;
 use crate::ui::{
-    Tone, button_danger, button_danger_outline, button_primary, button_secondary,
-    button_secondary_state, card, filter_chip, inline_alert, modal, status_badge,
+    ModalFrame, Tone, button_danger, button_danger_outline, button_primary, button_secondary,
+    button_secondary_state, card, filter_chip, inline_alert, modal, modal_frame, status_badge,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(8);
@@ -1338,51 +1338,51 @@ fn confirm_overlay(state: DockerState) -> AnyElement {
         move || confirm.with(Option::is_some),
         move || {
             let st_exec = state.clone();
-            let content = card()
+            let st_close = state.clone();
+            let on_close: Rc<dyn Fn()> = Rc::new(move || {
+                if !busy.get_untracked() {
+                    st_close.confirm.set(None);
+                }
+            });
+            let title = confirm.get().map(|c| c.title()).unwrap_or_default();
+            let body = view()
                 .w_full()
                 .min_w(px(0.0))
-                .overflow_hidden()
-                .gap(px(14.0))
-                .child(
-                    text(move || confirm.get().map(|c| c.title()).unwrap_or_default())
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
-                )
+                .flex_col()
+                .gap(px(10.0))
+                .child(status_badge(t!("chrome2_command_danger"), || Tone::Danger))
                 .child(
                     text(move || confirm.get().map(|c| c.body()).unwrap_or_default())
                         .text_size(px(13.0))
                         .line_height(px(20.0))
                         .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(button_secondary(t!("docker_ui.cancel"), move || {
-                            if !busy.get_untracked() {
-                                confirm.set(None);
-                            }
-                        }))
-                        .child(button_danger(
-                            move || {
-                                confirm
-                                    .get()
-                                    .map(|c| c.confirm_label())
-                                    .unwrap_or_else(|| t!("docker_ui.confirm"))
-                            },
-                            move || st_exec.execute_confirm(),
-                        )),
                 );
-            modal(460.0, content, move || {
-                if !busy.get_untracked() {
-                    confirm.set(None);
-                }
-            })
+            let footer = view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(button_secondary(t!("docker_ui.cancel"), move || {
+                    if !busy.get_untracked() {
+                        confirm.set(None);
+                    }
+                }))
+                .child(button_danger(
+                    move || {
+                        confirm
+                            .get()
+                            .map(|c| c.confirm_label())
+                            .unwrap_or_else(|| t!("docker_ui.confirm"))
+                    },
+                    move || st_exec.execute_confirm(),
+                ));
+            modal_frame(
+                ModalFrame::new(title, 460.0, on_close, body)
+                    .subtitle(t!("system3_docker_confirm_warning"))
+                    .footer(footer),
+            )
         },
     )
     .into_element()

@@ -279,7 +279,13 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
                             .gap(px(2.0))
                             .child(when(
                                 move || !search.searched.get() && !search.busy.get(),
-                                move || hint(nsh_core::t!("files_ui.find_idle")),
+                                move || {
+                                    crate::ui_layout::empty_state(
+                                        nsh_core::t!("files_ui.global_search"),
+                                        Some(nsh_core::t!("system3_files_find_idle")),
+                                        None,
+                                    )
+                                },
                             ))
                             .child(when(
                                 move || {
@@ -287,7 +293,19 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
                                         && !search.busy.get()
                                         && search.items.with(Vec::is_empty)
                                 },
-                                move || hint(nsh_core::t!("files_ui.find_empty")),
+                                move || {
+                                    crate::ui_layout::empty_state(
+                                        nsh_core::t!("files_ui.find_empty"),
+                                        Some(nsh_core::t!("system3_files_find_empty")),
+                                        Some(
+                                            button_secondary(
+                                                nsh_core::t!("files_ui.clear"),
+                                                move || search.query.set(String::new()),
+                                            )
+                                            .into_element(),
+                                        ),
+                                    )
+                                },
                             ))
                             .child(each(
                                 move || search.items.get(),

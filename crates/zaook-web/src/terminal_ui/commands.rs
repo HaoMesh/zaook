@@ -392,15 +392,20 @@ fn recent(state: State, lines: Signal<Vec<String>>, filter: Signal<String>) -> V
                 }
             },
             move || {
-                text(move || {
-                    if lines.with(Vec::is_empty) {
-                        t!("terminal_ui.no_history").to_string()
+                let empty = lines.with(Vec::is_empty);
+                crate::ui_layout::empty_state(
+                    if empty {
+                        t!("terminal_ui.no_history")
                     } else {
-                        t!("terminal_ui.no_matches").to_string()
-                    }
-                })
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground)
+                        t!("terminal_ui.no_matches")
+                    },
+                    Some(if empty {
+                        t!("system3_terminal_history_empty").to_string()
+                    } else {
+                        t!("system3_terminal_history_no_match").to_string()
+                    }),
+                    None,
+                )
             },
         ))
         .child(

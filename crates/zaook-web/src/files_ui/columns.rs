@@ -155,7 +155,9 @@ fn render_column(state: Files, p: Pane, col: ReadSignal<ColumnList>) -> impl Int
                         view()
                             .px(px(10.0))
                             .py(px(8.0))
-                            .child(hint(nsh_core::t!("files_ui.loading")))
+                            .child(crate::ui_layout::loading_state(nsh_core::t!(
+                                "files_ui.loading"
+                            )))
                     }))
                     .child(when(
                         move || col.with(|c| c.error.is_some()),

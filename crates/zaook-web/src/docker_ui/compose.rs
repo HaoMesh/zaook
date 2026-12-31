@@ -797,7 +797,10 @@ pub(super) fn tab_view(state: DockerState) -> View {
                         .child(small_btn(
                             t!("docker_ui.compose_create"),
                             move || busy.get(),
-                            move || st_create.open_create_compose(),
+                            {
+                                let st = st_create.clone();
+                                move || st.open_create_compose()
+                            },
                         ))
                         .child(small_btn(
                             t!("docker_ui.refresh"),
@@ -809,19 +812,23 @@ pub(super) fn tab_view(state: DockerState) -> View {
         .child(dynamic(move || {
             let list = projects.get();
             if !loaded.get() && loading.get() {
-                return text(t!("docker_ui.loading"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
-                    .into_element();
+                return crate::ui_layout::loading_state(t!("docker_ui.loading")).into_element();
             }
             if list.is_empty() {
-                return card()
-                    .child(
-                        text(t!("docker_ui.compose_empty"))
-                            .text_size(px(13.0))
-                            .text_color(move || theme().muted_foreground),
-                    )
-                    .into_element();
+                let st = st_create.clone();
+                return crate::ui_layout::empty_state(
+                    t!("docker_ui.compose_empty"),
+                    Some(t!("system3_docker_compose_empty").to_string()),
+                    Some(
+                        crate::ui::button_primary_state(
+                            t!("docker_ui.compose_create"),
+                            move || busy.get(),
+                            move || st.open_create_compose(),
+                        )
+                        .into_element(),
+                    ),
+                )
+                .into_element();
             }
             let mut col = view().w_full().flex_col().gap(px(12.0));
             for p in list {

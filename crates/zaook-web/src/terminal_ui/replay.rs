@@ -217,7 +217,7 @@ pub(super) fn recordings(state: State) -> View {
                 lib.loading.get()
                     || (lib.error.with(Option::is_none) && lib.items.with(Option::is_none))
             },
-            || hint(t!("terminal_ui.loading")),
+            || crate::ui_layout::loading_state(t!("terminal_ui.loading")),
         ))
         .child(when(
             move || lib.error.with(Option::is_some),
@@ -230,11 +230,19 @@ pub(super) fn recordings(state: State) -> View {
                 .flex_1()
                 .child(dynamic(move || {
                     lib.items.get().map(|items| {
-                        let mut list = view().w_full().flex_col();
                         if items.is_empty() {
-                            list = list.child(hint(t!("terminal_ui.no_recordings")));
+                            return crate::ui_layout::empty_state(
+                                t!("terminal_ui.no_recordings"),
+                                Some(t!("system3_terminal_recordings_empty").to_string()),
+                                None,
+                            )
+                            .into_element();
                         }
-                        list.children(items.into_iter().map(|item| lib.item(item)))
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .children(items.into_iter().map(|item| lib.item(item)))
+                            .into_element()
                     })
                 })),
         )

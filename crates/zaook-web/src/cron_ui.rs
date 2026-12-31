@@ -11,9 +11,9 @@ use serde_json::json;
 use crate::icons::{Icon, ui_icon};
 use crate::pages::format_datetime_utc8;
 use crate::ui::{
-    ModalFrame, Tone, button_danger_outline, button_primary, button_primary_state,
-    button_secondary, button_secondary_state, card, field_group, filter_chip, icon_button,
-    icon_button_danger, inline_alert, modal_frame, status_badge, text_field, tone_fg,
+    ModalFrame, Tone, button_danger, button_primary, button_primary_state, button_secondary,
+    button_secondary_state, card, field_group, filter_chip, icon_button, icon_button_danger,
+    inline_alert, modal_frame, status_badge, text_field, tone_fg,
 };
 use crate::ui_layout::{
     SECTION_GAP, chip_group, empty_state, form_cell, form_grid, page_header, page_shell,
@@ -1141,6 +1141,7 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
     };
     let busy = state.busy;
     let toast = state.toast;
+    let st_empty = state.clone();
 
     page_shell(
         view()
@@ -1273,7 +1274,20 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
                     )
                     .child(when(
                         move || loaded.get() && jobs.get().is_empty(),
-                        move || empty_state(nsh_core::t!("cron.empty"), None, None),
+                        move || {
+                            let st = st_empty.clone();
+                            empty_state(
+                                nsh_core::t!("cron.empty"),
+                                Some(nsh_core::t!("system3_cron_empty_desc").to_string()),
+                                Some(
+                                    button_primary(
+                                        nsh_core::t!("cron.button_new").to_string(),
+                                        move || st.clone().open_form(None),
+                                    )
+                                    .into_element(),
+                                ),
+                            )
+                        },
                     )),
             )
             .child(crontab)
@@ -1611,7 +1625,13 @@ fn logs_dialog(
         ))
         .child(when(
             move || !loading.get() && items.get().is_empty(),
-            move || empty_state(nsh_core::t!("cron.no_logs"), None, None),
+            move || {
+                empty_state(
+                    nsh_core::t!("cron.no_logs"),
+                    Some(nsh_core::t!("system3_cron_no_logs_desc").to_string()),
+                    None,
+                )
+            },
         ))
         .child(dynamic(move || match selected_log.get() {
             None => None,
@@ -1741,9 +1761,8 @@ fn delete_dialog(state: CronState, job: ManagedJob) -> impl IntoElement {
             nsh_core::t!("cron.form_cancel").to_string(),
             move || cancel(),
         ))
-        .child(button_danger_outline(
+        .child(button_danger(
             nsh_core::t!("cron.action_delete").to_string(),
-            || false,
             move || {
                 spawn(delete_job(st_del.clone(), job.clone()));
             },

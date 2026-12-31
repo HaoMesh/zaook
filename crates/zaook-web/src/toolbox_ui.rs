@@ -2379,7 +2379,7 @@ fn supervisor_programs_card(state: ToolboxState, narrow: Memo<bool>) -> View {
     if programs.is_empty() {
         col = col.child(empty_state(
             nsh_core::t!("toolbox.supervisor_programs_empty"),
-            None,
+            Some(nsh_core::t!("system3_toolbox_programs_empty").to_string()),
             None,
         ));
     } else {
@@ -2647,7 +2647,11 @@ fn grow_cell(content: impl IntoElement) -> View {
 
 fn hosts_entries_view(entries: &[HostsEntry]) -> View {
     if entries.is_empty() {
-        return empty_state(nsh_core::t!("toolbox.hosts_empty"), None, None);
+        return empty_state(
+            nsh_core::t!("toolbox.hosts_empty"),
+            Some(nsh_core::t!("system3_toolbox_hosts_empty").to_string()),
+            None,
+        );
     }
     table_panel()
         .w_full()
@@ -2816,7 +2820,11 @@ fn swap_card(state: ToolboxState) -> View {
 
 fn swap_devices_view(devices: &[SwapDevice]) -> View {
     if devices.is_empty() {
-        return empty_state(nsh_core::t!("toolbox.swap_devices_empty"), None, None);
+        return empty_state(
+            nsh_core::t!("toolbox.swap_devices_empty"),
+            Some(nsh_core::t!("system3_toolbox_swap_empty").to_string()),
+            None,
+        );
     }
     table_panel()
         .w_full()
