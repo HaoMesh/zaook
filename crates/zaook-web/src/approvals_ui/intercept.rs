@@ -206,7 +206,22 @@ impl State {
         column()
             .gap(px(SECTION_GAP))
             .child(toolbar(
-                section_heading(t!("pages.approvals.rules")),
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(section_heading(t!("pages.approvals.rules")))
+                    .child(dynamic(move || {
+                        let mut badges = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                        if let Some(Ok(list)) = self.rules.get() {
+                            badges = badges.child(status_badge(
+                                format!("{} {}", t!("pages.approvals.rules"), list.items.len()),
+                                || Tone::Info,
+                            ));
+                        }
+                        badges
+                    })),
                 action_group()
                     .child(icon_button(
                         Icon::Refresh,
@@ -595,16 +610,16 @@ fn decision_badge(decision: &str) -> View {
 }
 
 fn decision_row(item: &Decision) -> View {
-    let source = match item.decided_by.as_str() {
-        "human" => t!("intercept.human"),
-        "rule" => t!("intercept.rule"),
-        "system" => t!("intercept.system"),
-        other => other.to_owned(),
+    let (source, source_tone) = match item.decided_by.as_str() {
+        "human" => (t!("intercept.human").to_string(), Tone::Info),
+        "rule" => (t!("intercept.rule").to_string(), Tone::Info),
+        "system" => (t!("intercept.system").to_string(), Tone::Info),
+        other => (other.to_owned(), Tone::Muted),
     };
     let mut badges = action_group()
         .max_w_full()
         .child(decision_badge(&item.decision))
-        .child(muted_text(source));
+        .child(status_badge(source, move || source_tone));
     if let Some(id) = item.rule_id {
         badges = badges.child(muted_text(t!("intercept.rule_id", id = id)));
     }

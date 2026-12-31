@@ -3781,3 +3781,13 @@ bot_ui:
   hook_name_invalid: "触发器名称不能为空且不超过 64 字。"
   hook_task_invalid: "任务说明不能超过 500 字。"
   hook_cooldown_invalid: "请填写 60–86400 之间的整数秒。"
+
+platform2_ui:
+  rbac_roles_total: "角色 %{count}"
+  rbac_roles_builtin: "内置 %{count}"
+  rbac_roles_custom: "自定义 %{count}"
+  rbac_api_keys_active: "启用中 %{count}"
+  rbac_api_keys_expired: "已过期 %{count}"
+  rbac_api_keys_revoked: "已吊销 %{count}"
+  mail_draft: "草稿"
+  mail_unread: "未读"

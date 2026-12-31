@@ -653,20 +653,12 @@ fn health_tone(status: &str) -> Tone {
     }
 }
 
-fn pill(label: impl IntoReactive<SharedString>) -> View {
-    view()
-        .flex_row()
-        .items_center()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(999.0))
-        .bg(move || theme().muted)
-        .child(
-            text(label)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().muted_foreground),
-        )
+fn state_tone(state: &str) -> Tone {
+    match state {
+        "running" | "enabled" | "installed" => Tone::Success,
+        "stopped" => Tone::Warning,
+        _ => Tone::Muted,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1916,16 +1908,28 @@ fn detail_overview_tab(state: &AppsState, detail: &AppDetailView, install: &Vers
     if !detail.instances.is_empty() {
         let mut col = view().w_full().flex_col().gap(px(4.0));
         for inst in &detail.instances {
+            let state_text = state_label(&inst.observed_state);
+            let state_tone_value = state_tone(&inst.observed_state);
+            let health_text = health_label(&inst.health.status);
+            let health_tone_value = health_tone(&inst.health.status);
             col = col.child(
-                text(SharedString::from(format!(
-                    "{} · {} · {} / {}",
-                    inst.display_name,
-                    inst.variant_id,
-                    state_label(&inst.observed_state),
-                    health_label(&inst.health.status)
-                )))
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        text(SharedString::from(format!(
+                            "{} · {}",
+                            inst.display_name, inst.variant_id
+                        )))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground),
+                    )
+                    .child(status_badge(state_text, move || state_tone_value))
+                    .child(status_badge(health_text, move || health_tone_value)),
             );
         }
         body = body.child(
@@ -2213,6 +2217,8 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
     let app = &detail.app;
     let title = SharedString::from(app.name.clone());
     let (status_text, status_tone) = app_status(app);
+    let category_text = category_label(&app.category);
+    let delivery_text = delivery_names(app);
     let subtitle = if app.version.is_empty() {
         app.id.clone()
     } else {
@@ -2227,16 +2233,11 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
         .flex_wrap()
         .gap(px(6.0))
         .child(app_icon(&app.id, &app.name, &app.category, 28.0))
-        .child(
-            text(SharedString::from(category_label(&app.category)))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
-        )
+        .child(status_badge(category_text, || Tone::Info))
         .child(status_badge(SharedString::from(status_text), move || {
             status_tone
         }))
-        .child(pill(delivery_names(app)));
+        .child(status_badge(delivery_text, || Tone::Info));
 
     let mut tabs: Vec<(&'static str, String)> = vec![
         ("overview", t!("apps_ui.tab_overview").to_string()),

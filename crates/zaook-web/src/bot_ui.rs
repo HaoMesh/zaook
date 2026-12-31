@@ -1393,9 +1393,9 @@ fn call_status(status: &str) -> (&'static str, Tone) {
         "failed" => ("失败", Tone::Danger),
         "unknown" => ("未知", Tone::Muted),
         "needs_approval" => ("待审批", Tone::Warning),
-        "denied" => ("已拒绝", Tone::Muted),
+        "denied" => ("已拒绝", Tone::Danger),
         "cancelled" => ("已取消", Tone::Muted),
-        "running" => ("运行中", Tone::Info),
+        "running" => ("运行中", Tone::Success),
         _ => ("未知", Tone::Muted),
     }
 }
@@ -1630,7 +1630,22 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             let enabled = st
                 .catalog
                 .with(|c| c.items.iter().filter(|b| b.config.enabled).count());
-            Some(td_muted(format!("{count} 个 Bot · {enabled} 个启用")).into_element())
+            Some(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(status_badge(format!("Bot {count}"), || Tone::Info))
+                    .child(status_badge(format!("已启用 {enabled}"), || {
+                        Tone::Success
+                    }))
+                    .child(status_badge(
+                        format!("已停用 {}", count.saturating_sub(enabled)),
+                        || Tone::Muted,
+                    ))
+                    .into_element(),
+            )
         })),
         action_group()
             .child(button_secondary_state(
@@ -1780,7 +1795,9 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
                         if enabled { "已启用" } else { "已停用" },
                         move || tone,
                     ))
-                    .child(td_muted(runtime_label(&bot.config.runtime)))
+                    .child(status_badge(runtime_label(&bot.config.runtime), || {
+                        Tone::Info
+                    }))
                     .child(td_muted(nsh_core::t!(
                         "pages.bots.budget_summary",
                         count = bot.config.max_tool_calls
@@ -1792,7 +1809,11 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
         body = body.child(muted_text(bot.config.description.clone()));
     }
     if !bot.config.memory_enabled {
-        body = body.child(td_muted("记忆已关闭 · 可在编辑 Bot 中开启"));
+        body = body.child(
+            action_group()
+                .child(status_badge("记忆已关闭", || Tone::Muted))
+                .child(td_muted("可在编辑 Bot 中开启")),
+        );
     }
     let tabs = chip_group().children(
         [
@@ -1923,12 +1944,18 @@ fn session_bar(st: Console, bot: &Bot) -> View {
         if !session.summary.trim().is_empty() {
             row = row.child(muted_text(session.summary.clone()));
         }
-        let mut info = format!("#{} · {} 次运行", session.id, session.run_count);
+        let mut info = action_group()
+            .max_w_full()
+            .child(status_badge(format!("#{}", session.id), || Tone::Muted))
+            .child(status_badge(
+                format!("{} 次运行", session.run_count),
+                || Tone::Info,
+            ));
         if let Some(status) = &session.last_run_status {
-            let (label, _) = run_status(status);
-            info.push_str(&format!(" · 最近：{label}"));
+            let (label, tone) = run_status(status);
+            info = info.child(status_badge(format!("最近：{label}"), move || tone));
         }
-        Some(row.child(td_muted(info)).into_element())
+        Some(row.child(info).into_element())
     });
     view()
         .w_full()
@@ -2657,7 +2684,7 @@ fn check_bot_decision_gate(
 
 fn tool_call_display_status(run: &Run, call: &ToolCall) -> (&'static str, Tone) {
     if call.status == "unknown" && call.finished_at.is_none() && run.pending() {
-        return ("已批准 · 执行中", Tone::Info);
+        return ("已批准 · 执行中", Tone::Success);
     }
     if call.status == "succeeded" && call.tool_id == "mail.send" {
         return ("已入队 · 未确认送达", Tone::Warning);
@@ -2759,7 +2786,8 @@ fn approval(st: Console, run: &Run) -> View {
         return panel.child(
             action_group()
                 .max_w_full()
-                .child(td_muted("已过期或失效，操作已禁用")),
+                .child(status_badge("已过期或失效", || Tone::Danger))
+                .child(td_muted("操作已禁用")),
         );
     }
     if sensitive {
@@ -2837,14 +2865,20 @@ fn memory_view(st: Console) -> View {
     let busy = move || st.busy.get();
     let mut body = column().gap(px(SECTION_GAP));
     body = body.child(toolbar(
-        action_group().max_w_full().child(td_muted(move || {
-            st.memories.with(|list| {
-                format!(
-                    "{} 条记忆 · {} 条固定",
-                    list.len(),
-                    list.iter().filter(|m| m.pinned).count()
-                )
-            })
+        action_group().max_w_full().child(dynamic(move || {
+            let list = st.memories.get();
+            let pinned = list.iter().filter(|m| m.pinned).count();
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(status_badge(format!("记忆 {}", list.len()), || {
+                    Tone::Info
+                }))
+                .child(status_badge(format!("已固定 {pinned}"), || Tone::Info))
         })),
         action_group().child(icon_button(
             Icon::Refresh,
@@ -2998,9 +3032,23 @@ fn triggers_view(st: Console, wide: Memo<bool>, catalog: &Catalog) -> View {
         .gap(px(SECTION_GAP))
         .child(webhooks::panel(st.hooks, wide));
     body = body.child(toolbar(
-        action_group().max_w_full().child(td_muted(move || {
-            st.triggers
-                .with(|list| format!("{} 个触发器 · 最多 10 个", list.len()))
+        action_group().max_w_full().child(dynamic(move || {
+            let list = st.triggers.get();
+            let enabled = list.iter().filter(|trigger| trigger.enabled).count();
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(status_badge(
+                    format!("触发器 {} / 10", list.len()),
+                    || Tone::Info,
+                ))
+                .child(status_badge(format!("已启用 {enabled}"), || {
+                    Tone::Success
+                }))
         })),
         action_group()
             .child(icon_button(
@@ -3048,11 +3096,7 @@ fn trigger_row(st: Console, wide: Memo<bool>, trigger: &Trigger, catalog: &Catal
     let id = trigger.id;
     let enabled = trigger.enabled;
     let kind_label = trigger_kind_label(&trigger.kind);
-    let kind_tone = if trigger.kind == "health" {
-        Tone::Info
-    } else {
-        Tone::Success
-    };
+    let kind_tone = Tone::Info;
     let busy = move || st.busy.get();
     let summary = trigger_summary(trigger, catalog);
     let last = trigger

@@ -1,7 +1,7 @@
 //! Personal channels; only the final approval button can send a notification.
 use std::rc::Rc;
 
-use nsh_base::SelectItem;
+use nsh_base::{SelectItem, theme};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -17,7 +17,7 @@ use crate::{
     },
     ui_layout::{
         PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, loading_state, page_shell,
-        table_panel, table_row, td, td_muted, toolbar,
+        table_panel, table_row, td_muted, toolbar,
     },
 };
 
@@ -219,6 +219,56 @@ fn stack() -> View {
         .gap(px(SECTION_GAP))
 }
 
+fn provider_label(kind: &str) -> &'static str {
+    PROVIDERS
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map_or("未知", |(_, label)| *label)
+}
+
+fn provider_tone(kind: &str) -> Tone {
+    if matches!(kind, "telegram" | "feishu" | "slack" | "github") {
+        Tone::Info
+    } else {
+        Tone::Muted
+    }
+}
+
+fn summary_badges(state: State) -> AnyElement {
+    dynamic(move || {
+        let Some(data) = state.data.get() else {
+            return view().child(td_muted("个人渠道与只读目录"));
+        };
+        let total = data.items.len();
+        let notify = data
+            .items
+            .iter()
+            .filter(|item| matches!(item.kind.as_str(), "telegram" | "feishu" | "slack"))
+            .count();
+        let readonly = total.saturating_sub(notify);
+        let mut row = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_badge(format!("渠道 {total}"), || Tone::Info));
+        if notify > 0 {
+            row = row.child(status_badge(format!("通知渠道 {notify}"), || {
+                Tone::Info
+            }));
+        }
+        if readonly > 0 {
+            row = row.child(status_badge(format!("只读目录 {readonly}"), || {
+                Tone::Info
+            }));
+        }
+        if !data.can_manage {
+            row = row.child(status_badge("只读权限", || Tone::Info));
+        }
+        row
+    })
+}
+
 pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
     let state = State {
         owner: Owner::current(),
@@ -248,7 +298,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             move || state.open(Some(Dialog::Edit(None))),
         ));
     let content = stack().gap(px(PAGE_GAP))
-        .child(toolbar(td("个人渠道与只读目录"),actions))
+        .child(toolbar(summary_badges(state), actions))
         .child(muted_text("消息渠道仅发送逐次批准的事件摘要。可按需读取 GitHub 摘要和只读 MCP 目录，或导入离线清单。保存和刷新列表均不联网。"))
         .child(when(move || state.dialog.get().is_none() && !state.error.with(String::is_empty),move || error_state(move || state.error.get())))
         .child(when(move || !state.notice.with(String::is_empty),move || inline_alert(move || state.notice.get(),||Tone::Success)))
@@ -316,13 +366,41 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
     let can_manage = data.can_manage;
     let id = item.id;
     let busy = move || state.busy.get();
+    let provider = provider_label(&item.kind);
+    let provider_tone_value = provider_tone(&item.kind);
     let identity = view()
         .flex_1()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(4.0))
-        .child(paragraph(item.label()))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(item.name.clone())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(status_badge(provider, move || provider_tone_value))
+                .child(td_muted(format!("#{id}"))),
+        )
         .child(td_muted(format!("配置于 {}", stamp(item.updated_at))));
+    let fallback_label = if data.can_manage {
+        "无事件读取权限"
+    } else {
+        "只读"
+    };
+    let fallback_tone = if data.can_manage {
+        Tone::Warning
+    } else {
+        Tone::Info
+    };
     let mut actions = match item.kind.as_str() {
         "github" => {
             // GitHub MCP discovery is a POST, so rbac_guard requires
@@ -371,14 +449,7 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
                 })
             }),
         ),
-        _ => action_group().child(status_badge(
-            if data.can_manage {
-                "无事件读取权限"
-            } else {
-                "只读"
-            },
-            || Tone::Muted,
-        )),
+        _ => action_group().child(status_badge(fallback_label, move || fallback_tone)),
     };
     if data.can_manage {
         actions = actions
@@ -591,15 +662,28 @@ fn github(channel: &Channel, summary: &Summary) -> View {
         return body.child(muted_text("无可见仓库。"));
     }
     body.child(table_panel().children(summary.repos.iter().map(|repo| {
+        let access_label = if repo.private { "私有" } else { "公开" };
+        let access_tone = if repo.private {
+            Tone::Info
+        } else {
+            Tone::Muted
+        };
+        let archived = repo.archived;
+        let mut badges = action_group().child(status_badge(access_label, move || access_tone));
+        if archived {
+            badges = badges.child(status_badge("已归档", || Tone::Muted));
+        }
         table_row().child(
-            stack()
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(4.0))
                 .child(paragraph(repo.full_name.clone()))
+                .child(badges)
                 .child(muted_text(format!(
-                    "{}{} · 星标 {} · 派生 {}",
-                    if repo.private { "私有" } else { "公开" },
-                    if repo.archived { " · 已归档" } else { "" },
-                    repo.stargazers_count,
-                    repo.forks_count
+                    "星标 {} · 派生 {}",
+                    repo.stargazers_count, repo.forks_count
                 ))),
         )
     })))

@@ -385,6 +385,48 @@ fn filters(inner: &Rc<AppsInner>) -> View {
         )
 }
 
+fn summary_badges(inner: &Rc<AppsInner>) -> AnyElement {
+    let items = inner.items;
+    dynamic(move || {
+        let list = items.get();
+        if list.is_empty() {
+            return view();
+        }
+        let total = list.len();
+        let active = list.iter().filter(|app| app_active(app)).count();
+        let attention = list.iter().filter(|app| needs_attention(app)).count();
+        let updates = list.iter().filter(|app| can_update(app)).count();
+        let mut row = view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_badge(
+                format!("{} {}", t!("apps_ui.filter_all"), total),
+                || Tone::Info,
+            ))
+            .child(status_badge(
+                format!("{} {}", t!("apps_ui.state_enabled"), active),
+                || Tone::Success,
+            ));
+        if attention > 0 {
+            row = row.child(status_badge(
+                format!("{} {}", t!("apps_ui.filter_attention"), attention),
+                || Tone::Warning,
+            ));
+        }
+        if updates > 0 {
+            row = row.child(status_badge(
+                format!("{} {}", t!("apps_ui.filter_updates"), updates),
+                || Tone::Warning,
+            ));
+        }
+        row
+    })
+}
+
 pub(super) fn body(state: AppsState) -> View {
     let inner = &state.inner;
     let caps = inner.caps;
@@ -432,6 +474,7 @@ pub(super) fn body(state: AppsState) -> View {
                     move || refresh.load(),
                 )),
         ))
+        .child(summary_badges(inner))
         .child(when(
             move || show_caps.get(),
             move || dynamic(move || caps.with(|v| v.as_ref().map(environment))),

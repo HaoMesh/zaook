@@ -517,38 +517,6 @@ fn category_label(category: &str) -> String {
     }
 }
 
-fn pill(label: impl IntoReactive<SharedString>) -> View {
-    view()
-        .flex_row()
-        .items_center()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(999.0))
-        .bg(move || theme().muted)
-        .child(
-            text(label)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().muted_foreground),
-        )
-}
-
-fn core_pill() -> View {
-    view()
-        .flex_row()
-        .items_center()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(999.0))
-        .bg(move || theme().primary.opacity(0.12))
-        .child(
-            text(t!("modules_ui.badge_core"))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().primary),
-        )
-}
-
 fn pretty_config(value: &Value) -> SharedString {
     let target = if value.is_null() {
         json!({})
@@ -752,6 +720,22 @@ fn detail_modal(state: ModulesState, mod_id: String) -> impl IntoElement {
                             .text_size(px(12.0))
                             .text_color(move || theme().muted_foreground),
                         )
+                        .child(status_badge(
+                            move || {
+                                if current.get().enabled {
+                                    t!("modules_ui.state_enabled")
+                                } else {
+                                    t!("modules_ui.badge_disabled")
+                                }
+                            },
+                            move || {
+                                if current.get().enabled {
+                                    Tone::Success
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        ))
                         .child(status_badge(
                             move || health_label(&current.get().health.status),
                             move || health_tone(&current.get().health.status),
@@ -990,9 +974,18 @@ fn module_card(state: ModulesState, item: ReadSignal<ModuleView>) -> impl IntoEl
                                 .text_size(px(12.0))
                                 .text_color(move || theme().muted_foreground),
                         )
-                        .child(pill(move || format!("v{}", item.get().version)))
-                        .child(pill(move || category_label(&item.get().category)))
-                        .child(when(move || item.get().core, core_pill)),
+                        .child(status_badge(
+                            move || format!("v{}", item.get().version),
+                            || Tone::Muted,
+                        ))
+                        .child(status_badge(
+                            move || category_label(&item.get().category),
+                            || Tone::Info,
+                        ))
+                        .child(when(
+                            move || item.get().core,
+                            || status_badge(t!("modules_ui.badge_core"), || Tone::Info),
+                        )),
                 )
                 .child(
                     view()
@@ -1446,6 +1439,56 @@ pub fn modules_page(state: ModulesState) -> impl IntoElement {
             .collect::<Vec<_>>()
     };
 
+    let summary = dynamic(move || {
+        let list = items.get();
+        if list.is_empty() {
+            return view();
+        }
+        let total = list.len();
+        let enabled = list.iter().filter(|m| m.enabled).count();
+        let disabled = total.saturating_sub(enabled);
+        let degraded = list
+            .iter()
+            .filter(|m| m.health.status == "degraded")
+            .count();
+        let unavailable = list
+            .iter()
+            .filter(|m| m.health.status == "unavailable")
+            .count();
+        let mut row = view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_badge(
+                format!("{} {}", t!("nav.modules"), total),
+                || Tone::Info,
+            ))
+            .child(status_badge(
+                format!("{} {}", t!("modules_ui.state_enabled"), enabled),
+                || Tone::Success,
+            ))
+            .child(status_badge(
+                format!("{} {}", t!("modules_ui.badge_disabled"), disabled),
+                || Tone::Muted,
+            ));
+        if degraded > 0 {
+            row = row.child(status_badge(
+                format!("{} {}", t!("modules_ui.health_degraded"), degraded),
+                || Tone::Warning,
+            ));
+        }
+        if unavailable > 0 {
+            row = row.child(status_badge(
+                format!("{} {}", t!("modules_ui.health_unavailable"), unavailable),
+                || Tone::Danger,
+            ));
+        }
+        row
+    });
+
     view()
         .flex_1()
         .flex_col()
@@ -1459,7 +1502,7 @@ pub fn modules_page(state: ModulesState) -> impl IntoElement {
                 .flex_col()
                 .gap(px(12.0))
                 .child(crate::ui_layout::toolbar(
-                    view(),
+                    summary,
                     crate::ui_layout::action_group().child(button_secondary_state(
                         t!("common.refresh"),
                         move || loading.get(),
