@@ -28,6 +28,7 @@ use crate::{
 
 const API: &str = "/api/v1/firewalls";
 const SECURITY: &str = "/api/v1";
+const BULK_MAX_LINES: usize = 200;
 
 #[derive(Deserialize, PartialEq)]
 struct Status {
@@ -347,6 +348,77 @@ impl Editor {
     }
 }
 
+#[derive(Clone, Deserialize, PartialEq)]
+struct BulkAccepted {
+    #[serde(default)]
+    line: usize,
+    action: String,
+    protocol: String,
+    port: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    comment: String,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct BulkRejected {
+    line: usize,
+    raw: String,
+    reason: String,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct BulkFailure {
+    line: usize,
+    reason: String,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct BulkResult {
+    dry_run: bool,
+    #[serde(default)]
+    accepted: Vec<BulkAccepted>,
+    #[serde(default)]
+    rejected: Vec<BulkRejected>,
+    #[serde(default)]
+    skipped_duplicates: usize,
+    #[serde(default)]
+    applied: usize,
+    #[serde(default)]
+    failed: Vec<BulkFailure>,
+}
+
+impl BulkResult {
+    fn can_apply(&self) -> bool {
+        self.dry_run
+            && self.failed.is_empty()
+            && self.rejected.is_empty()
+            && !self.accepted.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct BulkEditor {
+    lines: Signal<String>,
+    preview: Signal<Option<Rc<BulkResult>>>,
+    result: Signal<Option<Rc<BulkResult>>>,
+}
+
+impl BulkEditor {
+    fn new() -> Self {
+        Self {
+            lines: signal(String::new()),
+            preview: signal(None),
+            result: signal(None),
+        }
+    }
+}
+
+fn bulk_lines(text: &str) -> Vec<String> {
+    text.lines().map(str::to_string).collect()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct BanEditor {
     ip: Signal<String>,
@@ -459,6 +531,8 @@ enum Dialog {
     ForwardDelete { id: i64, description: String },
     GuardApply(GuardEditor),
     GuardDisable,
+    Bulk(BulkEditor),
+    BulkConfirm(BulkEditor),
 }
 
 #[derive(Clone, Copy)]
@@ -680,6 +754,76 @@ impl State {
                     self.close();
                 }
                 Err(e) => self.dialog_error.set(Some(e.into())),
+            }
+        });
+    }
+
+    fn preview_bulk(self, ed: BulkEditor) {
+        if self.write_disabled() {
+            return;
+        }
+        let lines = bulk_lines(&ed.lines.get_untracked());
+        if lines.len() > BULK_MAX_LINES {
+            self.dialog_error
+                .set(Some(t!("firewall.bulk_too_many").into()));
+            return;
+        }
+        self.busy.set(true);
+        self.dialog_error.set(None);
+        ed.result.set(None);
+        spawn(async move {
+            let body = json!({"lines": lines, "dry_run": true});
+            let path = format!("{API}/rules/bulk");
+            let result = crate::api_post_authed::<BulkResult>(&path, &body).await;
+            self.busy.set(false);
+            match result {
+                Ok(data) => ed.preview.set(Some(Rc::new(data))),
+                Err(e) => {
+                    ed.preview.set(None);
+                    self.dialog_error.set(Some(e.into()));
+                }
+            }
+        });
+    }
+
+    fn apply_bulk(self, ed: BulkEditor) {
+        if self.write_disabled() {
+            return;
+        }
+        let lines = bulk_lines(&ed.lines.get_untracked());
+        self.busy.set(true);
+        self.dialog_error.set(None);
+        spawn(async move {
+            let body = json!({"lines": lines, "dry_run": false});
+            let path = format!("{API}/rules/bulk");
+            let result = crate::api_post_authed::<BulkResult>(&path, &body).await;
+            self.busy.set(false);
+            match result {
+                Ok(data) => {
+                    if data.failed.is_empty() {
+                        self.notice.set(Some(
+                            t!("firewall.bulk_applied", count = data.applied).into(),
+                        ));
+                    } else {
+                        self.notice.set(Some(
+                            t!(
+                                "firewall.bulk_partial",
+                                applied = data.applied,
+                                failed = data.failed.len()
+                            )
+                            .into(),
+                        ));
+                    }
+                    if let Ok(status) = crate::api_get_authed::<Status>(API).await {
+                        self.status.set(Some(Rc::new(status)));
+                    }
+                    ed.result.set(Some(Rc::new(data)));
+                    self.dialog.set(Some(Dialog::Bulk(ed)));
+                }
+                Err(e) => {
+                    self.dialog.set(Some(Dialog::Bulk(ed)));
+                    self.dialog_error.set(Some(e.into()));
+                }
             }
         });
     }
@@ -1109,6 +1253,11 @@ fn rules_view(state: State) -> View {
                                 move || state.open(Dialog::Toggle(!active(state))),
                             ))
                     },
+                ))
+                .child(button_secondary_state(
+                    t!("firewall.bulk_import"),
+                    move || state.write_disabled(),
+                    move || state.open(Dialog::Bulk(BulkEditor::new())),
                 ))
                 .child(button_primary_state(
                     t!("firewall.add"),
@@ -1842,8 +1991,153 @@ fn forward_editor(state: State, ed: ForwardEditor) -> View {
         )
 }
 
+fn bulk_rejected_header() -> View {
+    table_head()
+        .child(fixed(48.0).child(th(t!("firewall.bulk_col_line"))))
+        .child(col().child(th(t!("firewall.bulk_col_raw"))))
+        .child(col().child(th(t!("firewall.bulk_col_reason"))))
+}
+
+fn bulk_rejected_table(rows: &[BulkRejected]) -> View {
+    table_panel()
+        .child(when(|| window().width.0 >= 680.0, bulk_rejected_header))
+        .child(view().w_full().flex_col().children(rows.iter().map(|row| {
+            table_row()
+                .child(fixed(48.0).child(td_muted(row.line.to_string())))
+                .child(col().child(td_mono(row.raw.clone())))
+                .child(col().child(td_muted(row.reason.clone())))
+        })))
+}
+
+fn bulk_preview_view(result: &BulkResult) -> View {
+    let accepted = result.accepted.len();
+    let rejected = result.rejected.len();
+    let duplicates = result.skipped_duplicates;
+    let (alert, alert_tone) = if accepted == 0 && rejected == 0 {
+        (t!("firewall.bulk_preview_empty"), Tone::Muted)
+    } else if rejected == 0 {
+        (
+            t!("firewall.bulk_preview_ok", count = accepted),
+            Tone::Success,
+        )
+    } else {
+        (
+            t!("firewall.bulk_preview_warn", count = rejected),
+            Tone::Warning,
+        )
+    };
+    let mut panel = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            action_group()
+                .child(status_badge(
+                    t!("firewall.bulk_accepted", count = accepted),
+                    || Tone::Success,
+                ))
+                .child(status_badge(
+                    t!("firewall.bulk_rejected", count = rejected),
+                    move || {
+                        if rejected == 0 {
+                            Tone::Muted
+                        } else {
+                            Tone::Danger
+                        }
+                    },
+                ))
+                .child(status_badge(
+                    t!("firewall.bulk_duplicates", count = duplicates),
+                    || Tone::Muted,
+                )),
+        )
+        .child(inline_alert(alert, move || alert_tone));
+    if rejected > 0 {
+        panel = panel.child(bulk_rejected_table(&result.rejected));
+    }
+    panel
+}
+
+fn bulk_result_view(result: &BulkResult) -> View {
+    let failed = result.failed.len();
+    let (alert, alert_tone) = if failed == 0 {
+        (
+            t!("firewall.bulk_applied", count = result.applied),
+            Tone::Success,
+        )
+    } else {
+        (
+            t!(
+                "firewall.bulk_partial",
+                applied = result.applied,
+                failed = failed
+            ),
+            Tone::Warning,
+        )
+    };
+    let mut panel = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(inline_alert(alert, move || alert_tone));
+    if failed > 0 {
+        panel =
+            panel
+                .child(
+                    text(t!("firewall.bulk_failed_title"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    table_panel().child(view().w_full().flex_col().children(
+                        result.failed.iter().map(|row| {
+                            table_row()
+                                .child(fixed(48.0).child(td_muted(row.line.to_string())))
+                                .child(col().child(td_muted(row.reason.clone())))
+                        }),
+                    )),
+                );
+    }
+    panel
+}
+
+fn bulk_editor(state: State, ed: BulkEditor) -> View {
+    let input = text_field(t!("firewall.bulk_placeholder"), ed.lines, move |value| {
+        ed.lines.set(value);
+        if ed.preview.with_untracked(Option::is_some) {
+            ed.preview.set(None);
+        }
+        if ed.result.with_untracked(Option::is_some) {
+            ed.result.set(None);
+        }
+    })
+    .multiline(true)
+    .h(px(150.0))
+    .readonly(move || state.busy.get());
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(field_group(
+            t!("firewall.bulk_lines_label"),
+            input,
+            Some(t!("firewall.bulk_hint")),
+        ))
+        .child(inline_alert(t!("firewall.bulk_limit"), || Tone::Info))
+        .child(dynamic(move || {
+            ed.preview.get().map(|result| bulk_preview_view(&result))
+        }))
+        .child(dynamic(move || {
+            ed.result.get().map(|result| bulk_result_view(&result))
+        }))
+}
+
 fn modal(state: State, dialog: Dialog) -> impl IntoElement {
     let close = Rc::new(move || state.close());
+    let footer_dialog = dialog.clone();
     let mut body = view()
         .w_full()
         .min_w(px(0.0))
@@ -1963,40 +2257,132 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 true,
             )
         }
-    };
-    body = body.child(dynamic(move || state.dialog_error.get().map(error_state)));
-    let disabled = move || state.busy.get();
-    let label = move || {
-        if state.busy.get() {
-            t!("firewall.submitting")
-        } else {
-            submit.clone()
+        Dialog::Bulk(ed) => {
+            body = body.child(bulk_editor(state, ed));
+            (
+                t!("firewall.bulk_title"),
+                t!("firewall.bulk_apply"),
+                640.0,
+                false,
+            )
+        }
+        Dialog::BulkConfirm(ed) => {
+            let accepted = ed
+                .preview
+                .with(|p| p.as_ref().map(|r| r.accepted.len()).unwrap_or(0));
+            body = body
+                .child(inline_alert(t!("firewall.bulk_confirm_warning"), || {
+                    Tone::Warning
+                }))
+                .child(td_muted(t!(
+                    "firewall.bulk_confirm_count",
+                    count = accepted
+                )));
+            (
+                t!("firewall.bulk_confirm_title"),
+                t!("firewall.bulk_confirm_apply"),
+                500.0,
+                true,
+            )
         }
     };
-    let press = move || match state.dialog.get_untracked() {
-        Some(Dialog::BanAdd(ed)) => state.submit_ban(ed),
-        Some(Dialog::BanConfirm { id, .. }) => state.confirm_ban(id),
-        Some(Dialog::BanDelete { id, .. }) => state.delete_ban(id),
-        Some(Dialog::GuardApply(ed)) => state.submit_guard(Some(ed)),
-        Some(Dialog::GuardDisable) => state.submit_guard(None),
-        Some(Dialog::ForwardAdd(ed)) => state.submit_forward(ed),
-        Some(Dialog::ForwardDelete { id, .. }) => state.delete_forward(id),
-        _ => state.submit(),
+    body = body.child(dynamic(move || state.dialog_error.get().map(error_state)));
+    let footer = match footer_dialog {
+        Dialog::Bulk(ed) => {
+            let has_result = move || ed.result.with(Option::is_some);
+            let idle = move || state.write_disabled();
+            let can_apply = move || {
+                !state.write_disabled()
+                    && ed
+                        .preview
+                        .with(|p| p.as_ref().is_some_and(|result| result.can_apply()))
+            };
+            action_group()
+                .w_full()
+                .justify_end()
+                .child(when(
+                    move || !has_result(),
+                    move || {
+                        action_group()
+                            .child(button_secondary_state(
+                                t!("firewall.bulk_preview"),
+                                idle,
+                                move || state.preview_bulk(ed),
+                            ))
+                            .child(button_primary_state(
+                                t!("firewall.bulk_apply"),
+                                move || !can_apply(),
+                                move || state.open(Dialog::BulkConfirm(ed)),
+                            ))
+                            .child(button_secondary_state(
+                                t!("common.cancel"),
+                                move || state.busy.get(),
+                                move || state.close(),
+                            ))
+                    },
+                ))
+                .child(when(has_result, move || {
+                    button_secondary_state(
+                        t!("firewall.bulk_close"),
+                        move || state.busy.get(),
+                        move || state.close(),
+                    )
+                }))
+        }
+        Dialog::BulkConfirm(ed) => action_group()
+            .w_full()
+            .justify_end()
+            .child(button_secondary_state(
+                t!("common.cancel"),
+                move || state.busy.get(),
+                move || state.open(Dialog::Bulk(ed)),
+            ))
+            .child(button_danger_outline(
+                move || {
+                    if state.busy.get() {
+                        t!("firewall.bulk_applying")
+                    } else {
+                        t!("firewall.bulk_confirm_apply")
+                    }
+                },
+                move || state.busy.get() || read_only(),
+                move || state.apply_bulk(ed),
+            )),
+        _ => {
+            let disabled = move || state.busy.get();
+            let label = move || {
+                if state.busy.get() {
+                    t!("firewall.submitting")
+                } else {
+                    submit.clone()
+                }
+            };
+            let press = move || match state.dialog.get_untracked() {
+                Some(Dialog::BanAdd(ed)) => state.submit_ban(ed),
+                Some(Dialog::BanConfirm { id, .. }) => state.confirm_ban(id),
+                Some(Dialog::BanDelete { id, .. }) => state.delete_ban(id),
+                Some(Dialog::GuardApply(ed)) => state.submit_guard(Some(ed)),
+                Some(Dialog::GuardDisable) => state.submit_guard(None),
+                Some(Dialog::ForwardAdd(ed)) => state.submit_forward(ed),
+                Some(Dialog::ForwardDelete { id, .. }) => state.delete_forward(id),
+                _ => state.submit(),
+            };
+            let confirm = if danger {
+                button_danger_outline(label, disabled, press)
+            } else {
+                button_primary_state(label, disabled, press)
+            };
+            action_group()
+                .w_full()
+                .justify_end()
+                .child(button_secondary_state(
+                    t!("common.cancel"),
+                    disabled,
+                    move || state.close(),
+                ))
+                .child(confirm)
+        }
     };
-    let confirm = if danger {
-        button_danger_outline(label, disabled, press)
-    } else {
-        button_primary_state(label, disabled, press)
-    };
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            t!("common.cancel"),
-            disabled,
-            move || state.close(),
-        ))
-        .child(confirm);
     modal_frame(ModalFrame::new(title, width, close, body).footer(footer))
 }
 
@@ -2710,6 +3096,173 @@ mod tests {
                 assert!(has(text), "missing {text} at width={width}");
             }
             assert!(!has("firewall.fwd_add"), "crowdsec tab is read-only");
+        }
+    }
+
+    #[test]
+    fn bulk_result_deserializes_and_gates_apply() {
+        crate::with_page_owner(|| {
+            let preview: BulkResult = serde_json::from_value(json!({
+                "dry_run": true,
+                "accepted": [{
+                    "line": 3, "action": "allow", "protocol": "tcp",
+                    "port": "80", "source": "0.0.0.0/0", "comment": "web"
+                }],
+                "rejected": [{
+                    "line": 1, "raw": "bad", "reason": "invalid_line: bad"
+                }],
+                "skipped_duplicates": 1,
+                "applied": 0,
+                "failed": []
+            }))
+            .unwrap();
+            assert_eq!(preview.accepted.len(), 1);
+            assert_eq!(preview.accepted[0].line, 3);
+            assert_eq!(preview.skipped_duplicates, 1);
+            assert!(!preview.can_apply());
+            let mut clean = preview.clone();
+            clean.rejected.clear();
+            assert!(clean.can_apply());
+            clean.failed.push(BulkFailure {
+                line: 2,
+                reason: "x".into(),
+            });
+            assert!(!clean.can_apply());
+            clean.failed.clear();
+            clean.dry_run = false;
+            assert!(!clean.can_apply());
+            clean.dry_run = true;
+            clean.accepted.clear();
+            assert!(!clean.can_apply());
+            assert_eq!(bulk_lines("a\n\nb\n"), vec!["a", "", "b"]);
+            assert!(BulkEditor::new().lines.get_untracked().is_empty());
+        });
+    }
+
+    fn bulk_test_state(clean: bool) -> State {
+        let state = State::new();
+        state.status.set(Some(Rc::new(Status {
+            backend: "ufw".into(),
+            available: true,
+            active: true,
+            rules: vec![],
+        })));
+        let ed = BulkEditor::new();
+        ed.lines.set("allow tcp 80 0.0.0.0/0 # web".into());
+        ed.preview.set(Some(Rc::new(BulkResult {
+            dry_run: true,
+            accepted: vec![BulkAccepted {
+                line: 1,
+                action: "allow".into(),
+                protocol: "tcp".into(),
+                port: "80".into(),
+                source: "0.0.0.0/0".into(),
+                comment: "web".into(),
+            }],
+            rejected: if clean {
+                vec![]
+            } else {
+                vec![BulkRejected {
+                    line: 2,
+                    raw: "bad line".into(),
+                    reason: "invalid_line: bad".into(),
+                }]
+            },
+            skipped_duplicates: 1,
+            applied: 0,
+            failed: vec![],
+        })));
+        state.dialog.set(Some(Dialog::Bulk(ed)));
+        state
+    }
+
+    #[component]
+    fn BulkDirtySurface() -> impl IntoElement {
+        page_view(bulk_test_state(false))
+    }
+
+    #[component]
+    fn BulkReadySurface() -> impl IntoElement {
+        page_view(bulk_test_state(true))
+    }
+
+    #[test]
+    fn bulk_modal_previews_rejects_and_requires_confirmation() {
+        for width in [1280.0, 390.0] {
+            let size = Size::new(Points(width), Points(800.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Web,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<BulkDirtySurface>(|| ()));
+            let mounted = core.commit().unwrap().items;
+            let has = |items: &[MountItem], key: &str| {
+                items.iter().any(
+                    |item| matches!(item, MountItem::Text { text, .. } if text.text.contains(key)),
+                )
+            };
+            for text in [
+                "firewall.bulk_title",
+                "firewall.bulk_hint",
+                "firewall.bulk_lines_label",
+                "firewall.bulk_preview",
+                "firewall.bulk_apply",
+                "firewall.bulk_accepted",
+                "firewall.bulk_rejected",
+                "firewall.bulk_duplicates",
+                "firewall.bulk_preview_warn",
+                "invalid_line: bad",
+                "bad line",
+            ] {
+                assert!(has(&mounted, text), "missing {text} at width={width}");
+            }
+            assert!(!has(&mounted, "firewall.bulk_confirm_warning"));
+
+            let size = Size::new(Points(width), Points(800.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Web,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<BulkReadySurface>(|| ()));
+            let mut mounted = core.commit().unwrap().items;
+            assert!(has(&mounted, "firewall.bulk_preview_ok"));
+            let mut node = mounted
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Text { id, text, .. }
+                        if text.text.ends_with("firewall.bulk_apply") =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            while !core.listens(node, EventKind::Press) {
+                node = mounted
+                    .iter()
+                    .rev()
+                    .find_map(|item| match item {
+                        MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                        _ => None,
+                    })
+                    .unwrap();
+            }
+            core.component_event(node, EventKind::Press, &EventPayload::None);
+            let changes = core.commit().unwrap().items;
+            mounted.extend(changes);
+            for text in [
+                "firewall.bulk_confirm_title",
+                "firewall.bulk_confirm_warning",
+                "firewall.bulk_confirm_count",
+                "firewall.bulk_confirm_apply",
+            ] {
+                assert!(has(&mounted, text), "missing {text} at width={width}");
+            }
         }
     }
 }
