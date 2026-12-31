@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS bots (
     instructions        TEXT NOT NULL DEFAULT '',
     skills_json         TEXT NOT NULL DEFAULT '[]',
     memory_enabled      INTEGER NOT NULL DEFAULT 1 CHECK (memory_enabled IN (0, 1)),
+    max_tool_calls      INTEGER NOT NULL DEFAULT 20 CHECK (max_tool_calls BETWEEN 1 AND 100),
     created_at          INTEGER NOT NULL,
     updated_at          INTEGER NOT NULL,
     UNIQUE(user_id, name)

@@ -14,6 +14,8 @@ use crate::{
 };
 
 mod actions;
+pub(crate) mod intercept;
+mod intercept_api;
 mod ops_restart;
 mod rooms;
 
@@ -525,6 +527,7 @@ pub(crate) fn connectors(access: &Access) -> Vec<ConnectorView> {
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
+        .merge(intercept_api::routes())
         .route("/connectors", get(list_connectors))
         .route("/connectors/{id}/tools", get(list_connector_tools))
 }

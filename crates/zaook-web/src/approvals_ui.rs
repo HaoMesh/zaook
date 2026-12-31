@@ -1,5 +1,7 @@
 //! 审批中心：模型分享与工具调用授权都在这里逐次确认。
 
+mod intercept;
+
 use std::time::Duration;
 
 use nsh_base::theme;
@@ -13,7 +15,7 @@ use crate::{
     icons::Icon,
     ui::{
         Tone, button_danger_outline, button_primary_state, button_secondary_state, card,
-        icon_button, inline_alert, mono_font, status_badge,
+        filter_chip, icon_button, inline_alert, mono_font, status_badge,
     },
     ui_layout::{
         SECTION_GAP, action_group, empty_state, error_state, loading_state, page_shell, td_muted,
@@ -138,9 +140,13 @@ pub(crate) fn parse_approval_params(raw: &str) -> Option<serde_json::Value> {
     serde_json::from_str(trimmed).ok()
 }
 
-fn param_order(tool_id: &str) -> &'static [&'static str] {
-    match tool_id {
-        "mail.send" => &[
+// Public arguments in ToolSpec order, shared by approval previews and prefix rules.
+const WRITE_TOOL_PARAMS: &[(&str, &[&str])] = &[
+    ("service.restart", &["unit"]),
+    ("backup.create", &["kind", "target_id", "name"]),
+    (
+        "mail.send",
+        &[
             "account_id",
             "to_addrs",
             "cc_addrs",
@@ -148,13 +154,19 @@ fn param_order(tool_id: &str) -> &'static [&'static str] {
             "subject",
             "body_text",
         ],
-        "room.handoff" => &["room_id", "member_id", "content"],
-        "room.message.send" => &["room_id", "content"],
-        "room.merge.approve" => &["room_id", "job_id"],
-        "certificate.renew" => &["certificate_id"],
-        "app.restart" => &["app_id", "variant_id"],
-        _ => &[],
-    }
+    ),
+    ("room.handoff", &["room_id", "member_id", "content"]),
+    ("room.message.send", &["room_id", "content"]),
+    ("room.merge.approve", &["room_id", "job_id"]),
+    ("certificate.renew", &["certificate_id"]),
+    ("app.restart", &["app_id", "variant_id"]),
+];
+
+fn param_order(tool_id: &str) -> &'static [&'static str] {
+    WRITE_TOOL_PARAMS
+        .iter()
+        .find(|(id, _)| *id == tool_id)
+        .map_or(&[], |(_, params)| *params)
 }
 
 fn param_label(name: &str) -> &str {
@@ -1112,11 +1124,8 @@ fn content(st: State, wide: Memo<bool>) -> AnyElement {
     body.into_element()
 }
 
-pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
-    let st = State::new();
-    st.refresh();
-    set_interval(Duration::from_secs(5), move || st.poll());
-    let body = view()
+fn approval_list(st: State, wide: Memo<bool>) -> View {
+    view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
@@ -1135,8 +1144,57 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         ))
         .child(dynamic(move || st.error.get().map(error_state)))
         .child(dynamic(move || st.outcome.get().map(outcome_alert)))
-        .child(dynamic(move || content(st, wide)));
-    page_shell(body)
+        .child(dynamic(move || content(st, wide)))
+}
+
+pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
+    let st = State::new();
+    let rules = intercept::State::new();
+    let show_rules = signal(false);
+    st.refresh();
+    set_interval(Duration::from_secs(5), move || {
+        if !show_rules.get_untracked() {
+            st.poll();
+        }
+    });
+    let tabs = crate::ui_layout::chip_group()
+        .child(filter_chip(
+            nsh_core::t!("pages.approvals.requests"),
+            move || !show_rules.get(),
+            move || {
+                if show_rules.get_untracked() {
+                    show_rules.set(false);
+                    if !st.loading.get_untracked() && st.deciding.get_untracked().is_none() {
+                        st.refresh();
+                    }
+                }
+            },
+        ))
+        .child(filter_chip(
+            nsh_core::t!("pages.approvals.rules"),
+            move || show_rules.get(),
+            move || {
+                if !show_rules.get_untracked() {
+                    st.confirm.set(None);
+                    show_rules.set(true);
+                    rules.refresh();
+                }
+            },
+        ));
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(tabs)
+        .child(dynamic(move || {
+            if show_rules.get() {
+                rules.content(wide)
+            } else {
+                approval_list(st, wide)
+            }
+        }));
+    page_shell(body).child(rules.dialogs())
 }
 
 #[cfg(test)]
