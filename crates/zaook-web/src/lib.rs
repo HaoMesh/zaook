@@ -1114,6 +1114,24 @@ fn go(
     navigate_to(target, page, mobile_open, current_url);
 }
 
+type GotoFn = Rc<dyn Fn(Page)>;
+
+thread_local! {
+    static GOTO_PAGE: std::cell::RefCell<Option<GotoFn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn request_page(target: Page) {
+    let go = GOTO_PAGE.with(|slot| slot.borrow().clone());
+    if let Some(go) = go {
+        go(target);
+    }
+}
+
+fn set_goto_page(go: GotoFn) {
+    GOTO_PAGE.with(|slot| *slot.borrow_mut() = Some(go));
+}
+
 fn navigate_to(
     target: Page,
     page: Signal<Page>,
@@ -1492,6 +1510,7 @@ fn authed_shell(
     let on_sidebar_select: Rc<dyn Fn(Page)> = Rc::new(move |target| {
         go(target, active, mobile_open, current_url);
     });
+    set_goto_page(on_sidebar_select.clone());
     let files = files_ui::FilesState::new();
     let files_request = signal(0_u64);
     let workspace = workspace_ui::WorkspaceState::new(active.get_untracked());

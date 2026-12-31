@@ -604,7 +604,7 @@ fn site_url(item: &WebsiteItem) -> Option<String> {
 
 fn open_files_at(path: String) {
     crate::files_ui::set_pending_path(path);
-    let _ = set_app_url_with("#/files", HistoryBehavior::Push);
+    crate::request_page(crate::Page::Files);
 }
 
 fn open_url(url: &str) {
