@@ -250,6 +250,9 @@ fn floating_window(desk: Desktop, drag: Drag, id: WindowId, app: AppId, body: An
                 .child(ui_icon(page.icon(), 16.0).text_color(move || theme().primary))
                 .child(
                     text(page.title())
+                        .min_w(px(0.0))
+                        .max_w_full()
+                        .truncate()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),

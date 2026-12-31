@@ -176,13 +176,14 @@ fn command_row(entry: &CommandEntry) -> View {
         right = right.child(
             view()
                 .flex_none()
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(6.0))
                 .bg(move || theme().muted)
                 .child(
                     text(shortcut)
-                        .text_size(px(10.0))
+                        .font_family(crate::ui::mono_font)
+                        .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground),
                 ),
         );
@@ -219,6 +220,7 @@ pub(super) fn overlay(
             let close_cancel = state;
             let close_select = state;
             let items = state.items.get_untracked();
+            let count = items.len();
             dialog().on_cancel(move || close_cancel.close()).child(
             view()
                 .w_full()
@@ -256,6 +258,45 @@ pub(super) fn overlay(
                                 .shadow_lg()
                                 .overflow_hidden()
                                 .child(
+                                    view()
+                                        .w_full()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .px(px(14.0))
+                                        .pt(px(10.0))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    text(nsh_core::t!("chrome3_command_title"))
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || theme().foreground),
+                                                )
+                                                .child(
+                                                    status_badge(
+                                                        move || {
+                                                            nsh_core::t!(
+                                                                "chrome3_command_count",
+                                                                count = count
+                                                            )
+                                                        },
+                                                        || Tone::Info,
+                                                    )
+                                                    .flex_none(),
+                                                ),
+                                        )
+                                        .child(
+                                            text(nsh_core::t!("chrome3_command_desc"))
+                                                .text_size(px(11.0))
+                                                .text_color(move || theme().muted_foreground),
+                                        ),
+                                )
+                                .child(
                                     command()
                                         .items(items)
                                         .placeholder(Some(SharedString::from(nsh_core::t!(
@@ -284,14 +325,23 @@ pub(super) fn overlay(
                                         .empty(
                                             view()
                                                 .w_full()
-                                                .flex_row()
+                                                .flex_col()
                                                 .items_center()
                                                 .justify_center()
-                                                .py(px(18.0))
+                                                .gap(px(6.0))
+                                                .px(px(16.0))
+                                                .py(px(20.0))
                                                 .child(status_badge(
                                                     nsh_core::t!("chrome2_command_empty"),
                                                     || Tone::Muted,
-                                                )),
+                                                ))
+                                                .child(
+                                                    text(nsh_core::t!(
+                                                        "chrome3_command_empty_hint"
+                                                    ))
+                                                    .text_size(px(11.0))
+                                                    .text_color(move || theme().muted_foreground),
+                                                ),
                                         )
                                         .on_select(move |id: &SharedString| {
                                             let raw = id.to_string();
@@ -368,6 +418,8 @@ pub(super) fn stack(state: ToastState) -> impl IntoElement {
                                         .items_center()
                                         .justify_center()
                                         .rounded(px(6.0))
+                                        .hover(|s| s.bg(move || theme().accent))
+                                        .accessibility_label(nsh_core::t!("common.close"))
                                         .on_press(move || dismiss.dismiss(id))
                                         .child(
                                             text("×")

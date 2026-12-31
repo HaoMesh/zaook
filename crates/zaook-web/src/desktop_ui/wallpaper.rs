@@ -1,9 +1,14 @@
 //! 桌面壁纸：6 套适配浅/深主题的纯矢量渐变与柔光预设。
+use std::rc::Rc;
+
 use nsh_base::{button, theme};
 use nsh_core::{prelude::*, t};
 
-use super::{CHROME_Z, Desktop, WALLPAPER_KEY, save_flag};
-use crate::icons::{Icon, ui_icon};
+use super::{Desktop, WALLPAPER_KEY, save_flag};
+use crate::{
+    icons::{Icon, ui_icon},
+    ui::{ModalFrame, Tone, button_primary_state, modal_frame, status_badge},
+};
 
 pub(crate) const COUNT: u8 = 6;
 
@@ -164,80 +169,59 @@ fn card(desk: Desktop, kind: u8) -> impl IntoElement {
         )
 }
 
-pub(crate) fn picker(desk: Desktop) -> View {
+pub(crate) fn picker(desk: Desktop) -> impl IntoElement {
     let close = move || desk.wallpaper_open.set(false);
     let done = SharedString::from(t!("desktop_ui.wallpaper_done"));
-    let panel = view()
+    let body = view()
         .w_full()
-        .max_w(px(720.0))
+        .min_w(px(0.0))
         .flex_col()
-        .gap(px(14.0))
-        .rounded(px(16.0))
-        .bg(move || theme().card)
-        .shadow_lg()
-        .p(px(16.0))
-        .on_press(|| {})
+        .gap(px(12.0))
         .child(
             view()
+                .w_full()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
-                .justify_between()
+                .gap(px(6.0))
                 .child(
-                    text(t!("desktop_ui.wallpaper_picker"))
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
+                    status_badge(
+                        move || {
+                            t!(
+                                "chrome3_desktop_wallpaper_current",
+                                name = name(desk.wallpaper.get())
+                            )
+                        },
+                        || Tone::Info,
+                    )
+                    .flex_none(),
                 )
                 .child(
-                    button()
-                        .h(px(28.0))
-                        .px(px(12.0))
-                        .rounded(px(8.0))
-                        .justify_center()
-                        .bg(move || theme().primary)
-                        .hover(|s| s.opacity(0.88))
-                        .accessibility_label(done.clone())
-                        .on_press(close)
-                        .child(
-                            text(done)
-                                .text_size(px(13.0))
-                                .text_color(move || theme().primary_foreground),
-                        ),
+                    text(t!("chrome3_desktop_wallpaper_hint"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
                 ),
         )
-        .child(
-            scroll()
-                .w_full()
-                .max_h(move || px((desk.viewport.get().1 - 98.0).max(0.0)))
-                .child(
-                    view()
-                        .w_full()
-                        .grid()
-                        .grid_cols(3)
-                        .gap(px(14.0))
-                        .children((0..COUNT).map(move |kind| card(desk, kind))),
-                ),
-        );
-    view()
-        .absolute()
-        .left(px(0.0))
-        .top(px(0.0))
-        .w_full()
-        .h_full()
-        .z_index(CHROME_Z + 2)
-        .items_center()
-        .justify_center()
-        .bg(move || theme().background.opacity(0.55))
         .child(
             view()
-                .absolute()
-                .left(px(0.0))
-                .top(px(0.0))
                 .w_full()
-                .h_full()
-                .on_press(close),
+                .grid()
+                .grid_cols(3)
+                .gap(px(14.0))
+                .children((0..COUNT).map(move |kind| card(desk, kind))),
+        );
+    let footer =
+        view().child(button_primary_state(done.clone(), || false, close).accessibility_label(done));
+    modal_frame(
+        ModalFrame::new(
+            t!("desktop_ui.wallpaper_picker"),
+            720.0,
+            Rc::new(close),
+            body,
         )
-        .child(panel)
+        .subtitle(t!("chrome3_desktop_wallpaper_subtitle"))
+        .footer(footer),
+    )
 }
 
 #[derive(Clone, Copy)]

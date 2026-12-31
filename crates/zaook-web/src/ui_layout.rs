@@ -502,6 +502,7 @@ pub fn empty_state(
         )
         .child(
             text(title)
+                .max_w_full()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().foreground),
@@ -511,6 +512,7 @@ pub fn empty_state(
     {
         col = col.child(
             text(SharedString::from(desc))
+                .max_w(px(420.0))
                 .text_size(px(SUBTITLE_SIZE))
                 .text_color(move || theme().muted_foreground),
         );
