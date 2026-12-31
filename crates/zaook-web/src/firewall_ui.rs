@@ -189,6 +189,61 @@ struct ScansData {
     items: Vec<ScanReport>,
 }
 
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+struct CrowdSecEngine {
+    #[serde(default)]
+    installed: bool,
+    #[serde(default)]
+    service: String,
+    #[serde(default)]
+    version: String,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+struct CrowdSecBouncer {
+    #[serde(default)]
+    installed: bool,
+    #[serde(default)]
+    service: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+struct CrowdSecDecision {
+    id: i64,
+    #[serde(default)]
+    value: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    until: String,
+    #[serde(default)]
+    country: String,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+struct CrowdSecStatus {
+    #[serde(default)]
+    cscli_available: bool,
+    #[serde(default)]
+    engine: CrowdSecEngine,
+    #[serde(default)]
+    bouncer: CrowdSecBouncer,
+    #[serde(default)]
+    decisions: Vec<CrowdSecDecision>,
+    #[serde(default)]
+    decisions_truncated: bool,
+    #[serde(default)]
+    decisions_error: Option<String>,
+    #[serde(default)]
+    guide: Vec<String>,
+}
+
 #[cfg(target_arch = "wasm32")]
 fn format_ts(secs: i64) -> String {
     let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(secs as f64 * 1000.0));
@@ -386,6 +441,7 @@ enum Tab {
     Forwards,
     Guard,
     Fail2ban,
+    Crowdsec,
     GeoIp,
     Security,
 }
@@ -412,6 +468,7 @@ struct State {
     bans: Signal<Option<Rc<BansData>>>,
     forwards: Signal<Option<Rc<ForwardsData>>>,
     guard: Signal<Option<Result<Rc<GuardStatus>, SharedString>>>,
+    crowdsec: Signal<Option<Rc<CrowdSecStatus>>>,
     scans: Signal<Option<Rc<ScansData>>>,
     selected_scan: Signal<Option<i64>>,
     security_subtab: Signal<findings::SecuritySubTab>,
@@ -438,6 +495,7 @@ impl State {
             bans: signal(None),
             forwards: signal(None),
             guard: signal(None),
+            crowdsec: signal(None),
             scans: signal(None),
             selected_scan: signal(None),
             security_subtab: signal(findings::SecuritySubTab::Report),
@@ -490,6 +548,26 @@ impl State {
         self.load_guard();
         self.load_scans();
         self.findings.load();
+        if self.tab.get_untracked() == Tab::Crowdsec {
+            self.load_crowdsec();
+        }
+    }
+
+    fn load_crowdsec(self) {
+        self.busy.set(true);
+        self.error.set(None);
+        spawn(async move {
+            let path = format!("{SECURITY}/security/crowdsec");
+            let result = crate::api_get_authed::<CrowdSecStatus>(&path).await;
+            self.busy.set(false);
+            match result {
+                Ok(data) => self.crowdsec.set(Some(Rc::new(data))),
+                Err(e) => {
+                    self.crowdsec.set(None);
+                    self.error.set(Some(e.into()));
+                }
+            }
+        });
     }
 
     fn load_bans(self) {
@@ -886,6 +964,16 @@ fn page_view(state: State) -> View {
             move || state.tab.set(Tab::Fail2ban),
         ))
         .child(filter_chip(
+            t!("firewall.tab_crowdsec"),
+            move || state.tab.get() == Tab::Crowdsec,
+            move || {
+                state.tab.set(Tab::Crowdsec);
+                if state.crowdsec.with(Option::is_none) {
+                    state.load_crowdsec();
+                }
+            },
+        ))
+        .child(filter_chip(
             t!("firewall.tab_geoip"),
             move || state.tab.get() == Tab::GeoIp,
             move || state.tab.set(Tab::GeoIp),
@@ -934,6 +1022,7 @@ fn page_view(state: State) -> View {
             Tab::Forwards => forwards_view(state),
             Tab::Guard => guard_view(state),
             Tab::Fail2ban => fail2ban::fail2ban_tab(|| !read_only()),
+            Tab::Crowdsec => crowdsec_view(state),
             Tab::GeoIp => geoip::geoip_tab(|| !read_only()),
             Tab::Security => security_view(state),
         }));
@@ -1911,6 +2000,204 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
     modal_frame(ModalFrame::new(title, width, close, body).footer(footer))
 }
 
+fn cs_service_badge(service: &str) -> (String, Tone) {
+    match service {
+        "active" => (t!("firewall.crowdsec_service_active"), Tone::Success),
+        "inactive" => (t!("firewall.crowdsec_service_inactive"), Tone::Muted),
+        "unavailable" => (t!("firewall.crowdsec_service_unavailable"), Tone::Warning),
+        _ => (t!("firewall.crowdsec_service_unknown"), Tone::Warning),
+    }
+}
+
+fn crowdsec_decision_header() -> View {
+    table_head()
+        .child(fixed(64.0).child(th(t!("firewall.crowdsec_col_id"))))
+        .child(fixed(120.0).child(th(t!("firewall.crowdsec_col_ip"))))
+        .child(fixed(68.0).child(th(t!("firewall.crowdsec_col_type"))))
+        .child(fixed(70.0).child(th(t!("firewall.crowdsec_col_scope"))))
+        .child(col().child(th(t!("firewall.crowdsec_col_reason"))))
+        .child(fixed(150.0).child(th(t!("firewall.crowdsec_col_until"))))
+        .child(fixed(56.0).child(th(t!("firewall.crowdsec_col_country"))))
+}
+
+fn crowdsec_decision_row(decision: &CrowdSecDecision) -> View {
+    table_row()
+        .child(fixed(64.0).child(td_mono(decision.id.to_string())))
+        .child(fixed(120.0).child(td_mono(decision.value.clone())))
+        .child(fixed(68.0).child(td(decision.kind.clone())))
+        .child(fixed(70.0).child(td(decision.scope.clone())))
+        .child(col().child(td(decision.reason.clone())))
+        .child(fixed(150.0).child(td_muted(decision.until.clone())))
+        .child(fixed(56.0).child(td_muted(decision.country.clone())))
+}
+
+fn crowdsec_view(state: State) -> View {
+    let Some(data) = state.crowdsec.get() else {
+        return loading_state(t!("firewall.loading"));
+    };
+    let (cscli_label, cscli_tone) = if data.cscli_available {
+        (t!("firewall.crowdsec_cscli_available"), Tone::Success)
+    } else {
+        (t!("firewall.crowdsec_cscli_missing"), Tone::Warning)
+    };
+    let (engine_label, engine_tone) = cs_service_badge(&data.engine.service);
+    let (bouncer_label, bouncer_tone) = cs_service_badge(&data.bouncer.service);
+    let version = if data.engine.version.is_empty() {
+        t!("firewall.crowdsec_version_unknown")
+    } else {
+        t!(
+            "firewall.crowdsec_version",
+            version = data.engine.version.clone()
+        )
+    };
+    let installed = |ok: bool| {
+        if ok {
+            t!("firewall.crowdsec_installed")
+        } else {
+            t!("firewall.crowdsec_not_installed")
+        }
+    };
+    let engine_ok = data.engine.installed;
+    let bouncer_ok = data.bouncer.installed;
+    let (engine_installed, bouncer_installed, cscli_badge) = (
+        installed(engine_ok),
+        installed(bouncer_ok),
+        cscli_label.clone(),
+    );
+    let mut body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toolbar(
+            action_group()
+                .child(status_badge(t!("firewall.crowdsec_title"), || Tone::Info))
+                .child(status_badge(cscli_badge, move || cscli_tone)),
+            action_group(),
+        ))
+        .child(section(
+            t!("firewall.crowdsec_status_title"),
+            None,
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    chip_group().child(status_badge(t!("firewall.crowdsec_cscli"), move || {
+                        cscli_tone
+                    })),
+                )
+                .child(
+                    chip_group()
+                        .child(status_badge(t!("firewall.crowdsec_engine"), || Tone::Info))
+                        .child(status_badge(engine_installed, move || {
+                            if engine_ok {
+                                Tone::Success
+                            } else {
+                                Tone::Muted
+                            }
+                        }))
+                        .child(status_badge(version, || Tone::Muted))
+                        .child(status_badge(engine_label, move || engine_tone)),
+                )
+                .child(
+                    chip_group()
+                        .child(status_badge(data.bouncer.name.clone(), || Tone::Info))
+                        .child(status_badge(bouncer_installed, move || {
+                            if bouncer_ok {
+                                Tone::Success
+                            } else {
+                                Tone::Muted
+                            }
+                        }))
+                        .child(status_badge(bouncer_label, move || bouncer_tone)),
+                ),
+        ));
+    if let Some(code) = data.decisions_error.clone() {
+        body = body.child(inline_alert(
+            t!("firewall.crowdsec_decisions_error", code = code),
+            || Tone::Warning,
+        ));
+    }
+    let decisions = data.decisions.clone();
+    let truncated = data.decisions_truncated;
+    let decisions_body = view()
+        .w_full()
+        .flex_col()
+        .gap(px(8.0))
+        .child(when(
+            move || truncated,
+            || inline_alert(t!("firewall.crowdsec_truncated"), || Tone::Warning),
+        ))
+        .child(if decisions.is_empty() {
+            empty_state(
+                t!("firewall.crowdsec_decisions_empty"),
+                Some(t!("firewall.crowdsec_decisions_empty_desc")),
+                None,
+            )
+        } else {
+            table_panel()
+                .child(when(|| window().width.0 >= 680.0, crowdsec_decision_header))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .children(decisions.iter().map(crowdsec_decision_row)),
+                )
+        });
+    body = body.child(section(
+        t!("firewall.crowdsec_decisions_title"),
+        Some(t!("firewall.crowdsec_decisions_hint")),
+        decisions_body,
+    ));
+    let steps = view()
+        .w_full()
+        .flex_col()
+        .gap(px(6.0))
+        .children(data.guide.iter().enumerate().map(|(idx, step)| {
+            view()
+                .w_full()
+                .flex_row()
+                .gap(px(8.0))
+                .child(fixed(20.0).child(td_muted(format!("{}.", idx + 1))))
+                .child(col().child(text(step.clone()).text_size(px(12.0))))
+        }))
+        .child(
+            view()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text(SharedString::from(t!("firewall.crowdsec_github")))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(SharedString::from(
+                        "https://github.com/crowdsecurity/crowdsec",
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(SharedString::from(t!("firewall.crowdsec_nginx_docs")))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(SharedString::from(
+                        "https://docs.crowdsec.net/u/bouncers/nginx",
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+                ),
+        );
+    body.child(section(
+        t!("firewall.crowdsec_guide_title"),
+        Some(t!("firewall.crowdsec_guide_desc")),
+        steps,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2322,6 +2609,107 @@ mod tests {
                     "missing {text} in detail modal at width={width}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn crowdsec_service_badges_map_states() {
+        crate::with_page_owner(|| {
+            for (service, key, tone) in [
+                ("active", "firewall.crowdsec_service_active", Tone::Success),
+                (
+                    "inactive",
+                    "firewall.crowdsec_service_inactive",
+                    Tone::Muted,
+                ),
+                (
+                    "unavailable",
+                    "firewall.crowdsec_service_unavailable",
+                    Tone::Warning,
+                ),
+                ("failed", "firewall.crowdsec_service_unknown", Tone::Warning),
+            ] {
+                let (label, actual) = cs_service_badge(service);
+                assert_eq!(label, t!(key));
+                assert!(actual == tone, "{service}");
+            }
+        });
+    }
+
+    #[component]
+    fn CrowdsecSurface() -> impl IntoElement {
+        let state = State::new();
+        state.status.set(Some(Rc::new(Status {
+            backend: "ufw".into(),
+            available: true,
+            active: true,
+            rules: vec![],
+        })));
+        state.tab.set(Tab::Crowdsec);
+        state.crowdsec.set(Some(Rc::new(CrowdSecStatus {
+            cscli_available: true,
+            engine: CrowdSecEngine {
+                installed: true,
+                service: "active".into(),
+                version: "1.7.8".into(),
+            },
+            bouncer: CrowdSecBouncer {
+                installed: true,
+                service: "active".into(),
+                name: "crowdsec-nginx-bouncer".into(),
+            },
+            decisions: vec![CrowdSecDecision {
+                id: 123,
+                value: "203.0.113.9".into(),
+                kind: "ban".into(),
+                scope: "Ip".into(),
+                reason: "crowdsecurity/http-probing".into(),
+                until: "2026-12-31T12:00:00Z".into(),
+                country: "US".into(),
+            }],
+            decisions_truncated: true,
+            decisions_error: None,
+            guide: vec!["安装 crowdsec 与 nginx bouncer".into()],
+        })));
+        page_view(state)
+    }
+
+    #[test]
+    fn crowdsec_tab_renders_status_decisions_and_guide() {
+        for width in [1280.0, 390.0] {
+            let size = Size::new(Points(width), Points(800.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Web,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<CrowdsecSurface>(|| ()));
+            let mounted = core.commit().unwrap().items;
+            let has = |key: &str| {
+                mounted.iter().any(
+                    |item| matches!(item, MountItem::Text { text, .. } if text.text.contains(key)),
+                )
+            };
+            for text in [
+                "firewall.tab_crowdsec",
+                "firewall.crowdsec_cscli_available",
+                "firewall.crowdsec_version",
+                "firewall.crowdsec_service_active",
+                "crowdsec-nginx-bouncer",
+                "203.0.113.9",
+                "crowdsecurity/http-probing",
+                "2026-12-31T12:00:00Z",
+                "firewall.crowdsec_truncated",
+                "安装 crowdsec 与 nginx bouncer",
+                "firewall.crowdsec_github",
+                "https://github.com/crowdsecurity/crowdsec",
+                "firewall.crowdsec_nginx_docs",
+                "https://docs.crowdsec.net/u/bouncers/nginx",
+            ] {
+                assert!(has(text), "missing {text} at width={width}");
+            }
+            assert!(!has("firewall.fwd_add"), "crowdsec tab is read-only");
         }
     }
 }

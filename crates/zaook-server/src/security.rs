@@ -32,6 +32,7 @@ use crate::{
     firewall::{Backend, RuleInput, status_snapshot},
 };
 
+mod crowdsec;
 mod docker_guard;
 mod fail2ban;
 mod findings;
@@ -59,6 +60,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/firewall/fail2ban/reload", post(fail2ban::reload))
         .route("/firewall/geoip", get(geoip::get).put(geoip::put))
         .route("/firewall/geoip/import", post(geoip::import_zone))
+        .route("/security/crowdsec", get(crowdsec::status))
         .route("/security/scan", post(run_scan))
         .route("/security/scans", get(list_scans))
         .route("/security/scans/{id}", get(get_scan))
