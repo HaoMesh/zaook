@@ -27,6 +27,34 @@ const KINDS: [&str; 3] = ["system", "website", "database"];
 
 type Message = Signal<Option<SharedString>>;
 
+/// 截断的备份名称、目标地址与条目路径通过悬停提示保留完整内容。
+fn with_tip(content: impl IntoElement, tip: String) -> View {
+    view()
+        .min_w(px(0.0))
+        .max_w_full()
+        .child(
+            view()
+                .min_w(px(0.0))
+                .max_w_full()
+                .overflow_hidden()
+                .child(content),
+        )
+        .tooltip(
+            view()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .child(
+                    text(tip)
+                        .text_size(px(11.5))
+                        .text_color(move || theme().foreground),
+                ),
+        )
+}
+
 #[derive(Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 struct BackupJob {
@@ -251,12 +279,8 @@ fn kind_label(kind: &str) -> String {
 }
 
 fn kind_tone(kind: &str) -> Tone {
-    match kind {
-        "system" => Tone::Info,
-        "website" => Tone::Success,
-        "database" => Tone::Warning,
-        _ => Tone::Muted,
-    }
+    let _ = kind;
+    Tone::Info
 }
 
 fn status_tone(status: &str) -> Tone {
@@ -384,6 +408,7 @@ impl BackupState {
             return;
         }
         self.busy.set(true);
+        self.error.set(None);
         spawn(async move {
             match crate::api_delete_ok_authed(&format!("{API}/{}", job.id)).await {
                 Ok(()) => {
@@ -527,16 +552,26 @@ fn body_view(state: BackupState) -> View {
         ("website", "backups.kind_website"),
         ("database", "backups.kind_database"),
     ];
-    let filter_bar = chip_group().children(chips.into_iter().map(|(value, key)| {
-        let target = state;
-        let active_value = value;
-        filter_chip(
-            nsh_core::t!(key).to_string(),
-            move || target.filter.get().as_str() == active_value,
-            move || target.filter.set(active_value.into()),
-        )
-        .into_element()
-    }));
+    let filter_bar = dynamic(move || {
+        let items = state.items.get();
+        let counts = chips.map(|(value, _)| {
+            if value.is_empty() {
+                items.len()
+            } else {
+                items.iter().filter(|job| job.kind == value).count()
+            }
+        });
+        chip_group().children(chips.into_iter().zip(counts).map(|((value, key), count)| {
+            let target = state;
+            let active_value = value;
+            filter_chip(
+                format!("{} ({count})", nsh_core::t!(key)),
+                move || target.filter.get().as_str() == active_value,
+                move || target.filter.set(active_value.into()),
+            )
+            .into_element()
+        }))
+    });
 
     let table = table_panel()
         .min_w(px(1028.0))
@@ -774,8 +809,8 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
                 view()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(td(name.clone()))
-                    .child(td_muted(filename)),
+                    .child(with_tip(td(name.clone()), name))
+                    .child(with_tip(td_muted(filename.clone()), filename)),
             ),
         )
         .child(
@@ -784,7 +819,12 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
                 .flex_none()
                 .child(status_badge(kind_label(&kind), move || kind_tone)),
         )
-        .child(view().w(px(150.0)).flex_none().child(td_muted(target)))
+        .child(
+            view()
+                .w(px(150.0))
+                .flex_none()
+                .child(with_tip(td_muted(target.clone()), target)),
+        )
         .child(view().w(px(88.0)).flex_none().child(td(size)))
         .child(view().w(px(148.0)).flex_none().child(td_muted(created)))
         .child(
@@ -793,7 +833,7 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
                 .flex_none()
                 .child(status_badge(status_label(&status), move || tone)),
         )
-        .child(col().child(td_muted(note)))
+        .child(col().child(with_tip(td_muted(note.clone()), note)))
         .child(
             actions()
                 .child(icon_button(
@@ -1002,7 +1042,9 @@ fn delete_modal(state: BackupState, job: BackupJob) -> impl IntoElement {
             text(SharedString::from(desc))
                 .text_size(px(13.0))
                 .text_color(move || theme().foreground),
-        );
+        )
+        .child(dynamic(move || state.error.get().map(error_state)));
+    let delete_label = title.clone();
     let footer = action_group()
         .w_full()
         .justify_end()
@@ -1014,11 +1056,20 @@ fn delete_modal(state: BackupState, job: BackupJob) -> impl IntoElement {
         .child(
             view()
                 .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
-                .child(button_danger(title.clone(), move || {
-                    if !state.busy.get_untracked() {
-                        state.remove(job.clone());
-                    }
-                })),
+                .child(button_danger(
+                    move || {
+                        if state.busy.get() {
+                            nsh_core::t!("infra4_deleting")
+                        } else {
+                            delete_label.clone()
+                        }
+                    },
+                    move || {
+                        if !state.busy.get_untracked() {
+                            state.remove(job.clone());
+                        }
+                    },
+                )),
         );
     modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
 }
@@ -1050,16 +1101,15 @@ fn inspect_modal(
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            td(job.filename.clone()),
+            with_tip(td(job.filename.clone()), job.filename.clone()),
             action_group()
                 .child(status_badge(job_kind_label, move || job_kind_tone))
                 .child(status_badge(job_status_label, move || job_status_tone)),
         ))
-        .child(
-            text(format!("SHA-256  {}", detail.sha256))
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
-        );
+        .child(with_tip(
+            td_muted(format!("SHA-256  {}", detail.sha256)),
+            detail.sha256.clone(),
+        ));
     if job.kind == "system" {
         let (key, tone) = match detail.key_compatible {
             Some(true) => ("backups.key_match", Tone::Success),
@@ -1109,17 +1159,25 @@ fn inspect_modal(
                 );
             }
             let start = page.get() * PAGE_SIZE;
-            table_panel().children(
-                rows.entries
-                    .iter()
-                    .skip(start)
-                    .take(PAGE_SIZE)
-                    .map(|entry| {
-                        table_row()
-                            .child(col().child(td(entry.name.clone())))
-                            .child(td_muted(format_size(entry.size_bytes)))
-                    }),
-            )
+            let mut table = table_panel().child(
+                table_head()
+                    .child(col().child(th(nsh_core::t!("backups.th_name"))))
+                    .child(
+                        view()
+                            .w(px(88.0))
+                            .flex_none()
+                            .child(th(nsh_core::t!("backups.th_size"))),
+                    ),
+            );
+            for entry in rows.entries.iter().skip(start).take(PAGE_SIZE) {
+                let size = format_size(entry.size_bytes);
+                table = table.child(
+                    table_row()
+                        .child(col().child(with_tip(td(entry.name.clone()), entry.name.clone())))
+                        .child(view().w(px(88.0)).flex_none().child(td_muted(size))),
+                );
+            }
+            table
         }));
     let close = close_handler(state);
     let can_restore = detail.can_restore();

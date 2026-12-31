@@ -150,7 +150,13 @@ fn controls(state: BackupState, id: i64, history: &History) -> View {
                 action_group()
                     .justify_end()
                     .child(button_secondary_state(
-                        t!("infra3_backup_drill_save_period"),
+                        move || {
+                            if state.busy.get() {
+                                t!("common.saving")
+                            } else {
+                                t!("infra3_backup_drill_save_period")
+                            }
+                        },
                         move || disabled() || period.get().parse::<i64>().ok() == Some(current),
                         move || {
                             if let Ok(days) = period.get_untracked().parse() {
@@ -159,7 +165,13 @@ fn controls(state: BackupState, id: i64, history: &History) -> View {
                         },
                     ))
                     .child(button_primary_state(
-                        t!("infra3_backup_drill_run_now"),
+                        move || {
+                            if state.busy.get() {
+                                t!("infra4_processing")
+                            } else {
+                                t!("infra3_backup_drill_run_now")
+                            }
+                        },
                         disabled,
                         move || run(state, id),
                     )),
@@ -223,7 +235,13 @@ pub(super) fn modal(
                         time = stamp(s.next_at)
                     ))),
                 action_group().child(button_secondary_state(
-                    t!("infra3_backup_drill_close_plan"),
+                    move || {
+                        if busy() {
+                            t!("infra4_processing")
+                        } else {
+                            t!("infra3_backup_drill_close_plan")
+                        }
+                    },
                     move || busy() || read_only(),
                     move || set_period(state, id, 0, None),
                 )),
@@ -245,19 +263,23 @@ pub(super) fn modal(
         } else {
             t!("infra3_backup_drill_manual")
         };
+        let mode_tone = if item.scheduled {
+            Tone::Info
+        } else {
+            Tone::Muted
+        };
         count += 1;
         let reports = history.clone();
+        let title = format!("#{}  {}", item.job_id, item.name);
         table = table.child(
             table_row()
                 .child(
-                    col()
-                        .child(td(format!("#{}  {}", item.job_id, item.name)))
-                        .child(td_muted(format!(
-                            "{} · {} · {}",
-                            stamp(item.finished_at),
-                            mode,
-                            kind_label(&item.kind)
-                        ))),
+                    col().child(with_tip(td(title.clone()), title)).child(
+                        action_group()
+                            .child(td_muted(stamp(item.finished_at)))
+                            .child(status_badge(mode.clone(), move || mode_tone))
+                            .child(status_badge(kind_label(&item.kind), || Tone::Info)),
+                    ),
                 )
                 .child(status_badge(label, move || tone))
                 .child(button_secondary_state(

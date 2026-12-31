@@ -20,6 +20,34 @@ use crate::ui_layout::{
 
 const API: &str = "/api/v1/ssh";
 
+/// 截断单元格的完整内容通过悬停提示保留，避免长路径与指纹无法辨认。
+fn with_tip(content: impl IntoElement, tip: String) -> View {
+    view()
+        .min_w(px(0.0))
+        .max_w_full()
+        .child(
+            view()
+                .min_w(px(0.0))
+                .max_w_full()
+                .overflow_hidden()
+                .child(content),
+        )
+        .tooltip(
+            view()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .child(
+                    text(tip)
+                        .text_size(px(11.5))
+                        .text_color(move || theme().foreground),
+                ),
+        )
+}
+
 #[derive(Deserialize)]
 struct Settings {
     port: u16,
@@ -407,7 +435,10 @@ fn page_view(state: SshState) -> View {
                 action_group()
                     .max_w_full()
                     .child(status_badge(label, move || tone))
-                    .child(td_muted(info.config_path.clone()))
+                    .child(with_tip(
+                        td_muted(info.config_path.clone()),
+                        info.config_path.clone(),
+                    ))
             })
         })
     });
@@ -426,15 +457,6 @@ fn page_view(state: SshState) -> View {
                 move || state.load(true),
             )),
         ))
-        .child(dynamic(move || {
-            state.feedback.get().map(|(message, tone)| {
-                if tone == Tone::Danger {
-                    error_state(message)
-                } else {
-                    inline_alert(message, move || tone)
-                }
-            })
-        }))
         .child(login_stats_section(state))
         .child(when(
             move || state.info.with(Option::is_some),
@@ -456,7 +478,10 @@ fn page_view(state: SshState) -> View {
                                 t!("infra2_ssh_key_count", count = info.keys.len()),
                                 || Tone::Info,
                             ))
-                            .child(td_muted(info.keys_path.clone())),
+                            .child(with_tip(
+                                td_muted(info.keys_path.clone()),
+                                info.keys_path.clone(),
+                            )),
                         action_group().child(button_primary_state(
                             t!("ssh.add"),
                             move || state.disabled(),
@@ -537,11 +562,12 @@ fn login_stats_section(state: SshState) -> View {
                 || Tone::Info,
             ));
         if !data.source.is_empty() {
-            summary = summary.child(td_muted(format!(
-                "{}：{}",
-                t!("ssh.login_source"),
-                data.source
-            )));
+            summary = summary
+                .child(td_muted(t!("ssh.login_source")))
+                .child(with_tip(
+                    status_badge(data.source.clone(), || Tone::Info),
+                    data.source.clone(),
+                ));
         }
         if data.top_ips.is_empty() {
             return view()
@@ -555,7 +581,7 @@ fn login_stats_section(state: SshState) -> View {
                     None,
                 ));
         }
-        let narrow = window().width.0 < 680.0;
+        let narrow = window().width.0 < 760.0;
         view()
             .w_full()
             .flex_col()
@@ -620,7 +646,7 @@ fn login_row(state: SshState, item: &SshIpStat, narrow: bool) -> View {
                     .gap(px(4.0))
                     .child(
                         action_group()
-                            .child(td_mono(ip))
+                            .child(with_tip(td_mono(ip.clone()), ip.clone()))
                             .child(status_badge(label, move || tone))
                             .child(td_muted(format!("{failed} / {success}"))),
                     )
@@ -629,7 +655,7 @@ fn login_row(state: SshState, item: &SshIpStat, narrow: bool) -> View {
             .child(action);
     }
     table_row()
-        .child(fixed(140.0).child(td_mono(ip)))
+        .child(fixed(140.0).child(with_tip(td_mono(ip), item.ip.clone())))
         .child(fixed(64.0).child(td_muted(failed)))
         .child(fixed(64.0).child(td_muted(success)))
         .child(fixed(140.0).child(td_muted(last)))
@@ -730,6 +756,15 @@ fn settings_section(state: SshState) -> View {
             .flex_col()
             .gap(px(SECTION_GAP))
             .child(fields)
+            .child(dynamic(move || {
+                state.feedback.get().map(|(message, tone)| {
+                    if tone == Tone::Danger {
+                        error_state(message)
+                    } else {
+                        inline_alert(message, move || tone)
+                    }
+                })
+            }))
             .child(
                 action_group()
                     .w_full()
@@ -778,11 +813,13 @@ fn key_row(state: SshState, key: &PublicKey, narrow: bool) -> View {
         .bits
         .map(|n| n.to_string())
         .unwrap_or_else(|| t!("common.unknown"));
-    let fingerprint = if key.fingerprint.is_empty() {
+    let fingerprint_tip = if key.fingerprint.is_empty() {
         t!("common.unknown")
     } else {
         key.fingerprint.clone()
     };
+    let fingerprint = fingerprint_tip.clone();
+    let comment = key.comment.clone();
     if narrow {
         return table_row()
             .child(
@@ -793,16 +830,16 @@ fn key_row(state: SshState, key: &PublicKey, narrow: bool) -> View {
                             .child(status_badge(key.key_type.clone(), || Tone::Info))
                             .child(td_muted(bits)),
                     )
-                    .child(td_muted(fingerprint))
-                    .child(td(key.comment.clone())),
+                    .child(with_tip(td_muted(fingerprint), fingerprint_tip))
+                    .child(with_tip(td(comment.clone()), comment)),
             )
             .child(actions);
     }
     table_row()
         .child(fixed(130.0).child(status_badge(key.key_type.clone(), || Tone::Info)))
         .child(fixed(54.0).child(td_muted(bits)))
-        .child(col().child(td(fingerprint)))
-        .child(fixed(136.0).child(td_muted(key.comment.clone())))
+        .child(col().child(with_tip(td(fingerprint), fingerprint_tip)))
+        .child(fixed(136.0).child(with_tip(td_muted(comment.clone()), comment)))
         .child(actions)
 }
 
@@ -834,7 +871,13 @@ fn key_modal(state: SshState, dialog: Dialog) -> impl IntoElement {
                 Some(t!("ssh.key_hint")),
             ));
             footer = footer.child(button_primary_state(
-                t!("ssh.add"),
+                move || {
+                    if state.busy.get() {
+                        t!("infra4_ssh_adding")
+                    } else {
+                        t!("ssh.add")
+                    }
+                },
                 move || state.disabled(),
                 move || state.submit_key(dialog),
             ));
@@ -859,7 +902,13 @@ fn key_modal(state: SshState, dialog: Dialog) -> impl IntoElement {
                         ),
                 );
             footer = footer.child(button_primary_state(
-                t!("ssh.login_ban"),
+                move || {
+                    if state.busy.get() {
+                        t!("infra4_ssh_banning")
+                    } else {
+                        t!("ssh.login_ban")
+                    }
+                },
                 move || state.busy.get(),
                 move || state.submit_ban(),
             ));
@@ -896,9 +945,20 @@ fn key_modal(state: SshState, dialog: Dialog) -> impl IntoElement {
             footer = footer.child(
                 view()
                     .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
-                    .child(button_danger(t!("ssh.remove"), move || {
-                        state.submit_key(dialog)
-                    })),
+                    .child(button_danger(
+                        move || {
+                            if state.busy.get() {
+                                t!("infra4_deleting")
+                            } else {
+                                t!("ssh.remove")
+                            }
+                        },
+                        move || {
+                            if !state.busy.get_untracked() {
+                                state.submit_key(dialog);
+                            }
+                        },
+                    )),
             );
             t!("ssh.remove")
         }

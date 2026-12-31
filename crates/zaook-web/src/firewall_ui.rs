@@ -30,6 +30,34 @@ const API: &str = "/api/v1/firewalls";
 const SECURITY: &str = "/api/v1";
 const BULK_MAX_LINES: usize = 200;
 
+/// 截断的规则、封禁原因与决策内容通过悬停提示保留完整内容。
+fn with_tip(content: impl IntoElement, tip: String) -> View {
+    view()
+        .min_w(px(0.0))
+        .max_w_full()
+        .child(
+            view()
+                .min_w(px(0.0))
+                .max_w_full()
+                .overflow_hidden()
+                .child(content),
+        )
+        .tooltip(
+            view()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .child(
+                    text(tip)
+                        .text_size(px(11.5))
+                        .text_color(move || theme().foreground),
+                ),
+        )
+}
+
 #[derive(Deserialize, PartialEq)]
 struct Status {
     backend: String,
@@ -113,9 +141,10 @@ impl IpBan {
     fn source_badge(&self) -> (String, Tone) {
         match self.source.as_str() {
             "login" => (t!("firewall.ban_source_login"), Tone::Info),
-            "ssh" => (t!("firewall.ban_source_ssh"), Tone::Warning),
-            "firewall" => (t!("firewall.ban_source_firewall"), Tone::Danger),
-            _ => (t!("firewall.ban_source_manual"), Tone::Muted),
+            "ssh" => (t!("firewall.ban_source_ssh"), Tone::Info),
+            "firewall" => (t!("firewall.ban_source_firewall"), Tone::Info),
+            "manual" => (t!("firewall.ban_source_manual"), Tone::Info),
+            _ => (t!("common.unknown"), Tone::Muted),
         }
     }
 }
@@ -1126,18 +1155,22 @@ fn page_view(state: State) -> View {
         .gap(px(SECTION_GAP))
         .child(toolbar(
             tabs,
-            action_group().child(icon_button(
-                Icon::Refresh,
-                t!("common.refresh"),
-                || false,
-                move || {
-                    state.busy.get()
-                        || state.loading.get()
-                        || state.scan_busy.get()
-                        || state.guard.with(Option::is_none)
-                },
-                move || state.load(),
-            )),
+            action_group()
+                .child(dynamic(move || {
+                    state.status.get().map(|status| badges(&status))
+                }))
+                .child(icon_button(
+                    Icon::Refresh,
+                    t!("common.refresh"),
+                    || false,
+                    move || {
+                        state.busy.get()
+                            || state.loading.get()
+                            || state.scan_busy.get()
+                            || state.guard.with(Option::is_none)
+                    },
+                    move || state.load(),
+                )),
         ))
         .child(dynamic(move || {
             if matches!(state.tab.get(), Tab::Guard | Tab::Fail2ban | Tab::GeoIp) {
@@ -1272,13 +1305,7 @@ fn rules_view(state: State) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            dynamic(move || {
-                state.status.get().map(|status| {
-                    action_group()
-                        .child(badges(&status))
-                        .child(rules_summary(&status))
-                })
-            }),
+            dynamic(move || state.status.get().map(|status| rules_summary(&status))),
             action_group()
                 .max_w_full()
                 .child(when(
@@ -1429,6 +1456,9 @@ fn rule_row(state: State, rule: &Rule, narrow: bool) -> View {
         },
     ));
     let badge = status_badge(label, move || tone);
+    let source_tip = source.clone();
+    let destination_tip = destination.clone();
+    let comment_tip = comment.clone();
     if narrow {
         return table_row()
             .flex_wrap()
@@ -1440,19 +1470,25 @@ fn rule_row(state: State, rule: &Rule, narrow: bool) -> View {
                         action_group()
                             .child(badge)
                             .child(status_badge(protocol, move || protocol_tone))
-                            .child(status_badge(source, move || source_tone))
-                            .child(td(destination)),
+                            .child(with_tip(
+                                status_badge(source, move || source_tone),
+                                source_tip,
+                            ))
+                            .child(with_tip(td(destination), destination_tip)),
                     )
-                    .child(td_muted(comment)),
+                    .child(with_tip(td_muted(comment), comment_tip)),
             )
             .child(delete);
     }
     table_row()
         .child(fixed(76.0).child(badge))
         .child(fixed(76.0).child(status_badge(protocol, move || protocol_tone)))
-        .child(col().child(td(destination)))
-        .child(col().child(status_badge(source, move || source_tone)))
-        .child(col().child(td_muted(comment)))
+        .child(col().child(with_tip(td(destination), destination_tip)))
+        .child(col().child(with_tip(
+            status_badge(source, move || source_tone),
+            source_tip,
+        )))
+        .child(col().child(with_tip(td_muted(comment), comment_tip)))
         .child(delete)
 }
 
@@ -1510,7 +1546,7 @@ fn bans_view(state: State) -> View {
         .child(inline_alert(t!("firewall.bans_hint"), || Tone::Info))
         .child(
             table_panel()
-                .child(when(|| window().width.0 >= 680.0, ban_header))
+                .child(when(|| window().width.0 >= 780.0, ban_header))
                 .child(dynamic(move || ban_rows(state))),
         )
 }
@@ -1551,7 +1587,7 @@ fn ban_rows(state: State) -> View {
             ),
         );
     }
-    let narrow = window().width.0 < 680.0;
+    let narrow = window().width.0 < 780.0;
     view()
         .w_full()
         .flex_col()
@@ -1601,6 +1637,8 @@ fn ban_row(state: State, ban: &IpBan, narrow: bool) -> View {
         },
     ));
     let actions = fixed(110.0).justify_end().child(actions);
+    let reason_tip = reason.clone();
+    let source_tip = source.clone();
     if narrow {
         return table_row()
             .flex_wrap()
@@ -1610,19 +1648,25 @@ fn ban_row(state: State, ban: &IpBan, narrow: bool) -> View {
                     .gap(px(4.0))
                     .child(
                         action_group()
-                            .child(td_mono(ip))
+                            .child(with_tip(td_mono(ip.clone()), ip))
                             .child(badge)
-                            .child(status_badge(source, move || source_tone)),
+                            .child(with_tip(
+                                status_badge(source, move || source_tone),
+                                source_tip,
+                            )),
                     )
-                    .child(td_muted(reason))
+                    .child(with_tip(td_muted(reason), reason_tip))
                     .child(td_muted(format!("{failed} · {expires}"))),
             )
             .child(actions);
     }
     table_row()
-        .child(fixed(140.0).child(td_mono(ip)))
-        .child(col().child(td_muted(reason)))
-        .child(fixed(92.0).child(status_badge(source, move || source_tone)))
+        .child(fixed(140.0).child(with_tip(td_mono(ip), ban.ip.clone())))
+        .child(col().child(with_tip(td_muted(reason), reason_tip)))
+        .child(fixed(92.0).child(with_tip(
+            status_badge(source, move || source_tone),
+            source_tip,
+        )))
         .child(fixed(72.0).child(td_muted(failed)))
         .child(fixed(130.0).child(td_muted(expires)))
         .child(fixed(96.0).child(badge))
@@ -1743,6 +1787,7 @@ fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
     let target_port = forward.target_port.to_string();
     let proto = forward.protocol.to_ascii_uppercase();
     let proto_tone = Tone::Info;
+    let target_tip = target.clone();
     let id = forward.id;
     let desc = format!(
         "{}:{} -> {}:{}",
@@ -1760,6 +1805,7 @@ fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
         },
     ));
     if narrow {
+        let summary = format!("{proto} · {target}:{target_port}");
         return table_row()
             .flex_wrap()
             .child(
@@ -1767,13 +1813,13 @@ fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
                     .min_w(px(140.0))
                     .gap(px(4.0))
                     .child(action_group().child(td_mono(listen)).child(badge))
-                    .child(td_muted(format!("{proto} · {target}:{target_port}"))),
+                    .child(with_tip(td_muted(summary.clone()), summary)),
             )
             .child(actions);
     }
     table_row()
         .child(fixed(110.0).child(td_mono(listen)))
-        .child(col().child(td_mono(target)))
+        .child(col().child(with_tip(td_mono(target), target_tip)))
         .child(fixed(90.0).child(td_muted(target_port)))
         .child(fixed(76.0).child(status_badge(proto, move || proto_tone)))
         .child(fixed(110.0).child(badge))
@@ -1939,14 +1985,22 @@ fn scan_item_view(item: &ScanItem) -> View {
             action_group()
                 .child(status_badge(label, move || tone))
                 .child(status_badge(sev_label, move || sev_tone))
-                .child(td(title)),
+                .child(with_tip(td(title.clone()), title)),
         )
-        .child(td_muted(format!(
-            "{}：{}",
-            t!("firewall.scan_detail"),
-            detail
-        )))
-        .child(td(format!("{}：{}", t!("firewall.scan_advice"), advice)));
+        .child(
+            text(format!("{}：{}", t!("firewall.scan_detail"), detail))
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(format!("{}：{}", t!("firewall.scan_advice"), advice))
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(12.0))
+                .text_color(move || theme().foreground),
+        );
     if let Some(suggestion) = suggestion
         && let Some(slug) = suggestion["page"].as_str()
         && !slug.is_empty()
@@ -2172,8 +2226,8 @@ fn bulk_rejected_table(rows: &[BulkRejected]) -> View {
         .child(view().w_full().flex_col().children(rows.iter().map(|row| {
             table_row()
                 .child(fixed(48.0).child(td_muted(row.line.to_string())))
-                .child(col().child(td_mono(row.raw.clone())))
-                .child(col().child(td_muted(row.reason.clone())))
+                .child(col().child(with_tip(td_mono(row.raw.clone()), row.raw.clone())))
+                .child(col().child(with_tip(td_muted(row.reason.clone()), row.reason.clone())))
         })))
 }
 
@@ -2251,22 +2305,33 @@ fn bulk_result_view(result: &BulkResult) -> View {
         .gap(px(8.0))
         .child(inline_alert(alert, move || alert_tone));
     if failed > 0 {
-        panel =
-            panel
-                .child(
-                    text(t!("firewall.bulk_failed_title"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    table_panel().child(view().w_full().flex_col().children(
-                        result.failed.iter().map(|row| {
-                            table_row()
-                                .child(fixed(48.0).child(td_muted(row.line.to_string())))
-                                .child(col().child(td_muted(row.reason.clone())))
-                        }),
-                    )),
-                );
+        panel = panel
+            .child(
+                text(t!("firewall.bulk_failed_title"))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().foreground),
+            )
+            .child(
+                table_panel()
+                    .child(
+                        table_head()
+                            .child(fixed(48.0).child(th(t!("firewall.bulk_col_line"))))
+                            .child(col().child(th(t!("firewall.bulk_col_reason")))),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .children(result.failed.iter().map(|row| {
+                                table_row()
+                                    .child(fixed(48.0).child(td_muted(row.line.to_string())))
+                                    .child(col().child(with_tip(
+                                        td_muted(row.reason.clone()),
+                                        row.reason.clone(),
+                                    )))
+                            })),
+                    ),
+            );
     }
     panel
 }
@@ -2368,7 +2433,7 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 t!("firewall.ban_add_title"),
                 t!("firewall.ban_add"),
                 560.0,
-                false,
+                true,
             )
         }
         Dialog::BanConfirm { ip, plan, .. } => {
@@ -2376,12 +2441,19 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 .child(inline_alert(t!("firewall.ban_dry_run_hint"), || {
                     Tone::Warning
                 }))
-                .child(td_mono(format!("{ip}\n{plan}")));
+                .child(
+                    text(format!("{ip}\n{plan}"))
+                        .w_full()
+                        .min_w(px(0.0))
+                        .font_family(crate::ui::mono_font)
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground),
+                );
             (
                 t!("firewall.ban_confirm_apply"),
                 t!("firewall.ban_confirm_apply"),
                 480.0,
-                false,
+                true,
             )
         }
         Dialog::BanDelete { ip, .. } => {
@@ -2431,7 +2503,14 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 .child(inline_alert(t!("firewall.fwd_delete_warning"), || {
                     Tone::Warning
                 }))
-                .child(td_mono(description));
+                .child(
+                    text(description)
+                        .w_full()
+                        .min_w(px(0.0))
+                        .font_family(crate::ui::mono_font)
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground),
+                );
             (
                 t!("firewall.fwd_delete"),
                 t!("firewall.confirm_delete"),
@@ -2492,7 +2571,13 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                                 move || state.close(),
                             ))
                             .child(button_secondary_state(
-                                t!("firewall.bulk_preview"),
+                                move || {
+                                    if state.busy.get() {
+                                        t!("infra4_firewall_bulk_previewing")
+                                    } else {
+                                        t!("firewall.bulk_preview")
+                                    }
+                                },
                                 idle,
                                 move || state.preview_bulk(ed),
                             ))
@@ -2572,9 +2657,9 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
 fn cs_service_badge(service: &str) -> (String, Tone) {
     match service {
         "active" => (t!("firewall.crowdsec_service_active"), Tone::Success),
-        "inactive" => (t!("firewall.crowdsec_service_inactive"), Tone::Muted),
+        "inactive" => (t!("firewall.crowdsec_service_inactive"), Tone::Danger),
         "unavailable" => (t!("firewall.crowdsec_service_unavailable"), Tone::Warning),
-        _ => (t!("firewall.crowdsec_service_unknown"), Tone::Warning),
+        _ => (t!("firewall.crowdsec_service_unknown"), Tone::Muted),
     }
 }
 
@@ -2602,15 +2687,61 @@ fn decision_kind_badge(kind: &str) -> View {
     status_badge(label, move || tone)
 }
 
-fn crowdsec_decision_row(decision: &CrowdSecDecision) -> View {
+fn crowdsec_decision_row(decision: &CrowdSecDecision, narrow: bool) -> View {
+    let (scope_label, scope_tone) = if decision.scope.is_empty() {
+        (t!("common.unknown"), Tone::Muted)
+    } else {
+        (decision.scope.clone(), Tone::Info)
+    };
+    let (country_label, country_tone) = if decision.country.is_empty() {
+        (t!("common.unknown"), Tone::Muted)
+    } else {
+        (decision.country.clone(), Tone::Info)
+    };
+    let kind = decision_kind_badge(&decision.kind);
+    if narrow {
+        return table_row().flex_wrap().child(
+            col()
+                .min_w(px(160.0))
+                .gap(px(4.0))
+                .child(
+                    action_group()
+                        .child(with_tip(
+                            td_mono(decision.id.to_string()),
+                            decision.id.to_string(),
+                        ))
+                        .child(kind)
+                        .child(status_badge(scope_label, move || scope_tone))
+                        .child(status_badge(country_label, move || country_tone)),
+                )
+                .child(with_tip(
+                    td_mono(decision.value.clone()),
+                    decision.value.clone(),
+                ))
+                .child(with_tip(
+                    td_muted(decision.reason.clone()),
+                    decision.reason.clone(),
+                ))
+                .child(td_muted(decision.until.clone())),
+        );
+    }
     table_row()
-        .child(fixed(64.0).child(td_mono(decision.id.to_string())))
-        .child(fixed(120.0).child(td_mono(decision.value.clone())))
-        .child(fixed(68.0).child(decision_kind_badge(&decision.kind)))
-        .child(fixed(70.0).child(td(decision.scope.clone())))
-        .child(col().child(td(decision.reason.clone())))
+        .child(fixed(64.0).child(with_tip(
+            td_mono(decision.id.to_string()),
+            decision.id.to_string(),
+        )))
+        .child(fixed(120.0).child(with_tip(
+            td_mono(decision.value.clone()),
+            decision.value.clone(),
+        )))
+        .child(fixed(68.0).child(kind))
+        .child(fixed(70.0).child(status_badge(scope_label, move || scope_tone)))
+        .child(col().child(with_tip(
+            td(decision.reason.clone()),
+            decision.reason.clone(),
+        )))
         .child(fixed(150.0).child(td_muted(decision.until.clone())))
-        .child(fixed(56.0).child(td_muted(decision.country.clone())))
+        .child(fixed(56.0).child(status_badge(country_label, move || country_tone)))
 }
 
 fn crowdsec_view(state: State) -> View {
@@ -2624,6 +2755,7 @@ fn crowdsec_view(state: State) -> View {
     };
     let (engine_label, engine_tone) = cs_service_badge(&data.engine.service);
     let (bouncer_label, bouncer_tone) = cs_service_badge(&data.bouncer.service);
+    let version_known = !data.engine.version.is_empty();
     let version = if data.engine.version.is_empty() {
         t!("firewall.crowdsec_version_unknown")
     } else {
@@ -2680,10 +2812,16 @@ fn crowdsec_view(state: State) -> View {
                             if engine_ok {
                                 Tone::Success
                             } else {
+                                Tone::Warning
+                            }
+                        }))
+                        .child(status_badge(version, move || {
+                            if version_known {
+                                Tone::Info
+                            } else {
                                 Tone::Muted
                             }
                         }))
-                        .child(status_badge(version, || Tone::Muted))
                         .child(status_badge(engine_label, move || engine_tone)),
                 )
                 .child(
@@ -2693,7 +2831,7 @@ fn crowdsec_view(state: State) -> View {
                             if bouncer_ok {
                                 Tone::Success
                             } else {
-                                Tone::Muted
+                                Tone::Warning
                             }
                         }))
                         .child(status_badge(bouncer_label, move || bouncer_tone)),
@@ -2707,6 +2845,7 @@ fn crowdsec_view(state: State) -> View {
     }
     let decisions = data.decisions.clone();
     let truncated = data.decisions_truncated;
+    let narrow = window().width.0 < 720.0;
     let decisions_body = view()
         .w_full()
         .flex_col()
@@ -2723,12 +2862,13 @@ fn crowdsec_view(state: State) -> View {
             )
         } else {
             table_panel()
-                .child(when(|| window().width.0 >= 680.0, crowdsec_decision_header))
+                .child(when(move || !narrow, crowdsec_decision_header))
                 .child(
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .children(decisions.iter().map(crowdsec_decision_row)),
+                    view().w_full().flex_col().children(
+                        decisions
+                            .iter()
+                            .map(|decision| crowdsec_decision_row(decision, narrow)),
+                    ),
                 )
         });
     body = body.child(section(
@@ -3206,14 +3346,14 @@ mod tests {
                 (
                     "inactive",
                     "firewall.crowdsec_service_inactive",
-                    Tone::Muted,
+                    Tone::Danger,
                 ),
                 (
                     "unavailable",
                     "firewall.crowdsec_service_unavailable",
                     Tone::Warning,
                 ),
-                ("failed", "firewall.crowdsec_service_unknown", Tone::Warning),
+                ("failed", "firewall.crowdsec_service_unknown", Tone::Muted),
             ] {
                 let (label, actual) = cs_service_badge(service);
                 assert_eq!(label, t!(key));

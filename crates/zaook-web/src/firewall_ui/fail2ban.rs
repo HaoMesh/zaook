@@ -127,13 +127,25 @@ fn f2b_body(st: F2b, data: Rc<F2bStatus>, disabled: impl Fn() -> bool + Copy + '
         (t!("firewall.inactive"), Tone::Danger)
     };
     let mut actions = action_group().child(button_secondary_state(
-        t!("common.refresh"),
+        move || {
+            if st.busy.get() {
+                t!("infra4_processing")
+            } else {
+                t!("common.refresh")
+            }
+        },
         move || st.busy.get(),
         move || st.load(),
     ));
     if data.available {
         actions = actions.child(button_secondary_state(
-            t!("firewall.f2b_reload"),
+            move || {
+                if st.busy.get() {
+                    t!("infra4_processing")
+                } else {
+                    t!("firewall.f2b_reload")
+                }
+            },
             disabled,
             move || st.action("/reload", Ok(json!({})), t!("firewall.f2b_reloaded")),
         ));
@@ -180,10 +192,20 @@ fn f2b_body(st: F2b, data: Rc<F2bStatus>, disabled: impl Fn() -> bool + Copy + '
                 .readonly(move || st.busy.get()),
             None,
         )));
-    let ban_btn = button_primary_state(t!("firewall.f2b_ban"), disabled, move || {
-        let body = ban_payload(&st.jail.get_untracked(), &st.ip.get_untracked());
-        st.action("/ban", body, t!("firewall.f2b_banned"));
-    });
+    let ban_btn = button_primary_state(
+        move || {
+            if st.busy.get() {
+                t!("infra4_submitting")
+            } else {
+                t!("firewall.f2b_ban")
+            }
+        },
+        disabled,
+        move || {
+            let body = ban_payload(&st.jail.get_untracked(), &st.ip.get_untracked());
+            st.action("/ban", body, t!("firewall.f2b_banned"));
+        },
+    );
     panel = panel.child(section(
         t!("firewall.f2b_manual_ban"),
         None,

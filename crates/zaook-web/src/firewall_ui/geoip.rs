@@ -285,7 +285,13 @@ fn geo_body(st: Geo, data: Rc<GeoStatus>, disabled: impl Fn() -> bool + Copy + '
         .child(toolbar(
             head,
             action_group().child(button_secondary_state(
-                t!("common.refresh"),
+                move || {
+                    if st.busy.get() {
+                        t!("infra4_processing")
+                    } else {
+                        t!("common.refresh")
+                    }
+                },
                 move || st.busy.get(),
                 move || st.load(),
             )),
@@ -366,7 +372,13 @@ fn geo_body(st: Geo, data: Rc<GeoStatus>, disabled: impl Fn() -> bool + Copy + '
         .child(inline_alert(t!("firewall.geoip_warning"), || Tone::Warning))
         .child(confirm)
         .child(action_group().child(button_primary_state(
-            t!("firewall.geoip_save"),
+            move || {
+                if st.busy.get() {
+                    t!("common.saving")
+                } else {
+                    t!("firewall.geoip_save")
+                }
+            },
             move || disabled() || !st.confirm.get(),
             move || st.save(),
         )));
@@ -386,7 +398,13 @@ fn geo_body(st: Geo, data: Rc<GeoStatus>, disabled: impl Fn() -> bool + Copy + '
             Some(t!("firewall.geoip_import_hint")),
         ))
         .child(action_group().child(button_secondary_state(
-            t!("firewall.geoip_import"),
+            move || {
+                if st.busy.get() {
+                    t!("infra4_processing")
+                } else {
+                    t!("firewall.geoip_import")
+                }
+            },
             disabled,
             move || st.import(),
         )));

@@ -20,6 +20,34 @@ use crate::ui_layout::{
 
 const API: &str = "/api/v1/databases";
 
+/// 截断的实例名称、地址与版本通过悬停提示保留完整内容。
+fn with_tip(content: impl IntoElement, tip: String) -> View {
+    view()
+        .min_w(px(0.0))
+        .max_w_full()
+        .child(
+            view()
+                .min_w(px(0.0))
+                .max_w_full()
+                .overflow_hidden()
+                .child(content),
+        )
+        .tooltip(
+            view()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .child(
+                    text(tip)
+                        .text_size(px(11.5))
+                        .text_color(move || theme().foreground),
+                ),
+        )
+}
+
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Driver {
@@ -47,11 +75,8 @@ impl Driver {
     }
 
     fn tone(self) -> Tone {
-        match self {
-            Self::Sqlite => Tone::Success,
-            Self::MySql => Tone::Warning,
-            Self::PostgreSql => Tone::Info,
-        }
+        let _ = self;
+        Tone::Info
     }
 }
 
@@ -439,6 +464,7 @@ impl DatabaseState {
             return;
         }
         self.busy.set(true);
+        self.error.set(None);
         self.notice.set(None);
         spawn(async move {
             let path = match &target {
@@ -448,17 +474,15 @@ impl DatabaseState {
             let result = crate::api_delete_ok_authed(&path).await;
             self.busy.set(false);
             match target {
-                DeleteTarget::Instance(_, _) => {
-                    self.dialog.set(None);
-                    match result {
-                        Ok(()) => {
-                            self.notice
-                                .set(Some(nsh_core::t!("database.deleted").into()));
-                            self.load();
-                        }
-                        Err(e) => self.error.set(Some(e.into())),
+                DeleteTarget::Instance(_, _) => match result {
+                    Ok(()) => {
+                        self.dialog.set(None);
+                        self.notice
+                            .set(Some(nsh_core::t!("database.deleted").into()));
+                        self.load();
                     }
-                }
+                    Err(e) => self.error.set(Some(e.into())),
+                },
                 DeleteTarget::Database(browser, _) => {
                     match result {
                         Ok(()) => {
@@ -526,7 +550,7 @@ fn driver_badge(driver: Driver, info: DriverStatus) -> View {
                 view()
                     .w(px(180.0))
                     .max_w_full()
-                    .child(td_muted(info.version)),
+                    .child(with_tip(td_muted(info.version.clone()), info.version)),
             )
     } else {
         status_badge(nsh_core::t!("database.unavailable", driver = name), || {
@@ -677,12 +701,14 @@ fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> View {
         ));
     let driver_tone = item.driver.tone();
     let driver = status_badge(item.driver.label(), move || driver_tone);
-    let address = td_muted(item.address());
-    let user = td_muted(if item.username.is_empty() {
+    let address_text = item.address();
+    let address = with_tip(td_muted(address_text.clone()), address_text);
+    let user_text = if item.username.is_empty() {
         nsh_core::t!("common.unknown")
     } else {
         item.username.clone()
-    });
+    };
+    let user = with_tip(td_muted(user_text.clone()), user_text);
     if narrow {
         return table_row()
             .flex_wrap()
@@ -690,7 +716,7 @@ fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> View {
                 col()
                     .min_w(px(120.0))
                     .gap(px(4.0))
-                    .child(td(item.name.clone()))
+                    .child(with_tip(td(item.name.clone()), item.name.clone()))
                     .child(driver)
                     .child(address)
                     .child(user),
@@ -698,7 +724,7 @@ fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> View {
             .child(controls);
     }
     table_row()
-        .child(col().child(td(item.name.clone())))
+        .child(col().child(with_tip(td(item.name.clone()), item.name.clone())))
         .child(view().w(px(108.0)).flex_none().child(driver))
         .child(col().child(address))
         .child(col().child(user))
@@ -851,69 +877,74 @@ fn databases_modal(state: DatabaseState, browser: Rc<Browser>) -> impl IntoEleme
                 move || refresh.load(),
             ))
             .child(button_primary_state(
-                nsh_core::t!("database.create_database"),
+                move || {
+                    if state.busy.get() {
+                        nsh_core::t!("infra4_creating")
+                    } else {
+                        nsh_core::t!("database.create_database")
+                    }
+                },
                 move || disabled() || read_only(),
                 move || add.create(state.busy),
             )),
     );
     let messages = alerts(browser.error, browser.notice);
-    let table =
-        table_panel()
-            .child(
-                table_head()
-                    .child(col().child(th(nsh_core::t!("database.database_name"))))
-                    .child(
-                        view()
-                            .w(px(48.0))
-                            .flex_none()
-                            .justify_end()
-                            .child(th(nsh_core::t!("database.actions"))),
-                    ),
-            )
-            .child(dynamic(move || {
-                if loading.get() {
-                    return loading_state(nsh_core::t!("database.loading_databases"));
-                }
-                browser.items.with(|items| {
-                    if items.is_empty() {
-                        if browser.error.get().is_some() {
-                            return view();
-                        }
-                        return empty_state(
-                            nsh_core::t!("infra3_database_empty_databases_title"),
-                            Some(nsh_core::t!("database.empty_databases_desc")),
-                            None,
-                        );
-                    }
+    let table = table_panel()
+        .child(
+            table_head()
+                .child(col().child(th(nsh_core::t!("database.database_name"))))
+                .child(
                     view()
-                        .w_full()
-                        .flex_col()
-                        .children(items.iter().map(|entry| {
-                            let target = browser.clone();
-                            let name = entry.name.clone();
-                            table_row().child(col().child(td(name.clone()))).child(
-                                view().w(px(48.0)).flex_none().justify_end().child(
-                                    icon_button_danger(
-                                        Icon::Trash2,
-                                        nsh_core::t!("database.delete"),
-                                        move || disabled() || read_only(),
-                                        move || {
-                                            // 列表可能包含面板不支持的标识符，不能直接拼到请求路径中。
-                                            if target.validate(&name) {
-                                                state.dialog.set(Some(Dialog::Confirm(
-                                                    DeleteTarget::Database(
-                                                        target.clone(),
-                                                        name.clone(),
-                                                    ),
-                                                )));
-                                            }
-                                        },
-                                    ),
+                        .w(px(48.0))
+                        .flex_none()
+                        .justify_end()
+                        .child(th(nsh_core::t!("database.actions"))),
+                ),
+        )
+        .child(dynamic(move || {
+            if loading.get() {
+                return loading_state(nsh_core::t!("database.loading_databases"));
+            }
+            browser.items.with(|items| {
+                if items.is_empty() {
+                    if browser.error.get().is_some() {
+                        return view();
+                    }
+                    return empty_state(
+                        nsh_core::t!("infra3_database_empty_databases_title"),
+                        Some(nsh_core::t!("database.empty_databases_desc")),
+                        None,
+                    );
+                }
+                view()
+                    .w_full()
+                    .flex_col()
+                    .children(items.iter().map(|entry| {
+                        let target = browser.clone();
+                        let name = entry.name.clone();
+                        table_row()
+                            .child(col().child(with_tip(td(name.clone()), name.clone())))
+                            .child(view().w(px(48.0)).flex_none().justify_end().child(
+                                icon_button_danger(
+                                    Icon::Trash2,
+                                    nsh_core::t!("database.delete"),
+                                    move || disabled() || read_only(),
+                                    move || {
+                                        // 列表可能包含面板不支持的标识符，不能直接拼到请求路径中。
+                                        if target.validate(&name) {
+                                            state.dialog.set(Some(Dialog::Confirm(
+                                                DeleteTarget::Database(
+                                                    target.clone(),
+                                                    name.clone(),
+                                                ),
+                                            )));
+                                        }
+                                    },
                                 ),
-                            )
-                        }))
-                })
-            }));
+                            ))
+                    }))
+            })
+        }));
     let body = view()
         .w_full()
         .min_w(px(0.0))
@@ -960,11 +991,18 @@ fn delete_modal(state: DatabaseState, target: DeleteTarget) -> impl IntoElement 
         }
     });
     let cancel = on_close.clone();
-    let body = view().w_full().min_w(px(0.0)).child(
-        text(SharedString::from(desc))
-            .text_size(px(13.0))
-            .text_color(move || theme().foreground),
-    );
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(
+            text(SharedString::from(desc))
+                .text_size(px(13.0))
+                .text_color(move || theme().foreground),
+        )
+        .child(dynamic(move || state.error.get().map(error_state)));
+    let delete_label = title.clone();
     let footer = action_group()
         .w_full()
         .justify_end()
@@ -976,9 +1014,20 @@ fn delete_modal(state: DatabaseState, target: DeleteTarget) -> impl IntoElement 
         .child(
             view()
                 .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
-                .child(button_danger(title.clone(), move || {
-                    state.confirm_delete(target.clone())
-                })),
+                .child(button_danger(
+                    move || {
+                        if state.busy.get() {
+                            nsh_core::t!("infra4_deleting")
+                        } else {
+                            delete_label.clone()
+                        }
+                    },
+                    move || {
+                        if !state.busy.get_untracked() {
+                            state.confirm_delete(target.clone());
+                        }
+                    },
+                )),
         );
     modal_frame(ModalFrame::new(title, 440.0, on_close, body).footer(footer))
 }

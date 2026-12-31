@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use crate::icons::Icon;
 use crate::ui::{
     ModalFrame, Tone, button_danger, button_primary_state, button_secondary_state, card,
-    field_group, filter_chip, icon_button, icon_button_danger, inline_alert, modal_frame,
-    password_field, status_badge, text_field,
+    card_header, card_subtitle, field_group, filter_chip, icon_button, icon_button_danger,
+    inline_alert, modal_frame, password_field, status_badge, text_field,
 };
 use crate::ui_layout::{
     SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
@@ -23,6 +23,34 @@ use crate::ui_layout::{
 
 const API: &str = "/api/v1/ftp";
 const APPS_API: &str = "/api/v1/apps";
+
+/// 截断的账号、主目录与 IP 列表通过悬停提示查看完整内容。
+fn with_tip(content: impl IntoElement, tip: String) -> View {
+    view()
+        .min_w(px(0.0))
+        .max_w_full()
+        .child(
+            view()
+                .min_w(px(0.0))
+                .max_w_full()
+                .overflow_hidden()
+                .child(content),
+        )
+        .tooltip(
+            view()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .child(
+                    text(tip)
+                        .text_size(px(11.5))
+                        .text_color(move || theme().foreground),
+                ),
+        )
+}
 
 type Message = Signal<Option<SharedString>>;
 
@@ -347,6 +375,7 @@ impl FtpState {
             return;
         }
         self.busy.set(true);
+        self.error.set(None);
         self.notice.set(None);
         spawn(async move {
             let result = match &target {
@@ -367,9 +396,9 @@ impl FtpState {
                 .map(|_| ()),
             };
             self.busy.set(false);
-            self.dialog.set(None);
             match result {
                 Ok(()) => {
+                    self.dialog.set(None);
                     self.notice.set(Some(SharedString::from(match target {
                         ActionTarget::Delete(_, _) => nsh_core::t!("ftp.account_deleted"),
                         ActionTarget::Enable(_, _) => nsh_core::t!("ftp.account_enabled"),
@@ -647,7 +676,13 @@ fn status_card(state: FtpState, st: FtpStatus) -> View {
             .child(
                 action_group()
                     .child(button_secondary_state(
-                        nsh_core::t!("ftp.create_install_plan"),
+                        move || {
+                            if state.busy.get() {
+                                nsh_core::t!("infra4_processing")
+                            } else {
+                                nsh_core::t!("ftp.create_install_plan")
+                            }
+                        },
                         move || state.busy.get() || read_only() || !plan.available,
                         move || create_state.create_install_plan(plan.clone()),
                     ))
@@ -658,11 +693,12 @@ fn status_card(state: FtpState, st: FtpStatus) -> View {
                     )),
             )
     });
+    let allowed_root = st.allowed_root.clone();
     card()
         .w_full()
         .flex_col()
         .gap(px(10.0))
-        .child(section_label(nsh_core::t!("ftp.service_status")))
+        .child(card_header(nsh_core::t!("ftp.service_status")))
         .child(
             action_group()
                 .max_w_full()
@@ -671,14 +707,13 @@ fn status_card(state: FtpState, st: FtpStatus) -> View {
                 .child(status_badge_for(&st.sftp, "sftp-server"))
                 .child(listening_badge(&st.sftp)),
         )
-        .child(
-            text(SharedString::from(nsh_core::t!(
+        .child(with_tip(
+            card_subtitle(nsh_core::t!(
                 "ftp.allowed_root",
-                root = st.allowed_root
-            )))
-            .text_size(px(12.0))
-            .text_color(move || theme().muted_foreground),
-        )
+                root = allowed_root.clone()
+            )),
+            allowed_root,
+        ))
         .child(dynamic(move || install_alert.clone()))
 }
 
@@ -774,24 +809,35 @@ fn account_row(state: FtpState, item: &FtpAccount, narrow: bool) -> View {
             .gap(px(6.0))
             .child(
                 action_group()
-                    .child(td(item.username.clone()))
+                    .child(with_tip(td(item.username.clone()), item.username.clone()))
                     .child(enabled_badge(item.enabled))
                     .child(permissions_badge(&item.permissions)),
             )
-            .child(td_muted(item.home_dir.clone()))
-            .child(td_muted(allowed))
+            .child(with_tip(
+                td_muted(item.home_dir.clone()),
+                item.home_dir.clone(),
+            ))
+            .child(with_tip(td_muted(allowed.clone()), allowed))
             .child(controls);
     }
     table_row()
-        .child(col().child(td(item.username.clone())))
-        .child(col().child(td_muted(item.home_dir.clone())))
+        .child(col().child(with_tip(td(item.username.clone()), item.username.clone())))
+        .child(col().child(with_tip(
+            td_muted(item.home_dir.clone()),
+            item.home_dir.clone(),
+        )))
         .child(
             view()
                 .w(px(80.0))
                 .flex_none()
                 .child(permissions_badge(&item.permissions)),
         )
-        .child(view().w(px(150.0)).flex_none().child(td_muted(allowed)))
+        .child(
+            view()
+                .w(px(150.0))
+                .flex_none()
+                .child(with_tip(td_muted(allowed.clone()), allowed)),
+        )
         .child(
             view()
                 .w(px(76.0))
@@ -964,11 +1010,17 @@ fn confirm_modal(state: FtpState, target: ActionTarget) -> impl IntoElement {
         }
     });
     let cancel = on_close.clone();
-    let body = view().w_full().min_w(px(0.0)).child(
-        text(SharedString::from(desc))
-            .text_size(px(13.0))
-            .text_color(move || theme().foreground),
-    );
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(
+            text(SharedString::from(desc))
+                .text_size(px(13.0))
+                .text_color(move || theme().foreground),
+        )
+        .child(dynamic(move || state.error.get().map(error_state)));
     let deleting = matches!(&target, ActionTarget::Delete(..));
     let delete_target = target.clone();
     let normal_target = target;
@@ -981,18 +1033,35 @@ fn confirm_modal(state: FtpState, target: ActionTarget) -> impl IntoElement {
             move || cancel(),
         ));
     if deleting {
+        let delete_label = title.clone();
         footer = footer.child(
             view()
                 .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
-                .child(button_danger(title.clone(), move || {
-                    if !state.busy.get_untracked() {
-                        state.confirm_action(delete_target.clone());
-                    }
-                })),
+                .child(button_danger(
+                    move || {
+                        if state.busy.get() {
+                            nsh_core::t!("infra4_deleting")
+                        } else {
+                            delete_label.clone()
+                        }
+                    },
+                    move || {
+                        if !state.busy.get_untracked() {
+                            state.confirm_action(delete_target.clone());
+                        }
+                    },
+                )),
         );
     } else {
+        let normal_label = title.clone();
         footer = footer.child(button_primary_state(
-            title.clone(),
+            move || {
+                if state.busy.get() {
+                    nsh_core::t!("infra4_submitting")
+                } else {
+                    normal_label.clone()
+                }
+            },
             move || state.busy.get(),
             move || state.confirm_action(normal_target.clone()),
         ));
@@ -1039,7 +1108,8 @@ fn install_plan_modal(state: FtpState, plan: AppPlanView) -> impl IntoElement {
             .text_color(move || theme().foreground),
         )
         .child(warnings)
-        .child(steps);
+        .child(steps)
+        .child(dynamic(move || state.error.get().map(error_state)));
     let footer = action_group()
         .w_full()
         .justify_end()
@@ -1050,11 +1120,17 @@ fn install_plan_modal(state: FtpState, plan: AppPlanView) -> impl IntoElement {
         ))
         .child(button_secondary_state(
             nsh_core::t!("ftp.open_apps"),
-            || false,
+            move || state.busy.get(),
             move || state.goto_apps(),
         ))
         .child(button_primary_state(
-            nsh_core::t!("ftp.execute_plan"),
+            move || {
+                if state.busy.get() {
+                    nsh_core::t!("infra4_submitting")
+                } else {
+                    nsh_core::t!("ftp.execute_plan")
+                }
+            },
             move || state.busy.get() || read_only() || !plan.executable,
             move || state.apply_install_plan(plan.clone()),
         ));
