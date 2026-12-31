@@ -261,14 +261,13 @@ impl Layout<'_> {
         };
         let mut tools = row()
             .gap(px(4.0))
-            .child(tone_dot(move || match status.get() {
-                Status::Ready => Tone::Success,
-                Status::Connecting => Tone::Warning,
-                #[cfg(target_arch = "wasm32")]
-                Status::Exited(_) => Tone::Muted,
-                Status::Error(_) => Tone::Danger,
+            .child(status_badge(
+                move || status_label(&status.get()),
+                move || status_tone(&status.get()),
+            ))
+            .child(when(recording, || {
+                status_badge(t!("system2_recording"), || Tone::Danger)
             }))
-            .child(when(recording, || tone_dot(|| Tone::Danger)))
             .child(when(broadcast, || {
                 status_badge(t!("terminal_ui.broadcast_mark"), || Tone::Warning)
             }))

@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::ui::{
     Tone, button_danger, button_danger_outline, button_primary, button_secondary_state, card,
-    filter_chip, inline_alert, status_badge, text_field, tone_dot, tone_fg,
+    filter_chip, inline_alert, status_badge, text_field, tone_fg,
 };
 
 use input::Confirm;
@@ -117,6 +117,26 @@ enum Status {
     #[cfg(target_arch = "wasm32")]
     Exited(i32),
     Error(String),
+}
+
+fn status_label(status: &Status) -> String {
+    match status {
+        Status::Connecting => t!("system2_connecting"),
+        Status::Ready => t!("system2_ready"),
+        #[cfg(target_arch = "wasm32")]
+        Status::Exited(_) => t!("system2_exited"),
+        Status::Error(_) => t!("system2_error"),
+    }
+}
+
+fn status_tone(status: &Status) -> Tone {
+    match status {
+        Status::Connecting => Tone::Warning,
+        Status::Ready => Tone::Success,
+        #[cfg(target_arch = "wasm32")]
+        Status::Exited(_) => Tone::Danger,
+        Status::Error(_) => Tone::Danger,
+    }
 }
 
 #[derive(Deserialize)]

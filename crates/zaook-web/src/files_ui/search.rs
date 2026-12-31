@@ -1,5 +1,5 @@
 use super::*;
-use crate::icons::{Icon, file_icon, ui_icon};
+use crate::icons::{Icon, file_icon, file_kind, ui_icon};
 use crate::monitor::fmt_bytes;
 
 #[derive(Deserialize, Clone, PartialEq)]
@@ -298,6 +298,9 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
                                     let name = found.name.clone();
                                     let path = found.path.clone();
                                     let is_dir = found.kind == "dir";
+                                    let kind_label =
+                                        file_kind(&name, if is_dir { "dir" } else { "file" })
+                                            .label();
                                     row()
                                         .w_full()
                                         .min_w(px(0.0))
@@ -314,6 +317,7 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
                                             if is_dir { "dir" } else { "file" },
                                             16.0,
                                         ))
+                                        .child(status_badge(kind_label, || Tone::Info))
                                         .child(
                                             view()
                                                 .flex_1()

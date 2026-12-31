@@ -333,26 +333,6 @@ pub(super) fn small_danger_btn(
         .px(px(10.0))
 }
 
-pub(super) fn pill(label: impl IntoReactive<SharedString>) -> View {
-    view()
-        .flex_row()
-        .items_center()
-        .max_w_full()
-        .overflow_hidden()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(999.0))
-        .bg(move || theme().muted)
-        .child(
-            text(label)
-                .max_w_full()
-                .truncate()
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().muted_foreground),
-        )
-}
-
 // ---------------------------------------------------------------------------
 // 状态与确认弹窗定义
 // ---------------------------------------------------------------------------
@@ -1089,37 +1069,104 @@ fn status_bar(state: DockerState) -> View {
                             },
                             || Tone::Success,
                         ))
-                        .child(pill(move || {
-                            let ver = summary
-                                .get()
-                                .and_then(|s| s.compose_version)
-                                .filter(|v| !v.trim().is_empty())
-                                .unwrap_or_else(|| t!("docker_ui.compose_not_installed"));
-                            t!("docker_ui.version_compose", ver = ver)
-                        }))
-                        .child(pill(move || {
-                            let (running, total) = summary
-                                .get()
-                                .map(|s| (s.containers.running, s.containers.total))
-                                .unwrap_or((0, 0));
-                            t!(
-                                "docker_ui.stat_containers",
-                                running = running,
-                                total = total
-                            )
-                        }))
-                        .child(pill(move || {
-                            let total = summary.get().map(|s| s.images.total).unwrap_or(0);
-                            t!("docker_ui.stat_images", total = total)
-                        }))
-                        .child(pill(move || {
-                            let total = summary.get().map(|s| s.volumes.total).unwrap_or(0);
-                            t!("docker_ui.stat_volumes", total = total)
-                        }))
-                        .child(pill(move || {
-                            let total = summary.get().map(|s| s.networks.total).unwrap_or(0);
-                            t!("docker_ui.stat_networks", total = total)
-                        })),
+                        .child(status_badge(
+                            move || {
+                                let ver = summary
+                                    .get()
+                                    .and_then(|s| s.compose_version)
+                                    .filter(|v| !v.trim().is_empty())
+                                    .unwrap_or_else(|| t!("docker_ui.compose_not_installed"));
+                                t!("docker_ui.version_compose", ver = ver)
+                            },
+                            move || {
+                                if summary
+                                    .get()
+                                    .and_then(|s| s.compose_version)
+                                    .is_some_and(|v| !v.trim().is_empty())
+                                {
+                                    Tone::Info
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        ))
+                        .child(status_badge(
+                            move || {
+                                let (running, total) = summary
+                                    .get()
+                                    .map(|s| (s.containers.running, s.containers.total))
+                                    .unwrap_or((0, 0));
+                                t!(
+                                    "docker_ui.stat_containers",
+                                    running = running,
+                                    total = total
+                                )
+                            },
+                            move || {
+                                let (running, total) = summary
+                                    .get()
+                                    .map(|s| (s.containers.running, s.containers.total))
+                                    .unwrap_or((0, 0));
+                                if total == 0 || running == 0 {
+                                    Tone::Muted
+                                } else if running == total {
+                                    Tone::Success
+                                } else {
+                                    Tone::Warning
+                                }
+                            },
+                        ))
+                        .child(when(
+                            move || summary.get().is_some_and(|s| s.containers.paused > 0),
+                            move || {
+                                status_badge(
+                                    move || {
+                                        format!(
+                                            "{} {}",
+                                            t!("docker_ui.state_paused"),
+                                            summary.get().map_or(0, |s| s.containers.paused)
+                                        )
+                                    },
+                                    || Tone::Warning,
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || summary.get().is_some_and(|s| s.containers.stopped > 0),
+                            move || {
+                                status_badge(
+                                    move || {
+                                        format!(
+                                            "{} {}",
+                                            t!("docker_ui.state_exited"),
+                                            summary.get().map_or(0, |s| s.containers.stopped)
+                                        )
+                                    },
+                                    || Tone::Danger,
+                                )
+                            },
+                        ))
+                        .child(status_badge(
+                            move || {
+                                let total = summary.get().map(|s| s.images.total).unwrap_or(0);
+                                t!("docker_ui.stat_images", total = total)
+                            },
+                            || Tone::Info,
+                        ))
+                        .child(status_badge(
+                            move || {
+                                let total = summary.get().map(|s| s.volumes.total).unwrap_or(0);
+                                t!("docker_ui.stat_volumes", total = total)
+                            },
+                            || Tone::Info,
+                        ))
+                        .child(status_badge(
+                            move || {
+                                let total = summary.get().map(|s| s.networks.total).unwrap_or(0);
+                                t!("docker_ui.stat_networks", total = total)
+                            },
+                            || Tone::Info,
+                        )),
                 )
                 .child(button_secondary_state(
                     move || {

@@ -326,7 +326,7 @@ fn reader(state: State) -> View {
                         .w_full()
                         .min_w(px(0.0))
                         .gap(px(4.0))
-                        .child(status_badge(label, || Tone::Muted))
+                        .child(status_badge(label, || Tone::Info))
                         .child(
                             text(link.text.clone())
                                 .flex_1()

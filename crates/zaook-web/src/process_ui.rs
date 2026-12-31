@@ -1065,21 +1065,36 @@ fn occupant_kind_label(kind: &str) -> &'static str {
 // 展示辅助
 // ---------------------------------------------------------------------------
 
+fn state_label(state: &str) -> String {
+    match state {
+        "running" => "运行中".to_string(),
+        "sleeping" => "休眠".to_string(),
+        "idle" => "空闲".to_string(),
+        "disk-sleep" => "磁盘休眠".to_string(),
+        "stopped" => "已暂停".to_string(),
+        "zombie" => "僵尸进程".to_string(),
+        "dead" => "已退出".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn state_tone(state: &str) -> Tone {
     match state {
         "running" => Tone::Success,
         "sleeping" | "idle" => Tone::Muted,
-        "disk-sleep" | "stopped" | "zombie" => Tone::Warning,
-        "dead" => Tone::Danger,
-        _ => Tone::Info,
+        "disk-sleep" | "stopped" => Tone::Warning,
+        "zombie" | "dead" => Tone::Danger,
+        _ => Tone::Muted,
     }
 }
 
 fn port_tone(state: &str) -> Tone {
     match state {
-        "LISTEN" => Tone::Success,
+        "LISTEN" | "UNCONN" => Tone::Success,
         "ESTABLISHED" => Tone::Info,
-        "TIME_WAIT" | "CLOSE_WAIT" => Tone::Warning,
+        "TIME_WAIT" | "CLOSE_WAIT" | "SYN_SENT" | "FIN_WAIT_1" | "FIN_WAIT_2" | "LAST_ACK"
+        | "CLOSING" => Tone::Warning,
+        "CLOSED" => Tone::Danger,
         _ => Tone::Muted,
     }
 }
@@ -1444,6 +1459,36 @@ fn processes_toolbar(state: ProcessState) -> impl IntoElement {
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )
+        .child(status_badge(
+            move || {
+                format!(
+                    "运行中 {}",
+                    procs.with(|list| list.iter().filter(|p| p.state == "running").count())
+                )
+            },
+            || Tone::Success,
+        ))
+        .child(status_badge(
+            move || {
+                format!(
+                    "异常 {}",
+                    procs.with(|list| list
+                        .iter()
+                        .filter(|p| matches!(p.state.as_str(), "zombie" | "dead"))
+                        .count())
+                )
+            },
+            move || {
+                if procs.with(|list| {
+                    list.iter()
+                        .any(|p| matches!(p.state.as_str(), "zombie" | "dead"))
+                }) {
+                    Tone::Danger
+                } else {
+                    Tone::Muted
+                }
+            },
+        ))
         .child(small_button("全选", move || st_all.select_all_visible()))
         .child(button_secondary("刷新".to_string(), move || {
             st_refresh.load_processes(false);
@@ -1608,7 +1653,7 @@ fn process_row(state: ProcessState, item: ReadSignal<ProcessRow>) -> impl IntoEl
                 .flex_row()
                 .items_center()
                 .child(status_badge(
-                    move || item.get().info.state.clone(),
+                    move || state_label(&item.get().info.state),
                     move || state_tone(&item.get().info.state),
                 )),
         )
@@ -1765,6 +1810,27 @@ fn ports_toolbar(state: ProcessState) -> impl IntoElement {
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )
+        .child(status_badge(
+            move || {
+                format!(
+                    "监听 {}",
+                    ports.with(|list| list
+                        .iter()
+                        .filter(|p| matches!(p.state.as_str(), "LISTEN" | "UNCONN"))
+                        .count())
+                )
+            },
+            || Tone::Success,
+        ))
+        .child(status_badge(
+            move || {
+                format!(
+                    "已建立 {}",
+                    ports.with(|list| list.iter().filter(|p| p.state == "ESTABLISHED").count())
+                )
+            },
+            || Tone::Info,
+        ))
         .child(
             text(move || format!("共 {} 条端口记录", ports.with(Vec::len)))
                 .text_size(px(11.0))
@@ -1804,7 +1870,16 @@ fn port_row(state: ProcessState, item: ReadSignal<Rc<PortInfo>>) -> impl IntoEle
         .py(px(5.0))
         .border_b_1()
         .border_color(move || theme().border)
-        .child(cell_text(move || item.get().proto.clone(), W_PROTO, true))
+        .child(
+            view()
+                .w(px(W_PROTO))
+                .flex_row()
+                .items_center()
+                .child(status_badge(
+                    move || item.get().proto.clone(),
+                    || Tone::Info,
+                )),
+        )
         .child(cell_text(
             move || format!("{}:{}", item.get().address, item.get().port),
             W_ADDRESS,
@@ -2127,6 +2202,16 @@ fn occupancy_panel(state: ProcessState) -> impl IntoElement {
                     move || busy.get(),
                     move || st_search.search_occupancy(),
                 ))
+                .child(status_badge(
+                    move || format!("占用进程 {}", items_sig.with(Vec::len)),
+                    move || {
+                        if items_sig.with(Vec::len) > 0 {
+                            Tone::Info
+                        } else {
+                            Tone::Muted
+                        }
+                    },
+                ))
                 .child(
                     text("扫描 /proc/*/{fd,cwd,exe,maps} 找出占用进程")
                         .text_size(px(11.0))
@@ -2276,15 +2361,44 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                 .w_full()
                 .gap(px(8.0))
                 .child(
-                    text(move || {
-                        format!(
-                            "进程详情 #{}",
-                            pid_sig.get().unwrap_or_default()
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text(move || {
+                                format!(
+                                    "进程详情 #{}",
+                                    pid_sig.get().unwrap_or_default()
+                                )
+                            })
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || theme().card_foreground),
                         )
-                    })
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().card_foreground),
+                        .child(when(
+                            move || detail.with(|d| d.is_some()),
+                            move || {
+                                status_badge(
+                                    move || {
+                                        detail.with(|d| {
+                                            d.as_ref()
+                                                .map(|d| state_label(&d.info.state))
+                                                .unwrap_or_default()
+                                        })
+                                    },
+                                    move || {
+                                        detail.with(|d| {
+                                            d.as_ref()
+                                                .map(|d| state_tone(&d.info.state))
+                                                .unwrap_or(Tone::Muted)
+                                        })
+                                    },
+                                )
+                            },
+                        )),
                 )
                 .child(when(
                     move || error.with(Option::is_some),
@@ -2340,7 +2454,7 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                                             .flex_col()
                                             .gap(px(4.0))
                                             .child(detail_row("名称", move || {
-                                                detail.get().map(|d| format!("{}（{}）", d.info.name, d.info.state)).unwrap_or_default()
+                                                detail.get().map(|d| d.info.name).unwrap_or_default()
                                             }))
                                             .child(detail_row("用户", move || {
                                                 detail.get().map(|d| format!("{} · PPID {}", d.info.user, d.info.ppid)).unwrap_or_default()
@@ -2503,22 +2617,39 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                             (None, Some(pid)) => format!("{pid}"),
                             _ => "—".to_string(),
                         };
-                        text(format!(
-                            "{} {}:{} → {}:{}  {}  {}",
-                            conn.proto,
-                            conn.local_addr,
-                            conn.local_port,
-                            conn.remote_addr,
-                            conn.remote_port,
-                            conn.state,
-                            owner
-                        ))
-                        .w_full()
-                        .max_w_full()
-                        .truncate()
-                        .text_size(px(11.0))
-                        .line_height(px(17.0))
-                        .text_color(move || theme().foreground)
+                        let proto = conn.proto.clone();
+                        let state_text = conn.state.clone();
+                        let state_tone = port_tone(&state_text);
+                        let endpoints = format!(
+                            "{}:{} → {}:{}",
+                            conn.local_addr, conn.local_port, conn.remote_addr, conn.remote_port
+                        );
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(status_badge(proto, || Tone::Info))
+                            .child(
+                                text(endpoints)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .line_height(px(17.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(status_badge(state_text, move || state_tone))
+                            .child(
+                                text(owner)
+                                    .flex_none()
+                                    .max_w(px(130.0))
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .line_height(px(17.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
                     })
                 },
             );

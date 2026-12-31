@@ -13,6 +13,7 @@ fn state_tone(state: &str) -> Tone {
         "running" => Tone::Success,
         "paused" | "restarting" => Tone::Warning,
         "created" => Tone::Info,
+        "exited" | "dead" | "removing" => Tone::Danger,
         _ => Tone::Muted,
     }
 }
@@ -31,8 +32,10 @@ fn state_label(state: &str) -> String {
 }
 
 fn group_tone(running: usize, total: usize) -> Tone {
-    if total == 0 || running == 0 {
+    if total == 0 {
         Tone::Muted
+    } else if running == 0 {
+        Tone::Danger
     } else if running == total {
         Tone::Success
     } else {
