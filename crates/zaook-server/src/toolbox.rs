@@ -654,7 +654,7 @@ fn parse_dns_name(packet: &[u8], start: usize) -> Result<(String, usize), String
     Ok((labels.join("."), next.unwrap_or(pos)))
 }
 
-fn parse_dns_response(packet: &[u8], id: u16, _qtype: u16) -> Result<DnsAnswer, String> {
+fn parse_dns_response(packet: &[u8], id: u16, qtype: u16) -> Result<DnsAnswer, String> {
     if packet.len() < 12 {
         return Err("DNS 响应过短".to_string());
     }
@@ -701,7 +701,7 @@ fn parse_dns_response(packet: &[u8], id: u16, _qtype: u16) -> Result<DnsAnswer, 
         if rdata + rdlen > packet.len() {
             return Err("DNS 记录数据截断".to_string());
         }
-        if class == 1 {
+        if class == 1 && rtype == qtype {
             match rtype {
                 DNS_TYPE_A if rdlen == 4 => {
                     let ip = Ipv4Addr::new(
@@ -2115,6 +2115,9 @@ async fn supervisor_status_for(paths: &ToolboxPaths) -> SupervisorStatus {
 }
 
 fn parse_supervisor_status(raw: &str) -> Vec<SupervisorProgram> {
+    const STATES: &[&str] = &[
+        "RUNNING", "STOPPED", "STARTING", "STOPPING", "EXITED", "FATAL", "BACKOFF", "UNKNOWN",
+    ];
     let mut items = Vec::new();
     for line in raw.lines() {
         let line = line.trim();
@@ -2125,10 +2128,20 @@ fn parse_supervisor_status(raw: &str) -> Vec<SupervisorProgram> {
         let (Some(name), Some(state)) = (parts.next(), parts.next()) else {
             continue;
         };
+        let state = state.to_ascii_uppercase();
+        // supervisorctl error lines (e.g. "error: ...", "unix:///... failed")
+        // are not program status rows and must not become fake programs.
+        if !STATES.contains(&state.as_str())
+            || name.contains("://")
+            || name.contains('/')
+            || name.ends_with(':')
+        {
+            continue;
+        }
         let detail = parts.collect::<Vec<_>>().join(" ");
         items.push(SupervisorProgram {
             name: name.to_string(),
-            state: state.to_ascii_uppercase(),
+            state,
             detail,
         });
     }
@@ -2957,5 +2970,52 @@ esac
         assert!(runs.iter().any(|run| {
             run.kind == "network" && run.action == "toolbox.network.port" && run.result == "success"
         }));
+    }
+
+    #[test]
+    fn supervisor_status_ignores_error_lines() {
+        let raw = "\
+error: could not connect to server
+unix:///run/supervisor.sock no such file
+alpha RUNNING pid 123, uptime 1:00:00
+beta FATAL Exited too quickly
+";
+        let items = super::parse_supervisor_status(raw);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "alpha");
+        assert_eq!(items[0].state, "RUNNING");
+        assert_eq!(items[1].name, "beta");
+        assert_eq!(items[1].state, "FATAL");
+    }
+
+    #[test]
+    fn dns_response_filters_records_by_requested_qtype() {
+        let mut packet = vec![0u8; 12];
+        packet[0] = 0x12;
+        packet[1] = 0x34;
+        packet[2] = 0x81;
+        packet[3] = 0x80; // response, no error
+        packet[5] = 1; // qdcount
+        packet[7] = 2; // ancount
+        // Question: "a.test" QTYPE=A
+        packet.extend_from_slice(&[1, b'a', 4, b't', b'e', b's', b't', 0, 0, 1, 0, 1]);
+        // Answer 1: A 1.2.3.4
+        packet.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        // Answer 2: TXT "noise"
+        let mut txt = vec![5, b'n', b'o', b'i', b's', b'e'];
+        packet.extend_from_slice(&[0xC0, 0x0C, 0, 16, 0, 1, 0, 0, 0, 60]);
+        packet.extend_from_slice(&(txt.len() as u16).to_be_bytes());
+        packet.append(&mut txt);
+
+        let answer = super::parse_dns_response(&packet, 0x1234, 1).unwrap();
+        assert_eq!(answer.records, vec!["1.2.3.4"]);
+        let txt_answer = super::parse_dns_response(&packet, 0x1234, 16).unwrap();
+        assert_eq!(txt_answer.records, vec!["noise"]);
+        assert!(
+            super::parse_dns_response(&packet, 0x1234, 28)
+                .unwrap()
+                .records
+                .is_empty()
+        );
     }
 }

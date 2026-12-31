@@ -19,7 +19,6 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 
 use super::{
     CertInfo, CertPaths, WebsitePaths, acme_store, blocking, invalid, material, valid_domain,
@@ -37,8 +36,6 @@ const DEFAULT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory"
 const MAX_ACME_BODY: usize = 1024 * 1024;
 const MAX_ORDER_DAYS: i64 = 90;
 const ACME_POLL_TIMEOUT: Duration = Duration::from_secs(120);
-
-static ACME_LOCK: Mutex<()> = Mutex::const_new(());
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()

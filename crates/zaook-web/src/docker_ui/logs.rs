@@ -255,7 +255,9 @@ impl LogModalState {
                         if !logs.inner.paused.get_untracked() {
                             logs.scroll_to_bottom();
                         }
-                        logs.open_ws(generation);
+                        // Snapshot already contains the last `tail` lines; stream
+                        // only new lines to avoid duplicating history on open.
+                        logs.open_ws(generation, true);
                     }
                     Err(e) => {
                         if logs.inner.generation.get() != generation
@@ -269,17 +271,17 @@ impl LogModalState {
                 }
             });
         } else {
-            self.open_ws(generation);
+            self.open_ws(generation, false);
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn open_ws(&self, _generation: u64) {
+    fn open_ws(&self, _generation: u64, _only_new: bool) {
         self.inner.status.set(ConnStatus::Disconnected);
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn open_ws(&self, generation: u64) {
+    fn open_ws(&self, generation: u64, only_new: bool) {
         use futures_channel::mpsc;
         use wasm_bindgen::{JsCast, closure::Closure};
         use web_sys::{CloseEvent, MessageEvent, WebSocket};
@@ -298,7 +300,11 @@ impl LogModalState {
         self.inner.status.set(ConnStatus::Connecting);
 
         let id = self.inner.container_id.get_untracked();
-        let tail = self.inner.tail.get_untracked();
+        let tail = if only_new {
+            0
+        } else {
+            self.inner.tail.get_untracked()
+        };
         let url = ws_logs_url(&id, tail);
 
         let ws = match WebSocket::new(&url) {
@@ -417,7 +423,7 @@ impl LogModalState {
                     && logs.inner.opened.get_untracked()
                     && !logs.inner.stop_retry.get()
                 {
-                    logs.open_ws(generation);
+                    logs.start_stream(generation, true);
                 }
             });
         });

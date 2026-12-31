@@ -17,10 +17,10 @@ use crate::error::AppError;
 
 pub(super) const MAX_LOG_LINE_BYTES: usize = 8192;
 
-pub(super) fn parse_tail(raw: Option<&str>, default: u32) -> u32 {
+pub(super) fn parse_tail(raw: Option<&str>, default: u32, min: u32) -> u32 {
     raw.and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(default)
-        .clamp(1, 2000)
+        .clamp(min, 2000)
 }
 
 fn strip_eol(mut line: &str) -> &str {
@@ -76,7 +76,7 @@ pub(super) async fn snapshot(
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Reply {
-    let tail = parse_tail(query.get("tail").map(String::as_str), 200);
+    let tail = parse_tail(query.get("tail").map(String::as_str), 200, 1);
     let lines = read_logs(&binary(), &id, tail).await?;
     ok(json!({"container": id, "tail": tail, "lines": lines}))
 }
@@ -137,7 +137,8 @@ pub(super) async fn websocket(
 ) -> Result<Response, AppError> {
     crate::api::authenticate_ws(&state, &query, headers, "docker.read").await?;
     check_id(&id)?;
-    let tail = parse_tail(query.get("tail").map(String::as_str), 100);
+    // tail=0 streams only new lines (used when the UI already loaded a snapshot).
+    let tail = parse_tail(query.get("tail").map(String::as_str), 100, 0);
     Ok(ws.on_upgrade(move |socket| handle_logs_socket(socket, id, tail)))
 }
 

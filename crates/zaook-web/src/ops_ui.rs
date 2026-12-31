@@ -1480,6 +1480,11 @@ pub fn services_page(state: OpsState, wide: Memo<bool>) -> impl IntoElement {
     let st_w_ports = state.clone();
     let st_w_svc = state.clone();
     let tab = state.tab;
+    // This component is mounted for #/services; do not show the legacy
+    // processes tab inherited from shared OpsState.
+    if tab.get_untracked() != OpsTab::Services {
+        tab.set(OpsTab::Services);
+    }
 
     // 进入页面时按当前标签加载一次
     match tab.get_untracked() {

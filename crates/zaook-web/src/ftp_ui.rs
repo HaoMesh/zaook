@@ -150,17 +150,10 @@ fn parse_allowed_ips(raw: &str) -> Vec<String> {
         if value.is_empty() {
             continue;
         }
-        let normalized = match value.split_once('/') {
-            Some((addr, prefix)) => {
-                let Ok(bits) = prefix.parse::<u8>() else {
-                    continue;
-                };
-                format!("{addr}/{bits}")
-            }
-            None => value.to_string(),
-        };
-        if !out.contains(&normalized) {
-            out.push(normalized);
+        // Keep invalid entries intact so validation rejects the form instead of
+        // silently dropping a rule and weakening the IP allowlist.
+        if !out.contains(&value.to_string()) {
+            out.push(value.to_string());
         }
     }
     out
@@ -1050,7 +1043,13 @@ mod tests {
                 assert!(ed.payload().is_err(), "home {home}");
             }
             ed.home_dir.set("/srv/ftp/alice".into());
-            for ips in ["999.0.0.1", "10.0.0.0/33", "::1/129", "example.com"] {
+            for ips in [
+                "999.0.0.1",
+                "10.0.0.0/33",
+                "::1/129",
+                "example.com",
+                "10.0.0.0/8, 10.0.0.0/abc",
+            ] {
                 ed.allowed_ips.set(ips.into());
                 assert!(ed.payload().is_err(), "ip {ips}");
             }

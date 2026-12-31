@@ -677,11 +677,12 @@ fn processes_log_lines_with_crlf_empty_lines_and_truncation() {
     assert!(multibyte.starts_with(prefix));
     assert!(prefix.len() <= super::logs::MAX_LOG_LINE_BYTES);
 
-    assert_eq!(super::logs::parse_tail(None, 200), 200);
-    assert_eq!(super::logs::parse_tail(Some("0"), 200), 1);
-    assert_eq!(super::logs::parse_tail(Some("5000"), 100), 2000);
-    assert_eq!(super::logs::parse_tail(Some("abc"), 100), 100);
-    assert_eq!(super::logs::parse_tail(Some("42"), 100), 42);
+    assert_eq!(super::logs::parse_tail(None, 200, 1), 200);
+    assert_eq!(super::logs::parse_tail(Some("0"), 200, 1), 1);
+    assert_eq!(super::logs::parse_tail(Some("0"), 100, 0), 0);
+    assert_eq!(super::logs::parse_tail(Some("5000"), 100, 0), 2000);
+    assert_eq!(super::logs::parse_tail(Some("abc"), 100, 0), 100);
+    assert_eq!(super::logs::parse_tail(Some("42"), 100, 0), 42);
 }
 
 #[test]

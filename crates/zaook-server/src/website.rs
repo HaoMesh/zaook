@@ -780,6 +780,7 @@ async fn update(
     AxumPath(id): AxumPath<i64>,
     payload: Result<Json<WebsiteInput>, JsonRejection>,
 ) -> Reply<Website> {
+    let _guard = SITE_CHANGES.lock().await;
     let started = Instant::now();
     let Json(input) = payload.map_err(|_| bad_request())?;
     let name = sanitize_text(&input.name);
@@ -828,6 +829,7 @@ async fn update(
 }
 
 async fn remove(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply {
+    let _guard = SITE_CHANGES.lock().await;
     let started = Instant::now();
     let result = access
         .state
@@ -858,6 +860,7 @@ async fn remove(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply {
 }
 
 async fn set_enabled(access: FileAccess, id: i64, enable: bool) -> Reply<Website> {
+    let _guard = SITE_CHANGES.lock().await;
     let started = Instant::now();
     let result = access
         .state
