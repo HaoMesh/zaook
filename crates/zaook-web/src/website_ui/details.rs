@@ -1234,6 +1234,7 @@ fn waf_rule_label(rule: &str) -> String {
     match rule {
         "path_traversal" => t!("website.waf_rule_path_traversal").to_string(),
         "injection" => t!("website.waf_rule_injection").to_string(),
+        "virtual_patch" => t!("website.waf_rule_virtual_patch").to_string(),
         "method_not_allowed" => t!("website.waf_rule_method_not_allowed").to_string(),
         "scanner" => t!("website.waf_rule_scanner").to_string(),
         "query_too_long" => t!("website.waf_rule_query_too_long").to_string(),
@@ -1561,6 +1562,7 @@ mod tests {
             for rule in [
                 "path_traversal",
                 "injection",
+                "virtual_patch",
                 "method_not_allowed",
                 "scanner",
                 "query_too_long",

@@ -99,6 +99,7 @@ Nginx 渲染顺序与规则（位于 `auth_basic` / `allow` / `deny` 之后、�
 - 基础特征拦截（`normal` 与 `strict` 均输出）：
   - `if ($request_uri ~* "(\.\./|\.%2e|%2e%2e|/etc/passwd|/proc/self)") { return 403; }`
   - `if ($query_string ~* "(union[\+]?select|sleep\(|benchmark\(|<script|javascript:|into[\+]?outfile)") { return 403; }`
+  - `if ($request_uri ~* "(\$\{jndi:|class\.module\.classloader|php://filter|php://input|169\.254\.169\.254|/\.git/config|/\.env)") { return 403; }`（虚拟补丁：Log4Shell / Spring4Shell / PHP 过滤器链 / 云元数据 SSRF / 敏感文件探测）
 - `level == "strict"`：`if ($request_method !~ ^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$) { return 405; }`；
 - `block_scanners`：`if ($http_user_agent ~* "(sqlmap|nikto|masscan|acunetix|nessus|nmap|wpscan|dirbuster|gobuster|hydra)") { return 403; }`；
 - `max_query_len > 0`：`if ($query_string ~ ".{<N>}") { return 414; }`；

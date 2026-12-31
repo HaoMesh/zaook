@@ -2088,6 +2088,7 @@ website:
   waf_test_blocked: "拦截：%{status} · %{rule}"
   waf_rule_path_traversal: "路径穿越特征（path_traversal）"
   waf_rule_injection: "注入特征（injection）"
+  waf_rule_virtual_patch: "高危漏洞利用特征（virtual_patch）"
   waf_rule_method_not_allowed: "请求方法不允许（method_not_allowed）"
   waf_rule_scanner: "扫描器 User-Agent（scanner）"
   waf_rule_query_too_long: "查询串过长（query_too_long）"

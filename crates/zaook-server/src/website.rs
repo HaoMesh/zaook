@@ -3264,6 +3264,9 @@ server {
         assert!(normal.contains(
             "    if ($query_string ~* \"(union[\\+]?select|sleep\\(|benchmark\\(|<script|javascript:|into[\\+]?outfile)\") { return 403; }\n"
         ));
+        assert!(normal.contains(
+            "    if ($request_uri ~* \"(\\$\\{jndi:|class\\.module\\.classloader|php://filter|php://input|169\\.254\\.169\\.254|/\\.git/config|/\\.env)\") { return 403; }\n"
+        ));
         assert!(!normal.contains("$request_method"));
         assert!(!normal.contains("$http_user_agent"));
         assert!(!normal.contains("large_client_header_buffers"));
