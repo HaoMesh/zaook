@@ -13,7 +13,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path as AxumPath, rejection::JsonRejection},
+    extract::{Path as AxumPath, Query, rejection::JsonRejection},
     http::StatusCode,
     routing::{get, post, put},
 };
@@ -31,9 +31,13 @@ use crate::{
 // 串行化配置写入和 nginx -t / reload，证书绑定与换证也走同一把锁。
 pub(crate) static SITE_CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+mod app;
 mod logs;
 mod rules;
-pub use rules::{Hotlink, Proxy, Redirect, Settings};
+mod runtimes;
+pub use app::{AppLogs, AppStateItem};
+pub use rules::{App, Hotlink, Proxy, Redirect, Settings};
+pub use runtimes::{RuntimeInventory, RuntimeTool};
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -41,10 +45,13 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/websites/{id}", put(update).delete(remove))
         .route("/websites/{id}/enable", post(enable))
         .route("/websites/{id}/disable", post(disable))
+        .route("/websites/{id}/app/{action}", post(app_action))
         .route("/website/templates", get(templates))
         .route("/website/preview", post(preview))
+        .route("/website/runtimes", get(runtimes))
         .route("/website/{id}/config", get(config).put(update))
         .route("/website/{id}/logs", get(site_logs))
+        .route("/website/{id}/app/logs", get(app_logs))
 }
 
 type Reply<T = Value> = Result<Json<ApiResponse<T>>, AppError>;
@@ -73,6 +80,9 @@ pub struct WebsitePaths {
     pub conf_dir: PathBuf,
     pub nginx_bin: PathBuf,
     pub pid_file: PathBuf,
+    pub app_unit_dir: PathBuf,
+    pub systemctl_bin: PathBuf,
+    pub journalctl_bin: PathBuf,
 }
 
 impl WebsitePaths {
@@ -86,13 +96,27 @@ impl WebsitePaths {
         let pid_file = std::env::var_os("ZAOOK_NGINX_PID")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/run/nginx.pid"));
+        let app_unit_dir = std::env::var_os("ZAOOK_APP_UNIT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/etc/systemd/system"));
+        let systemctl_bin = std::env::var_os("ZAOOK_SYSTEMCTL_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("systemctl"));
+        let journalctl_bin = std::env::var_os("ZAOOK_JOURNALCTL_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("journalctl"));
         Self {
             conf_dir,
             nginx_bin,
             pid_file,
+            app_unit_dir,
+            systemctl_bin,
+            journalctl_bin,
         }
     }
 }
+
+const KINDS: [&str; 7] = ["static", "php", "proxy", "node", "python", "go", "other"];
 
 fn config_file_name(name: &str) -> String {
     format!("zaook-{name}.conf")
@@ -131,9 +155,16 @@ pub struct NginxStatus {
 pub struct WebsiteList {
     pub nginx: NginxStatus,
     pub items: Vec<Website>,
+    #[serde(default)]
+    pub apps: Vec<AppStateItem>,
 }
 
 #[derive(Deserialize)]
+struct AppLogsQuery {
+    lines: Option<usize>,
+}
+
+#[derive(Clone, Default, Deserialize)]
 pub struct WebsiteInput {
     #[serde(default)]
     pub id: i64,
@@ -250,10 +281,10 @@ pub fn validate_input(input: &WebsiteInput) -> Result<Website, AppError> {
         ));
     }
     let kind = input.kind.trim().to_ascii_lowercase();
-    if kind != "static" && kind != "proxy" {
+    if !KINDS.contains(&kind.as_str()) {
         return Err(invalid(
             "website_invalid_kind",
-            "站点类型只能是 static 或 proxy",
+            "站点类型只能是 static、php、proxy、node、python、go 或 other",
         ));
     }
     let listen_port = if input.listen_port == 0 {
@@ -263,19 +294,23 @@ pub fn validate_input(input: &WebsiteInput) -> Result<Website, AppError> {
     };
     let root_dir = input.root_dir.trim().to_string();
     let upstream = input.upstream.trim().to_string();
-    if kind == "static" {
+    let (root_dir, upstream) = if kind == "proxy" {
+        if !valid_upstream(&upstream) {
+            return Err(invalid(
+                "website_invalid_upstream",
+                "反向代理上游需为 host:port 或 IP:port，端口 1-65535",
+            ));
+        }
+        (String::new(), upstream)
+    } else {
         if !valid_abs_path(&root_dir) {
             return Err(invalid(
                 "website_invalid_root",
-                "静态站点的根目录必须是绝对路径（不含 .. 与控制字符）",
+                "站点根目录必须是绝对路径（不含 .. 与控制字符）",
             ));
         }
-    } else if !valid_upstream(&upstream) {
-        return Err(invalid(
-            "website_invalid_upstream",
-            "反向代理上游需为 host:port 或 IP:port，端口 1-65535",
-        ));
-    }
+        (root_dir, String::new())
+    };
     let ssl_cert = input.ssl_cert.trim().to_string();
     let ssl_key = input.ssl_key.trim().to_string();
     if ssl_cert.is_empty() != ssl_key.is_empty() {
@@ -291,17 +326,31 @@ pub fn validate_input(input: &WebsiteInput) -> Result<Website, AppError> {
         ));
     }
     let now = now_unix();
-    let is_static = kind == "static";
     let mut settings = input.settings.clone().unwrap_or_default();
     settings.validate()?;
+    if kind == "php" {
+        if settings.php_fpm.trim().is_empty() {
+            return Err(invalid(
+                "website_php_fpm_required",
+                "PHP 站点必须填写 PHP-FPM 地址（host:port 或 unix:/绝对路径.sock）",
+            ));
+        }
+    } else {
+        settings.php_fpm.clear();
+    }
+    if app::is_runtime_kind(&kind) {
+        settings.app.validate(listen_port)?;
+    } else {
+        settings.app = App::default();
+    }
     Ok(Website {
         settings,
         id: 0,
         name,
         domains,
         kind,
-        root_dir: if is_static { root_dir } else { String::new() },
-        upstream: if is_static { String::new() } else { upstream },
+        root_dir,
+        upstream,
         listen_port,
         ssl_cert,
         ssl_key,
@@ -657,9 +706,57 @@ pub(crate) fn save_site(
     };
     let mut site = build(old.as_ref())?;
     site.id = id;
+    if site.kind != "proxy" {
+        match fs::metadata(&site.root_dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(invalid(
+                    "website_root_unavailable",
+                    format!("站点目录不可用：{}", sanitize_text(&site.root_dir)),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(err) = fs::create_dir_all(&site.root_dir) {
+                    return Err(invalid(
+                        "website_root_unavailable",
+                        format!(
+                            "无法创建站点目录：{}（{err}）",
+                            sanitize_text(&site.root_dir)
+                        ),
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(invalid(
+                    "website_root_unavailable",
+                    format!(
+                        "无法访问站点目录：{}（{err}）",
+                        sanitize_text(&site.root_dir)
+                    ),
+                ));
+            }
+        }
+    }
     site.id = upsert_website(&tx, &site)?;
     let name = old.as_ref().map_or(&site.name, |s| &s.name);
-    publish(paths, name, Some(&site), || Ok(tx.commit()?))?;
+    let old_app = old
+        .as_ref()
+        .filter(|s| app::is_runtime_kind(&s.kind))
+        .cloned();
+    let new_runtime = app::is_runtime_kind(&site.kind);
+    let final_site = site.clone();
+    publish(paths, name, Some(&site), || {
+        if let Some(prev) = &old_app {
+            let remove_old = !new_runtime || !site.enabled || prev.name != site.name;
+            if remove_old {
+                app::remove_unit(paths, &prev.name)?;
+            }
+        }
+        if new_runtime && site.enabled {
+            app::apply_unit(paths, &final_site)?;
+        }
+        Ok(tx.commit()?)
+    })?;
     Ok(site)
 }
 
@@ -722,11 +819,24 @@ async fn list(access: FileAccess) -> Reply<WebsiteList> {
         items = kept;
     }
     let paths = WebsitePaths::from_env();
+    let status_paths = paths.clone();
     let nginx = tokio::task::spawn_blocking(move || nginx_status(&paths))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
+    let targets: Vec<(i64, String)> = items
+        .iter()
+        .filter(|s| app::is_runtime_kind(&s.kind))
+        .map(|s| (s.id, s.name.clone()))
+        .collect();
+    let apps = if targets.is_empty() {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(move || app::status_all(&status_paths, &targets))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    };
     Ok(Json(ApiResponse {
-        data: WebsiteList { nginx, items },
+        data: WebsiteList { nginx, items, apps },
     }))
 }
 
@@ -841,7 +951,13 @@ async fn remove(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply {
             )?;
             let site = load_website(&tx, id)?.ok_or_else(not_found)?;
             tx.execute("DELETE FROM websites WHERE id = ?1", [id])?;
-            let removed = publish(&WebsitePaths::from_env(), &site.name, None, || {
+            let paths = WebsitePaths::from_env();
+            let runtime = app::is_runtime_kind(&site.kind);
+            let name = site.name.clone();
+            let removed = publish(&paths, &site.name, None, || {
+                if runtime {
+                    app::remove_unit(&paths, &name)?;
+                }
                 Ok(tx.commit()?)
             })?;
             Ok(json!({"deleted":true,"config_removed":removed}))
@@ -874,12 +990,19 @@ async fn set_enabled(access: FileAccess, id: i64, enable: bool) -> Reply<Website
             site.enabled = enable;
             site.updated_at = now_unix();
             upsert_website(&tx, &site)?;
-            publish(
-                &WebsitePaths::from_env(),
-                &site.name,
-                enable.then_some(&site),
-                || Ok(tx.commit()?),
-            )?;
+            let paths = WebsitePaths::from_env();
+            let runtime = app::is_runtime_kind(&site.kind);
+            let final_site = site.clone();
+            publish(&paths, &site.name, enable.then_some(&site), || {
+                if runtime {
+                    if enable {
+                        app::apply_unit(&paths, &final_site)?;
+                    } else {
+                        app::remove_unit(&paths, &final_site.name)?;
+                    }
+                }
+                Ok(tx.commit()?)
+            })?;
             Ok(site)
         })
         .await;
@@ -904,6 +1027,93 @@ async fn templates(_access: FileAccess) -> Reply {
     Ok(Json(ApiResponse {
         data: json!(rules::TEMPLATES),
     }))
+}
+
+async fn runtimes(_access: FileAccess) -> Reply<RuntimeInventory> {
+    let data = tokio::task::spawn_blocking(runtimes::detect)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn app_action(
+    access: FileAccess,
+    AxumPath((id, action)): AxumPath<(i64, String)>,
+) -> Reply<AppStateItem> {
+    if !matches!(action.as_str(), "start" | "stop" | "restart") {
+        return Err(invalid(
+            "app_invalid_action",
+            "应用操作仅支持 start、stop 或 restart",
+        ));
+    }
+    let _guard = SITE_CHANGES.lock().await;
+    let started = Instant::now();
+    let site = get_site(&access.state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    if !app::is_runtime_kind(&site.kind) {
+        return Err(invalid(
+            "website_not_runtime",
+            "该站点不是由面板托管的应用站点",
+        ));
+    }
+    if !site.enabled {
+        return Err(invalid("website_disabled", "站点已禁用，请先启用"));
+    }
+    let name = site.name.clone();
+    let result = async {
+        let paths = WebsitePaths::from_env();
+        let control_paths = paths.clone();
+        let target = site.clone();
+        let act = action.clone();
+        let _: () =
+            tokio::task::spawn_blocking(move || app::control(&control_paths, &target, &act))
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))??;
+        tokio::task::spawn_blocking(move || {
+            let states = app::status_all(&paths, &[(id, name)]);
+            states.into_iter().next().unwrap_or(AppStateItem {
+                id,
+                state: "unknown".into(),
+            })
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))
+    }
+    .await;
+    let data = access
+        .audited(
+            &format!("website.app.{action}"),
+            &sanitize_text(&site.name),
+            json!({"id":id}),
+            started,
+            result,
+        )
+        .await?;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn app_logs(
+    access: FileAccess,
+    AxumPath(id): AxumPath<i64>,
+    Query(query): Query<AppLogsQuery>,
+) -> Reply<AppLogs> {
+    let site = get_site(&access.state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    if !app::is_runtime_kind(&site.kind) {
+        return Err(invalid(
+            "website_not_runtime",
+            "该站点不是由面板托管的应用站点",
+        ));
+    }
+    let name = site.name.clone();
+    let lines = query.lines.unwrap_or(200);
+    let data =
+        tokio::task::spawn_blocking(move || app::journal(&WebsitePaths::from_env(), &name, lines))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(Json(ApiResponse { data }))
 }
 
 async fn config(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply {
@@ -976,11 +1186,68 @@ mod tests {
         script
     }
 
-    fn paths(dir: &Path, test_code: i32, reload_code: i32) -> WebsitePaths {
+    fn fake_systemctl(dir: &Path) -> PathBuf {
+        let script = dir.join("systemctl");
+        let body = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{d}/systemctl.log'\n\
+             rc=0\n\
+             [ -f '{d}/systemctl.rc' ] && rc=\"$(cat '{d}/systemctl.rc')\"\n\
+             [ -f '{d}/systemctl.out' ] && cat '{d}/systemctl.out'\n\
+             exit \"$rc\"\n",
+            d = dir.display()
+        );
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    fn fake_journalctl(dir: &Path) -> PathBuf {
+        let script = dir.join("journalctl");
+        let body = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{d}/journalctl.log'\n\
+             rc=0\n\
+             [ -f '{d}/journalctl.rc' ] && rc=\"$(cat '{d}/journalctl.rc')\"\n\
+             [ -f '{d}/journalctl.out' ] && cat '{d}/journalctl.out'\n\
+             exit \"$rc\"\n",
+            d = dir.display()
+        );
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    pub(super) fn paths(dir: &Path, test_code: i32, reload_code: i32) -> WebsitePaths {
         WebsitePaths {
             conf_dir: dir.join("conf.d"),
             nginx_bin: fake_nginx(dir, test_code, reload_code),
             pid_file: dir.join("nginx.pid"),
+            app_unit_dir: dir.join("units"),
+            systemctl_bin: fake_systemctl(dir),
+            journalctl_bin: fake_journalctl(dir),
+        }
+    }
+
+    fn app_input(dir: &Path, name: &str, kind: &str, port: u16) -> WebsiteInput {
+        WebsiteInput {
+            settings: Some(Settings {
+                app: App {
+                    runtime: "/usr/bin/node".into(),
+                    command: "exec node server.js".into(),
+                    port,
+                    env: "NODE_ENV=prod".into(),
+                    auto_restart: true,
+                },
+                ..Default::default()
+            }),
+            name: name.into(),
+            domains: vec!["app.example".into()],
+            kind: kind.into(),
+            root_dir: dir.join("www").to_string_lossy().into_owned(),
+            listen_port: 80,
+            enabled: true,
+            ..Default::default()
         }
     }
 
@@ -1301,6 +1568,431 @@ mod tests {
             .await
             .unwrap();
         assert!(get_site(&db, saved.id).await.unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validation_covers_all_kinds_php_and_app_settings() {
+        for kind in ["static", "php", "proxy", "node", "python", "go", "other"] {
+            let mut input = sample_input();
+            input.kind = kind.into();
+            if kind == "proxy" {
+                input.upstream = "127.0.0.1:9000".into();
+            }
+            if kind == "php" {
+                input.settings = Some(Settings {
+                    php_fpm: "127.0.0.1:9000".into(),
+                    ..Default::default()
+                });
+            }
+            if app::is_runtime_kind(kind) {
+                input.settings = Some(Settings {
+                    app: App {
+                        command: "node server.js".into(),
+                        port: 3000,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+            let site = validate_input(&input).unwrap();
+            assert_eq!(site.kind, kind);
+            assert!(site.enabled);
+            if kind == "proxy" {
+                assert_eq!(site.root_dir, "");
+                assert_eq!(site.upstream, "127.0.0.1:9000");
+                assert_eq!(site.settings.app, App::default());
+            } else {
+                assert_eq!(site.upstream, "");
+                assert!(site.root_dir.starts_with('/'));
+            }
+            if kind != "php" {
+                assert_eq!(site.settings.php_fpm, "");
+            }
+            if !app::is_runtime_kind(kind) {
+                assert_eq!(site.settings.app, App::default());
+            }
+        }
+
+        let mut bad = sample_input();
+        bad.kind = "ruby".into();
+        assert_eq!(
+            validate_input(&bad).unwrap_err().code(),
+            "website_invalid_kind"
+        );
+
+        let mut bad = sample_input();
+        bad.kind = "php".into();
+        assert_eq!(
+            validate_input(&bad).unwrap_err().code(),
+            "website_php_fpm_required"
+        );
+        bad.settings = Some(Settings {
+            php_fpm: "unix:/run/php/php8.3-fpm.sock".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            validate_input(&bad).unwrap().settings.php_fpm,
+            "unix:/run/php/php8.3-fpm.sock"
+        );
+        bad.settings = Some(Settings {
+            php_fpm: "unix:/run/php/../etc/passwd.sock".into(),
+            ..Default::default()
+        });
+        assert_eq!(validate_input(&bad).unwrap_err().code(), "website_fpm");
+        bad.settings = Some(Settings {
+            php_fpm: "127.0.0.1:9000".into(),
+            app: App {
+                command: "echo hi".into(),
+                port: 3000,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let site = validate_input(&bad).unwrap();
+        assert_eq!(site.settings.php_fpm, "127.0.0.1:9000");
+        assert_eq!(site.settings.app, App::default());
+    }
+
+    #[test]
+    fn validation_accepts_valid_app_and_rejects_bad_fields() {
+        let dir = temp_dir("app-validation");
+        let base = app_input(&dir, "app", "node", 3000);
+        let ok = validate_input(&base).unwrap();
+        assert_eq!(ok.settings.app.port, 3000);
+        assert_eq!(ok.settings.app.env, "NODE_ENV=prod");
+        assert_eq!(ok.settings.app.runtime, "/usr/bin/node");
+
+        type Case = (&'static str, &'static str, fn(&mut Settings));
+        let cases: [Case; 13] = [
+            ("command", "website_app_command", |s| {
+                s.app.command = String::new()
+            }),
+            ("command-comment", "website_app_command", |s| {
+                s.app.command = "  # comment".into()
+            }),
+            ("command-newline", "website_app_command", |s| {
+                s.app.command = "node a.js\nrm -rf /".into()
+            }),
+            ("command-long", "website_app_command", |s| {
+                s.app.command = "x".repeat(1025)
+            }),
+            ("port-zero", "website_app_port", |s| s.app.port = 0),
+            ("port-equals-listen", "website_app_port", |s| {
+                s.app.port = 80
+            }),
+            ("env-no-equals", "website_app_env", |s| {
+                s.app.env = "BADLINE".into()
+            }),
+            ("env-bad-key", "website_app_env", |s| {
+                s.app.env = "1BAD=1".into()
+            }),
+            ("env-control", "website_app_env", |s| {
+                s.app.env = "KEY=a\tb".into()
+            }),
+            ("env-too-many", "website_app_env", |s| {
+                s.app.env = "A=1\n".repeat(65)
+            }),
+            ("env-too-long", "website_app_env", |s| {
+                s.app.env = format!("A={}", "x".repeat(4096))
+            }),
+            ("runtime-bad", "website_app_runtime", |s| {
+                s.app.runtime = "/usr/bin/node; rm -rf /".into()
+            }),
+            ("runtime-long", "website_app_runtime", |s| {
+                s.app.runtime = "a".repeat(129)
+            }),
+        ];
+        for (label, expected, mutate) in cases {
+            let mut input = base.clone();
+            let mut settings = input.settings.clone().unwrap();
+            mutate(&mut settings);
+            input.settings = Some(settings);
+            let err = validate_input(&input).unwrap_err();
+            assert_eq!(err.code(), expected, "{label}: {}", err.public_message());
+        }
+
+        let mut input = base.clone();
+        let mut settings = input.settings.clone().unwrap();
+        settings.app.env = "A=1\nB=a=b\n_EMPTY=\n\nC=3".into();
+        settings.app.runtime = String::new();
+        input.settings = Some(settings);
+        assert!(validate_input(&input).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn renders_php_runtime_spa_and_custom_root_proxy() {
+        let mut php = sample_input();
+        php.kind = "php".into();
+        php.settings = Some(Settings {
+            php_fpm: "unix:/run/php/php8.3-fpm.sock".into(),
+            ..Default::default()
+        });
+        let cfg = render_config(&validate_input(&php).unwrap());
+        assert!(cfg.contains("root /var/www/blog;"));
+        assert!(cfg.contains("index index.php index.html index.htm;"));
+        assert!(cfg.contains("fastcgi_pass unix:/run/php/php8.3-fpm.sock;"));
+        assert!(!cfg.contains("location ~* \\.php(/|$) { return 404; }"));
+
+        for kind in ["node", "python", "go", "other"] {
+            let mut input = app_input(Path::new("/tmp/unused"), "app", kind, 4567);
+            input.settings = Some(Settings {
+                app: App {
+                    command: "exec ./app".into(),
+                    port: 4567,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let cfg = render_config(&validate_input(&input).unwrap());
+            assert!(cfg.contains("proxy_pass http://127.0.0.1:4567;"), "{kind}");
+            assert!(cfg.contains("proxy_http_version 1.1;"), "{kind}");
+            assert!(cfg.contains("proxy_set_header Host $host;"), "{kind}");
+            assert!(
+                cfg.contains("proxy_set_header Upgrade $http_upgrade;"),
+                "{kind}"
+            );
+            assert!(
+                cfg.contains("proxy_set_header Connection \"upgrade\";"),
+                "{kind}"
+            );
+            assert!(!cfg.contains("root "), "{kind}");
+        }
+
+        let mut custom = app_input(Path::new("/tmp/unused"), "app", "python", 4567);
+        let mut settings = custom.settings.clone().unwrap();
+        settings.proxies.push(Proxy {
+            path: "/".into(),
+            target: "http://127.0.0.1:9999".into(),
+            host: "$host".into(),
+            websocket: false,
+        });
+        settings.proxies.push(Proxy {
+            path: "/api/".into(),
+            target: "http://127.0.0.1:8888".into(),
+            host: String::new(),
+            websocket: false,
+        });
+        custom.settings = Some(settings);
+        let cfg = render_config(&validate_input(&custom).unwrap());
+        assert!(cfg.contains("proxy_pass http://127.0.0.1:9999;"));
+        assert!(cfg.contains("location ^~ /api/"));
+        assert!(!cfg.contains("127.0.0.1:4567"));
+
+        let mut spa = sample_input();
+        spa.settings = Some(Settings {
+            template: "SPA".into(),
+            ..Default::default()
+        });
+        let cfg = render_config(&validate_input(&spa).unwrap());
+        assert!(cfg.contains("try_files $uri $uri/ /index.html;"));
+        assert!(cfg.contains("location ~* \\.php(/|$) { return 404; }"));
+        assert!(rules::TEMPLATES.len() == 6);
+    }
+
+    #[tokio::test]
+    async fn runtime_site_lifecycle_calls_systemctl_and_rolls_back() {
+        let dir = temp_dir("lifecycle");
+        let db = Db::open_async(dir.join("test.db")).await.unwrap();
+        let p = paths(&dir, 0, 0);
+        let mut input = app_input(&dir, "api", "node", 3000);
+        input.enabled = false;
+        let saved = create_site(&db, &p, &validate_input(&input).unwrap())
+            .await
+            .unwrap();
+        assert!(dir.join("www").is_dir());
+        assert!(!p.conf_dir.join("zaook-api.conf").exists());
+        assert!(!p.app_unit_dir.join("zaook-app-api.service").exists());
+        assert!(!dir.join("systemctl.log").exists());
+
+        // 启用：写入并启动 unit。
+        let id = saved.id;
+        let p2 = p.clone();
+        db.with_conn(move |c| {
+            let tx =
+                rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            let mut site = load_website(&tx, id)?.unwrap();
+            site.enabled = true;
+            upsert_website(&tx, &site)?;
+            publish(&p2, &site.name, Some(&site), || {
+                app::apply_unit(&p2, &site)?;
+                Ok(tx.commit()?)
+            })?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(p.app_unit_dir.join("zaook-app-api.service").exists());
+        assert!(p.app_unit_dir.join("zaook-app-api.sh").exists());
+        let log = fs::read_to_string(dir.join("systemctl.log")).unwrap();
+        assert!(log.contains("daemon-reload"));
+        assert!(log.contains("enable zaook-app-api.service"));
+        assert!(log.contains("restart zaook-app-api.service"));
+
+        // 重命名：移除旧 unit 并应用新 unit。
+        let mut renamed = app_input(&dir, "api2", "node", 3000);
+        renamed.enabled = true;
+        let old = get_site(&db, id).await.unwrap().unwrap();
+        let p1 = p.clone();
+        db.with_conn(move |c| {
+            save_site(c, &p1, id, |_| {
+                let mut s = validate_input(&renamed).unwrap();
+                s.id = old.id;
+                s.created_at = old.created_at;
+                Ok(s)
+            })
+        })
+        .await
+        .unwrap();
+        let log = fs::read_to_string(dir.join("systemctl.log")).unwrap();
+        assert!(log.contains("disable --now zaook-app-api.service"));
+        assert!(log.contains("enable zaook-app-api2.service"));
+        assert!(!p.app_unit_dir.join("zaook-app-api.service").exists());
+        assert!(p.app_unit_dir.join("zaook-app-api2.service").exists());
+
+        // 切换为非 runtime：清理 unit，不删除站点目录。
+        let mut static_site = sample_input();
+        static_site.name = "api2".into();
+        static_site.root_dir = dir.join("www").to_string_lossy().into_owned();
+        let p2 = p.clone();
+        db.with_conn(move |c| {
+            save_site(c, &p2, id, |old| {
+                let mut s = validate_input(&static_site).unwrap();
+                s.id = old.unwrap().id;
+                s.created_at = old.unwrap().created_at;
+                Ok(s)
+            })
+        })
+        .await
+        .unwrap();
+        let log = fs::read_to_string(dir.join("systemctl.log")).unwrap();
+        assert!(log.contains("disable --now zaook-app-api2.service"));
+        assert!(!p.app_unit_dir.join("zaook-app-api2.service").exists());
+        assert!(dir.join("www").is_dir());
+
+        // systemctl 失败时数据库与 nginx 配置回滚。
+        let mut runtime_again = app_input(&dir, "api2", "go", 4000);
+        runtime_again.enabled = true;
+        fs::write(dir.join("systemctl.rc"), "1\n").unwrap();
+        fs::write(dir.join("systemctl.out"), "unit broken\n").unwrap();
+        let before_config = fs::read_to_string(p.conf_dir.join("zaook-api2.conf")).unwrap();
+        let before_row = get_site(&db, id).await.unwrap().unwrap();
+        let p3 = p.clone();
+        let err = db
+            .with_conn(move |c| {
+                save_site(c, &p3, id, |old| {
+                    let mut s = validate_input(&runtime_again).unwrap();
+                    s.id = old.unwrap().id;
+                    s.created_at = old.unwrap().created_at;
+                    Ok(s)
+                })
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "app_unit_failed");
+        assert!(err.public_message().contains("unit broken"));
+        assert_eq!(get_site(&db, id).await.unwrap().unwrap(), before_row);
+        assert_eq!(
+            fs::read_to_string(p.conf_dir.join("zaook-api2.conf")).unwrap(),
+            before_config
+        );
+        assert!(!p.app_unit_dir.join("zaook-app-api2.service").exists());
+        fs::remove_file(dir.join("systemctl.rc")).unwrap();
+        fs::remove_file(dir.join("systemctl.out")).unwrap();
+
+        // 创建启用的 runtime 站点再删除：清理 unit。
+        let fresh = app_input(&dir, "fresh", "python", 3100);
+        let fresh_id = create_site(&db, &p, &validate_input(&fresh).unwrap())
+            .await
+            .unwrap()
+            .id;
+        assert!(p.app_unit_dir.join("zaook-app-fresh.service").exists());
+        let before = fs::read_to_string(dir.join("systemctl.log")).unwrap().len();
+        let p4 = p.clone();
+        db.with_conn(move |c| {
+            let tx =
+                rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM websites WHERE id = ?1", [fresh_id])?;
+            publish(&p4, "fresh", None, || {
+                app::remove_unit(&p4, "fresh")?;
+                Ok(tx.commit()?)
+            })?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let log = fs::read_to_string(dir.join("systemctl.log")).unwrap();
+        assert!(log[before..].contains("disable --now zaook-app-fresh.service"));
+        assert!(!p.app_unit_dir.join("zaook-app-fresh.service").exists());
+        assert!(dir.join("www").is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn root_dir_preparation_rejects_non_directory() {
+        let dir = temp_dir("root-prep");
+        let db = Db::open_async(dir.join("test.db")).await.unwrap();
+        let p = paths(&dir, 0, 0);
+        let file = dir.join("not-a-dir");
+        fs::write(&file, "x").unwrap();
+        let mut input = app_input(&dir, "app", "node", 3000);
+        input.root_dir = file.to_string_lossy().into_owned();
+        let err = create_site(&db, &p, &validate_input(&input).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "website_root_unavailable");
+        assert!(list_sites(&db).await.unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_detection_inventory_shape() {
+        let dir = temp_dir("detect-env");
+        let php = dir.join("php");
+        let bins = dir.join("bin");
+        fs::create_dir_all(php.join("php-fpm")).unwrap();
+        fs::create_dir_all(&bins).unwrap();
+        fs::write(php.join("php8.3-fpm.sock"), "").unwrap();
+        fs::write(php.join("php-fpm/www.sock"), "").unwrap();
+        for name in ["node", "python3.12", "go"] {
+            let path = bins.join(name);
+            fs::write(&path, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(bins.join("node-disabled"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(
+            bins.join("node-disabled"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("ZAOOK_PHP_FPM_DIR", &php);
+            std::env::set_var("ZAOOK_BIN_DIRS", &bins);
+        }
+        let inventory = runtimes::detect();
+        unsafe {
+            std::env::remove_var("ZAOOK_PHP_FPM_DIR");
+            std::env::remove_var("ZAOOK_BIN_DIRS");
+        }
+        let value = serde_json::to_value(&inventory).unwrap();
+        assert_eq!(value["php_fpm"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            value["node"][0]["label"],
+            format!("node · {}/node", bins.display())
+        );
+        assert_eq!(
+            value["python"][0]["value"],
+            format!("{}/python3.12", bins.display())
+        );
+        assert_eq!(value["go"][0]["value"], format!("{}/go", bins.display()));
+        assert!(
+            value["node"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["value"] != format!("{}/node-disabled", bins.display()))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

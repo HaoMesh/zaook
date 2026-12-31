@@ -1,0 +1,92 @@
+# 网站运行时托管（Website Runtime）
+
+站点模块支持对标宝塔面板的项目托管能力，数据库表结构不变（`websites.kind` 为 TEXT），应用运行配置存放在既有 `settings` JSON 的 `app` 字段。
+
+## 站点类型 `kind`
+
+| kind | 说明 | 目录 / 上游 | Nginx 行为 |
+| --- | --- | --- | --- |
+| `static` | HTML 静态站点 | 需要 `root_dir` | `root` + `index.html index.htm`；配置 rewrite 时 `.php` 返回 404 |
+| `php` | PHP-FPM 站点 | 需要 `root_dir`，`settings.php_fpm` 必填 | `index index.php ...` + `fastcgi_pass <php_fpm>` |
+| `proxy` | 反向代理 | 需要 `upstream`（`host:port`） | `proxy_pass http://<upstream>`，无 `root` |
+| `node` / `python` / `go` / `other` | 面板托管应用进程 + 反向代理 | 需要 `root_dir` 与 `settings.app` | 默认 `location /` 代理到 `http://127.0.0.1:<app.port>`，开启 WebSocket 头；无 `root` |
+
+自定义 `proxies`（含 `path == "/"` 覆盖默认根代理）、`redirects`、`hotlink`、`extra`、日志开关对全部类型继续生效。
+
+`settings.php_fpm` 接受 `host:port` 或 `unix:/绝对路径.sock`（路径不含 `..`、空白与控制字符，最长 200 字节）；非 `php` 类型保存时自动清空 `php_fpm`，非运行时类型自动清空 `app`。伪静态模板新增 `SPA`（`try_files $uri $uri/ /index.html;`），共 6 项。
+
+## `settings.app` 字段
+
+| 字段 | 类型 | 默认 | 校验 |
+| --- | --- | --- | --- |
+| `runtime` | string | `""` | trim 后为空或 ≤128 字节，仅 `[A-Za-z0-9_./+-]`，作为元数据并注入 `ZAOOK_RUNTIME` |
+| `command` | string | `""` | trim 后非空、≤1024 字节、无控制字符/换行、首字符不为 `#`；由 `/bin/sh` 执行 |
+| `port` | u16 | `0` | 运行时类型必须 1..=65535 且不等于站点 `listen_port` |
+| `env` | string | `""` | ≤4096 字节、≤64 行非空，每行 `KEY=VALUE`（KEY 匹配 `[A-Za-z_][A-Za-z0-9_]*`，VALUE 允许 `=`、空值，不含控制字符） |
+| `auto_restart` | bool | `true` | `true` → systemd `Restart=on-failure`，`false` → `Restart=no` |
+
+保存站点时对需要 `root_dir` 的类型自动 `create_dir_all`；若路径存在但不是目录，返回 400 `website_root_unavailable`。删除站点不删除站点目录。
+
+## systemd 脚本与单元
+
+- 单元目录：`ZAOOK_APP_UNIT_DIR`，默认 `/etc/systemd/system`。
+- 单元文件：`zaook-app-<name>.service`（0644）。
+- 启动脚本：`zaook-app-<name>.sh`（0755），由 `/bin/sh` 执行，原子写入：
+
+```sh
+#!/bin/sh
+# Managed by zaook website module: <name>
+cd '<root_dir>' || exit 1
+export PORT='<app.port>'
+export ZAOOK_SITE='<name>'
+export ZAOOK_RUNTIME='<runtime>'
+export KEY='VALUE'
+<app.command 原文>
+```
+
+单元内容要点：`WorkingDirectory="<转义 root_dir>"`、`ExecStart=/bin/sh "<转义脚本路径>"`、`Restart=on-failure|no`、`RestartSec=3`、`KillMode=mixed`、`WantedBy=multi-user.target`。systemd 路径转义将 `%` 变为 `%%`，并转义双引号内的 `\` 和 `"`；shell 环境变量值按单引号转义。
+
+站点保存、启用、重命名、禁用、删除时，在 nginx 校验/重载及数据库事务的提交闭包内同步 systemd：
+
+- 启用且为运行时类型：写脚本与单元，依次 `daemon-reload`、`enable <unit>`、`restart <unit>`；任一步失败恢复旧文件并 best-effort `daemon-reload`（必要时重启旧单元），回滚 nginx 与数据库事务。
+- 禁用、删除或不再为运行时类型：`disable --now <unit>`、删除脚本与单元、`daemon-reload`。
+- 非运行时站点不调用 systemctl。
+
+可执行文件路径环境变量：`ZAOOK_SYSTEMCTL_BIN`（默认 `systemctl`）、`ZAOOK_JOURNALCTL_BIN`（默认 `journalctl`）；另有 `ZAOOK_WEBSITE_CONF_DIR`、`ZAOOK_NGINX_BIN`、`ZAOOK_NGINX_PID`。
+
+## 新增 API
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/website/runtimes` | `website.read` | 返回 `RuntimeInventory`：`php_fpm`、`node`、`python`、`go` 四组可用运行时 |
+| POST | `/websites/{id}/app/{action}` | `websites.manage` | `start` / `stop` / `restart`，返回 `AppStateItem { id, state }` |
+| GET | `/website/{id}/app/logs` | `website.read` | 可选 `?lines=`（默认 200，夹在 1..=500），返回 `AppLogs { unit, lines }` |
+
+`GET /websites` 的 `WebsiteList` 新增 `apps: Vec<AppStateItem>`，仅包含运行时站点，顺序与 `items` 一致。`systemctl is-active -- <unit...>` 批量查询，状态为 `active|inactive|failed|activating|deactivating|reloading|unknown|unavailable`；二进制缺失或执行失败时全部为 `unavailable`。`journalctl -u <unit> -n <lines> --no-pager -o short-iso` 输出截断 256 KiB、最多保留最后 500 行。
+
+运行时探测环境变量：
+
+- `ZAOOK_PHP_FPM_DIR`（默认 `/run/php`）：递归扫描 `php*fpm*.sock` 与 `php-fpm*.sock`，生成 `unix:<绝对路径>` 并按值排序去重，如 `PHP 8.3-FPM`、`PHP-FPM (www)`。
+- `ZAOOK_BIN_DIRS`（冒号分隔，默认 `/usr/local/bin:/usr/bin:/bin:/opt/bin`）：扫描可执行文件生成 `label · <绝对路径>`，匹配 `node`/`nodejs`/`node[0-9]*`、`python3`/`python3.[0-9]*`/`python`、`go`/`go[0-9]*`，每类最多 12 项。
+
+## 错误码
+
+| 错误码 | 场景 |
+| --- | --- |
+| `website_invalid_kind` | `kind` 不在 7 种允许值中 |
+| `website_invalid_root` | 非 proxy 站点根目录不是合法绝对路径 |
+| `website_invalid_upstream` | proxy 站点上游地址不合法 |
+| `website_invalid_ssl` | 证书/私钥路径不成对或不合法 |
+| `website_fpm` | `php_fpm` 不是 host:port 或合法 unix socket |
+| `website_php_fpm_required` | `php` 站点未填写 `php_fpm` |
+| `website_app_command` | 应用启动命令为空、超长、含控制字符或以 `#` 开头 |
+| `website_app_port` | 应用端口为 0 或与站点监听端口相同 |
+| `website_app_env` | 环境变量超长、超行或格式不合法 |
+| `website_app_runtime` | 运行时标识超长或含非法字符 |
+| `website_root_unavailable` | 站点目录不存在且无法创建，或路径存在但不是目录 |
+| `app_invalid_action` | 应用操作不是 start/stop/restart |
+| `website_not_runtime` | 对非托管应用站点执行应用操作或读取应用日志 |
+| `website_disabled` | 站点已禁用时执行应用启停 |
+| `app_unit_failed` | 单元写入/启用/移除或 systemctl 调用失败 |
+| `app_control_failed` | 应用启停命令失败 |
+| `app_logs_failed` | 应用日志读取失败 |
