@@ -46,6 +46,14 @@ pub(crate) struct AuthCfg {
     pub(super) password_hash: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(crate) struct AccessCfg {
+    #[serde(default)]
+    pub(super) allow: Vec<String>,
+    #[serde(default)]
+    pub(super) deny: Vec<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct Settings {
     #[serde(default)]
@@ -86,6 +94,8 @@ pub(crate) struct Settings {
     pub(super) app: AppCfg,
     #[serde(default)]
     pub(super) auth: AuthCfg,
+    #[serde(default)]
+    pub(super) access: AccessCfg,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -181,6 +191,8 @@ pub(super) struct Draft {
     pub(super) auth_username: Signal<String>,
     pub(super) auth_password: Signal<String>,
     pub(super) auth_has_hash: Signal<bool>,
+    pub(super) access_allow: Signal<String>,
+    pub(super) access_deny: Signal<String>,
 }
 
 fn tokens(input: String) -> Vec<String> {
@@ -219,6 +231,7 @@ impl Draft {
             hsts: false,
             app: AppCfg::default(),
             auth: AuthCfg::default(),
+            access: AccessCfg::default(),
         });
         Self {
             owner: Owner::current(),
@@ -256,6 +269,8 @@ impl Draft {
             auth_username: signal(s.auth.username.clone()),
             auth_password: signal(String::new()),
             auth_has_hash: signal(!s.auth.password_hash.is_empty()),
+            access_allow: signal(s.access.allow.join(", ")),
+            access_deny: signal(s.access.deny.join(", ")),
         }
     }
 
@@ -297,6 +312,10 @@ impl Draft {
                 "enabled":self.auth_enabled.get_untracked(),
                 "username":self.auth_username.get_untracked().trim(),
                 "password":self.auth_password.get_untracked(),
+            },
+            "access":{
+                "allow":tokens(self.access_allow.get_untracked()),
+                "deny":tokens(self.access_deny.get_untracked()),
             },
         })
     }
@@ -864,8 +883,38 @@ fn config_tab(ed: WebsiteEditor) -> View {
                 .text_size(px(12.0))
                 .text_color(|| theme().muted_foreground),
         );
+    let access = stack()
+        .child(
+            text(nsh_core::t!("website.access_title"))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .child(field_group(
+            t!("website.access_allow"),
+            text_field(
+                "192.168.1.0/24, 2001:db8::/32".into(),
+                draft.access_allow,
+                move |v| draft.access_allow.set(v),
+            )
+            .multiline(true)
+            .h(px(72.0)),
+            None,
+        ))
+        .child(field_group(
+            t!("website.access_deny"),
+            text_field(
+                "10.0.0.0/8\n2001:db8:1::/48".into(),
+                draft.access_deny,
+                move |v| draft.access_deny.set(v),
+            )
+            .multiline(true)
+            .h(px(72.0)),
+            None,
+        ))
+        .child(hint(t!("website.access_hint")));
     stack()
         .child(perf)
+        .child(access)
         .child(field_group(
             t!("website.extra"),
             text_field("client_max_body_size 64m;".into(), extra, move |v| {
@@ -1144,6 +1193,31 @@ mod tests {
             );
             assert_eq!(reopened.payload()["auth"]["password"], "");
             assert!(reopened.payload()["auth"].get("password_hash").is_none());
+        });
+    }
+
+    #[test]
+    fn access_draft_splits_and_round_trips_rules() {
+        crate::with_page_owner(|| {
+            let draft = Draft::new(None);
+            assert_eq!(draft.payload()["access"], json!({"allow": [], "deny": []}));
+            draft
+                .access_allow
+                .set("192.168.1.0/24, 2001:db8::/32\n10.0.0.1;::1".into());
+            draft
+                .access_deny
+                .set("172.16.0.0/12\n10.0.0.0/8, 2001:db8:1::/48".into());
+            let payload = draft.payload();
+            assert_eq!(
+                payload["access"]["allow"],
+                json!(["192.168.1.0/24", "2001:db8::/32", "10.0.0.1", "::1"])
+            );
+            assert_eq!(
+                payload["access"]["deny"],
+                json!(["172.16.0.0/12", "10.0.0.0/8", "2001:db8:1::/48"])
+            );
+            let settings: Settings = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(Draft::new(Some(&settings)).payload(), payload);
         });
     }
 }

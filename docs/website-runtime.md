@@ -53,6 +53,21 @@
 | `password_hash` | string | `""` | 仅服务端保存 APR1 哈希（`$apr1$<salt>$<digest>`）；响应、数据库和审计日志绝不返回或记录明文密码 |
 | `password` | string（仅写入） | `""` | 表单提交字段，`settings.auth.password` 经 stdin 传给 `openssl passwd -apr1 -salt <8 位随机字母数字> -stdin` 生成哈希后立即丢弃、不序列化；非空时须 8-128 字节且无控制字符；编辑时留空且已有 `password_hash` 则保留原哈希 |
 
+## `settings.access` 字段（IP 黑白名单 / 访问限制）
+
+对标宝塔面板「网站访问限制 / IP 黑白名单」，对整站 server 块控制客户端 IP 访问，网页端位于「配置」标签的「访问限制」区块（逗号、空白、换行或分号分隔输入，后端归一为规范 CIDR 文本后保存）：
+
+| 字段 | 类型 | 默认 | 说明 / 校验 |
+| --- | --- | --- | --- |
+| `allow` | `Vec<String>` | `[]` | 允许访问的 IPv4、IPv6 或 CIDR；最多 64 条，非空时开启白名单模式 |
+| `deny` | `Vec<String>` | `[]` | 拒绝访问的 IPv4、IPv6 或 CIDR；最多 64 条，非空且 `allow` 为空时开启黑名单模式 |
+
+校验与归一化：纯 IP 自动补 `/32`（IPv4）或 `/128`（IPv6）；`<ip>/<prefix>` 的 prefix 为非负整数且 IPv4 ≤32、IPv6 ≤128；标准 `std::net::IpAddr` 解析 IP 并按规范格式输出（IPv6 压缩小写）。不允许空格、控制字符、注入分隔符、`all`/`any`/`*`，非法返回 400 `website_access_rule`。同列表内按规范文本去重、排序后归一保存。
+
+Nginx 渲染顺序（紧跟 `auth_basic` 之后、正文 location 之前）：先输出全部 `deny <cidr>;`，再输出全部 `allow <cidr>;`；若 `allow` 非空则末尾输出 `deny all;`（白名单模式），否则若 `deny` 非空则末尾输出 `allow all;`（黑名单模式）；两者均为空时不输出任何 `allow`/`deny` 指令，保持原有配置字节级不变。Nginx 按首次匹配生效，重叠网段中 `deny` 优先。
+
+`settings.access` 为推荐配置方式；`settings.extra` 仍使用既有的指令白名单校验，不解析、不合并 allow/deny，若通过其他方式手写相关指令由用户自行负责。
+
 htpasswd 文件与环境变量：
 
 - 目录：`ZAOOK_WEBSITE_HTPASSWD_DIR`，默认 `/etc/nginx/zaook-htpasswd`；文件路径 `<dir>/<name>.htpasswd`，权限 `0644`（仅保存 APR1 哈希、无明文密码，需供 nginx worker 读取），内容 `<username>:<password_hash>\n`，拒绝软链接。
@@ -128,6 +143,7 @@ export KEY='VALUE'
 | `website_auth_password_required` | 启用目录保护时既未提交密码也无既有 APR1 哈希 |
 | `website_auth_hash_failed` | OpenSSL APR1 调用失败或输出不是 `$apr1$` 形式 |
 | `website_auth_path` | htpasswd 目录或文件路径为软链接/非普通文件 |
+| `website_access_rule` | IP 访问规则不是合法 IPv4/IPv6/CIDR、前缀越界、含空格/控制字符/通配符，或单列表超过 64 条 |
 | `app_invalid_action` | 应用操作不是 start/stop/restart |
 | `website_not_runtime` | 对非托管应用站点执行应用操作或读取应用日志 |
 | `website_disabled` | 站点已禁用时执行应用启停 |

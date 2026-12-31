@@ -1541,6 +1541,22 @@ mod tests {
                     .unwrap_or_else(|| panic!("no changes after {button} at {width}"))
                     .items;
                 assert!(changes.iter().any(|item|matches!(item,MountItem::Text{text,..} if text.text.contains(expected))),"{button} -> {expected} at {width}");
+                if button == "website.config" {
+                    for label in [
+                        "website.access_title",
+                        "website.access_allow",
+                        "website.access_deny",
+                        "website.access_hint",
+                    ] {
+                        assert!(
+                            changes.iter().any(|item| matches!(
+                                item,
+                                MountItem::Text { text, .. } if text.text.contains(label)
+                            )),
+                            "{label} at {width}"
+                        );
+                    }
+                }
                 mounted.extend(changes);
             }
         }
