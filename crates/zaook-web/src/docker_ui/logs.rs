@@ -1,6 +1,8 @@
 //! Docker 容器日志流弹窗：HTTP 初始拉取 + WebSocket 实时追加 + 断线重连（最多 5 次）。
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+#[cfg(target_arch = "wasm32")]
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -12,7 +14,9 @@ use super::*;
 use crate::ui::{Tone, button_secondary, filter_chip, inline_alert, status_badge};
 
 const MAX_LOG_LINES: usize = 2000;
+#[cfg(target_arch = "wasm32")]
 const MAX_RETRIES: u8 = 5;
+#[cfg(target_arch = "wasm32")]
 const RETRY_DELAY: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -30,9 +34,12 @@ struct ContainerLogsData {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConnStatus {
     Connecting,
+    #[cfg(target_arch = "wasm32")]
     Connected,
     Disconnected,
+    #[cfg(target_arch = "wasm32")]
     Reconnecting(u8),
+    #[cfg(target_arch = "wasm32")]
     Exhausted,
 }
 
@@ -202,6 +209,7 @@ impl LogModalState {
         });
     }
 
+    #[cfg(target_arch = "wasm32")]
     fn append_line(&self, text: String, is_stderr: bool) {
         let i = &self.inner;
         let seq = i.line_seq.get().wrapping_add(1);
@@ -547,19 +555,25 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
                         .child(status_badge(
                             move || match status_sig.get() {
                                 ConnStatus::Connecting => t!("docker_ui.logs_connecting"),
+                                #[cfg(target_arch = "wasm32")]
                                 ConnStatus::Connected => t!("docker_ui.logs_connected"),
                                 ConnStatus::Disconnected => t!("docker_ui.logs_disconnected"),
+                                #[cfg(target_arch = "wasm32")]
                                 ConnStatus::Reconnecting(n) => {
                                     t!("docker_ui.logs_reconnecting", n = n)
                                 }
+                                #[cfg(target_arch = "wasm32")]
                                 ConnStatus::Exhausted => t!("docker_ui.logs_retry_exhausted"),
                             },
                             move || match status_sig.get() {
+                                #[cfg(target_arch = "wasm32")]
                                 ConnStatus::Connected => Tone::Success,
-                                ConnStatus::Connecting | ConnStatus::Reconnecting(_) => {
-                                    Tone::Warning
-                                }
-                                ConnStatus::Disconnected | ConnStatus::Exhausted => Tone::Danger,
+                                ConnStatus::Connecting => Tone::Warning,
+                                #[cfg(target_arch = "wasm32")]
+                                ConnStatus::Reconnecting(_) => Tone::Warning,
+                                ConnStatus::Disconnected => Tone::Danger,
+                                #[cfg(target_arch = "wasm32")]
+                                ConnStatus::Exhausted => Tone::Danger,
                             },
                         ))
                         .child(
@@ -608,11 +622,11 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
                                     },
                                 ))
                                 .child(when(
-                                    move || {
-                                        matches!(
-                                            status_sig.get(),
-                                            ConnStatus::Exhausted | ConnStatus::Disconnected
-                                        )
+                                    move || match status_sig.get() {
+                                        ConnStatus::Disconnected => true,
+                                        #[cfg(target_arch = "wasm32")]
+                                        ConnStatus::Exhausted => true,
+                                        _ => false,
                                     },
                                     move || {
                                         let l_r = logs_retry.clone();

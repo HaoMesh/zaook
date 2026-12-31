@@ -60,6 +60,7 @@ enum Drawer {
     Reader,
 }
 
+#[cfg(target_arch = "wasm32")]
 const PREFS_KEY: &str = "zaook.terminal.prefs";
 const PREF_FONT_MIN: f32 = 12.0;
 const PREF_FONT_MAX: f32 = 20.0;
@@ -105,6 +106,7 @@ impl TerminalPrefs {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 pub(super) fn parse_prefs(raw: &str) -> Option<TerminalPrefs> {
     serde_json::from_str::<TerminalPrefs>(raw)
         .ok()
