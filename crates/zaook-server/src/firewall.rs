@@ -723,8 +723,20 @@ async fn command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut cmd = tokio::process::Command::from(cmd);
+    cmd.kill_on_drop(true);
     tokio::time::timeout(limit, async {
-        let mut child = cmd.kill_on_drop(true).spawn()?;
+        // 并发测试改写 fake 脚本时，fork 可能短暂继承写句柄使 spawn 返回 ETXTBSY(26)，重试即可。
+        let mut attempt = 0;
+        let mut child = loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(error) if error.raw_os_error() == Some(26) && attempt < 10 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         if let Some(input) = input {
             child.stdin.take().unwrap().write_all(input).await?;
         }
