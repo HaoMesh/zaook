@@ -3781,6 +3781,7 @@ bot_ui:
   hook_name_invalid: "触发器名称不能为空且不超过 64 字。"
   hook_task_invalid: "任务说明不能超过 500 字。"
   hook_cooldown_invalid: "请填写 60–86400 之间的整数秒。"
+<<<<<<< HEAD
 system2_ready: "就绪"
 system2_connecting: "连接中"
 system2_error: "错误"
@@ -3791,3 +3792,15 @@ system2_finished: "已结束"
 system2_abnormal: "异常"
 system2_trace_done: "追踪完成"
 system2_recording: "录制中"
+=======
+
+platform2_ui:
+  rbac_roles_total: "角色 %{count}"
+  rbac_roles_builtin: "内置 %{count}"
+  rbac_roles_custom: "自定义 %{count}"
+  rbac_api_keys_active: "启用中 %{count}"
+  rbac_api_keys_expired: "已过期 %{count}"
+  rbac_api_keys_revoked: "已吊销 %{count}"
+  mail_draft: "草稿"
+  mail_unread: "未读"
+>>>>>>> polish/platform2

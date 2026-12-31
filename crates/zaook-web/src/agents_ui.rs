@@ -223,21 +223,52 @@ fn truncate_display(text: &str, max_chars: usize) -> String {
     format!("{head}…")
 }
 
+fn room_status_label(status: &str) -> &'static str {
+    match status {
+        "active" => "活跃",
+        "paused" => "已暂停",
+        "merging" => "合并中",
+        _ => "未知",
+    }
+}
+
 fn room_tone(status: &str) -> Tone {
     match status {
         "active" => Tone::Success,
         "paused" => Tone::Warning,
-        "merging" => Tone::Info,
+        "merging" => Tone::Success,
         _ => Tone::Muted,
+    }
+}
+
+fn member_status_label(status: &str) -> &'static str {
+    match status {
+        "idle" => "空闲",
+        "running" => "运行中",
+        "error" => "异常",
+        "disabled" => "已停用",
+        _ => "未知",
     }
 }
 
 fn member_tone(status: &str) -> Tone {
     match status {
-        "idle" => Tone::Success,
-        "running" => Tone::Info,
+        "running" => Tone::Success,
         "error" => Tone::Danger,
         _ => Tone::Muted,
+    }
+}
+
+fn merge_status_label(status: &str) -> String {
+    match status {
+        "awaiting_approval" => "待审批".into(),
+        "gating" => "门禁检查".into(),
+        "merging" => "合并中".into(),
+        "merged" => "已合并".into(),
+        "failed" => "合并失败".into(),
+        "rolled_back" => "已回滚".into(),
+        "rejected" => "已驳回".into(),
+        other => other.to_owned(),
     }
 }
 
@@ -245,8 +276,10 @@ fn merge_tone(status: &str) -> Tone {
     match status {
         "merged" => Tone::Success,
         "failed" | "rolled_back" => Tone::Danger,
-        "gating" | "merging" => Tone::Info,
+        "merging" => Tone::Success,
+        "gating" => Tone::Info,
         "awaiting_approval" => Tone::Warning,
+        "rejected" => Tone::Danger,
         _ => Tone::Muted,
     }
 }
@@ -1196,6 +1229,66 @@ fn subpage_title(sub: AgentSubpage) -> &'static str {
     }
 }
 
+fn subpage_summary(state: AgentsState, sub: AgentSubpage) -> AnyElement {
+    let rooms = state.rooms;
+    let merge_jobs = state.merge_jobs;
+    let repos = state.repos;
+    let adapters = state.adapters;
+    let enabled = state.enabled;
+    dynamic(move || {
+        let mut row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+        match sub {
+            AgentSubpage::Rooms => {
+                let count = rooms.with(Vec::len);
+                row = row.child(status_badge(format!("房间 {count}"), || Tone::Info));
+            }
+            AgentSubpage::Merges => {
+                let jobs = merge_jobs.get();
+                let awaiting = jobs
+                    .iter()
+                    .filter(|job| job.status == "awaiting_approval")
+                    .count();
+                row = row.child(status_badge(format!("合并任务 {}", jobs.len()), || {
+                    Tone::Info
+                }));
+                if awaiting > 0 {
+                    row = row.child(status_badge(format!("待审批 {awaiting}"), || {
+                        Tone::Warning
+                    }));
+                }
+            }
+            AgentSubpage::Repos => {
+                let count = repos.with(Vec::len);
+                row = row.child(status_badge(format!("仓库 {count}"), || Tone::Info));
+            }
+            AgentSubpage::Providers => {
+                let probes = adapters.get();
+                let available = probes.iter().filter(|probe| probe.available).count();
+                row = row.child(status_badge(format!("适配器 {}", probes.len()), || {
+                    Tone::Info
+                }));
+                row = row.child(status_badge(format!("可用 {available}"), || {
+                    Tone::Success
+                }));
+            }
+            AgentSubpage::Settings => {
+                let active = enabled.get();
+                row = row.child(status_badge(
+                    if active {
+                        "工作台已启用"
+                    } else {
+                        "工作台已停用"
+                    },
+                    move || {
+                        if active { Tone::Success } else { Tone::Muted }
+                    },
+                ));
+            }
+        }
+        row
+    })
+}
+
 fn subpage_toolbar(state: AgentsState, sub: AgentSubpage) -> View {
     let st_refresh = state;
     let st_new_repo = state;
@@ -1239,7 +1332,16 @@ fn subpage_toolbar(state: AgentsState, sub: AgentSubpage) -> View {
         }
         AgentSubpage::Merges | AgentSubpage::Providers | AgentSubpage::Settings => {}
     }
-    toolbar(view().child(title), actions)
+    toolbar(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(title)
+            .child(subpage_summary(state, sub)),
+        actions,
+    )
 }
 
 fn subpage_body(state: AgentsState, sub: AgentSubpage) -> View {
@@ -1318,7 +1420,7 @@ fn adapters_badges(adapters: Signal<Vec<AdapterProbe>>) -> View {
                                     if probe.get().available {
                                         Tone::Success
                                     } else {
-                                        Tone::Muted
+                                        Tone::Warning
                                     }
                                 },
                             ))
@@ -1410,7 +1512,7 @@ fn rooms_column(state: AgentsState) -> View {
                                             .text_color(move || theme().muted_foreground),
                                     )
                                     .child(status_badge(
-                                        move || room.get().status,
+                                        move || room_status_label(&room.get().status).to_string(),
                                         move || room_tone(&room.get().status),
                                     ))
                             },
@@ -1739,10 +1841,11 @@ fn member_strip(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> V
                         let st_stop = st;
                         let name = m.display_name.clone();
                         let label = format!(
-                            "@{} · {} · {}",
+                            "@{} · {} · {} · {}",
                             m.display_name,
                             m.harness,
-                            if m.model.is_empty() { "-" } else { &m.model }
+                            if m.model.is_empty() { "-" } else { &m.model },
+                            member_status_label(&m.status)
                         );
                         let status = m.status.clone();
                         let tone = member_tone(&status);
@@ -1925,7 +2028,10 @@ fn member_seat(st: AgentsState, m: Member) -> View {
     let mid = m.id;
     let disabled = m.status == "disabled";
     let next_status: &'static str = if disabled { "idle" } else { "disabled" };
+    let leader = m.is_leader;
     let isolated = m.isolated_worktree.is_some();
+    let status_label = member_status_label(&m.status);
+    let status_tone = member_tone(&m.status);
     let budget = if m.budget_tokens > 0 {
         format!("{}/{}", m.used_tokens, m.budget_tokens)
     } else {
@@ -1953,11 +2059,7 @@ fn member_seat(st: AgentsState, m: Member) -> View {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().foreground),
                 )
-                .child({
-                    let status_text = m.status.clone();
-                    let tone = member_tone(&m.status);
-                    status_badge(move || status_text.clone(), move || tone)
-                }),
+                .child(status_badge(status_label, move || status_tone)),
         )
         .child(td_muted(format!(
             "{} · {} · tokens {}",
@@ -1965,19 +2067,26 @@ fn member_seat(st: AgentsState, m: Member) -> View {
             if m.model.is_empty() { "-" } else { &m.model },
             budget
         )))
-        .child(td_muted(format!(
-            "{}{}",
-            if m.is_leader {
-                nsh_core::t!("agents_ui.leader_tag").to_string()
-            } else {
-                String::new()
-            },
-            if isolated {
-                format!(" {}", nsh_core::t!("agents_ui.isolated_tag"))
-            } else {
-                String::new()
+        .child({
+            let mut tags = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0));
+            if leader {
+                tags = tags.child(status_badge(nsh_core::t!("agents_ui.leader_tag"), || {
+                    Tone::Info
+                }));
             }
-        )))
+            if isolated {
+                tags = tags.child(status_badge(nsh_core::t!("agents_ui.isolated_tag"), || {
+                    Tone::Info
+                }));
+            }
+            tags
+        })
         .child(
             view()
                 .flex_row()
@@ -2116,15 +2225,38 @@ fn memory_card(state: AgentsState) -> View {
                                 .flex_col()
                                 .gap(px(4.0))
                                 .children(d.memory.into_iter().map(|m| {
+                                    let (kind_label, kind_tone) = match m.kind.as_str() {
+                                        "note" => (
+                                            nsh_core::t!("agents_ui.memory_kind_note").to_string(),
+                                            Tone::Info,
+                                        ),
+                                        "decision" => (
+                                            nsh_core::t!("agents_ui.memory_kind_decision")
+                                                .to_string(),
+                                            Tone::Info,
+                                        ),
+                                        "artifact" => (
+                                            nsh_core::t!("agents_ui.memory_kind_artifact")
+                                                .to_string(),
+                                            Tone::Success,
+                                        ),
+                                        other => (other.to_owned(), Tone::Muted),
+                                    };
                                     view()
                                         .w_full()
                                         .flex_col()
                                         .gap(px(2.0))
-                                        .child(td_muted(format!(
-                                            "{} · {}",
-                                            m.kind,
-                                            fmt_time(m.created_at)
-                                        )))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .min_w(px(0.0))
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(status_badge(kind_label, move || kind_tone))
+                                                .child(td_muted(fmt_time(m.created_at))),
+                                        )
                                         .child(
                                             text(m.content)
                                                 .text_size(px(12.0))
@@ -2249,7 +2381,10 @@ fn merge_job_view(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().foreground),
                 )
-                .child(status_badge(move || status.clone(), move || tone)),
+                .child(status_badge(
+                    move || merge_status_label(&status),
+                    move || tone,
+                )),
         )
         .child(td_muted(timing));
     if has_error {
@@ -2561,7 +2696,7 @@ fn adapter_row(probe: AdapterProbe) -> View {
     let tone = if available {
         Tone::Success
     } else {
-        Tone::Muted
+        Tone::Warning
     };
     let models = if probe.models.is_empty() {
         "-".to_string()
@@ -3143,15 +3278,24 @@ fn review_modal(state: AgentsState, id: i64) -> impl IntoElement {
             let Some(row) = job() else {
                 return td_muted(nsh_core::t!("agents_ui.merge_empty")).into_element();
             };
+            let status_label = merge_status_label(&row.status);
+            let status_tone = merge_tone(&row.status);
             let mut body = view()
                 .w_full()
                 .min_w(px(0.0))
                 .flex_col()
                 .gap(px(6.0))
-                .child(td_muted(format!(
-                    "#{} · {} · {}",
-                    id, row.branch, row.status
-                )))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(td_muted(format!("#{} · {}", id, row.branch)))
+                        .child(status_badge(status_label, move || status_tone)),
+                )
                 .child(td_muted(fmt_time(row.created_at)));
             if row.status == "awaiting_approval" {
                 body = body.child(inline_alert(

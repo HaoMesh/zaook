@@ -451,7 +451,7 @@ fn component_badge(name: String, info: ComponentStatus) -> View {
         status_badge(label, || Tone::Success)
     } else {
         status_badge(nsh_core::t!("mail.unavailable", name = name), || {
-            Tone::Warning
+            Tone::Danger
         })
     }
 }
@@ -484,6 +484,25 @@ fn body_view(state: MailState) -> View {
                 .child(component_badge("Postfix".into(), s.postfix))
                 .child(component_badge("Dovecot".into(), s.dovecot))
         })
+    });
+    let summary = dynamic(move || {
+        let domains = state.domains.with(Vec::len);
+        let mailboxes = state.mailboxes.with(Vec::len);
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_badge(
+                format!("{} {}", nsh_core::t!("mail.domains_title"), domains),
+                || Tone::Info,
+            ))
+            .child(status_badge(
+                format!("{} {}", nsh_core::t!("mail.mailboxes_title"), mailboxes),
+                || Tone::Info,
+            ))
     });
     let domains_table = table_panel()
         .child(
@@ -582,7 +601,13 @@ fn body_view(state: MailState) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            status,
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(6.0))
+                .child(status)
+                .child(summary),
             action_group()
                 .child(icon_button(
                     Icon::Refresh,
@@ -627,7 +652,7 @@ fn enabled_badge(enabled: bool) -> impl IntoElement {
     if enabled {
         status_badge(nsh_core::t!("mail.enabled"), || Tone::Success)
     } else {
-        status_badge(nsh_core::t!("mail.disabled"), || Tone::Info)
+        status_badge(nsh_core::t!("mail.disabled"), || Tone::Muted)
     }
 }
 
@@ -988,7 +1013,7 @@ mod tests {
             assert_eq!(body["domain_id"], 2);
             let fresh = MailboxEditor::new(None, Some(9));
             assert_eq!(fresh.domain_id.get_untracked(), 9);
-            assert!(fresh.has_password == false);
+            assert!(!fresh.has_password);
             for name in ["bad_domain", "-a.com", "a..b.com", "a.com ", "single"] {
                 assert!(!valid_domain(name));
             }

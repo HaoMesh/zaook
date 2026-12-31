@@ -198,12 +198,13 @@ pub(super) fn panel(st: Panel, wide: Memo<bool>) -> View {
             },
         ));
     let body = column().gap(px(8.0))
-        .child(toolbar(action_group().child(muted_text(move || {
+        .child(toolbar(dynamic(move || {
             if !st.loaded.get() {
-                return if st.busy.get() { "正在加载…" } else { "尚未加载" }.to_string();
+                return muted_text(if st.busy.get() { "正在加载…" } else { "尚未加载" });
             }
-            st.items.with(|items| format!("{} / 10 个 Webhook", items.len()))
-        })), controls))
+            let count = st.items.with(Vec::len);
+            status_badge(format!("Webhook {count} / 10"), || Tone::Info)
+        }), controls))
         .child(muted_text("使用本人的面板会话和 bots.run 权限。Cookie 请求需带 X-CSRF-Token；也可用个人会话 Bearer，不接受 API 密钥。"))
         .child(pre_text("Content-Type: application/json\n{\"event_id\":\"deploy-2026-12-31-01\"}".into()))
         .child(muted_text("仅提交 event_id（1–128 位英文字母、数字或 . _ : -），请求体不超过 1024 字节。同一 Webhook 的同一编号不会重复执行。试运行会真实执行并进入冷却。"))

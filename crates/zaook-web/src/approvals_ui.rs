@@ -839,7 +839,8 @@ fn pending_card(st: State, approval: Approval, now: i64) -> View {
         let mut row = action_group().max_w_full();
         if blocked {
             return row
-                .child(td_muted("已过期或失效，操作已禁用"))
+                .child(status_badge("已过期或失效", || Tone::Danger))
+                .child(td_muted("操作已禁用"))
                 .into_element();
         }
         if sensitive {
@@ -1035,15 +1036,33 @@ fn section_heading(title: String) -> impl IntoElement {
         .text_color(move || theme().card_foreground)
 }
 
-fn summary_text(st: State) -> String {
-    if !st.loaded.get() {
-        return "正在读取审批记录…".into();
-    }
-    let pending = st.pending_count.get();
-    let history = st
-        .items
-        .with(|items| items.iter().filter(|item| item.status != "pending").count());
-    format!("待处理 {pending} 项 · 历史记录 {history} 项")
+fn summary_badges(st: State) -> AnyElement {
+    dynamic(move || {
+        if !st.loaded.get() {
+            return view().child(
+                text("正在读取审批记录…")
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+            );
+        }
+        let pending = st.pending_count.get();
+        let history = st
+            .items
+            .with(|items| items.iter().filter(|item| item.status != "pending").count());
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_badge(format!("待审批 {pending}"), || {
+                Tone::Warning
+            }))
+            .child(status_badge(format!("历史记录 {history}"), || {
+                Tone::Info
+            }))
+    })
 }
 
 fn content(st: State, wide: Memo<bool>) -> AnyElement {
@@ -1139,9 +1158,7 @@ fn approval_list(st: State, wide: Memo<bool>) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            text(move || summary_text(st))
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
+            summary_badges(st),
             action_group().child(icon_button(
                 Icon::Refresh,
                 "刷新审批列表".into(),

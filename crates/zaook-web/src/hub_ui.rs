@@ -104,7 +104,7 @@ pub(crate) fn classification_label(class: &str) -> &'static str {
 
 pub(crate) fn classification_tone(class: &str) -> Tone {
     match class {
-        "read" => Tone::Success,
+        "read" => Tone::Info,
         "write" => Tone::Warning,
         "sensitive_write" => Tone::Danger,
         _ => Tone::Muted,
@@ -113,7 +113,7 @@ pub(crate) fn classification_tone(class: &str) -> Tone {
 
 pub(crate) fn classification_view(class: &str) -> (&'static str, Tone) {
     match class {
-        "read" => ("只读", Tone::Success),
+        "read" => ("只读", Tone::Info),
         "write" => ("写入", Tone::Warning),
         "sensitive_write" => ("敏感写入", Tone::Danger),
         _ => ("未知风险", Tone::Muted),
@@ -122,8 +122,8 @@ pub(crate) fn classification_view(class: &str) -> (&'static str, Tone) {
 
 pub(crate) fn run_status(status: &str) -> (&'static str, Tone) {
     match status {
-        "queued" => ("排队中", Tone::Muted),
-        "running" => ("运行中", Tone::Info),
+        "queued" => ("排队中", Tone::Info),
+        "running" => ("运行中", Tone::Success),
         "waiting_approval" => ("待授权", Tone::Warning),
         "succeeded" => ("已完成", Tone::Success),
         "failed" => ("失败", Tone::Danger),
@@ -138,7 +138,7 @@ pub(crate) fn approval_status(status: &str) -> (&'static str, Tone) {
         "pending" => ("待处理", Tone::Warning),
         "approved" => ("已批准", Tone::Success),
         "denied" => ("已拒绝", Tone::Danger),
-        "expired" => ("已过期", Tone::Muted),
+        "expired" => ("已过期", Tone::Danger),
         _ => ("未知状态", Tone::Muted),
     }
 }

@@ -381,7 +381,7 @@ fn api_key_status_label(status: &str) -> String {
 fn api_key_status_tone(status: &str) -> Tone {
     match status {
         "active" => Tone::Success,
-        "expired" => Tone::Warning,
+        "expired" => Tone::Danger,
         "revoked" => Tone::Danger,
         _ => Tone::Muted,
     }
@@ -993,6 +993,34 @@ pub fn roles_card(state: &RolesCardState) -> View {
                     move || on_open_create(),
                 )),
         ))
+        .child(dynamic(move || {
+            let list = items.get();
+            if list.is_empty() {
+                return view();
+            }
+            let total = list.len() as u64;
+            let builtin = list.iter().filter(|role| role.builtin).count() as u64;
+            let custom = total.saturating_sub(builtin);
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(status_badge(
+                    nsh_core::t!("platform2_ui.rbac_roles_total", count = total),
+                    || Tone::Info,
+                ))
+                .child(status_badge(
+                    nsh_core::t!("platform2_ui.rbac_roles_builtin", count = builtin),
+                    || Tone::Info,
+                ))
+                .child(status_badge(
+                    nsh_core::t!("platform2_ui.rbac_roles_custom", count = custom),
+                    || Tone::Muted,
+                ))
+        }))
         .child(alert_view(message, is_error, error))
         .child(dynamic(move || {
             if loading.get() && items.get().is_empty() {
@@ -1390,6 +1418,34 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
                     move || on_open_create(),
                 )),
         ))
+        .child(dynamic(move || {
+            let list = items.get();
+            if list.is_empty() {
+                return view();
+            }
+            let active = list.iter().filter(|item| item.status == "active").count() as u64;
+            let expired = list.iter().filter(|item| item.status == "expired").count() as u64;
+            let revoked = list.iter().filter(|item| item.status == "revoked").count() as u64;
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(status_badge(
+                    nsh_core::t!("platform2_ui.rbac_api_keys_active", count = active),
+                    || Tone::Success,
+                ))
+                .child(status_badge(
+                    nsh_core::t!("platform2_ui.rbac_api_keys_expired", count = expired),
+                    || Tone::Danger,
+                ))
+                .child(status_badge(
+                    nsh_core::t!("platform2_ui.rbac_api_keys_revoked", count = revoked),
+                    || Tone::Danger,
+                ))
+        }))
         .child(alert_view(message, is_error, error))
         .child(dynamic(move || {
             if loading.get() && items.get().is_empty() {
@@ -1637,6 +1693,23 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
                 move || refresh_loader(),
             )),
         ))
+        .child(dynamic(move || {
+            let count = total.get();
+            if count == 0 {
+                return view();
+            }
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(status_badge(
+                    nsh_core::t!("rbac.login_logs_total", total = count),
+                    || Tone::Info,
+                ))
+        }))
         .child(toolbar(
             view()
                 .flex_col()
@@ -1725,7 +1798,9 @@ mod tests {
 
     use nsh_core::{ApproxTextEngine, Core, MountItem, NodeId, element::Root, platform::Os};
 
-    fn test_roles_state() -> (RolesCardState, Rc<Cell<Option<i64>>>, Rc<Cell<usize>>) {
+    type RolesStateFixture = (RolesCardState, Rc<Cell<Option<i64>>>, Rc<Cell<usize>>);
+
+    fn test_roles_state() -> RolesStateFixture {
         let deleted = Rc::new(Cell::new(None));
         let saved = Rc::new(Cell::new(0));
         let deleted_cb = deleted.clone();

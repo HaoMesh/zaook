@@ -269,6 +269,59 @@ impl State {
     }
 }
 
+fn summary_badges(state: State) -> AnyElement {
+    dynamic(move || {
+        let Some(data) = state.data.get() else {
+            return view();
+        };
+        let total = data.items.len();
+        let enabled = data.items.iter().filter(|item| item.enabled).count();
+        let connected = data
+            .items
+            .iter()
+            .filter(|item| item.enabled && matches!(item.status.as_str(), "verified" | "limited"))
+            .count();
+        let attention = data
+            .items
+            .iter()
+            .filter(|item| {
+                item.enabled
+                    && (matches!(item.status.as_str(), "invalid" | "error")
+                        || matches!(item.health.as_str(), "warning" | "critical")
+                        || item.token_days_left.is_some_and(|days| days <= 7)
+                        || item.days_left.is_some_and(|days| days <= 7)
+                        || item
+                            .quota_used
+                            .zip(item.quota_limit)
+                            .is_some_and(|(used, limit)| used >= limit))
+            })
+            .count();
+        let disabled = total.saturating_sub(enabled);
+        let mut row = view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_badge(format!("连接 {total}"), || Tone::Info))
+            .child(status_badge(format!("已连接 {connected}"), || {
+                Tone::Success
+            }));
+        if attention > 0 {
+            row = row.child(status_badge(format!("需关注 {attention}"), || {
+                Tone::Warning
+            }));
+        }
+        if disabled > 0 {
+            row = row.child(status_badge(format!("已停用 {disabled}"), || {
+                Tone::Muted
+            }));
+        }
+        row
+    })
+}
+
 pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
     let owner = Owner::current();
     let state = State {
@@ -318,7 +371,16 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(PAGE_GAP))
-        .child(toolbar(filters, actions))
+        .child(toolbar(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(8.0))
+                .child(summary_badges(state))
+                .child(filters),
+            actions,
+        ))
         .child(when(
             move || state.dialog.get().is_none() && !state.error.with(String::is_empty),
             move || error_state(move || state.error.get()),
@@ -421,6 +483,15 @@ fn check_status_label(status: &str) -> &'static str {
     }
 }
 
+fn check_status_tone(status: &str) -> Tone {
+    match status {
+        "verified" => Tone::Success,
+        "limited" => Tone::Warning,
+        "invalid" | "error" => Tone::Danger,
+        _ => Tone::Muted,
+    }
+}
+
 fn history_panel(state: State) -> View {
     let body = dynamic(move || {
         if !state.checks_error.with(String::is_empty) {
@@ -464,6 +535,8 @@ fn history_panel(state: State) -> View {
 
 fn check_history_row(check: &CheckRow) -> View {
     let (health, tone) = health_badge(&check.health);
+    let status_label = check_status_label(&check.status);
+    let status_tone = check_status_tone(&check.status);
     view()
         .w_full()
         .min_w(px(0.0))
@@ -472,7 +545,7 @@ fn check_history_row(check: &CheckRow) -> View {
         .items_center()
         .gap(px(8.0))
         .child(status_badge(health, move || tone))
-        .child(td_muted(check_status_label(&check.status)))
+        .child(status_badge(status_label, move || status_tone))
         .child(td_muted(stamp(check.checked_at)))
         .when(!check.detail.is_empty(), |v| {
             v.child(td_muted(check.detail.clone()))
@@ -485,12 +558,24 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
         .iter()
         .find(|(k, _)| *k == a.kind)
         .map_or("服务", |(_, label)| *label);
-    let mut detail = format!("{kind} · #{id}");
+    let mut detail = format!("#{id}");
     if !a.account.is_empty() {
         detail.push_str(" · ");
         detail.push_str(&a.account);
     }
-    let mut identity = column().child(td(a.name.clone())).child(td_muted(detail));
+    let mut identity = column()
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(td(a.name.clone()))
+                .child(status_badge(kind, || Tone::Info)),
+        )
+        .child(td_muted(detail));
     if !a.resource_scope.is_empty() {
         identity = identity.child(td_muted(format!("范围：{}", a.resource_scope)));
     }
@@ -500,7 +585,7 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
         "verified" => ("令牌有效", Tone::Success),
         "limited" => ("有效 · 区域读取受限", Tone::Warning),
         "invalid" => ("令牌失效或被拒绝", Tone::Danger),
-        "error" => ("验证失败，请重试", Tone::Warning),
+        "error" => ("验证失败，请重试", Tone::Danger),
         _ => ("未验证", Tone::Muted),
     };
     let mut status = column().child(status_badge(label, move || tone));
@@ -542,11 +627,19 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
         if !check.detail.is_empty() {
             status = status.child(td_muted(check.detail.clone()));
         }
-        status = status.child(td_muted(format!(
-            "{} · {}",
-            check_status_label(&check.status),
-            stamp(check.checked_at)
-        )));
+        let check_label = check_status_label(&check.status);
+        let check_tone = check_status_tone(&check.status);
+        status = status.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(status_badge(check_label, move || check_tone))
+                .child(td_muted(stamp(check.checked_at))),
+        );
     }
     let quota = quota_column(a);
     let mut actions = action_group().justify_end();
@@ -692,17 +785,17 @@ fn quota_column(a: &Account) -> View {
             ("5 小时", &usage.window, a.muse_window_active),
             ("本周", &usage.weekly, a.muse_weekly_active),
         ] {
-            let label = if active {
-                format!("{name}已用 {}%", period.used_percent)
+            if active {
+                col = col.child(td_muted(format!("{name}已用 {}%", period.used_percent)));
             } else {
-                format!("{name}快照已过期")
-            };
-            col = col
-                .child(td_muted(label))
-                .child(crate::hub_ui::muted_text(format!(
-                    "重置 {}",
-                    stamp(period.resets_at_ms / 1000)
-                )));
+                col = col.child(status_badge(format!("{name}快照已过期"), || {
+                    Tone::Danger
+                }));
+            }
+            col = col.child(crate::hub_ui::muted_text(format!(
+                "重置 {}",
+                stamp(period.resets_at_ms / 1000)
+            )));
         }
     }
     if let Some(r) = &a.api_rate {
@@ -751,7 +844,17 @@ fn mail_table(accounts: &[Mailbox], wide: bool) -> View {
             _ => ("等待同步", Tone::Muted),
         };
         let identity = column()
-            .child(td(format!("{} · {}", m.name, m.provider)))
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(td(m.name.clone()))
+                    .child(status_badge(m.provider.clone(), || Tone::Info)),
+            )
             .child(td_muted(m.email.clone()));
         let mut status = column().child(status_badge(label, move || tone));
         if let Some(ts) = m.last_sync_at {
@@ -768,7 +871,7 @@ fn mail_table(accounts: &[Mailbox], wide: bool) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            td(format!("邮局账号 · {}", accounts.len())),
+            status_badge(format!("邮局账号 {}", accounts.len()), || Tone::Info),
             button_secondary("管理邮箱".into(), || crate::navigate("mail/accounts")),
         ))
         .child(panel)

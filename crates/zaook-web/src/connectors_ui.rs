@@ -101,20 +101,6 @@ fn availability_badge(available: bool) -> View {
     )
 }
 
-fn category_tag(label: String) -> View {
-    view()
-        .px(px(8.0))
-        .py(px(2.0))
-        .rounded(px(999.0))
-        .bg(move || theme().muted)
-        .child(
-            text(label)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().muted_foreground),
-        )
-}
-
 fn stat_tile(label: &'static str, value: usize) -> View {
     view()
         .flex_1()
@@ -328,7 +314,7 @@ fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> View {
                 .text_color(move || theme().card_foreground),
         );
     if !category.trim().is_empty() {
-        title_row = title_row.child(category_tag(category));
+        title_row = title_row.child(status_badge(category, || Tone::Info));
     }
     title_row = title_row.child(availability_badge(available));
 
@@ -420,17 +406,43 @@ fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> View {
         .child(tools_body)
 }
 
-fn summary_text(st: State) -> String {
-    if !st.loaded.get() {
-        return "正在读取连接器目录…".into();
-    }
-    let (total, available) = st.items.with(|items| {
-        (
-            items.len(),
-            items.iter().filter(|connector| connector.available).count(),
-        )
-    });
-    format!("共 {total} 个连接器 · 可用 {available} 个")
+fn summary_badges(st: State) -> AnyElement {
+    dynamic(move || {
+        if !st.loaded.get() {
+            return view().child(td_muted("正在读取连接器目录…"));
+        }
+        let items = st.items.get();
+        let total = items.len();
+        let available = items.iter().filter(|connector| connector.available).count();
+        let approval_count = items
+            .iter()
+            .flat_map(|connector| connector.tools.iter())
+            .filter(|tool| tool.approval != "never")
+            .count();
+        let unavailable_count = items
+            .iter()
+            .flat_map(|connector| connector.tools.iter())
+            .filter(|tool| !tool.available)
+            .count();
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(status_badge(format!("连接器 {total}"), || Tone::Info))
+            .child(status_badge(format!("可用 {available}"), || {
+                Tone::Success
+            }))
+            .child(status_badge(format!("需审批 {approval_count}"), || {
+                Tone::Warning
+            }))
+            .child(status_badge(
+                format!("无权限 {unavailable_count}"),
+                || Tone::Danger,
+            ))
+    })
 }
 
 fn content(st: State, wide: Memo<bool>) -> AnyElement {
@@ -503,9 +515,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            text(move || summary_text(st))
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
+            summary_badges(st),
             action_group().child(icon_button(
                 Icon::Refresh,
                 "刷新连接器目录".into(),
