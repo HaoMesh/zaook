@@ -1,4 +1,4 @@
-//! 工具箱页面（Page::Toolbox）：网络检测、系统清理与 Supervisor 进程管理。
+//! 工具箱页面（Page::Toolbox）：网络检测、系统清理、Supervisor 进程管理与系统配置（Hosts / Swap）。
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -15,7 +15,7 @@ use crate::ui::{
 };
 use crate::ui_layout::{
     SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
-    loading_state, page_shell, table_panel,
+    loading_state, page_shell, table_head, table_panel, table_row, td, td_mono, td_muted, th,
 };
 
 const API: &str = "/api/v1/toolbox";
@@ -165,6 +165,45 @@ struct SupervisorActionData {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
+struct HostsEntry {
+    ip: String,
+    hosts: Vec<String>,
+    comment: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct HostsData {
+    path: String,
+    content: String,
+    entries: Vec<HostsEntry>,
+    size_bytes: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct SwapDevice {
+    path: String,
+    kind: String,
+    size_bytes: u64,
+    used_bytes: u64,
+    priority: i32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct SwapStatus {
+    total_bytes: u64,
+    used_bytes: u64,
+    free_bytes: u64,
+    managed_path: String,
+    managed_active: bool,
+    tools_available: bool,
+    devices: Vec<SwapDevice>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
 struct AppPlanView {
     plan_id: String,
     app_id: String,
@@ -222,6 +261,7 @@ enum ToolboxTab {
     Network,
     Cleanup,
     Supervisor,
+    System,
 }
 
 impl ToolboxTab {
@@ -230,6 +270,7 @@ impl ToolboxTab {
             Self::Network => "toolbox.tab_network",
             Self::Cleanup => "toolbox.tab_cleanup",
             Self::Supervisor => "toolbox.tab_supervisor",
+            Self::System => "toolbox.tab_system",
         }
     }
 }
@@ -273,6 +314,19 @@ struct ToolboxState {
     sup_busy: Signal<bool>,
     sup_confirm: Signal<Option<(String, &'static str)>>,
     install_plan: Signal<Option<AppPlanView>>,
+    hosts: Signal<Option<HostsData>>,
+    hosts_content: Signal<String>,
+    hosts_loading: Signal<bool>,
+    hosts_busy: Signal<bool>,
+    hosts_error: Message,
+    hosts_notice: Message,
+    swap: Signal<Option<SwapStatus>>,
+    swap_loading: Signal<bool>,
+    swap_busy: Signal<bool>,
+    swap_size: Signal<String>,
+    swap_error: Message,
+    swap_notice: Message,
+    swap_confirm: Signal<bool>,
 }
 
 impl ToolboxState {
@@ -315,6 +369,19 @@ impl ToolboxState {
             sup_busy: signal(false),
             sup_confirm: signal(None),
             install_plan: signal(None),
+            hosts: signal(None),
+            hosts_content: signal(String::new()),
+            hosts_loading: signal(false),
+            hosts_busy: signal(false),
+            hosts_error: signal(None),
+            hosts_notice: signal(None),
+            swap: signal(None),
+            swap_loading: signal(false),
+            swap_busy: signal(false),
+            swap_size: signal("2048".to_string()),
+            swap_error: signal(None),
+            swap_notice: signal(None),
+            swap_confirm: signal(false),
         }
     }
 
@@ -327,6 +394,14 @@ impl ToolboxState {
             ToolboxTab::Cleanup if self.preview.get_untracked().is_none() => self.load_preview(),
             ToolboxTab::Supervisor if self.status.get_untracked().is_none() => {
                 self.load_supervisor()
+            }
+            ToolboxTab::System => {
+                if self.hosts.get_untracked().is_none() {
+                    self.load_hosts();
+                }
+                if self.swap.get_untracked().is_none() {
+                    self.load_swap();
+                }
             }
             _ => {}
         }
@@ -728,6 +803,143 @@ impl ToolboxState {
         });
     }
 
+    fn load_hosts(self) {
+        if self.hosts_loading.get_untracked() {
+            return;
+        }
+        self.hosts_loading.set(true);
+        self.hosts_error.set(None);
+        spawn(async move {
+            let result = crate::api_get_authed::<HostsData>(&format!("{API}/hosts")).await;
+            self.hosts_loading.set(false);
+            match result {
+                Ok(data) => {
+                    self.hosts_content.set(data.content.clone());
+                    self.hosts.set(Some(data));
+                }
+                Err(error) => self.hosts_error.set(Some(SharedString::from(error))),
+            }
+        });
+    }
+
+    fn save_hosts(self) {
+        if self.hosts_busy.get_untracked() || read_only() {
+            return;
+        }
+        let content = self.hosts_content.get_untracked();
+        self.hosts_busy.set(true);
+        self.hosts_error.set(None);
+        self.hosts_notice.set(None);
+        spawn(async move {
+            let result = crate::api_put_authed::<HostsData>(
+                &format!("{API}/hosts"),
+                &json!({"content": content}),
+            )
+            .await;
+            self.hosts_busy.set(false);
+            match result {
+                Ok(data) => {
+                    self.hosts_content.set(data.content.clone());
+                    self.hosts.set(Some(data));
+                    self.hosts_notice.set(Some(SharedString::from(nsh_core::t!(
+                        "toolbox.hosts_saved"
+                    ))));
+                }
+                Err(error) => self.hosts_error.set(Some(SharedString::from(error))),
+            }
+        });
+    }
+
+    fn load_swap(self) {
+        if self.swap_loading.get_untracked() {
+            return;
+        }
+        self.swap_loading.set(true);
+        self.swap_error.set(None);
+        spawn(async move {
+            let result = crate::api_get_authed::<SwapStatus>(&format!("{API}/swap")).await;
+            self.swap_loading.set(false);
+            match result {
+                Ok(data) => self.swap.set(Some(data)),
+                Err(error) => self.swap_error.set(Some(SharedString::from(error))),
+            }
+        });
+    }
+
+    fn select_swap_size(self, size: &'static str) {
+        self.swap_size.set(size.to_string());
+    }
+
+    fn create_swap(self) {
+        if self.swap_busy.get_untracked() || read_only() {
+            return;
+        }
+        let raw = self.swap_size.get_untracked().trim().to_string();
+        let Ok(size_mb) = raw.parse::<u32>() else {
+            self.swap_error.set(Some(SharedString::from(nsh_core::t!(
+                "toolbox.swap_invalid_size"
+            ))));
+            return;
+        };
+        if !(128..=16384).contains(&size_mb) {
+            self.swap_error.set(Some(SharedString::from(nsh_core::t!(
+                "toolbox.swap_invalid_size"
+            ))));
+            return;
+        }
+        self.swap_error.set(None);
+        self.swap_notice.set(None);
+        self.swap_busy.set(true);
+        spawn(async move {
+            let result = crate::api_post_authed::<SwapStatus>(
+                &format!("{API}/swap"),
+                &json!({"size_mb": size_mb}),
+            )
+            .await;
+            self.swap_busy.set(false);
+            match result {
+                Ok(data) => {
+                    self.swap.set(Some(data));
+                    self.swap_notice.set(Some(SharedString::from(nsh_core::t!(
+                        "toolbox.swap_created",
+                        mb = size_mb
+                    ))));
+                }
+                Err(error) => self.swap_error.set(Some(SharedString::from(error))),
+            }
+        });
+    }
+
+    fn request_remove_swap(self) {
+        if self.swap_busy.get_untracked() || read_only() {
+            return;
+        }
+        self.swap_confirm.set(true);
+    }
+
+    fn remove_swap(self) {
+        if self.swap_busy.get_untracked() || read_only() {
+            return;
+        }
+        self.swap_confirm.set(false);
+        self.swap_error.set(None);
+        self.swap_notice.set(None);
+        self.swap_busy.set(true);
+        spawn(async move {
+            let result = crate::api_delete_ok_authed(&format!("{API}/swap")).await;
+            self.swap_busy.set(false);
+            match result {
+                Ok(()) => {
+                    self.swap_notice.set(Some(SharedString::from(nsh_core::t!(
+                        "toolbox.swap_removed"
+                    ))));
+                    self.load_swap();
+                }
+                Err(error) => self.swap_error.set(Some(SharedString::from(error))),
+            }
+        });
+    }
+
     fn goto_apps(self) {
         crate::navigate("apps");
     }
@@ -769,6 +981,12 @@ fn page_view(state: ToolboxState) -> View {
                 .get()
                 .map(|_| supervisor_confirm_modal(state).into_element())
         }))
+        .child(dynamic(move || {
+            state
+                .swap_confirm
+                .get()
+                .then(|| swap_remove_confirm_modal(state).into_element())
+        }))
 }
 
 fn body_view(state: ToolboxState, narrow: Memo<bool>) -> View {
@@ -791,7 +1009,8 @@ fn body_view(state: ToolboxState, narrow: Memo<bool>) -> View {
                         chip_group()
                             .child(tab_chip(state, ToolboxTab::Network))
                             .child(tab_chip(state, ToolboxTab::Cleanup))
-                            .child(tab_chip(state, ToolboxTab::Supervisor)),
+                            .child(tab_chip(state, ToolboxTab::Supervisor))
+                            .child(tab_chip(state, ToolboxTab::System)),
                     )
                     .child(when(read_only, move || {
                         text(nsh_core::t!("toolbox.readonly_hint"))
@@ -804,6 +1023,7 @@ fn body_view(state: ToolboxState, narrow: Memo<bool>) -> View {
             ToolboxTab::Network => network_view(state).into_element(),
             ToolboxTab::Cleanup => cleanup_view(state, narrow).into_element(),
             ToolboxTab::Supervisor => supervisor_view(state, narrow).into_element(),
+            ToolboxTab::System => system_view(state).into_element(),
         }))
 }
 
@@ -2168,6 +2388,365 @@ fn install_plan_modal(state: ToolboxState, plan: AppPlanView) -> impl IntoElemen
     )
 }
 
+// ---------------------------------------------------------------------------
+// 系统配置：Hosts 与 Swap
+// ---------------------------------------------------------------------------
+
+fn system_view(state: ToolboxState) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(12.0))
+        .child(section_heading(
+            "toolbox.system_title",
+            "toolbox.system_desc",
+        ))
+        .child(hosts_card(state))
+        .child(swap_card(state))
+}
+
+fn hosts_card(state: ToolboxState) -> View {
+    let disabled = move || state.hosts_busy.get() || read_only();
+    let entries_count = move || {
+        state
+            .hosts
+            .with(|data| data.as_ref().map(|d| d.entries.len()).unwrap_or(0))
+    };
+    card()
+        .w_full()
+        .gap(px(10.0))
+        .child(section_heading("toolbox.hosts_title", "toolbox.hosts_desc"))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(move || {
+                        state
+                            .hosts
+                            .with(|data| data.as_ref().map(|d| d.path.clone()).unwrap_or_default())
+                    })
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(status_badge(
+                    move || nsh_core::t!("toolbox.hosts_entries", n = entries_count()).to_string(),
+                    || Tone::Muted,
+                )),
+        )
+        .child(
+            text_field(
+                nsh_core::t!("toolbox.hosts_placeholder").to_string(),
+                state.hosts_content,
+                move |value| state.hosts_content.set(value),
+            )
+            .multiline(true)
+            .h(px(180.0)),
+        )
+        .child(
+            action_group()
+                .child(button_secondary_state(
+                    nsh_core::t!("toolbox.hosts_refresh"),
+                    move || state.hosts_loading.get() || state.hosts_busy.get(),
+                    move || state.load_hosts(),
+                ))
+                .child(button_primary_state(
+                    move || {
+                        SharedString::from(if state.hosts_busy.get() {
+                            nsh_core::t!("common.saving").to_string()
+                        } else {
+                            nsh_core::t!("toolbox.hosts_save").to_string()
+                        })
+                    },
+                    disabled,
+                    move || state.save_hosts(),
+                )),
+        )
+        .child(dynamic(move || {
+            state
+                .hosts_error
+                .get()
+                .map(|error| error_state(error).into_element())
+        }))
+        .child(dynamic(move || {
+            state
+                .hosts_notice
+                .get()
+                .map(|notice| inline_alert(notice, || Tone::Success).into_element())
+        }))
+        .child(dynamic(move || {
+            let entries = state
+                .hosts
+                .with(|data| data.as_ref().map(|d| d.entries.clone()).unwrap_or_default());
+            Some(hosts_entries_view(&entries).into_element())
+        }))
+}
+
+fn fixed_cell(content: impl IntoElement, width: f32) -> View {
+    view().w(px(width)).flex_none().child(content)
+}
+
+fn grow_cell(content: impl IntoElement) -> View {
+    view().flex_1().min_w(px(0.0)).child(content)
+}
+
+fn hosts_entries_view(entries: &[HostsEntry]) -> View {
+    if entries.is_empty() {
+        return empty_state(nsh_core::t!("toolbox.hosts_empty"), None, None);
+    }
+    table_panel()
+        .w_full()
+        .child(
+            table_head()
+                .child(fixed_cell(th(nsh_core::t!("toolbox.hosts_col_ip")), 140.0))
+                .child(grow_cell(th(nsh_core::t!("toolbox.hosts_col_names"))))
+                .child(fixed_cell(
+                    th(nsh_core::t!("toolbox.hosts_col_comment")),
+                    160.0,
+                )),
+        )
+        .children(entries.iter().map(|entry| {
+            let ip = entry.ip.clone();
+            let names = entry.hosts.join(" ");
+            let comment = entry.comment.clone();
+            table_row()
+                .child(fixed_cell(td_mono(ip), 140.0))
+                .child(grow_cell(td(names)))
+                .child(fixed_cell(td_muted(comment), 160.0))
+        }))
+}
+
+fn swap_card(state: ToolboxState) -> View {
+    let create_disabled = move || {
+        state.swap_busy.get()
+            || read_only()
+            || state.swap.with(|data| {
+                !data
+                    .as_ref()
+                    .is_some_and(|swap| swap.tools_available && !swap.managed_active)
+            })
+    };
+    let remove_disabled = move || state.swap_busy.get() || read_only();
+    let chips: &[(&str, &'static str)] = &[
+        ("512", "toolbox.swap_chip_512"),
+        ("1024", "toolbox.swap_chip_1024"),
+        ("2048", "toolbox.swap_chip_2048"),
+        ("4096", "toolbox.swap_chip_4096"),
+    ];
+    let mut chip_bar = chip_group();
+    for &(size, label_key) in chips {
+        chip_bar = chip_bar.child(filter_chip(
+            nsh_core::t!(label_key).to_string(),
+            move || state.swap_size.with(|raw| raw == size),
+            move || state.select_swap_size(size),
+        ));
+    }
+    card()
+        .w_full()
+        .gap(px(10.0))
+        .child(section_heading("toolbox.swap_title", "toolbox.swap_desc"))
+        .child(dynamic(move || {
+            let swap = state.swap.get().unwrap_or_default();
+            let managed_active = swap.managed_active;
+            let mut block = view().w_full().flex_col().gap(px(8.0)).child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(kv_row(
+                        nsh_core::t!("toolbox.swap_total").to_string(),
+                        fmt_bytes(swap.total_bytes),
+                    ))
+                    .child(kv_row(
+                        nsh_core::t!("toolbox.swap_used").to_string(),
+                        fmt_bytes(swap.used_bytes),
+                    ))
+                    .child(kv_row(
+                        nsh_core::t!("toolbox.swap_free").to_string(),
+                        fmt_bytes(swap.free_bytes),
+                    ))
+                    .child(kv_row(
+                        nsh_core::t!("toolbox.swap_managed_path").to_string(),
+                        swap.managed_path.clone(),
+                    ))
+                    .child(status_badge(
+                        if managed_active {
+                            nsh_core::t!("toolbox.swap_managed_active").to_string()
+                        } else {
+                            nsh_core::t!("toolbox.swap_managed_inactive").to_string()
+                        },
+                        move || {
+                            if managed_active {
+                                Tone::Success
+                            } else {
+                                Tone::Muted
+                            }
+                        },
+                    )),
+            );
+            if !swap.tools_available {
+                block = block.child(inline_alert(
+                    nsh_core::t!("toolbox.swap_tools_missing_hint"),
+                    || Tone::Warning,
+                ));
+            }
+            block.child(swap_devices_view(&swap.devices)).into_element()
+        }))
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    text(nsh_core::t!("toolbox.swap_create_desc"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(chip_bar)
+                .child(form_grid().child(form_cell(field_group(
+                    nsh_core::t!("toolbox.swap_size").to_string(),
+                    text_field(
+                        nsh_core::t!("toolbox.swap_size_placeholder").to_string(),
+                        state.swap_size,
+                        move |value| state.swap_size.set(value),
+                    ),
+                    Some(nsh_core::t!("toolbox.swap_size_hint").to_string()),
+                ))))
+                .child(
+                    action_group()
+                        .child(button_secondary_state(
+                            nsh_core::t!("toolbox.swap_refresh"),
+                            move || state.swap_loading.get() || state.swap_busy.get(),
+                            move || state.load_swap(),
+                        ))
+                        .child(button_primary_state(
+                            move || {
+                                SharedString::from(if state.swap_busy.get() {
+                                    nsh_core::t!("toolbox.swap_creating").to_string()
+                                } else {
+                                    nsh_core::t!("toolbox.swap_create").to_string()
+                                })
+                            },
+                            create_disabled,
+                            move || state.create_swap(),
+                        ))
+                        .child(dynamic(move || {
+                            state
+                                .swap
+                                .with(|s| s.as_ref().is_some_and(|s| s.managed_active))
+                                .then(|| {
+                                    button_danger_outline(
+                                        nsh_core::t!("toolbox.swap_remove"),
+                                        remove_disabled,
+                                        move || state.request_remove_swap(),
+                                    )
+                                    .into_element()
+                                })
+                        })),
+                ),
+        )
+        .child(dynamic(move || {
+            state
+                .swap_error
+                .get()
+                .map(|error| error_state(error).into_element())
+        }))
+        .child(dynamic(move || {
+            state
+                .swap_notice
+                .get()
+                .map(|notice| inline_alert(notice, || Tone::Success).into_element())
+        }))
+}
+
+fn swap_devices_view(devices: &[SwapDevice]) -> View {
+    if devices.is_empty() {
+        return empty_state(nsh_core::t!("toolbox.swap_devices_empty"), None, None);
+    }
+    table_panel()
+        .w_full()
+        .child(
+            table_head()
+                .child(grow_cell(th(nsh_core::t!("toolbox.swap_col_path"))))
+                .child(fixed_cell(th(nsh_core::t!("toolbox.swap_col_kind")), 90.0))
+                .child(fixed_cell(th(nsh_core::t!("toolbox.swap_col_size")), 100.0))
+                .child(fixed_cell(th(nsh_core::t!("toolbox.swap_col_used")), 100.0))
+                .child(fixed_cell(
+                    th(nsh_core::t!("toolbox.swap_col_priority")),
+                    70.0,
+                )),
+        )
+        .children(devices.iter().map(|device| {
+            let path = device.path.clone();
+            let kind = device.kind.clone();
+            let size = fmt_bytes(device.size_bytes);
+            let used = fmt_bytes(device.used_bytes);
+            let priority = device.priority.to_string();
+            table_row()
+                .child(grow_cell(td_mono(path)))
+                .child(fixed_cell(td_muted(kind), 90.0))
+                .child(fixed_cell(td(size), 100.0))
+                .child(fixed_cell(td(used), 100.0))
+                .child(fixed_cell(td_muted(priority), 70.0))
+        }))
+}
+
+fn swap_remove_confirm_modal(state: ToolboxState) -> impl IntoElement {
+    let on_close: Rc<dyn Fn()> = Rc::new(move || {
+        if !state.swap_busy.get_untracked() {
+            state.swap_confirm.set(false);
+        }
+    });
+    let cancel = on_close.clone();
+    let path = state.swap.with(|data| {
+        data.as_ref()
+            .map(|s| s.managed_path.clone())
+            .unwrap_or_default()
+    });
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(
+            text(nsh_core::t!("toolbox.swap_confirm_desc", path = path))
+                .text_size(px(13.0))
+                .text_color(move || theme().foreground),
+        )
+        .child(inline_alert(
+            nsh_core::t!("toolbox.swap_confirm_warning"),
+            || Tone::Danger,
+        ));
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            move || state.swap_busy.get(),
+            move || cancel(),
+        ))
+        .child(button_danger_outline(
+            nsh_core::t!("toolbox.swap_confirm_btn"),
+            move || state.swap_busy.get() || read_only(),
+            move || state.remove_swap(),
+        ));
+    modal_frame(
+        ModalFrame::new(
+            nsh_core::t!("toolbox.swap_confirm_title"),
+            480.0,
+            on_close,
+            body,
+        )
+        .footer(footer),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2426,6 +3005,80 @@ mod tests {
         assert!(has(&changes, "toolbox.supervisor_confirm_btn"));
     }
 
+    #[component]
+    pub(super) fn SystemSurface() -> impl IntoElement {
+        let state = ToolboxState::new();
+        state.tab.set(ToolboxTab::System);
+        state.hosts.set(Some(HostsData {
+            path: "/etc/hosts".into(),
+            content: "127.0.0.1 localhost # loopback\n".into(),
+            entries: vec![HostsEntry {
+                ip: "127.0.0.1".into(),
+                hosts: vec!["localhost".into()],
+                comment: "loopback".into(),
+            }],
+            size_bytes: 32,
+        }));
+        state
+            .hosts_content
+            .set("127.0.0.1 localhost # loopback\n".to_string());
+        state.swap.set(Some(SwapStatus {
+            total_bytes: 2 * 1024 * 1024 * 1024,
+            used_bytes: 100 * 1024 * 1024,
+            free_bytes: 2 * 1024 * 1024 * 1024 - 100 * 1024 * 1024,
+            managed_path: "/swapfile".into(),
+            managed_active: true,
+            tools_available: true,
+            devices: vec![
+                SwapDevice {
+                    path: "/dev/sdc".into(),
+                    kind: "partition".into(),
+                    size_bytes: 2 * 1024 * 1024 * 1024,
+                    used_bytes: 100 * 1024 * 1024,
+                    priority: -2,
+                },
+                SwapDevice {
+                    path: "/swapfile".into(),
+                    kind: "file".into(),
+                    size_bytes: 512 * 1024 * 1024,
+                    used_bytes: 0,
+                    priority: -3,
+                },
+            ],
+        }));
+        page_view(state)
+    }
+
+    #[test]
+    fn rendered_system_tab_shows_hosts_swap_and_opens_remove_confirm() {
+        let size = Size::new(Points(1280.0), Points(800.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<SystemSurface>(|| ()));
+        let mounted = core.commit().unwrap().items;
+        assert!(has(&mounted, "toolbox.tab_system"));
+        assert!(has(&mounted, "toolbox.hosts_title"));
+        assert!(has(&mounted, "/etc/hosts"));
+        assert!(has(&mounted, "127.0.0.1"));
+        assert!(has(&mounted, "loopback"));
+        assert!(has(&mounted, "toolbox.hosts_save"));
+        assert!(has(&mounted, "toolbox.swap_title"));
+        assert!(has(&mounted, "/swapfile"));
+        assert!(has(&mounted, "/dev/sdc"));
+        assert!(has(&mounted, "2.0 GB"));
+        assert!(has(&mounted, "toolbox.swap_chip_512"));
+        assert!(has(&mounted, "toolbox.swap_create"));
+        assert!(has(&mounted, "toolbox.swap_remove"));
+        press_text(&mut core, &mounted, "toolbox.swap_remove");
+        let changes = core.commit().unwrap().items;
+        assert!(has(&changes, "toolbox.swap_confirm_title"));
+        assert!(has(&changes, "toolbox.swap_confirm_btn"));
+    }
+
     #[test]
     fn selection_sync_only_keeps_available_items() {
         crate::with_page_owner(|| {
@@ -2497,5 +3150,17 @@ mod narrow_tests {
         let mounted = core.commit().unwrap().items;
         assert!(has(&mounted, "web"));
         assert!(has(&mounted, "toolbox.supervisor_start"));
+
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<super::tests::SystemSurface>(|| ()));
+        let mounted = core.commit().unwrap().items;
+        assert!(has(&mounted, "toolbox.hosts_title"));
+        assert!(has(&mounted, "toolbox.swap_title"));
+        assert!(has(&mounted, "toolbox.swap_remove"));
     }
 }
