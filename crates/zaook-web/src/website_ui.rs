@@ -265,6 +265,7 @@ pub struct WebsiteState {
     pub app_busy: Signal<i64>,
     pub runtimes: Signal<RuntimeInventory>,
     pub kind_filter: Signal<String>,
+    pub nginx_busy: Signal<bool>,
 }
 
 impl WebsiteState {
@@ -284,7 +285,32 @@ impl WebsiteState {
             app_busy: signal(0),
             runtimes: signal(RuntimeInventory::default()),
             kind_filter: signal("static".to_string()),
+            nginx_busy: signal(false),
         }
+    }
+
+    fn nginx_action(self, action: &'static str) {
+        if self.nginx_busy.get_untracked() {
+            return;
+        }
+        self.nginx_busy.set(true);
+        self.error.set(None);
+        self.notice.set(None);
+        crate::spawn_root(self.owner, async move {
+            let path = format!("/api/v1/website/nginx/{action}");
+            let res: Result<Value, String> = crate::api_post_authed(&path, &json!({})).await;
+            self.nginx_busy.set(false);
+            match res {
+                Ok(body) => {
+                    let message = body["data"]["message"]
+                        .as_str()
+                        .unwrap_or("website.nginx_action_ok");
+                    self.notice
+                        .set(Some(SharedString::from(message.to_string())));
+                }
+                Err(e) => self.error.set(Some(SharedString::from(e))),
+            }
+        });
     }
 
     fn select_kind(self, kind: &'static str) {
@@ -799,6 +825,16 @@ fn body_view(state: WebsiteState) -> View {
         .child(toolbar(
             nginx_strip,
             action_group()
+                .child(button_secondary_state(
+                    t!("website.nginx_test_btn"),
+                    move || state.nginx_busy.get(),
+                    move || state.nginx_action("test"),
+                ))
+                .child(button_secondary_state(
+                    t!("website.nginx_reload_btn"),
+                    move || state.nginx_busy.get(),
+                    move || state.nginx_action("reload"),
+                ))
                 .child(button_secondary_state(
                     nsh_core::t!("common.refresh"),
                     move || loading.get(),

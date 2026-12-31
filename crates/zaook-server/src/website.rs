@@ -52,6 +52,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/website/{id}/config", get(config).put(update))
         .route("/website/{id}/logs", get(site_logs))
         .route("/website/{id}/app/logs", get(app_logs))
+        .route("/website/nginx/test", post(nginx_test_handler))
+        .route("/website/nginx/reload", post(nginx_reload_handler))
 }
 
 type Reply<T = Value> = Result<Json<ApiResponse<T>>, AppError>;
@@ -1169,6 +1171,56 @@ async fn enable(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<Websit
 
 async fn disable(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<Website> {
     set_enabled(access, id, false).await
+}
+
+#[derive(Serialize)]
+struct NginxActionResult {
+    ok: bool,
+    version: String,
+    running: bool,
+    message: String,
+}
+
+async fn nginx_action(access: FileAccess, action: &'static str) -> Reply<NginxActionResult> {
+    let started = Instant::now();
+    let paths = WebsitePaths::from_env();
+    let result = async {
+        let _guard = SITE_CHANGES.lock().await;
+        let data = tokio::task::spawn_blocking(move || {
+            if action == "website.nginx.test" {
+                nginx_test(&paths)?;
+            } else {
+                test_and_reload(&paths)?;
+            }
+            let status = nginx_status(&paths);
+            Ok::<_, AppError>(NginxActionResult {
+                ok: true,
+                version: status.version,
+                running: status.running,
+                message: if action == "website.nginx.test" {
+                    "nginx -t 校验通过".to_string()
+                } else {
+                    "配置校验通过，Nginx 已重载".to_string()
+                },
+            })
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+        Ok::<_, AppError>(data)
+    }
+    .await;
+    let data = access
+        .audited(action, "nginx", json!({"action":action}), started, result)
+        .await?;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn nginx_test_handler(access: FileAccess) -> Reply<NginxActionResult> {
+    nginx_action(access, "website.nginx.test").await
+}
+
+async fn nginx_reload_handler(access: FileAccess) -> Reply<NginxActionResult> {
+    nginx_action(access, "website.nginx.reload").await
 }
 
 #[cfg(test)]
