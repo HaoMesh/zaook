@@ -1524,6 +1524,10 @@ fn logs_tab(ed: WebsiteEditor) -> View {
     let ban_error = signal(None::<String>);
     let ban_notice = signal(None::<SharedString>);
     let ban_preview = signal(None::<(String, String)>);
+    let clear_busy = signal(false);
+    let clear_error = signal(None::<String>);
+    let clear_notice = signal(None::<SharedString>);
+    let clear_confirm = signal(false);
     let request_ban = move |ip: String, confirm: bool| {
         if ban_busy.get_untracked() {
             return;
@@ -1579,6 +1583,29 @@ fn logs_tab(ed: WebsiteEditor) -> View {
             loading.set(false);
         });
     };
+    let request_clear = move || {
+        if clear_busy.get_untracked() || read_only() {
+            return;
+        }
+        clear_busy.set(true);
+        clear_error.set(None);
+        clear_notice.set(None);
+        crate::spawn_root(owner, async move {
+            let result: Result<(), String> =
+                crate::api_delete_ok_authed(&format!("/api/v1/website/{id}/logs")).await;
+            clear_busy.set(false);
+            clear_confirm.set(false);
+            match result {
+                Ok(()) => {
+                    clear_notice.set(Some(SharedString::from(
+                        t!("website.logs_cleared").to_string(),
+                    )));
+                    fetch();
+                }
+                Err(err) => clear_error.set(Some(err)),
+            }
+        });
+    };
     fetch();
     set_interval(Duration::from_secs(3), move || {
         if live.get_untracked() {
@@ -1601,6 +1628,21 @@ fn logs_tab(ed: WebsiteEditor) -> View {
             move || {
                 inline_alert(
                     move || ban_notice.get().map(|n| n.to_string()).unwrap_or_default(),
+                    || Tone::Success,
+                )
+            },
+        ))
+        .child(dynamic(move || clear_error.get().map(error_state)))
+        .child(when(
+            move || clear_notice.get().is_some(),
+            move || {
+                inline_alert(
+                    move || {
+                        clear_notice
+                            .get()
+                            .map(|n| n.to_string())
+                            .unwrap_or_default()
+                    },
                     || Tone::Success,
                 )
             },
@@ -1667,6 +1709,37 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                 )
             },
         ))
+        .child(when(
+            move || clear_confirm.get(),
+            move || {
+                let on_close: Rc<dyn Fn()> = Rc::new(move || clear_confirm.set(false));
+                let cancel = on_close.clone();
+                let body = stack()
+                    .child(text(t!("website.logs_clear_desc")))
+                    .child(inline_alert(t!("website.logs_clear_confirm"), || {
+                        Tone::Warning
+                    }));
+                let footer = view()
+                    .w_full()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(button_secondary_state(
+                        t!("common.cancel"),
+                        move || clear_busy.get(),
+                        move || cancel(),
+                    ))
+                    .child(button_primary_state(
+                        t!("website.logs_clear_confirm_btn"),
+                        move || clear_busy.get(),
+                        request_clear,
+                    ));
+                modal_frame(
+                    ModalFrame::new(t!("website.logs_clear_title"), 460.0, on_close, body)
+                        .footer(footer),
+                )
+            },
+        ))
         .child(dynamic(move || logs.with(traffic_table)))
         .child(toolbar(
             chip_group()
@@ -1686,6 +1759,11 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                     t!("common.refresh"),
                     move || loading.get(),
                     fetch,
+                ))
+                .child(button_secondary_state(
+                    t!("website.logs_clear"),
+                    move || read_only() || clear_busy.get(),
+                    move || clear_confirm.set(true),
                 )),
         ))
         .child(text_field(t!("website.filter"), query, move |v| {

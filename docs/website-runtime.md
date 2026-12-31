@@ -227,6 +227,7 @@ export KEY='VALUE'
 | POST | `/websites/{id}/app/{action}` | `websites.manage` | `start` / `stop` / `restart`，返回 `AppStateItem { id, state }` |
 | GET | `/website/{id}/app/logs` | `website.read` | 可选 `?lines=`（默认 200，夹在 1..=500），返回 `AppLogs { unit, lines }` |
 | POST | `/website/waf/test` | `website.manage` | 本地预览固定 WAF 规则命中，返回 `WafTestResult { blocked, status, rule }`，不发起真实请求 |
+| DELETE | `/website/{id}/logs` | `website.manage` | 原地清空该站点访问与错误日志，返回 `{"access_bytes": u64, "error_bytes": u64}`（清理前字节数） |
 
 `GET /websites` 的 `WebsiteList` 新增 `apps: Vec<AppStateItem>`，仅包含运行时站点，顺序与 `items` 一致。`systemctl is-active -- <unit...>` 批量查询，状态为 `active|inactive|failed|activating|deactivating|reloading|unknown|unavailable`；二进制缺失或执行失败时全部为 `unavailable`。`journalctl -u <unit> -n <lines> --no-pager -o short-iso` 输出截断 256 KiB、最多保留最后 500 行。
 
@@ -234,6 +235,21 @@ export KEY='VALUE'
 
 - `ZAOOK_PHP_FPM_DIR`（默认 `/run/php`）：递归扫描 `php*fpm*.sock` 与 `php-fpm*.sock`，生成 `unix:<绝对路径>` 并按值排序去重，如 `PHP 8.3-FPM`、`PHP-FPM (www)`。
 - `ZAOOK_BIN_DIRS`（冒号分隔，默认 `/usr/local/bin:/usr/bin:/bin:/opt/bin`）：扫描可执行文件生成 `label · <绝对路径>`，匹配 `node`/`nodejs`/`node[0-9]*`、`python3`/`python3.[0-9]*`/`python`、`go`/`go[0-9]*`，每类最多 12 项。
+
+### 站点日志清空 `DELETE /website/{id}/logs`
+
+对标宝塔面板的「清空日志」，用于在排查或处置 WAF 攻击后重置单个站点的访问与错误日志。`GET /website/{id}/logs` 仍需 `website.read`，`DELETE` 需 `website.manage`（只读角色不可清空），审计动作 `website.logs.clear`，target 为 `<站点名>/<id>`，detail 含清理前 `access_bytes`、`error_bytes` 与 `id`。
+
+| 项目 | 说明 |
+| --- | --- |
+| 处理范围 | 仅 `/var/log/nginx/zaook-<id>-access.log` 与 `/var/log/nginx/zaook-<id>-error.log` 两个固定路径；`id` 先经 `get_site` 确认存在，不存在返回 404 `website_not_found` |
+| 截断方式 | 以 `O_NOFOLLOW` 打开后 `set_len(0)` **原地截断**，不删除、不 `rename`；因此无需 `nginx -s reopen`，Nginx 持有旧 fd 仍继续写入同一 inode，不会写到已取消链接的隐藏文件 |
+| 容错 | 日志不存在视为 0 字节，不报错；已存在文件保留原 inode 与权限 |
+| 安全 | 符号链接或非普通文件（目录、FIFO 等）一律拒绝并返回 400 `website_log_path`，不跟随、不修改目标内容 |
+| 并发 | 全程持有 `SITE_CHANGES` 锁，在 `spawn_blocking` 中执行，避免与站点发布/配置写入并发 |
+| 响应体 | `ApiResponse<Cleared>`：`{"access_bytes": u64, "error_bytes": u64}`，为清理前字节数 |
+
+网页端「日志与流量」工具栏提供「清空日志」按钮（只读角色或执行中禁用），点击后经 `modal_frame` 二次确认弹窗展示警告，确认才发起 `DELETE /api/v1/website/{id}/logs`；成功后立即调用现有日志 `fetch()` 刷新视图并提示 `website.logs_cleared`，失败展示 `error_state`。
 
 ## 错误码
 

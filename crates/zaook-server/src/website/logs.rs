@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{ErrorKind, Read, Seek, SeekFrom},
     net::IpAddr,
     os::unix::fs::OpenOptionsExt,
@@ -13,6 +13,11 @@ use serde::Serialize;
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_LINES: usize = 200;
 const MAX_BLOCKED_IPS: usize = 10;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(super) struct Cleared {
+    pub access_bytes: u64,
+    pub error_bytes: u64,
+}
 
 #[derive(Default, Serialize)]
 pub(super) struct Traffic {
@@ -94,6 +99,49 @@ fn client_ip(line: &str) -> Option<String> {
     token.parse::<IpAddr>().ok().map(|ip| ip.to_string())
 }
 
+fn open_log(path: &Path) -> Result<(Option<File>, u64), AppError> {
+    let file = match OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((None, 0)),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ELOOP | libc::EISDIR | libc::ENXIO)
+            ) =>
+        {
+            return Err(invalid("website_log_path", "站点日志不是普通文件"));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid("website_log_path", "站点日志不是普通文件"));
+    }
+    Ok((Some(file), metadata.len()))
+}
+
+/// 原地截断站点访问与错误日志，返回清理前各自字节数。
+/// 先校验并打开两个固定路径再截断，任一路径非法时均不改动任何文件；
+/// 不删除或重命名文件，避免 Nginx 持有旧 fd 继续写入未链接文件。
+pub(super) fn clear(dir: &Path, id: i64) -> Result<Cleared, AppError> {
+    let (access, access_bytes) = open_log(&dir.join(format!("zaook-{id}-access.log")))?;
+    let (error, error_bytes) = open_log(&dir.join(format!("zaook-{id}-error.log")))?;
+    if let Some(file) = access {
+        file.set_len(0)?;
+    }
+    if let Some(file) = error {
+        file.set_len(0)?;
+    }
+    Ok(Cleared {
+        access_bytes,
+        error_bytes,
+    })
+}
+
 pub(super) fn read(dir: &Path, id: i64) -> Result<Logs, AppError> {
     let access = tail(&dir.join(format!("zaook-{id}-access.log")))?;
     let error = tail(&dir.join(format!("zaook-{id}-error.log")))?;
@@ -135,7 +183,10 @@ pub(super) fn read(dir: &Path, id: i64) -> Result<Logs, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, symlink},
+    };
 
     #[test]
     fn bounded_tail_counts_combined_records_and_refuses_links() {
@@ -197,6 +248,91 @@ mod tests {
                 },
             ]
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_truncates_both_logs_in_place_and_returns_original_sizes() {
+        let dir = super::super::tests::temp_dir("logs-clear");
+        let access = dir.join("zaook-12-access.log");
+        let error = dir.join("zaook-12-error.log");
+        let access_text = "127.0.0.1 - - [t] \"GET / HTTP/1.1\" 200 32 \"-\" \"curl\"\n";
+        let error_text = "2027/01/01 error line\n";
+        fs::write(&access, access_text).unwrap();
+        fs::write(&error, error_text).unwrap();
+        let before = (
+            fs::metadata(&access).unwrap().ino(),
+            fs::metadata(&error).unwrap().ino(),
+        );
+
+        let cleared = clear(&dir, 12).unwrap();
+        assert_eq!(
+            cleared,
+            Cleared {
+                access_bytes: access_text.len() as u64,
+                error_bytes: error_text.len() as u64,
+            }
+        );
+        assert_eq!(fs::read(&access).unwrap(), b"");
+        assert_eq!(fs::read(&error).unwrap(), b"");
+        assert_eq!(
+            (
+                fs::metadata(&access).unwrap().ino(),
+                fs::metadata(&error).unwrap().ino()
+            ),
+            before,
+            "files must be truncated in place, not replaced"
+        );
+        assert_eq!(read(&dir, 12).unwrap().access, Vec::<String>::new());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_treats_missing_logs_as_empty() {
+        let dir = super::super::tests::temp_dir("logs-clear-missing");
+        let error = dir.join("zaook-13-error.log");
+        fs::write(&error, "only error\n").unwrap();
+
+        let cleared = clear(&dir, 13).unwrap();
+        assert_eq!(
+            cleared,
+            Cleared {
+                access_bytes: 0,
+                error_bytes: "only error\n".len() as u64,
+            }
+        );
+        assert!(!dir.join("zaook-13-access.log").exists());
+        assert_eq!(fs::read(&error).unwrap(), b"");
+        assert_eq!(clear(&dir, 14).unwrap(), Cleared::default());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_refuses_symlinks_and_directories_without_touching_targets() {
+        let dir = super::super::tests::temp_dir("logs-clear-unsafe");
+        let outside = dir.join("outside.log");
+        let outside_text = "must stay intact\n";
+        fs::write(&outside, outside_text).unwrap();
+        let access = dir.join("zaook-15-access.log");
+        let error = dir.join("zaook-15-error.log");
+        symlink(&outside, &access).unwrap();
+        fs::create_dir(&error).unwrap();
+
+        let err = clear(&dir, 15).unwrap_err();
+        assert_eq!(err.code(), "website_log_path");
+        assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), outside_text);
+        assert_eq!(fs::read_link(&access).unwrap(), outside);
+        assert!(error.is_dir());
+
+        // A symlinked error log is also rejected even when access log is regular.
+        fs::remove_file(&access).unwrap();
+        fs::remove_dir(&error).unwrap();
+        fs::write(&access, "access kept\n").unwrap();
+        symlink(&outside, &error).unwrap();
+        assert_eq!(clear(&dir, 15).unwrap_err().code(), "website_log_path");
+        assert_eq!(fs::read_to_string(&access).unwrap(), "access kept\n");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), outside_text);
         fs::remove_dir_all(dir).unwrap();
     }
 }

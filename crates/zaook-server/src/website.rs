@@ -54,7 +54,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/website/preview", post(preview))
         .route("/website/runtimes", get(runtimes))
         .route("/website/{id}/config", get(config).put(update))
-        .route("/website/{id}/logs", get(site_logs))
+        .route("/website/{id}/logs", get(site_logs).delete(clear_site_logs))
         .route("/website/{id}/app/logs", get(app_logs))
         .route("/website/nginx/test", post(nginx_test_handler))
         .route("/website/nginx/reload", post(nginx_reload_handler))
@@ -1663,6 +1663,41 @@ async fn site_logs(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<log
     let data = tokio::task::spawn_blocking(move || logs::read(Path::new("/var/log/nginx"), id))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn clear_site_logs(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<logs::Cleared> {
+    clear_site_logs_at(access, id, Path::new("/var/log/nginx")).await
+}
+
+async fn clear_site_logs_at(access: FileAccess, id: i64, dir: &Path) -> Reply<logs::Cleared> {
+    let started = Instant::now();
+    let site = get_site(&access.state.db, id)
+        .await?
+        .ok_or_else(not_found)?;
+    let target = format!("{}/{}", sanitize_text(&site.name), id);
+    let dir = dir.to_path_buf();
+    let result = async {
+        let _guard = SITE_CHANGES.lock().await;
+        let cleared = tokio::task::spawn_blocking(move || logs::clear(&dir, id))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))??;
+        Ok::<_, AppError>(cleared)
+    }
+    .await;
+    let detail = result.as_ref().map_or_else(
+        |_| json!({"id": id}),
+        |cleared| {
+            json!({
+                "id": id,
+                "access_bytes": cleared.access_bytes,
+                "error_bytes": cleared.error_bytes,
+            })
+        },
+    );
+    let data = access
+        .audited("website.logs.clear", &target, detail, started, result)
+        .await?;
     Ok(Json(ApiResponse { data }))
 }
 
@@ -3958,5 +3993,104 @@ server {
         assert_eq!(reloaded.settings.rate_limit.burst, 20);
         assert_eq!(fs::read_to_string(&zones).unwrap(), original_zones);
         assert_eq!(fs::read_to_string(&conf).unwrap(), original_conf);
+    }
+
+    #[tokio::test]
+    async fn clear_site_logs_handler_audits_sizes_and_uses_manage_permission() {
+        use axum::http::Method;
+        use std::os::unix::fs::symlink;
+
+        assert_eq!(
+            crate::auth::route_access("/website/1/logs", &Method::GET),
+            crate::auth::RouteAccess::Permission("website.read")
+        );
+        assert_eq!(
+            crate::auth::route_access("/website/1/logs", &Method::DELETE),
+            crate::auth::RouteAccess::Permission("website.manage")
+        );
+        let state = waf_test_state().await;
+        let dir = temp_dir("clear-logs-handler");
+        let site = Website {
+            id: 0,
+            name: "clear-blog".into(),
+            domains: vec!["clear.example".into()],
+            kind: "static".into(),
+            root_dir: "/var/www/clear-blog".into(),
+            upstream: String::new(),
+            listen_port: 80,
+            ssl_cert: String::new(),
+            ssl_key: String::new(),
+            enabled: true,
+            settings: Settings::default(),
+            created_at: now_unix(),
+            updated_at: now_unix(),
+        };
+        let id = state
+            .db
+            .with_conn(move |c| upsert_website(c, &site))
+            .await
+            .unwrap();
+        let access_text = "127.0.0.1 - - [t] \"GET / HTTP/1.1\" 200 32 \"-\" \"curl\"\n";
+        let error_text = "error\n";
+        fs::write(dir.join(format!("zaook-{id}-access.log")), access_text).unwrap();
+        fs::write(dir.join(format!("zaook-{id}-error.log")), error_text).unwrap();
+        let access = FileAccess {
+            state: state.clone(),
+            user_id: 1,
+            actor: "admin".into(),
+            role: "admin".into(),
+            ip: "127.0.0.1".into(),
+        };
+        let reply = clear_site_logs_at(access, id, &dir).await.unwrap();
+        assert_eq!(
+            reply.0.data,
+            logs::Cleared {
+                access_bytes: access_text.len() as u64,
+                error_bytes: error_text.len() as u64,
+            }
+        );
+        assert_eq!(
+            fs::read(dir.join(format!("zaook-{id}-access.log"))).unwrap(),
+            b""
+        );
+        let (rows, total) = state
+            .db
+            .list_audit(1, 10, Some("website.logs.clear".into()))
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        let row = &rows[0];
+        assert_eq!(row.action, "website.logs.clear");
+        assert_eq!(row.result, "success");
+        assert_eq!(row.target, format!("clear-blog/{id}"));
+        let detail: Value = serde_json::from_str(&row.detail).unwrap();
+        assert_eq!(detail["access_bytes"], access_text.len() as u64);
+        assert_eq!(detail["error_bytes"], error_text.len() as u64);
+
+        let error_path = dir.join(format!("zaook-{id}-error.log"));
+        fs::remove_file(&error_path).unwrap();
+        symlink("/tmp/zaook-clear-should-not-follow", &error_path).unwrap();
+        let access = FileAccess {
+            state: state.clone(),
+            user_id: 1,
+            actor: "admin".into(),
+            role: "admin".into(),
+            ip: "127.0.0.1".into(),
+        };
+        assert_eq!(
+            clear_site_logs_at(access, id, &dir)
+                .await
+                .unwrap_err()
+                .code(),
+            "website_log_path"
+        );
+        let (rows, _) = state
+            .db
+            .list_audit(1, 10, Some("website.logs.clear".into()))
+            .await
+            .unwrap();
+        assert_eq!(rows[0].result, "failure");
+        assert!(rows[0].detail.contains("website_log_path"));
+        fs::remove_dir_all(dir).unwrap();
     }
 }
