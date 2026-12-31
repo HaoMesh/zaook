@@ -16,7 +16,9 @@ pub(super) const MAX_CUSTOM_KEYWORDS: usize = 12;
 pub(super) const MAX_KEYWORD_CHARS: usize = 32;
 pub(super) const READER_MATCH_LIMIT: usize = 40;
 pub(super) const READER_LINK_LIMIT: usize = 60;
+#[cfg(any(target_arch = "wasm32", test))]
 pub(super) const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
+#[cfg(any(target_arch = "wasm32", test))]
 pub(super) const OUTPUT_MAX_PENDING: usize = 8 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -264,6 +266,7 @@ pub(super) fn extract_links(text: &str, limit: usize) -> Vec<LinkItem> {
 // ---------------------------------------------------------------------------
 
 /// 返回本批可直接接收的字节数；超过上限的字节被丢弃。
+#[cfg(any(target_arch = "wasm32", test))]
 pub(super) fn accept_output(pending: usize, incoming: usize) -> usize {
     if pending >= OUTPUT_MAX_PENDING {
         0
@@ -273,6 +276,7 @@ pub(super) fn accept_output(pending: usize, incoming: usize) -> usize {
 }
 
 /// 每帧最多写入的字节数。
+#[cfg(any(target_arch = "wasm32", test))]
 pub(super) fn drain_len(pending: usize) -> usize {
     pending.min(OUTPUT_CHUNK_BYTES)
 }

@@ -115,6 +115,7 @@ pub struct FsUsageSample {
     pub usage_pct: f64,
 }
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct MetricsSnapshot {
     pub system: SystemStatic,
@@ -408,6 +409,7 @@ pub struct SnapshotList {
     pub items: Vec<SnapshotGroup>,
 }
 
+#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind")]
 enum WsInbound {
@@ -486,6 +488,7 @@ pub struct Inner {
     pub status: Signal<SharedString>,
     pub connected: Signal<bool>,
     pub error: Signal<Option<SharedString>>,
+    #[cfg(target_arch = "wasm32")]
     connecting: Cell<bool>,
     owner: Owner,
     history_owner: Cell<Option<Owner>>,
@@ -619,6 +622,7 @@ impl MonitorState {
                 status: signal::<SharedString>(SharedString::from(nsh_core::t!("monitor.ws_idle"))),
                 connected: signal::<bool>(false),
                 error: signal::<Option<SharedString>>(None),
+                #[cfg(target_arch = "wasm32")]
                 connecting: Cell::new(false),
                 owner: Owner::current(),
                 history_owner: Cell::new(None),
@@ -724,6 +728,7 @@ impl MonitorState {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
     fn apply_snapshot(&self, snap: MetricsSnapshot) {
         self.system.set(Some(snap.system));
         let cpu_hist: Vec<f64> = snap
@@ -758,6 +763,7 @@ impl MonitorState {
         self.error.set(snap.last_error.map(SharedString::from));
     }
 
+    #[cfg(target_arch = "wasm32")]
     fn apply_sample(&self, sample: Sample) {
         if let Some(cpu) = sample.cpu.usage_pct {
             push_history(&self.cpu_hist, cpu);
@@ -774,6 +780,7 @@ impl Default for MonitorState {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn push_history(sig: &Signal<Vec<f64>>, value: f64) {
     sig.update(|list| {
         list.push(value);

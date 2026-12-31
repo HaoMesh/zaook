@@ -13,7 +13,7 @@ use nsh_platform_windows as platform;
 fn main() -> impl std::process::Termination {
     env_logger::init();
     platform::run_app(
-        platform::AppSource::Rust(platform::Root::of::<nsh_app_zaook_web::App>()),
+        platform::AppSource::Rust(platform::Root::of::<zaook_web::App>()),
         platform::AppOptions {
             title: "zaook".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]

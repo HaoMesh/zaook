@@ -148,6 +148,7 @@ pub(super) struct FilesState {
     bookmarks: Signal<Vec<String>>,
     shelf: Signal<Vec<String>>,
     busy: Signal<bool>,
+    #[cfg(target_arch = "wasm32")]
     upload_progress: Signal<Option<(usize, usize)>>,
     notice: Signal<Option<(Tone, String)>>,
     action: Signal<Option<Rc<Action>>>,
@@ -264,6 +265,7 @@ impl FilesState {
             bookmarks: signal(bookmarks),
             shelf: signal(Vec::new()),
             busy: signal(false),
+            #[cfg(target_arch = "wasm32")]
             upload_progress: signal(None),
             notice: signal(None),
             action: signal(None),
