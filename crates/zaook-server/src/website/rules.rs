@@ -251,6 +251,8 @@ pub struct Waf {
     /// `normal` or `strict`.
     pub level: String,
     pub block_scanners: bool,
+    /// Block common AI scraper / training crawler User-Agents with 403.
+    pub block_ai_bots: bool,
     /// Maximum query string length; 0 disables the check.
     pub max_query_len: u16,
     /// `large_client_header_buffers 4 <N>k`; 0 keeps the Nginx default.
@@ -263,6 +265,7 @@ impl Default for Waf {
             enabled: false,
             level: "normal".into(),
             block_scanners: false,
+            block_ai_bots: false,
             max_query_len: 0,
             max_header_kb: 0,
         }
@@ -397,6 +400,29 @@ pub fn evaluate_waf(
             return Some(WafHit {
                 status: 403,
                 rule: "scanner",
+            });
+        }
+    }
+    if waf.block_ai_bots {
+        let agent = user_agent.to_ascii_lowercase();
+        const AI_BOTS: [&str; 12] = [
+            "gptbot",
+            "claudebot",
+            "anthropic-ai",
+            "bytespider",
+            "ccbot",
+            "amazonbot",
+            "meta-externalagent",
+            "google-extended",
+            "perplexitybot",
+            "diffbot",
+            "oai-searchbot",
+            "applebot-extended",
+        ];
+        if AI_BOTS.iter().any(|name| agent.contains(name)) {
+            return Some(WafHit {
+                status: 403,
+                rule: "ai_bot",
             });
         }
     }
@@ -827,6 +853,9 @@ fn render_protection(out: &mut String, waf: &Waf, headers: &SecHeaders) {
         if waf.block_scanners {
             out.push_str("    if ($http_user_agent ~* \"(sqlmap|nikto|masscan|acunetix|nessus|nmap|wpscan|dirbuster|gobuster|hydra)\") { return 403; }\n");
         }
+        if waf.block_ai_bots {
+            out.push_str("    if ($http_user_agent ~* \"(gptbot|claudebot|anthropic-ai|bytespider|ccbot|amazonbot|meta-externalagent|google-extended|perplexitybot|diffbot|oai-searchbot|applebot-extended)\") { return 403; }\n");
+        }
         if waf.max_query_len > 0 {
             writeln!(
                 out,
@@ -1015,6 +1044,7 @@ mod tests {
             enabled: true,
             level: "strict".into(),
             block_scanners: true,
+            block_ai_bots: true,
             max_query_len: 64,
             max_header_kb: 0,
         }
@@ -1138,6 +1168,20 @@ mod tests {
         assert_eq!(evaluate_waf(&waf, "GET", "/", "", "sqlmap"), None);
         waf.block_scanners = true;
 
+        for bot in [
+            "GPTBot/1.2",
+            "ClaudeBot/1.0",
+            "Bytespider",
+            "PerplexityBot/1.0",
+            "CCBot/2.0",
+        ] {
+            assert_eq!(evaluate_waf(&waf, "GET", "/", "", bot), hit(403, "ai_bot"));
+        }
+        assert_eq!(evaluate_waf(&waf, "GET", "/", "", "Mozilla/5.0"), None);
+        waf.block_ai_bots = false;
+        assert_eq!(evaluate_waf(&waf, "GET", "/", "", "GPTBot/1.2"), None);
+        waf.block_ai_bots = true;
+
         assert_eq!(evaluate_waf(&waf, "GET", "/", &"a".repeat(64), ""), None);
         assert_eq!(
             evaluate_waf(&waf, "GET", "/", &"a".repeat(65), ""),
@@ -1178,7 +1222,10 @@ mod tests {
             .filter_map(|line| line.split("return ").nth(1))
             .map(|rest| rest.split_whitespace().next().unwrap_or(""))
             .collect();
-        assert_eq!(returns, ["403;", "403;", "403;", "405;", "403;", "414;"]);
+        assert_eq!(
+            returns,
+            ["403;", "403;", "403;", "405;", "403;", "403;", "414;"]
+        );
         assert_eq!(
             evaluate_waf(&waf, "GET", "/../x", "", "").unwrap().status,
             403

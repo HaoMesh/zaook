@@ -3277,6 +3277,7 @@ server {
                 enabled: true,
                 level: "strict".into(),
                 block_scanners: true,
+                block_ai_bots: true,
                 max_query_len: 2048,
                 max_header_kb: 16,
             },
@@ -3323,6 +3324,7 @@ server {
                     enabled: false,
                     level: "bogus".into(),
                     block_scanners: true,
+                    block_ai_bots: true,
                     max_query_len: 3,
                     max_header_kb: 100,
                 },
@@ -3537,6 +3539,7 @@ server {
             "enabled": true,
             "level": "strict",
             "block_scanners": true,
+            "block_ai_bots": true,
             "max_query_len": 64,
             "max_header_kb": 0
         })

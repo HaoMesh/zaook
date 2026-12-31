@@ -79,6 +79,7 @@ Nginx 渲染顺序（紧跟 `auth_basic` 之后、正文 location 之前）：�
 | `enabled` | bool | `false` | 开启后注入 `server_tokens off;` 与基础特征拦截规则 |
 | `level` | string | `"normal"` | 仅 `normal` / `strict`（trim 后精确匹配），`strict` 额外限制请求方法；非法返回 400 `website_waf_level` |
 | `block_scanners` | bool | `false` | 默认关闭，避免误伤 `curl`、监控探针等正常客户端；开启后按 UA 特征返回 403 |
+| `block_ai_bots` | bool | `false` | 默认关闭；开启后按常见 AI 训练/抓取爬虫 UA（GPTBot / ClaudeBot / Bytespider / CCBot / PerplexityBot 等）返回 403 |
 | `max_query_len` | u16 | `0` | `0` 不限制；启用时须为 `64..=8192`，越界返回 400 `website_waf_query_len` |
 | `max_header_kb` | u16 | `0` | `0` 不额外设置；启用时须为 `4..=64`，越界返回 400 `website_waf_header_kb` |
 
@@ -102,6 +103,7 @@ Nginx 渲染顺序与规则（位于 `auth_basic` / `allow` / `deny` 之后、�
   - `if ($request_uri ~* "(\$\{jndi:|%24%7bjndi:|class\.module\.classloader|php://filter|php://input|169\.254\.169\.254|/\.git/config|/\.env)") { return 403; }`（虚拟补丁：Log4Shell 原始/URL 编码 / Spring4Shell / PHP 过滤器链 / 云元数据 SSRF / 敏感文件探测）
 - `level == "strict"`：`if ($request_method !~ ^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$) { return 405; }`；
 - `block_scanners`：`if ($http_user_agent ~* "(sqlmap|nikto|masscan|acunetix|nessus|nmap|wpscan|dirbuster|gobuster|hydra)") { return 403; }`；
+- `block_ai_bots`：`if ($http_user_agent ~* "(gptbot|claudebot|anthropic-ai|bytespider|ccbot|amazonbot|meta-externalagent|google-extended|perplexitybot|diffbot|oai-searchbot|applebot-extended)") { return 403; }`；
 - `max_query_len > 0`：`if ($query_string ~ ".{<N>}") { return 414; }`；
 - `max_header_kb > 0`：`large_client_header_buffers 4 <N>k;`；
 - `security_headers.enabled`：按开关输出（均带 `always`）：

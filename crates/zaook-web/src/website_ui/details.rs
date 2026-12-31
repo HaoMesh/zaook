@@ -61,6 +61,7 @@ pub(crate) struct WafCfg {
     pub(super) enabled: bool,
     pub(super) level: String,
     pub(super) block_scanners: bool,
+    pub(super) block_ai_bots: bool,
     pub(super) max_query_len: u16,
     pub(super) max_header_kb: u16,
 }
@@ -71,6 +72,7 @@ impl Default for WafCfg {
             enabled: false,
             level: "normal".into(),
             block_scanners: false,
+            block_ai_bots: false,
             max_query_len: 0,
             max_header_kb: 0,
         }
@@ -268,6 +270,7 @@ pub(super) struct Draft {
     pub(super) waf_enabled: Signal<bool>,
     pub(super) waf_level: Signal<String>,
     pub(super) waf_block_scanners: Signal<bool>,
+    pub(super) waf_block_ai_bots: Signal<bool>,
     pub(super) waf_query_len: Signal<String>,
     pub(super) waf_header_kb: Signal<String>,
     pub(super) rate_limit_enabled: Signal<bool>,
@@ -363,6 +366,7 @@ impl Draft {
             waf_enabled: signal(s.waf.enabled),
             waf_level: signal(s.waf.level),
             waf_block_scanners: signal(s.waf.block_scanners),
+            waf_block_ai_bots: signal(s.waf.block_ai_bots),
             waf_query_len: signal(s.waf.max_query_len.to_string()),
             waf_header_kb: signal(s.waf.max_header_kb.to_string()),
             rate_limit_enabled: signal(s.rate_limit.enabled),
@@ -424,6 +428,7 @@ impl Draft {
                 "enabled":self.waf_enabled.get_untracked(),
                 "level":self.waf_level.get_untracked(),
                 "block_scanners":self.waf_block_scanners.get_untracked(),
+                "block_ai_bots":self.waf_block_ai_bots.get_untracked(),
                 "max_query_len":self.waf_query_len.get_untracked().trim().parse::<u16>().unwrap_or(0),
                 "max_header_kb":self.waf_header_kb.get_untracked().trim().parse::<u16>().unwrap_or(0),
             },
@@ -1050,6 +1055,10 @@ fn config_tab(ed: WebsiteEditor) -> View {
                 .child(toggle(
                     nsh_core::t!("website.waf_block_scanners"),
                     draft.waf_block_scanners,
+                ))
+                .child(toggle(
+                    nsh_core::t!("website.waf_block_ai_bots"),
+                    draft.waf_block_ai_bots,
                 )),
         )
         .child(field_group(
@@ -1237,6 +1246,7 @@ fn waf_rule_label(rule: &str) -> String {
         "virtual_patch" => t!("website.waf_rule_virtual_patch").to_string(),
         "method_not_allowed" => t!("website.waf_rule_method_not_allowed").to_string(),
         "scanner" => t!("website.waf_rule_scanner").to_string(),
+        "ai_bot" => t!("website.waf_rule_ai_bot").to_string(),
         "query_too_long" => t!("website.waf_rule_query_too_long").to_string(),
         _ => t!("website.waf_rule_unknown").to_string(),
     }
@@ -1565,6 +1575,7 @@ mod tests {
                 "virtual_patch",
                 "method_not_allowed",
                 "scanner",
+                "ai_bot",
                 "query_too_long",
                 "unknown",
             ] {
@@ -1715,6 +1726,7 @@ mod tests {
                     "enabled": false,
                     "level": "normal",
                     "block_scanners": false,
+                    "block_ai_bots": false,
                     "max_query_len": 0,
                     "max_header_kb": 0,
                 })
@@ -1741,6 +1753,7 @@ mod tests {
             draft.waf_enabled.set(true);
             draft.waf_level.set("strict".into());
             draft.waf_block_scanners.set(true);
+            draft.waf_block_ai_bots.set(true);
             draft.waf_query_len.set("2048".into());
             draft.waf_header_kb.set("16".into());
             draft.headers_enabled.set(true);
@@ -1750,6 +1763,7 @@ mod tests {
             assert_eq!(payload["waf"]["enabled"], true);
             assert_eq!(payload["waf"]["level"], "strict");
             assert_eq!(payload["waf"]["block_scanners"], true);
+            assert_eq!(payload["waf"]["block_ai_bots"], true);
             assert_eq!(payload["waf"]["max_query_len"], 2048);
             assert_eq!(payload["waf"]["max_header_kb"], 16);
             assert_eq!(payload["security_headers"]["enabled"], true);
