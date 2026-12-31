@@ -533,7 +533,7 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
             Permission("settings.manage")
         };
     }
-    if path.starts_with("/system/metrics") {
+    if path.starts_with("/system/metrics") || path == "/system/gpu" {
         return Permission("metrics.read");
     }
     if path == "/alerts" || path.starts_with("/alerts/") {
@@ -1565,6 +1565,10 @@ mod tests {
         assert_eq!(
             route_access("/system/metrics/alerts/notify", &get),
             Permission("settings.manage")
+        );
+        assert_eq!(
+            route_access("/system/gpu", &get),
+            Permission("metrics.read")
         );
         assert_eq!(
             route_access("/system/metrics/history/export", &get),

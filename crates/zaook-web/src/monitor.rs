@@ -15,6 +15,7 @@ use crate::ui::{
     Tone, button_danger_outline, button_primary_state, button_secondary_state, card, field_group,
     filter_chip, inline_alert, password_field, status_badge, text_field, tone_fg,
 };
+use crate::ui_layout;
 use serde_json::json;
 
 const HISTORY_POINTS: usize = 60;
@@ -2366,6 +2367,155 @@ fn trend_card(
             .text_size(px(11.0))
             .text_color(move || theme().muted_foreground),
         )
+}
+
+#[derive(Deserialize, PartialEq)]
+struct GpuDevice {
+    index: u32,
+    name: String,
+    utilization_pct: Option<u32>,
+    memory_used_mib: Option<u64>,
+    memory_total_mib: Option<u64>,
+    temperature_c: Option<u32>,
+    power_w: Option<f64>,
+}
+
+#[derive(Deserialize, PartialEq)]
+struct GpuView {
+    available: bool,
+    devices: Vec<GpuDevice>,
+}
+
+#[derive(Clone, PartialEq)]
+enum GpuState {
+    Loading,
+    Unavailable,
+    Failed,
+    Ready(Rc<GpuView>),
+}
+
+// The live tab owns both the request and its next timer. Slow probes never overlap.
+fn poll_gpu(state: Signal<GpuState>) {
+    spawn(async move {
+        let next = match crate::api_get_authed::<GpuView>("/api/v1/system/gpu").await {
+            Ok(data) if data.available => GpuState::Ready(Rc::new(data)),
+            Ok(_) => GpuState::Unavailable,
+            Err(_) => GpuState::Failed,
+        };
+        let seconds = if matches!(next, GpuState::Unavailable) {
+            30
+        } else {
+            5
+        };
+        state.set(next);
+        set_timeout(std::time::Duration::from_secs(seconds), move || {
+            poll_gpu(state)
+        });
+    });
+}
+
+fn gpu_memory_pct(used: Option<u64>, total: Option<u64>) -> Option<f64> {
+    let total = total.filter(|v| *v > 0)?;
+    Some(used?.min(total) as f64 / total as f64 * 100.0)
+}
+
+fn fmt_gpu_memory(used: Option<u64>, total: Option<u64>) -> String {
+    let mib = |value: Option<u64>| value.map(|v| v.to_string()).unwrap_or_else(dash);
+    match (used, total) {
+        (None, None) => dash(),
+        _ => format!("{} / {} MiB", mib(used), mib(total)),
+    }
+}
+
+fn fmt_gpu_power(watts: Option<f64>) -> String {
+    watts.map(|w| format!("{w:.1} W")).unwrap_or_else(dash)
+}
+
+fn gpu_meter(label: &'static str, value: String, pct: Option<f64>) -> View {
+    let row = view()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(6.0))
+        .child(ui_layout::toolbar(
+            ui_layout::th(t!(label)),
+            ui_layout::td(value),
+        ));
+    match pct {
+        Some(pct) => row.child(thin_bar(move || pct, usage_tone)),
+        None => row,
+    }
+}
+
+fn gpu_row(device: &GpuDevice, wide: bool) -> View {
+    let temperature = device
+        .temperature_c
+        .map(|v| format!("{v} °C"))
+        .unwrap_or_else(dash);
+    let sensors = ui_layout::action_group()
+        .child(ui_layout::td_muted(t!(
+            "monitor.gpu.temperature",
+            value = temperature
+        )))
+        .child(ui_layout::td_muted(t!(
+            "monitor.gpu.power",
+            value = fmt_gpu_power(device.power_w)
+        )));
+    let utilization = gpu_meter(
+        "monitor.gpu.utilization",
+        fmt_pct(device.utilization_pct.map(f64::from)),
+        device.utilization_pct.map(f64::from),
+    );
+    let memory = gpu_meter(
+        "monitor.gpu.memory",
+        fmt_gpu_memory(device.memory_used_mib, device.memory_total_mib),
+        gpu_memory_pct(device.memory_used_mib, device.memory_total_mib),
+    );
+    let meters = view().min_w(px(0.0)).w_full().gap(px(12.0));
+    let meters = if wide {
+        meters
+            .flex_row()
+            .child(utilization.flex_1())
+            .child(memory.flex_1())
+    } else {
+        meters
+            .flex_col()
+            .child(utilization.w_full())
+            .child(memory.w_full())
+    };
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(ui_layout::toolbar(
+            ui_layout::td(format!("#{} · {}", device.index, device.name)),
+            sensors,
+        ))
+        .child(meters)
+}
+
+fn gpu_card(wide: Memo<bool>) -> impl IntoElement {
+    let state = signal(GpuState::Loading);
+    poll_gpu(state);
+    dynamic(move || {
+        let title = section_title("monitor.gpu.title");
+        let hint = match state.get() {
+            GpuState::Loading => "monitor.gpu.loading",
+            GpuState::Unavailable => "monitor.gpu.empty",
+            GpuState::Failed => "monitor.gpu.error",
+            GpuState::Ready(data) => {
+                let wide = wide.get();
+                let mut panel = card().w_full().gap(px(14.0)).child(title);
+                for device in &data.devices {
+                    panel = panel.child(gpu_row(device, wide));
+                }
+                return panel;
+            }
+        };
+        card()
+            .w_full()
+            .child(ui_layout::toolbar(title, ui_layout::td_muted(t!(hint))))
+    })
 }
 
 fn section_title(key: &'static str) -> impl IntoElement {
@@ -5533,6 +5683,7 @@ pub fn monitor_page_with_history(
                         move || history_enabled.get(),
                         move || snapshots_card(snapshots_state.clone()),
                     ))
+                    .child(gpu_card(wide))
                     .child(disks_card(latest))
                     .child(filesystems_card(latest))
                     .child(networks_card(latest))
@@ -5582,6 +5733,27 @@ pub fn monitor_page_with_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_formatting_preserves_missing_and_zero_readings() {
+        assert_eq!(fmt_gpu_memory(Some(0), Some(8192)), "0 / 8192 MiB");
+        assert_eq!(fmt_gpu_memory(None, Some(4096)), "-- / 4096 MiB");
+        assert_eq!(fmt_gpu_memory(Some(256), None), "256 / -- MiB");
+        assert_eq!(fmt_gpu_memory(None, None), "--");
+        assert_eq!(fmt_gpu_power(None), "--");
+        assert_eq!(fmt_gpu_power(Some(42.56)), "42.6 W");
+        assert_eq!(fmt_gpu_power(Some(0.0)), "0.0 W");
+    }
+
+    #[test]
+    fn gpu_memory_percentage_requires_a_total_and_caps_the_bar() {
+        assert_eq!(gpu_memory_pct(Some(3), Some(8)), Some(37.5));
+        assert_eq!(gpu_memory_pct(Some(0), Some(8)), Some(0.0));
+        assert_eq!(gpu_memory_pct(Some(9), Some(8)), Some(100.0));
+        assert_eq!(gpu_memory_pct(None, Some(8)), None);
+        assert_eq!(gpu_memory_pct(Some(3), None), None);
+        assert_eq!(gpu_memory_pct(Some(3), Some(0)), None);
+    }
 
     fn channel(kind: &str) -> NotifyChannel {
         NotifyChannel {
