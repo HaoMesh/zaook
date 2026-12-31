@@ -15,7 +15,7 @@ use crate::{
     },
     ui_layout::{
         BODY_SIZE, SECTION_GAP, action_group, chip_group, empty_state, error_state, loading_state,
-        page_shell, table_head, table_panel, table_row, td_mono, td_muted, th, toolbar,
+        page_shell, table_head, table_panel, table_row, td_mono, th, toolbar,
     },
 };
 
@@ -285,7 +285,47 @@ pub(crate) fn page_view(state: SyslogState, wide: Memo<bool>) -> View {
             levels,
             dynamic(move || {
                 state.results.with(|result| match result {
-                    Results::Ready(data) => Some(td_muted(t!("syslog.total", n = data.total))),
+                    Results::Ready(data) => {
+                        let errors = data
+                            .lines
+                            .iter()
+                            .filter(|line| {
+                                matches!(line.level.as_str(), "emerg" | "alert" | "crit" | "err")
+                            })
+                            .count();
+                        let warnings = data
+                            .lines
+                            .iter()
+                            .filter(|line| line.level == "warning")
+                            .count();
+                        Some(
+                            action_group()
+                                .gap(px(8.0))
+                                .child(status_badge(t!("syslog.total", n = data.total), || {
+                                    Tone::Info
+                                }))
+                                .child(status_badge(
+                                    t!("core2_syslog_errors", count = errors),
+                                    move || {
+                                        if errors > 0 {
+                                            Tone::Danger
+                                        } else {
+                                            Tone::Muted
+                                        }
+                                    },
+                                ))
+                                .child(status_badge(
+                                    t!("core2_syslog_warnings", count = warnings),
+                                    move || {
+                                        if warnings > 0 {
+                                            Tone::Warning
+                                        } else {
+                                            Tone::Muted
+                                        }
+                                    },
+                                )),
+                        )
+                    }
                     _ => None,
                 })
             }),
@@ -378,8 +418,7 @@ fn badge(level: &str) -> View {
     let tone = match level {
         "emerg" | "alert" | "crit" | "err" => Tone::Danger,
         "warning" => Tone::Warning,
-        "notice" => Tone::Success,
-        "info" => Tone::Info,
+        "notice" | "info" => Tone::Info,
         _ => Tone::Muted,
     };
     status_badge(level.to_string(), move || tone)

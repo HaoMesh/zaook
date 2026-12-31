@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::{
     ui::{
         Tone, button_primary_state, button_secondary_state, card, field_group, filter_chip,
-        inline_alert, text_field,
+        inline_alert, status_badge, text_field,
     },
     ui_layout::{action_group, chip_group},
 };
@@ -41,6 +41,17 @@ struct ScopesData {
 
 /// Row: (resource_type, resource_id, manage)
 type Row = (String, String, bool);
+
+fn scope_type_label(ty: &str) -> String {
+    match ty {
+        "website" => t!("core2_scope_type_website"),
+        "docker" => t!("core2_scope_type_docker"),
+        "database" => t!("core2_scope_type_database"),
+        "service" => t!("core2_scope_type_service"),
+        "files" => t!("core2_scope_type_files"),
+        other => other.to_string(),
+    }
+}
 
 fn payload(rows: &[Row]) -> Result<Value, String> {
     let mut items = Vec::new();
@@ -240,17 +251,26 @@ pub(super) fn scopes_card() -> View {
                             } else {
                                 t!("settings.scope_read")
                             };
+                            let action_tone = if manage { Tone::Warning } else { Tone::Info };
+                            let type_label = scope_type_label(&ty);
                             list = list.child(
                                 view()
                                     .w_full()
+                                    .min_w(px(0.0))
                                     .flex_row()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(8.0))
+                                    .child(status_badge(type_label, || Tone::Info))
                                     .child(
-                                        text(format!("{ty} · {id} · {action}"))
+                                        text(id)
+                                            .min_w(px(0.0))
+                                            .flex_1()
+                                            .truncate()
                                             .text_size(px(12.0))
                                             .text_color(move || theme().foreground),
                                     )
+                                    .child(status_badge(action, move || action_tone))
                                     .child(button_secondary_state(
                                         t!("settings.scope_remove"),
                                         move || form.busy.get(),

@@ -232,15 +232,16 @@ fn target(kind: &str) -> (&'static str, &'static str, Icon) {
 fn state_label(status: &str) -> (&'static str, Tone) {
     match status {
         "online" => ("在线", Tone::Success),
-        "enabled" => ("已启用", Tone::Info),
-        "disabled" => ("已停用", Tone::Muted),
-        "registered" => ("已登记", Tone::Muted),
+        "enabled" => ("已启用", Tone::Success),
+        "disabled" => ("已停用", Tone::Warning),
+        "registered" => ("已登记", Tone::Info),
         "valid" => ("有效期内", Tone::Success),
         "synced" => ("已同步", Tone::Success),
         "ok" => ("正常", Tone::Success),
         "running" => ("运行中", Tone::Success),
         "created" => ("已创建", Tone::Info),
-        "exited" | "paused" => ("已停止", Tone::Muted),
+        "exited" => ("已停止", Tone::Danger),
+        "paused" => ("已暂停", Tone::Warning),
         "completed" => ("已完成", Tone::Success),
         "critical" | "failed" | "dead" | "error" => ("异常", Tone::Danger),
         "warning" | "restarting" => ("需关注", Tone::Warning),
@@ -1119,6 +1120,15 @@ impl State {
         let mut chips = chip_group();
         let total = data.items.len();
         let filtered = groups.get(&filter).copied().unwrap_or(total);
+        let (mut ok_count, mut warn_count, mut danger_count) = (0usize, 0usize, 0usize);
+        for item in &data.items {
+            match state_label(&item.status).1 {
+                Tone::Success => ok_count += 1,
+                Tone::Warning => warn_count += 1,
+                Tone::Danger => danger_count += 1,
+                _ => {}
+            }
+        }
         if total > 0 {
             chips = chips.child(filter_chip(
                 format!("全部 {total}"),
@@ -1145,6 +1155,31 @@ impl State {
             .min_w(px(0.0))
             .flex_col()
             .gap(px(10.0))
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(status_badge(
+                        t!("core2_resources_total", count = total),
+                        || Tone::Info,
+                    ))
+                    .child(status_badge(
+                        t!("core2_resources_ok", count = ok_count),
+                        || Tone::Success,
+                    ))
+                    .child(status_badge(
+                        t!("core2_resources_warn", count = warn_count),
+                        || Tone::Warning,
+                    ))
+                    .child(status_badge(
+                        t!("core2_resources_error", count = danger_count),
+                        || Tone::Danger,
+                    )),
+            )
             .child(chips);
         if data.docker_unavailable {
             panel = panel.child(muted_text("未能读取 Docker，其他资源仍可查看。"));
@@ -1209,6 +1244,8 @@ impl State {
                 move || self.subscribe(!on),
             ));
         }
+        let attention = digest.lines.iter().filter(|line| line.attention).count();
+        let healthy = digest.lines.len().saturating_sub(attention);
         let mut panel = view()
             .w_full()
             .min_w(px(0.0))
@@ -1218,6 +1255,29 @@ impl State {
                 paragraph(format!("{} · UTC+8", digest.date)),
                 controls,
             ));
+        if !digest.lines.is_empty() {
+            panel = panel.child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(status_badge(
+                        t!("core2_resources_total", count = digest.lines.len()),
+                        || Tone::Info,
+                    ))
+                    .child(status_badge(
+                        t!("core2_resources_ok", count = healthy),
+                        || Tone::Success,
+                    ))
+                    .child(status_badge(
+                        t!("core2_resources_warn", count = attention),
+                        || Tone::Warning,
+                    )),
+            );
+        }
         if digest.subscribed == Some(true) {
             panel = panel.child(muted_text("每日零点汇总前一天的记录，发送到个人站内通知。"));
         }
@@ -1230,7 +1290,11 @@ impl State {
                     &line.kind,
                     target(&line.kind).0.to_string(),
                     line.detail.clone(),
-                    line.attention.then_some(("需关注", Tone::Warning)),
+                    Some(if line.attention {
+                        ("需关注", Tone::Warning)
+                    } else {
+                        ("正常", Tone::Success)
+                    }),
                 )
             })))
             .child(muted_text(
@@ -1394,7 +1458,7 @@ impl State {
                 .child(td(item.name.clone()));
             if !item.enabled {
                 name_col = name_col.child(status_badge(t!("servers_ui.status_disabled"), || {
-                    Tone::Muted
+                    Tone::Warning
                 }));
             }
 

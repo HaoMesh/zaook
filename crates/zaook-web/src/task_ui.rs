@@ -97,7 +97,7 @@ pub fn fmt_elapsed(ms: u64) -> String {
 /// 状态元数据映射：返回 `(i18n key, Tone)`
 pub fn status_meta(status: &str) -> (&'static str, Tone) {
     match status {
-        "running" => ("task_ui.status_running", Tone::Info),
+        "running" => ("task_ui.status_running", Tone::Success),
         "done" => ("task_ui.status_done", Tone::Success),
         "failed" => ("task_ui.status_failed", Tone::Danger),
         "cancelled" => ("task_ui.status_cancelled", Tone::Muted),
@@ -424,14 +424,19 @@ fn render_task_panel_content(st: TaskCenterState) -> View {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().foreground),
                         )
-                        .child(
-                            text(move || {
+                        .child(status_badge(
+                            move || {
                                 let run = st_head.running_count.get();
                                 nsh_core::t!("task_ui.running_count", count = run)
-                            })
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                        ),
+                            },
+                            move || {
+                                if st_head.running_count.get() > 0 {
+                                    Tone::Success
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        )),
                 )
                 .child(
                     view()
@@ -683,7 +688,7 @@ mod tests {
     fn test_status_meta() {
         let (lbl_r, tone_r) = status_meta("running");
         assert_eq!(lbl_r, "task_ui.status_running");
-        assert!(tone_r == Tone::Info);
+        assert!(tone_r == Tone::Success);
 
         let (lbl_d, tone_d) = status_meta("done");
         assert_eq!(lbl_d, "task_ui.status_done");
