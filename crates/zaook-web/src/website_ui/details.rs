@@ -77,6 +77,25 @@ impl Default for WafCfg {
     }
 }
 
+/// Structured per-site request rate limiting; the server normalizes values while disabled.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default)]
+pub(crate) struct RateLimitCfg {
+    pub(super) enabled: bool,
+    pub(super) requests_per_sec: u16,
+    pub(super) burst: u16,
+}
+
+impl Default for RateLimitCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            requests_per_sec: 10,
+            burst: 20,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct SecHeadersCfg {
@@ -147,6 +166,8 @@ pub(crate) struct Settings {
     pub(super) waf: WafCfg,
     #[serde(default)]
     pub(super) security_headers: SecHeadersCfg,
+    #[serde(default)]
+    pub(super) rate_limit: RateLimitCfg,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -249,6 +270,9 @@ pub(super) struct Draft {
     pub(super) waf_block_scanners: Signal<bool>,
     pub(super) waf_query_len: Signal<String>,
     pub(super) waf_header_kb: Signal<String>,
+    pub(super) rate_limit_enabled: Signal<bool>,
+    pub(super) rate_limit_rps: Signal<String>,
+    pub(super) rate_limit_burst: Signal<String>,
     pub(super) headers_enabled: Signal<bool>,
     pub(super) headers_nosniff: Signal<bool>,
     pub(super) headers_frame: Signal<bool>,
@@ -296,6 +320,7 @@ impl Draft {
             access: AccessCfg::default(),
             waf: WafCfg::default(),
             security_headers: SecHeadersCfg::default(),
+            rate_limit: RateLimitCfg::default(),
         });
         Self {
             owner: Owner::current(),
@@ -340,6 +365,9 @@ impl Draft {
             waf_block_scanners: signal(s.waf.block_scanners),
             waf_query_len: signal(s.waf.max_query_len.to_string()),
             waf_header_kb: signal(s.waf.max_header_kb.to_string()),
+            rate_limit_enabled: signal(s.rate_limit.enabled),
+            rate_limit_rps: signal(s.rate_limit.requests_per_sec.to_string()),
+            rate_limit_burst: signal(s.rate_limit.burst.to_string()),
             headers_enabled: signal(s.security_headers.enabled),
             headers_nosniff: signal(s.security_headers.nosniff),
             headers_frame: signal(s.security_headers.frame),
@@ -398,6 +426,11 @@ impl Draft {
                 "block_scanners":self.waf_block_scanners.get_untracked(),
                 "max_query_len":self.waf_query_len.get_untracked().trim().parse::<u16>().unwrap_or(0),
                 "max_header_kb":self.waf_header_kb.get_untracked().trim().parse::<u16>().unwrap_or(0),
+            },
+            "rate_limit":{
+                "enabled":self.rate_limit_enabled.get_untracked(),
+                "requests_per_sec":self.rate_limit_rps.get_untracked().trim().parse::<u16>().unwrap_or(0),
+                "burst":self.rate_limit_burst.get_untracked().trim().parse::<u16>().unwrap_or(0),
             },
             "security_headers":{
                 "enabled":self.headers_enabled.get_untracked(),
@@ -1092,6 +1125,51 @@ fn config_tab(ed: WebsiteEditor) -> View {
             Some(t!("website.waf_max_header_hint")),
         ))
         .child(
+            text(nsh_core::t!("website.rate_limit_title"))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .child(chip_group().child(toggle(
+            nsh_core::t!("website.rate_limit_enable"),
+            draft.rate_limit_enabled,
+        )))
+        .child(field_group(
+            t!("website.rate_limit_rps"),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    chip_group().children([5u16, 10, 30, 60].into_iter().map(move |rps| {
+                        filter_chip(
+                            t!("website.rate_limit_rps_chip", rps = rps),
+                            move || {
+                                draft
+                                    .rate_limit_rps
+                                    .get()
+                                    .trim()
+                                    .parse::<u16>()
+                                    .unwrap_or(0)
+                                    == rps
+                            },
+                            move || draft.rate_limit_rps.set(rps.to_string()),
+                        )
+                    })),
+                )
+                .child(text_field("10".into(), draft.rate_limit_rps, move |v| {
+                    draft.rate_limit_rps.set(v)
+                })),
+            None,
+        ))
+        .child(field_group(
+            t!("website.rate_limit_burst"),
+            text_field("20".into(), draft.rate_limit_burst, move |v| {
+                draft.rate_limit_burst.set(v)
+            }),
+            Some(t!("website.rate_limit_hint")),
+        ))
+        .child(
             text(nsh_core::t!("website.headers_title"))
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM),
@@ -1640,6 +1718,14 @@ mod tests {
                 })
             );
             assert_eq!(
+                payload["rate_limit"],
+                json!({
+                    "enabled": false,
+                    "requests_per_sec": 10,
+                    "burst": 20,
+                })
+            );
+            assert_eq!(
                 payload["security_headers"],
                 json!({
                     "enabled": false,
@@ -1676,8 +1762,49 @@ mod tests {
             let reopened = Draft::new(Some(&legacy)).payload();
             assert_eq!(reopened["waf"]["level"], "normal");
             assert_eq!(reopened["waf"]["max_query_len"], 0);
+            assert_eq!(
+                reopened["rate_limit"],
+                json!({
+                    "enabled": false,
+                    "requests_per_sec": 10,
+                    "burst": 20,
+                })
+            );
             assert_eq!(reopened["security_headers"]["nosniff"], true);
             assert_eq!(reopened["security_headers"]["csp"], false);
+        });
+    }
+
+    #[test]
+    fn rate_limit_draft_payload_and_roundtrip() {
+        crate::with_page_owner(|| {
+            let draft = Draft::new(None);
+            assert_eq!(
+                draft.payload()["rate_limit"],
+                json!({
+                    "enabled": false,
+                    "requests_per_sec": 10,
+                    "burst": 20,
+                })
+            );
+            draft.rate_limit_enabled.set(true);
+            draft.rate_limit_rps.set(" 60 ".into());
+            draft.rate_limit_burst.set("0".into());
+            let payload = draft.payload();
+            assert_eq!(
+                payload["rate_limit"],
+                json!({
+                    "enabled": true,
+                    "requests_per_sec": 60,
+                    "burst": 0,
+                })
+            );
+            let settings: Settings = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(Draft::new(Some(&settings)).payload(), payload);
+
+            // Invalid numeric input falls back to 0 so the server returns its error code.
+            draft.rate_limit_rps.set("bad".into());
+            assert_eq!(draft.payload()["rate_limit"]["requests_per_sec"], 0);
         });
     }
 }

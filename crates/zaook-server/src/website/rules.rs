@@ -179,6 +179,69 @@ pub struct Access {
     pub deny: Vec<String>,
 }
 
+/// Structured per-site request rate limiting (Nginx `limit_req_zone` + `limit_req`).
+/// The global zone definition is maintained by the website module.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RateLimit {
+    pub enabled: bool,
+    pub requests_per_sec: u16,
+    pub burst: u16,
+}
+
+impl Default for RateLimit {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            requests_per_sec: 10,
+            burst: 20,
+        }
+    }
+}
+
+impl RateLimit {
+    pub(super) fn validate(&mut self) -> Result<(), AppError> {
+        if !self.enabled {
+            *self = Self::default();
+            return Ok(());
+        }
+        if !(1..=1000).contains(&self.requests_per_sec) {
+            return Err(invalid(
+                "website_rate_limit",
+                "请求速率限制需在 1-1000 r/s 之间",
+            ));
+        }
+        if self.burst > 1000 {
+            return Err(invalid(
+                "website_rate_limit",
+                "突发容量（burst）需在 0-1000 之间",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Nginx `limit_req_zone` name for a validated site name (`[a-z0-9-]`).
+pub(super) fn zone_name(site_name: &str) -> String {
+    format!("zaook_rl_{}", site_name.replace('-', "_"))
+}
+
+/// Render the server-level `limit_req` directives when both site and rate limit are enabled.
+pub(super) fn render_rate_limit(out: &mut String, site: &Website) {
+    if !site.enabled || !site.settings.rate_limit.enabled {
+        return;
+    }
+    let limit = &site.settings.rate_limit;
+    writeln!(
+        out,
+        "    limit_req zone={} burst={} nodelay;",
+        zone_name(&site.name),
+        limit.burst
+    )
+    .unwrap();
+    out.push_str("    limit_req_status 429;\n");
+}
+
 /// Built-in lightweight WAF baseline; rendered as fixed Nginx rules without
 /// any user-supplied pattern injection.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -399,6 +462,9 @@ pub struct Settings {
     /// Security response headers.
     #[serde(default)]
     pub security_headers: SecHeaders,
+    /// Structured per-site request rate limiting.
+    #[serde(default)]
+    pub rate_limit: RateLimit,
 }
 
 impl Default for Settings {
@@ -426,6 +492,7 @@ impl Default for Settings {
             access: Access::default(),
             waf: Waf::default(),
             security_headers: SecHeaders::default(),
+            rate_limit: RateLimit::default(),
         }
     }
 }
@@ -701,6 +768,7 @@ impl Settings {
         if !self.security_headers.enabled {
             self.security_headers = SecHeaders::default();
         }
+        self.rate_limit.validate()?;
         Ok(())
     }
 }
@@ -803,6 +871,7 @@ pub(super) fn render(out: &mut String, site: &Website, htpasswd_dir: &Path) {
         }
     }
     render_protection(out, &s.waf, &s.security_headers);
+    render_rate_limit(out, site);
     if s.access_log {
         writeln!(
             out,

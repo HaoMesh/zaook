@@ -5,6 +5,7 @@
 //! 校验或重载失败时自动回滚到变更前的配置文件。
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -39,7 +40,7 @@ mod logs;
 mod rules;
 mod runtimes;
 pub use app::{AppLogs, AppStateItem};
-pub use rules::{Access, App, Auth, Hotlink, Proxy, Redirect, Settings, Waf};
+pub use rules::{Access, App, Auth, Hotlink, Proxy, RateLimit, Redirect, Settings, Waf};
 pub use runtimes::{RuntimeInventory, RuntimeTool};
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -136,6 +137,89 @@ const KINDS: [&str; 7] = ["static", "php", "proxy", "node", "python", "go", "oth
 
 fn config_file_name(name: &str) -> String {
     format!("zaook-{name}.conf")
+}
+
+const RATE_LIMIT_ZONES_FILE: &str = "zaook-rate-limits.conf";
+const RATE_LIMIT_ZONE_HEADER: &str =
+    "# Managed by zaook website module (global limit_req_zone). Do not edit by hand.\n";
+
+fn rate_limit_zones_path(paths: &WebsitePaths) -> PathBuf {
+    paths.conf_dir.join(RATE_LIMIT_ZONES_FILE)
+}
+
+fn render_rate_limit_zones(zones: &BTreeMap<String, u16>) -> String {
+    let mut out = String::from(RATE_LIMIT_ZONE_HEADER);
+    for (zone, rps) in zones {
+        out.push_str(&format!(
+            "limit_req_zone $binary_remote_addr zone={zone}:1m rate={rps}r/s;\n"
+        ));
+    }
+    out
+}
+
+fn parse_rate_limit_zones(text: &str) -> BTreeMap<String, u16> {
+    let mut zones = BTreeMap::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("limit_req_zone $binary_remote_addr zone=") else {
+            continue;
+        };
+        let Some(body) = rest.strip_suffix(';') else {
+            continue;
+        };
+        let Some((zone, rate)) = body.split_once(":1m rate=") else {
+            continue;
+        };
+        let Some(rps) = rate.strip_suffix("r/s").and_then(|v| v.parse::<u16>().ok()) else {
+            continue;
+        };
+        zones.insert(zone.to_string(), rps);
+    }
+    zones
+}
+
+/// Build the entire global `limit_req_zone` file from the authoritative site set
+/// plus the candidate being published. Sorted and deduplicated by zone name.
+pub(super) fn generate_rate_limit_zones<'a>(
+    sites: impl IntoIterator<Item = &'a Website>,
+    candidate: Option<&Website>,
+) -> String {
+    let mut zones = BTreeMap::new();
+    for site in sites {
+        let effective = candidate.filter(|c| c.name == site.name).unwrap_or(site);
+        if effective.enabled && effective.settings.rate_limit.enabled {
+            zones.insert(
+                rules::zone_name(&effective.name),
+                effective.settings.rate_limit.requests_per_sec,
+            );
+        }
+    }
+    if let Some(site) = candidate
+        && site.enabled
+        && site.settings.rate_limit.enabled
+    {
+        zones.insert(
+            rules::zone_name(&site.name),
+            site.settings.rate_limit.requests_per_sec,
+        );
+    }
+    render_rate_limit_zones(&zones)
+}
+
+/// Fallback for callers without a database connection: keep every other site's
+/// existing zone and apply only this publish's candidate change.
+fn update_rate_limit_zones(existing: &str, name: &str, candidate: Option<&Website>) -> String {
+    let mut zones = parse_rate_limit_zones(existing);
+    zones.remove(&rules::zone_name(name));
+    if let Some(site) = candidate {
+        zones.remove(&rules::zone_name(&site.name));
+        if site.enabled && site.settings.rate_limit.enabled {
+            zones.insert(
+                rules::zone_name(&site.name),
+                site.settings.rate_limit.requests_per_sec,
+            );
+        }
+    }
+    render_rate_limit_zones(&zones)
 }
 
 fn htpasswd_file_name(name: &str) -> String {
@@ -825,17 +909,85 @@ impl HtpasswdSnapshot {
     }
 }
 
+/// Snapshot of the global `zaook-rate-limits.conf` (never deleted as part of a
+/// normal publish: nginx.conf includes `conf.d/*.conf` and must keep the file).
+/// Rejects symlinks and uses atomic same-directory tmp + rename.
+struct RateLimitZonesSnapshot {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+impl RateLimitZonesSnapshot {
+    fn capture(paths: &WebsitePaths) -> Result<Self, AppError> {
+        let path = rate_limit_zones_path(paths);
+        let bytes = match path.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(invalid(
+                    "website_rate_limit_path",
+                    "全局速率限制配置不能是软链接或非普通文件",
+                ));
+            }
+            Ok(_) => Some(fs::read(&path)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { path, bytes })
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<(), AppError> {
+        if let Ok(meta) = self.path.symlink_metadata()
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(invalid(
+                "website_rate_limit_path",
+                "全局速率限制配置不能是软链接或非普通文件",
+            ));
+        }
+        let tmp = self.path.with_extension("conf.tmp");
+        if let Ok(meta) = tmp.symlink_metadata() {
+            if meta.file_type().is_symlink() {
+                return Err(invalid(
+                    "website_rate_limit_path",
+                    "全局速率限制临时文件不能是软链接",
+                ));
+            }
+            fs::remove_file(&tmp)?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        let result = file.write_all(bytes).and_then(|_| {
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
+            fs::rename(&tmp, &self.path)
+        });
+        if let Err(err) = result {
+            let _ = fs::remove_file(tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn restore(&self) -> Result<(), AppError> {
+        match &self.bytes {
+            Some(bytes) => self.write(bytes),
+            None => unlink(&self.path),
+        }
+    }
+}
+
 // The caller holds the SQLite write transaction until after reload. Stage both
 // names together, so a failed rename never removes the live site's config.
 fn publish(
     paths: &WebsitePaths,
     name: &str,
     candidate: Option<&Website>,
+    sites: Option<&[Website]>,
     commit: impl FnOnce() -> Result<(), AppError>,
 ) -> Result<bool, AppError> {
-    if candidate.is_some() {
-        fs::create_dir_all(&paths.conf_dir)?;
-    }
+    fs::create_dir_all(&paths.conf_dir)?;
+    let zones_old = RateLimitZonesSnapshot::capture(paths)?;
     let old = Snapshot::capture(paths, name)?;
     let renamed = candidate
         .filter(|s| s.name != name)
@@ -849,8 +1001,21 @@ fn publish(
     let target = renamed.as_ref().unwrap_or(&old);
     let auth_target = auth_renamed.as_ref().unwrap_or(&auth_old);
     let had_config = old.bytes.is_some();
+    let zones_content = match sites {
+        Some(sites) => generate_rate_limit_zones(sites.iter(), candidate),
+        None => update_rate_limit_zones(
+            zones_old
+                .bytes
+                .as_deref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .unwrap_or(""),
+            name,
+            candidate,
+        ),
+    };
     let mut reloaded = false;
     let change = (|| {
+        zones_old.write(zones_content.as_bytes())?;
         if had_config && (renamed.is_some() || candidate.is_none()) {
             unlink(&old.path)?;
         }
@@ -892,9 +1057,9 @@ fn publish(
         commit()
     })();
     if let Err(err) = change {
-        let restored = renamed
-            .as_ref()
-            .map_or(Ok(()), Snapshot::restore)
+        let restored = zones_old
+            .restore()
+            .and(renamed.as_ref().map_or(Ok(()), Snapshot::restore))
             .and(
                 auth_renamed
                     .as_ref()
@@ -920,11 +1085,11 @@ fn publish(
 }
 
 pub fn apply_site(paths: &WebsitePaths, site: &Website) -> Result<(), AppError> {
-    publish(paths, &site.name, Some(site), || Ok(())).map(|_| ())
+    publish(paths, &site.name, Some(site), None, || Ok(())).map(|_| ())
 }
 
 pub fn remove_site(paths: &WebsitePaths, name: &str) -> Result<(), AppError> {
-    publish(paths, name, None, || Ok(())).map(|_| ())
+    publish(paths, name, None, None, || Ok(())).map(|_| ())
 }
 
 fn config_exists(paths: &WebsitePaths, name: &str) -> bool {
@@ -955,6 +1120,13 @@ pub(crate) fn row_to_site(row: &rusqlite::Row<'_>) -> rusqlite::Result<Website> 
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
+}
+
+fn all_sites(conn: &Connection) -> Result<Vec<Website>, AppError> {
+    let mut stmt = conn.prepare("SELECT * FROM websites ORDER BY id ASC")?;
+    Ok(stmt
+        .query_map([], row_to_site)?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 pub async fn list_sites(db: &Db) -> Result<Vec<Website>, AppError> {
@@ -1055,7 +1227,8 @@ pub(crate) fn save_site(
         .cloned();
     let new_runtime = app::is_runtime_kind(&site.kind);
     let final_site = site.clone();
-    publish(paths, name, Some(&site), || {
+    let sites = all_sites(&tx)?;
+    publish(paths, name, Some(&site), Some(&sites), || {
         if let Some(prev) = &old_app {
             let remove_old = !new_runtime || !site.enabled || prev.name != site.name;
             if remove_old {
@@ -1292,7 +1465,8 @@ async fn remove(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply {
             let paths = WebsitePaths::from_env();
             let runtime = app::is_runtime_kind(&site.kind);
             let name = site.name.clone();
-            let removed = publish(&paths, &site.name, None, || {
+            let sites = all_sites(&tx)?;
+            let removed = publish(&paths, &site.name, None, Some(&sites), || {
                 if runtime {
                     app::remove_unit(&paths, &name)?;
                 }
@@ -1331,16 +1505,23 @@ async fn set_enabled(access: FileAccess, id: i64, enable: bool) -> Reply<Website
             let paths = WebsitePaths::from_env();
             let runtime = app::is_runtime_kind(&site.kind);
             let final_site = site.clone();
-            publish(&paths, &site.name, enable.then_some(&site), || {
-                if runtime {
-                    if enable {
-                        app::apply_unit(&paths, &final_site)?;
-                    } else {
-                        app::remove_unit(&paths, &final_site.name)?;
+            let sites = all_sites(&tx)?;
+            publish(
+                &paths,
+                &site.name,
+                enable.then_some(&site),
+                Some(&sites),
+                || {
+                    if runtime {
+                        if enable {
+                            app::apply_unit(&paths, &final_site)?;
+                        } else {
+                            app::remove_unit(&paths, &final_site.name)?;
+                        }
                     }
-                }
-                Ok(tx.commit()?)
-            })?;
+                    Ok(tx.commit()?)
+                },
+            )?;
             Ok(site)
         })
         .await;
@@ -2393,7 +2574,7 @@ mod tests {
             let mut site = load_website(&tx, id)?.unwrap();
             site.enabled = true;
             upsert_website(&tx, &site)?;
-            publish(&p2, &site.name, Some(&site), || {
+            publish(&p2, &site.name, Some(&site), None, || {
                 app::apply_unit(&p2, &site)?;
                 Ok(tx.commit()?)
             })?;
@@ -2492,7 +2673,7 @@ mod tests {
             let tx =
                 rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM websites WHERE id = ?1", [fresh_id])?;
-            publish(&p4, "fresh", None, || {
+            publish(&p4, "fresh", None, None, || {
                 app::remove_unit(&p4, "fresh")?;
                 Ok(tx.commit()?)
             })?;
@@ -2861,7 +3042,7 @@ mod tests {
                     rusqlite::TransactionBehavior::Immediate,
                 )?;
                 tx.execute("DELETE FROM websites WHERE id = ?1", [id3])?;
-                publish(&bad_delete, "renamed", None, || Ok(tx.commit()?))?;
+                publish(&bad_delete, "renamed", None, None, || Ok(tx.commit()?))?;
                 Ok(())
             })
             .await
@@ -2877,7 +3058,7 @@ mod tests {
             let tx =
                 rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM websites WHERE id = ?1", [id3])?;
-            publish(&p4, "renamed", None, || Ok(tx.commit()?))?;
+            publish(&p4, "renamed", None, None, || Ok(tx.commit()?))?;
             Ok(())
         })
         .await
@@ -3469,5 +3650,307 @@ server {
                 "unexpected error: {resp}"
             );
         }
+    }
+
+    #[test]
+    fn rate_limit_zone_name_and_directives_render() {
+        assert_eq!(rules::zone_name("my-blog-01"), "zaook_rl_my_blog_01");
+        assert_eq!(rules::zone_name("a"), "zaook_rl_a");
+        assert_eq!(
+            RateLimit::default(),
+            RateLimit {
+                enabled: false,
+                requests_per_sec: 10,
+                burst: 20,
+            }
+        );
+
+        let mut input = sample_input();
+        input.settings = Some(Settings {
+            rate_limit: RateLimit {
+                enabled: true,
+                requests_per_sec: 30,
+                burst: 0,
+            },
+            ..Default::default()
+        });
+        let site = validate_input(&input).unwrap();
+        let cfg = render_config(&site);
+        assert!(
+            cfg.contains(
+                "    limit_req zone=zaook_rl_blog burst=0 nodelay;\n    limit_req_status 429;\n"
+            ),
+            "unexpected config: {cfg}"
+        );
+        let at = cfg
+            .find("    server_name example.com www.example.com;\n")
+            .unwrap();
+        let location = cfg.find("    location / {\n").unwrap();
+        assert!(
+            at < cfg.find("    limit_req ").unwrap()
+                && cfg.find("    limit_req_status 429;").unwrap() < location
+        );
+
+        // A disabled site (e.g. draft preview) never emits limit_req directives.
+        let mut disabled_site = site.clone();
+        disabled_site.enabled = false;
+        assert!(!render_config(&disabled_site).contains("limit_req"));
+
+        // Disabled rate limit normalizes dirty values and renders nothing.
+        let mut off = input.clone();
+        off.settings = Some(Settings {
+            rate_limit: RateLimit {
+                enabled: false,
+                requests_per_sec: 0,
+                burst: 9999,
+            },
+            ..Default::default()
+        });
+        let off = validate_input(&off).unwrap();
+        assert_eq!(off.settings.rate_limit, RateLimit::default());
+        assert!(!render_config(&off).contains("limit_req"));
+    }
+
+    #[test]
+    fn rate_limit_validation_rejects_invalid_rps_and_burst() {
+        for (rps, burst) in [(0, 20), (1001, 20), (10, 1001)] {
+            let mut input = sample_input();
+            input.settings = Some(Settings {
+                rate_limit: RateLimit {
+                    enabled: true,
+                    requests_per_sec: rps,
+                    burst,
+                },
+                ..Default::default()
+            });
+            assert_eq!(
+                validate_input(&input).unwrap_err().code(),
+                "website_rate_limit"
+            );
+        }
+        for (rps, burst) in [(1, 0), (1000, 1000), (10, 20)] {
+            let mut input = sample_input();
+            input.settings = Some(Settings {
+                rate_limit: RateLimit {
+                    enabled: true,
+                    requests_per_sec: rps,
+                    burst,
+                },
+                ..Default::default()
+            });
+            let site = validate_input(&input).unwrap();
+            assert_eq!(site.settings.rate_limit.requests_per_sec, rps);
+            assert_eq!(site.settings.rate_limit.burst, burst);
+        }
+    }
+
+    #[tokio::test]
+    async fn global_rate_limit_zones_follow_site_lifecycle() {
+        let dir = temp_dir("rate-limit-zones");
+        let db = Db::open_async(dir.join("test.db")).await.unwrap();
+        let p = paths(&dir, 0, 0);
+        let zones = rate_limit_zones_path(&p);
+
+        let mut alpha_in = sample_input();
+        alpha_in.name = "alpha-site".into();
+        alpha_in.domains = vec!["alpha.example".into()];
+        alpha_in.settings = Some(Settings {
+            rate_limit: RateLimit {
+                enabled: true,
+                requests_per_sec: 30,
+                burst: 5,
+            },
+            ..Default::default()
+        });
+        let alpha = create_site(&db, &p, &validate_input(&alpha_in).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&zones).unwrap(),
+            format!(
+                "{RATE_LIMIT_ZONE_HEADER}limit_req_zone $binary_remote_addr zone=zaook_rl_alpha_site:1m rate=30r/s;\n"
+            )
+        );
+        assert!(
+            fs::read_to_string(p.conf_dir.join("zaook-alpha-site.conf"))
+                .unwrap()
+                .contains("    limit_req zone=zaook_rl_alpha_site burst=5 nodelay;\n    limit_req_status 429;\n")
+        );
+
+        let mut beta_in = sample_input();
+        beta_in.name = "beta".into();
+        beta_in.domains = vec!["beta.example".into()];
+        beta_in.settings = Some(Settings {
+            rate_limit: RateLimit {
+                enabled: true,
+                requests_per_sec: 5,
+                burst: 0,
+            },
+            ..Default::default()
+        });
+        let beta = create_site(&db, &p, &validate_input(&beta_in).unwrap())
+            .await
+            .unwrap();
+        let zones_text = fs::read_to_string(&zones).unwrap();
+        let lines: Vec<&str> = zones_text
+            .lines()
+            .filter(|l| l.starts_with("limit_req_zone"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "limit_req_zone $binary_remote_addr zone=zaook_rl_alpha_site:1m rate=30r/s;",
+                "limit_req_zone $binary_remote_addr zone=zaook_rl_beta:1m rate=5r/s;",
+            ]
+        );
+        assert!(
+            fs::read_to_string(p.conf_dir.join("zaook-beta.conf"))
+                .unwrap()
+                .contains("burst=0 nodelay;")
+        );
+
+        // Disabling alpha removes only its zone; comment header and beta remain.
+        let mut disabled = alpha.clone();
+        disabled.enabled = false;
+        let p2 = p.clone();
+        db.with_conn(move |c| save_site(c, &p2, alpha.id, |_| Ok(disabled.clone())))
+            .await
+            .unwrap();
+        let expected = format!(
+            "{RATE_LIMIT_ZONE_HEADER}limit_req_zone $binary_remote_addr zone=zaook_rl_beta:1m rate=5r/s;\n"
+        );
+        assert_eq!(fs::read_to_string(&zones).unwrap(), expected);
+        assert!(!p.conf_dir.join("zaook-alpha-site.conf").exists());
+
+        // Deleting the last enabled site leaves a comment-only file (include stays valid).
+        let p3 = p.clone();
+        db.with_conn(move |c| {
+            let tx =
+                rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM websites WHERE id = ?1", [beta.id])?;
+            let sites = all_sites(&tx)?;
+            publish(&p3, &beta.name, None, Some(&sites), || Ok(tx.commit()?))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(zones.is_file());
+        assert_eq!(fs::read_to_string(&zones).unwrap(), RATE_LIMIT_ZONE_HEADER);
+    }
+
+    #[test]
+    fn nginx_test_failure_rolls_back_global_zones_and_site_conf() {
+        let dir = temp_dir("rate-limit-rollback");
+        let ok = paths(&dir, 0, 0);
+        let mut input = sample_input();
+        input.settings = Some(Settings {
+            rate_limit: RateLimit {
+                enabled: true,
+                requests_per_sec: 10,
+                burst: 20,
+            },
+            ..Default::default()
+        });
+        let site = validate_input(&input).unwrap();
+        apply_site(&ok, &site).unwrap();
+        let zones = rate_limit_zones_path(&ok);
+        let site_conf = ok.conf_dir.join("zaook-blog.conf");
+        let original_zones = fs::read_to_string(&zones).unwrap();
+        let original_site = fs::read_to_string(&site_conf).unwrap();
+        assert!(original_zones.contains("zone=zaook_rl_blog:1m rate=10r/s;"));
+        assert!(original_site.contains("limit_req zone=zaook_rl_blog burst=20 nodelay;"));
+
+        let bad_test_dir = temp_dir("rate-limit-bad-test");
+        let mut bad_test = paths(&bad_test_dir, 1, 0);
+        bad_test.conf_dir = ok.conf_dir.clone();
+        let mut changed = site.clone();
+        changed.settings.rate_limit.requests_per_sec = 60;
+        changed.settings.rate_limit.burst = 40;
+        assert_eq!(
+            apply_site(&bad_test, &changed).unwrap_err().code(),
+            "nginx_config_invalid"
+        );
+        assert_eq!(fs::read_to_string(&zones).unwrap(), original_zones);
+        assert_eq!(fs::read_to_string(&site_conf).unwrap(), original_site);
+
+        // Reload failure also restores both files when disabling rate limiting.
+        let bad_reload_dir = temp_dir("rate-limit-bad-reload");
+        let mut bad_reload = paths(&bad_reload_dir, 0, 1);
+        bad_reload.conf_dir = ok.conf_dir.clone();
+        let mut disabled = site.clone();
+        disabled.settings.rate_limit.enabled = false;
+        assert_eq!(
+            apply_site(&bad_reload, &disabled).unwrap_err().code(),
+            "nginx_reload_failed"
+        );
+        assert_eq!(fs::read_to_string(&zones).unwrap(), original_zones);
+        assert_eq!(fs::read_to_string(&site_conf).unwrap(), original_site);
+
+        // Successful disable removes the zone directive but keeps the include file.
+        apply_site(&ok, &disabled).unwrap();
+        assert_eq!(fs::read_to_string(&zones).unwrap(), RATE_LIMIT_ZONE_HEADER);
+        assert!(
+            !fs::read_to_string(&site_conf)
+                .unwrap()
+                .contains("limit_req")
+        );
+
+        // Symlinked global zone file is rejected without following it.
+        fs::remove_file(&zones).unwrap();
+        std::os::unix::fs::symlink("/tmp/zaook-should-not-be-written", &zones).unwrap();
+        assert_eq!(
+            apply_site(&ok, &site).unwrap_err().code(),
+            "website_rate_limit_path"
+        );
+        assert_eq!(
+            fs::read_link(&zones).unwrap(),
+            PathBuf::from("/tmp/zaook-should-not-be-written")
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limit_update_failure_rolls_back_database_zones_and_conf() {
+        let dir = temp_dir("rate-limit-db-rollback");
+        let db = Db::open_async(dir.join("test.db")).await.unwrap();
+        let ok = paths(&dir, 0, 0);
+        let mut input = sample_input();
+        input.settings = Some(Settings {
+            rate_limit: RateLimit {
+                enabled: true,
+                requests_per_sec: 10,
+                burst: 20,
+            },
+            ..Default::default()
+        });
+        let saved = create_site(&db, &ok, &validate_input(&input).unwrap())
+            .await
+            .unwrap();
+        let zones = rate_limit_zones_path(&ok);
+        let conf = ok.conf_dir.join("zaook-blog.conf");
+        let original_zones = fs::read_to_string(&zones).unwrap();
+        let original_conf = fs::read_to_string(&conf).unwrap();
+
+        let bad_dir = temp_dir("rate-limit-bad-db");
+        let mut bad = paths(&bad_dir, 1, 0);
+        bad.conf_dir = ok.conf_dir.clone();
+        let mut change = input.clone();
+        change.settings = Some(Settings {
+            rate_limit: RateLimit {
+                enabled: true,
+                requests_per_sec: 100,
+                burst: 50,
+            },
+            ..Default::default()
+        });
+        db.with_conn(move |c| {
+            save_site(c, &bad, saved.id, |_| Ok(validate_input(&change).unwrap()))
+        })
+        .await
+        .unwrap_err();
+        let reloaded = get_site(&db, saved.id).await.unwrap().unwrap();
+        assert_eq!(reloaded.settings.rate_limit.requests_per_sec, 10);
+        assert_eq!(reloaded.settings.rate_limit.burst, 20);
+        assert_eq!(fs::read_to_string(&zones).unwrap(), original_zones);
+        assert_eq!(fs::read_to_string(&conf).unwrap(), original_conf);
     }
 }
