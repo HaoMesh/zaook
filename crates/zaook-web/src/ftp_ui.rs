@@ -559,14 +559,17 @@ fn body_view(state: FtpState) -> View {
         .gap(px(SECTION_GAP))
         .child(toolbar(
             status_badge(
-                nsh_core::t!(
-                    "ftp.accounts_summary",
-                    total = state.accounts.with(|v| v.len().to_string()),
-                    enabled =
-                        state
-                            .accounts
-                            .with(|v| v.iter().filter(|a| a.enabled).count().to_string())
-                ),
+                move || {
+                    nsh_core::t!(
+                        "ftp.accounts_summary",
+                        total = state.accounts.with(|v| v.len().to_string()),
+                        enabled = state.accounts.with(|v| v
+                            .iter()
+                            .filter(|a| a.enabled)
+                            .count()
+                            .to_string())
+                    )
+                },
                 || Tone::Info,
             ),
             action_group()

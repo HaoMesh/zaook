@@ -1178,7 +1178,7 @@ fn acme_editor(state: State) -> View {
                 )))
                 .child(form_cell(field_group(
                     t!("certificate.acme_dns_credentials"),
-                    text_field(
+                    password_field(
                         r#"{"api_token":"..."}"#.into(),
                         state.dns_credentials,
                         move |v| state.dns_credentials.set(v),

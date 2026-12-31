@@ -1875,16 +1875,17 @@ pub fn ops_overlays(state: OpsState) -> View {
                             .child(when(
                                 move || st_pv.get(),
                                 move || {
-                                    let lines = match (unit_open.get(), st_draft.get()) {
-                                        (Some(u), d) => line_diff(&u.content, &d),
-                                        _ => Vec::new(),
-                                    };
                                     scroll().w_full().h(px(180.0)).child(
                                         scroll().horizontal().w_full().child(
-                                            text(move || lines.join("\n"))
-                                                .text_size(px(11.0))
-                                                .line_height(px(17.0))
-                                                .text_color(move || theme().muted_foreground),
+                                            text(move || match (unit_open.get(), st_draft.get()) {
+                                                (Some(u), d) => {
+                                                    line_diff(&u.content, &d).join("\n")
+                                                }
+                                                _ => String::new(),
+                                            })
+                                            .text_size(px(11.0))
+                                            .line_height(px(17.0))
+                                            .text_color(move || theme().muted_foreground),
                                         ),
                                     )
                                 },
