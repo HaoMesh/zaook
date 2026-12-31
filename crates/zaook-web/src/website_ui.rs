@@ -234,6 +234,12 @@ impl WebsiteEditor {
         if is_runtime_kind(&kind) {
             self.draft.validate_runtime(port)?;
         }
+        if !self.ssl_cert.get_untracked().trim().is_empty()
+            && self.draft.force_https.get_untracked()
+            && port == 80
+        {
+            return Err(t!("website.err_force_https_port"));
+        }
         Ok(json!({
             "id":self.id.unwrap_or_default(),"name":name,"domains":domains,"kind":kind,
             "root_dir":root.trim(),"upstream":upstream.trim(),"listen_port":port,
@@ -1189,6 +1195,27 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )
+        .child(when(
+            move || !ed.ssl_cert.get().trim().is_empty() && !ed.ssl_key.get().trim().is_empty(),
+            move || {
+                chip_group()
+                    .child(filter_chip(
+                        t!("website.opt_http2"),
+                        move || draft.http2.get(),
+                        move || draft.http2.update(|v| *v = !*v),
+                    ))
+                    .child(filter_chip(
+                        t!("website.opt_force_https"),
+                        move || draft.force_https.get(),
+                        move || draft.force_https.update(|v| *v = !*v),
+                    ))
+                    .child(filter_chip(
+                        t!("website.opt_hsts"),
+                        move || draft.hsts.get(),
+                        move || draft.hsts.update(|v| *v = !*v),
+                    ))
+            },
+        ))
         .child(chip_group().child(filter_chip(
             t!("website.field_enabled"),
             move || ed.enabled.get(),

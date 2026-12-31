@@ -66,6 +66,12 @@ pub(crate) struct Settings {
     #[serde(default)]
     pub(super) index_files: String,
     #[serde(default)]
+    pub(super) http2: bool,
+    #[serde(default)]
+    pub(super) force_https: bool,
+    #[serde(default)]
+    pub(super) hsts: bool,
+    #[serde(default)]
     pub(super) app: AppCfg,
 }
 
@@ -150,6 +156,9 @@ pub(super) struct Draft {
     client_max_body_mb: Signal<u32>,
     autoindex: Signal<bool>,
     index_files: Signal<String>,
+    pub(super) http2: Signal<bool>,
+    pub(super) force_https: Signal<bool>,
+    pub(super) hsts: Signal<bool>,
     pub(super) app_runtime: Signal<String>,
     pub(super) app_command: Signal<String>,
     pub(super) app_port: Signal<String>,
@@ -188,6 +197,9 @@ impl Draft {
             client_max_body_mb: 0,
             autoindex: false,
             index_files: String::new(),
+            http2: false,
+            force_https: false,
+            hsts: false,
             app: AppCfg::default(),
         });
         Self {
@@ -210,6 +222,9 @@ impl Draft {
             client_max_body_mb: signal(s.client_max_body_mb),
             autoindex: signal(s.autoindex),
             index_files: signal(s.index_files),
+            http2: signal(s.http2),
+            force_https: signal(s.force_https),
+            hsts: signal(s.hsts),
             app_runtime: signal(s.app.runtime),
             app_command: signal(s.app.command),
             app_port: signal(if s.app.port == 0 {
@@ -246,6 +261,9 @@ impl Draft {
             "client_max_body_mb":self.client_max_body_mb.get_untracked(),
             "autoindex":self.autoindex.get_untracked(),
             "index_files":self.index_files.get_untracked().trim(),
+            "http2":self.http2.get_untracked(),
+            "force_https":self.force_https.get_untracked(),
+            "hsts":self.hsts.get_untracked(),
             "app":{
                 "runtime":self.app_runtime.get_untracked().trim(),
                 "command":self.app_command.get_untracked().trim().to_string(),

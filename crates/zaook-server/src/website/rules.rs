@@ -180,6 +180,15 @@ pub struct Settings {
     /// Space-separated default documents; empty uses the kind default.
     #[serde(default)]
     pub index_files: String,
+    /// Enable HTTP/2 (`http2 on;`) when TLS is configured.
+    #[serde(default)]
+    pub http2: bool,
+    /// Redirect HTTP port 80 requests to HTTPS with 301 when TLS is configured.
+    #[serde(default)]
+    pub force_https: bool,
+    /// Send Strict-Transport-Security header when TLS is configured.
+    #[serde(default)]
+    pub hsts: bool,
     #[serde(default)]
     pub app: App,
 }
@@ -201,6 +210,9 @@ impl Default for Settings {
             client_max_body_mb: 0,
             autoindex: false,
             index_files: String::new(),
+            http2: false,
+            force_https: false,
+            hsts: false,
             app: App::default(),
         }
     }

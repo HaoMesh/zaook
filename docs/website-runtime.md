@@ -26,6 +26,9 @@
 | `client_max_body_mb` | u32 | `0` | `0` 沿用默认 64m（或 `extra` 显式值）；`1-4096` 渲染 `client_max_body_size <N>m;` |
 | `autoindex` | bool | `false` | 本地站点（static/php）开启目录浏览 |
 | `index_files` | string | `""` | 最多 8 个、每个 ≤64 字节，仅 `[A-Za-z0-9._-]` 且不得为 `..`；留空按类型使用默认 `index` 指令 |
+| `http2` | bool | `false` | 配置 TLS 证书时输出 `http2 on;`；无证书时自动清空 |
+| `force_https` | bool | `false` | 配置 TLS 证书且监听端口非 80 时，额外生成 80 端口 `return 301 https://$host...` 跳转块 |
+| `hsts` | bool | `false` | 配置 TLS 证书时添加 `Strict-Transport-Security` 响应头 |
 
 `settings.php_fpm` 接受 `host:port` 或 `unix:/绝对路径.sock`（路径不含 `..`、空白与控制字符，最长 200 字节）；非 `php` 类型保存时自动清空 `php_fpm`，非运行时类型自动清空 `app`。伪静态模板新增 `SPA`（`try_files $uri $uri/ /index.html;`），共 6 项。
 
@@ -100,6 +103,7 @@ export KEY='VALUE'
 | `website_cache_days` | 静态缓存天数超过 365 |
 | `website_body_limit` | 上传大小限制超过 4096 MB |
 | `website_index_files` | 默认文档超过 8 个、超长或含非法字符 |
+| `website_force_https_port` | 开启强制 HTTPS 时站点监听端口仍为 80 |
 | `website_root_unavailable` | 站点根目录存在但不是目录 |
 | `app_invalid_action` | 应用操作不是 start/stop/restart |
 | `website_not_runtime` | 对非托管应用站点执行应用操作或读取应用日志 |

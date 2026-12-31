@@ -332,6 +332,16 @@ pub fn validate_input(input: &WebsiteInput) -> Result<Website, AppError> {
     if kind != "php" {
         settings.php_fpm.clear();
     }
+    if ssl_cert.is_empty() {
+        settings.http2 = false;
+        settings.force_https = false;
+        settings.hsts = false;
+    } else if settings.force_https && listen_port == 80 {
+        return Err(invalid(
+            "website_force_https_port",
+            "开启强制 HTTPS 时，站点监听端口不能为 80（通常设为 443）",
+        ));
+    }
     settings.validate()?;
     if kind == "php" && settings.php_fpm.trim().is_empty() {
         return Err(invalid(
@@ -370,6 +380,22 @@ pub fn render_config(site: &Website) -> String {
     let mut out = String::new();
     out.push_str("# Managed by zaook website module. Do not edit by hand.\n");
     out.push_str(&format!("# site: {}\n", site.name));
+    let domains = site.domains.join(" ");
+    if !site.ssl_cert.is_empty() && site.settings.force_https && site.listen_port != 80 {
+        let port_suffix = if site.listen_port == 443 {
+            String::new()
+        } else {
+            format!(":{}", site.listen_port)
+        };
+        out.push_str("server {\n");
+        out.push_str("    listen 80;\n");
+        out.push_str("    listen [::]:80;\n");
+        out.push_str(&format!("    server_name {domains};\n"));
+        out.push_str(&format!(
+            "    return 301 https://$host{port_suffix}$request_uri;\n"
+        ));
+        out.push_str("}\n\n");
+    }
     out.push_str("server {\n");
     if site.ssl_cert.is_empty() {
         out.push_str(&format!("    listen {};\n", site.listen_port));
@@ -377,12 +403,20 @@ pub fn render_config(site: &Website) -> String {
     } else {
         out.push_str(&format!("    listen {} ssl;\n", site.listen_port));
         out.push_str(&format!("    listen [::]:{} ssl;\n", site.listen_port));
+        if site.settings.http2 {
+            out.push_str("    http2 on;\n");
+        }
     }
-    out.push_str(&format!("    server_name {};\n", site.domains.join(" ")));
+    out.push_str(&format!("    server_name {domains};\n"));
     if !site.ssl_cert.is_empty() {
         out.push_str(&format!("    ssl_certificate {};\n", site.ssl_cert));
         out.push_str(&format!("    ssl_certificate_key {};\n", site.ssl_key));
         out.push_str("    ssl_protocols TLSv1.2 TLSv1.3;\n");
+        if site.settings.hsts {
+            out.push_str(
+                "    add_header Strict-Transport-Security \"max-age=31536000; includeSubDomains\" always;\n",
+            );
+        }
     }
     rules::render(&mut out, site);
     out.push_str("}\n");
@@ -1361,6 +1395,43 @@ mod tests {
             input.settings = Some(bad);
             assert!(validate_input(&input).is_err());
         }
+    }
+
+    #[test]
+    fn tls_options_render_and_validate() {
+        let mut input = sample_input();
+        input.listen_port = 443;
+        input.ssl_cert = "/etc/ssl/fullchain.pem".into();
+        input.ssl_key = "/etc/ssl/privkey.pem".into();
+        input.settings = Some(Settings {
+            http2: true,
+            force_https: true,
+            hsts: true,
+            ..Default::default()
+        });
+        let site = validate_input(&input).unwrap();
+        let cfg = render_config(&site);
+        assert!(cfg.contains("listen 80;\n    listen [::]:80;"));
+        assert!(cfg.contains("return 301 https://$host$request_uri;"));
+        assert!(cfg.contains("listen 443 ssl;"));
+        assert!(cfg.contains("http2 on;"));
+        assert!(cfg.contains("Strict-Transport-Security"));
+
+        input.listen_port = 8443;
+        let site = validate_input(&input).unwrap();
+        let cfg = render_config(&site);
+        assert!(cfg.contains("return 301 https://$host:8443$request_uri;"));
+
+        input.listen_port = 80;
+        assert!(
+            validate_input(&input).is_err(),
+            "force_https cannot use port 80"
+        );
+
+        input.ssl_cert.clear();
+        input.ssl_key.clear();
+        let plain = validate_input(&input).unwrap();
+        assert!(!plain.settings.http2 && !plain.settings.force_https && !plain.settings.hsts);
     }
 
     #[test]
