@@ -730,9 +730,9 @@ async fn command(
         let mut child = loop {
             match cmd.spawn() {
                 Ok(child) => break child,
-                Err(error) if error.raw_os_error() == Some(26) && attempt < 10 => {
+                Err(error) if error.raw_os_error() == Some(26) && attempt < 40 => {
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
                 Err(error) => return Err(error),
             }
