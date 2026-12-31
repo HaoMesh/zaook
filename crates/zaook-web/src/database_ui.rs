@@ -45,6 +45,14 @@ impl Driver {
             Self::PostgreSql => 5432,
         }
     }
+
+    fn tone(self) -> Tone {
+        match self {
+            Self::Sqlite => Tone::Success,
+            Self::MySql => Tone::Warning,
+            Self::PostgreSql => Tone::Info,
+        }
+    }
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
@@ -580,9 +588,16 @@ fn body_view(state: DatabaseState) -> View {
                         return view();
                     }
                     return empty_state(
-                        nsh_core::t!("database.empty_title"),
+                        nsh_core::t!("infra3_database_empty_title"),
                         Some(nsh_core::t!("database.empty_desc")),
-                        None,
+                        Some(
+                            button_primary_state(
+                                nsh_core::t!("database.create"),
+                                disabled,
+                                move || state.edit(None),
+                            )
+                            .into_element(),
+                        ),
                     );
                 }
                 let narrow = window().width.0 < 680.0;
@@ -660,7 +675,8 @@ fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> View {
                     ))));
             },
         ));
-    let driver = status_badge(item.driver.label(), || Tone::Info);
+    let driver_tone = item.driver.tone();
+    let driver = status_badge(item.driver.label(), move || driver_tone);
     let address = td_muted(item.address());
     let user = td_muted(if item.username.is_empty() {
         nsh_core::t!("common.unknown")
@@ -790,15 +806,20 @@ fn editor_modal(state: DatabaseState, ed: Editor) -> impl IntoElement {
             move || state.busy.get() || read_only(),
             move || state.submit(ed),
         ));
-    modal_frame(ModalFrame::new(title, 600.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 600.0, on_close, body)
+            .subtitle(nsh_core::t!("infra3_database_editor_hint"))
+            .footer(footer),
+    )
 }
 
 fn databases_modal(state: DatabaseState, browser: Rc<Browser>) -> impl IntoElement {
-    let on_close = Rc::new(move || {
+    let on_close: Rc<dyn Fn()> = Rc::new(move || {
         if !state.busy.get_untracked() {
             state.dialog.set(None);
         }
     });
+    let close = on_close.clone();
     let title = nsh_core::t!("database.databases_title", name = browser.instance.clone());
     let loading = browser.loading;
     let disabled = move || loading.get() || state.busy.get();
@@ -807,13 +828,14 @@ fn databases_modal(state: DatabaseState, browser: Rc<Browser>) -> impl IntoEleme
     let add = browser.clone();
     let refresh = browser.clone();
     let driver = browser.driver.label();
+    let driver_tone = browser.driver.tone();
     let controls = toolbar(
         view()
             .flex_1()
             .min_w(px(160.0))
             .flex_col()
             .gap(px(6.0))
-            .child(status_badge(driver, || Tone::Info))
+            .child(status_badge(driver, move || driver_tone))
             .child(
                 text_field(nsh_core::t!("database.database_hint"), name, move |v| {
                     name.set(v)
@@ -835,51 +857,63 @@ fn databases_modal(state: DatabaseState, browser: Rc<Browser>) -> impl IntoEleme
             )),
     );
     let messages = alerts(browser.error, browser.notice);
-    let table = table_panel()
-        .child(
-            table_head()
-                .child(col().child(th(nsh_core::t!("database.database_name"))))
-                .child(th(nsh_core::t!("database.actions"))),
-        )
-        .child(dynamic(move || {
-            if loading.get() {
-                return loading_state(nsh_core::t!("database.loading_databases"));
-            }
-            browser.items.with(|items| {
-                if items.is_empty() {
-                    if browser.error.get().is_some() {
-                        return view();
-                    }
-                    return empty_state(
-                        nsh_core::t!("database.empty_databases"),
-                        Some(nsh_core::t!("database.empty_databases_desc")),
-                        None,
-                    );
+    let table =
+        table_panel()
+            .child(
+                table_head()
+                    .child(col().child(th(nsh_core::t!("database.database_name"))))
+                    .child(
+                        view()
+                            .w(px(48.0))
+                            .flex_none()
+                            .justify_end()
+                            .child(th(nsh_core::t!("database.actions"))),
+                    ),
+            )
+            .child(dynamic(move || {
+                if loading.get() {
+                    return loading_state(nsh_core::t!("database.loading_databases"));
                 }
-                view()
-                    .w_full()
-                    .flex_col()
-                    .children(items.iter().map(|entry| {
-                        let target = browser.clone();
-                        let name = entry.name.clone();
-                        table_row()
-                            .child(col().child(td(name.clone())))
-                            .child(icon_button_danger(
-                                Icon::Trash2,
-                                nsh_core::t!("database.delete"),
-                                move || disabled() || read_only(),
-                                move || {
-                                    // 列表可能包含面板不支持的标识符，不能直接拼到请求路径中。
-                                    if target.validate(&name) {
-                                        state.dialog.set(Some(Dialog::Confirm(
-                                            DeleteTarget::Database(target.clone(), name.clone()),
-                                        )));
-                                    }
-                                },
-                            ))
-                    }))
-            })
-        }));
+                browser.items.with(|items| {
+                    if items.is_empty() {
+                        if browser.error.get().is_some() {
+                            return view();
+                        }
+                        return empty_state(
+                            nsh_core::t!("infra3_database_empty_databases_title"),
+                            Some(nsh_core::t!("database.empty_databases_desc")),
+                            None,
+                        );
+                    }
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .children(items.iter().map(|entry| {
+                            let target = browser.clone();
+                            let name = entry.name.clone();
+                            table_row().child(col().child(td(name.clone()))).child(
+                                view().w(px(48.0)).flex_none().justify_end().child(
+                                    icon_button_danger(
+                                        Icon::Trash2,
+                                        nsh_core::t!("database.delete"),
+                                        move || disabled() || read_only(),
+                                        move || {
+                                            // 列表可能包含面板不支持的标识符，不能直接拼到请求路径中。
+                                            if target.validate(&name) {
+                                                state.dialog.set(Some(Dialog::Confirm(
+                                                    DeleteTarget::Database(
+                                                        target.clone(),
+                                                        name.clone(),
+                                                    ),
+                                                )));
+                                            }
+                                        },
+                                    ),
+                                ),
+                            )
+                        }))
+                })
+            }));
     let body = view()
         .w_full()
         .min_w(px(0.0))
@@ -888,7 +922,19 @@ fn databases_modal(state: DatabaseState, browser: Rc<Browser>) -> impl IntoEleme
         .child(controls)
         .child(messages)
         .child(table);
-    modal_frame(ModalFrame::new(title, 620.0, on_close, body))
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            nsh_core::t!("common.close"),
+            move || state.busy.get(),
+            move || close(),
+        ));
+    modal_frame(
+        ModalFrame::new(title, 620.0, on_close, body)
+            .subtitle(nsh_core::t!("infra3_database_browse_hint"))
+            .footer(footer),
+    )
 }
 
 fn delete_modal(state: DatabaseState, target: DeleteTarget) -> impl IntoElement {

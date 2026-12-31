@@ -1,6 +1,6 @@
 //! Per-site drafts live as long as the editor, not the selected tab.
 use super::*;
-use crate::ui::{choice_field, mono_font};
+use crate::ui::{button_danger_outline, choice_field, mono_font};
 use nsh_base::SelectItem;
 use nsh_core::t;
 use std::{collections::BTreeMap, time::Duration};
@@ -715,11 +715,15 @@ fn rules<T: Copy + PartialEq + 'static>(
                     .p(px(12.0))
                     .child(toolbar(
                         td(t!("website.rule", index = i + 1)),
-                        button_danger(t!("website.btn_delete"), move || {
-                            rows.update(|list| {
-                                list.remove(i);
-                            })
-                        }),
+                        button_danger_outline(
+                            t!("website.btn_delete"),
+                            || false,
+                            move || {
+                                rows.update(|list| {
+                                    list.remove(i);
+                                })
+                            },
+                        ),
                     ))
                     .child(fields(row))
             }))
@@ -1398,7 +1402,11 @@ fn blocked_ips_view(
     read_only: bool,
 ) -> View {
     if ips.is_empty() {
-        return view();
+        return empty_state(
+            t!("infra3_website_blocked_empty_title"),
+            Some(t!("infra3_website_blocked_empty_desc")),
+            None,
+        );
     }
     let mut table = table_panel().child(
         table_head()
@@ -1487,6 +1495,13 @@ impl Logs {
 }
 
 fn traffic_table(data: &Logs) -> View {
+    if data.traffic.is_empty() {
+        return empty_state(
+            t!("infra3_website_traffic_empty_title"),
+            Some(t!("infra3_website_traffic_empty_desc")),
+            None,
+        );
+    }
     let row = |code: View, hits: String, bytes: String| {
         table_row()
             .child(view().flex_1().child(code))
@@ -1742,11 +1757,18 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                         move || clear_busy.get(),
                         move || cancel(),
                     ))
-                    .child(button_primary_state(
-                        t!("website.logs_clear_confirm_btn"),
-                        move || clear_busy.get(),
-                        request_clear,
-                    ));
+                    .child(
+                        view()
+                            .opacity(move || if clear_busy.get() { 0.5_f32 } else { 1.0_f32 })
+                            .child(button_danger(
+                                t!("website.logs_clear_confirm_btn"),
+                                move || {
+                                    if !clear_busy.get_untracked() {
+                                        request_clear();
+                                    }
+                                },
+                            )),
+                    );
                 modal_frame(
                     ModalFrame::new(t!("website.logs_clear_title"), 460.0, on_close, body)
                         .footer(footer),

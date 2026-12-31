@@ -237,6 +237,14 @@ fn target_kind_label(kind: &str) -> String {
     }
 }
 
+fn target_kind_tone(kind: &str) -> Tone {
+    match kind {
+        "s3" => Tone::Info,
+        "webdav" => Tone::Warning,
+        _ => Tone::Muted,
+    }
+}
+
 fn target_location(target: &RemoteTarget) -> String {
     let base = if target.kind == "s3" {
         if target.bucket.is_empty() {
@@ -494,12 +502,26 @@ pub(super) fn targets_view(state: BackupState) -> View {
                 ),
         )
         .child(dynamic(move || {
+            if state.loading.get() && state.remote_targets.with(Vec::is_empty) {
+                return loading_state(nsh_core::t!("infra3_targets_loading")).into_element();
+            }
             let rows = state.remote_targets.get();
             if rows.is_empty() {
                 return empty_state(
-                    nsh_core::t!("backups.target_empty"),
+                    nsh_core::t!("infra3_target_empty_title"),
                     Some(nsh_core::t!("backups.target_empty_desc")),
-                    None,
+                    Some(
+                        button_primary_state(
+                            nsh_core::t!("backups.target_create"),
+                            move || state.loading.get() || state.busy.get() || read_only(),
+                            move || {
+                                state
+                                    .dialog
+                                    .set(Some(Dialog::TargetForm(TargetForm::new_create())))
+                            },
+                        )
+                        .into_element(),
+                    ),
                 )
                 .into_element();
             }
@@ -542,13 +564,14 @@ pub(super) fn targets_view(state: BackupState) -> View {
                     move || if error > 0 { Tone::Danger } else { Tone::Muted },
                 ))
         })))
-        .child(scroll().w_full().min_w(px(0.0)).child(table))
+        .child(scroll().horizontal().w_full().min_w(px(0.0)).child(table))
 }
 
 fn target_row(state: BackupState, target: RemoteTarget) -> View {
     let name = target.name.clone();
     let enabled = target.enabled;
     let kind = target.kind.clone();
+    let kind_badge_tone = target_kind_tone(&kind);
     let location = target_location(&target);
     let check_tone = check_status_tone(target.last_check_status.as_deref());
     let check_label = check_status_label(target.last_check_status.as_deref());
@@ -582,7 +605,9 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
             view()
                 .w(px(120.0))
                 .flex_none()
-                .child(status_badge(target_kind_label(&kind), || Tone::Info)),
+                .child(status_badge(target_kind_label(&kind), move || {
+                    kind_badge_tone
+                })),
         )
         .child(col().child(td_muted(location)))
         .child(
@@ -792,7 +817,11 @@ pub(super) fn form_modal(state: BackupState, form: TargetForm) -> impl IntoEleme
             move || state.busy.get() || read_only(),
             move || save_target(state, form),
         ));
-    modal_frame(ModalFrame::new(title, 600.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 600.0, on_close, body)
+            .subtitle(nsh_core::t!("infra3_target_form_hint"))
+            .footer(footer),
+    )
 }
 
 pub(super) fn delete_modal(state: BackupState, target: RemoteTarget) -> impl IntoElement {
@@ -822,9 +851,15 @@ pub(super) fn delete_modal(state: BackupState, target: RemoteTarget) -> impl Int
             move || state.busy.get(),
             move || cancel(),
         ))
-        .child(button_danger(title.clone(), move || {
-            delete_target(state, target.clone())
-        }));
+        .child(
+            view()
+                .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
+                .child(button_danger(title.clone(), move || {
+                    if !state.busy.get_untracked() {
+                        delete_target(state, target.clone());
+                    }
+                })),
+        );
     modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
 }
 
@@ -837,6 +872,7 @@ pub(super) fn objects_modal(
     let on_close = close_handler(state);
     let target_id = target.id;
     let refresh_target = target.clone();
+    let refresh_empty = target.clone();
     let mut body = view()
         .w_full()
         .min_w(px(0.0))
@@ -845,12 +881,35 @@ pub(super) fn objects_modal(
         .child(dynamic(move || state.error.get().map(error_state)));
     if objects.is_empty() {
         body = body.child(empty_state(
-            nsh_core::t!("backups.objects_empty"),
-            None,
-            None,
+            nsh_core::t!("infra3_objects_empty_title"),
+            Some(nsh_core::t!("infra3_objects_empty_desc")),
+            Some(
+                button_secondary_state(
+                    nsh_core::t!("common.refresh"),
+                    move || state.busy.get(),
+                    move || open_objects(state, refresh_empty.clone()),
+                )
+                .into_element(),
+            ),
         ));
     } else {
-        let mut table = table_panel();
+        let mut table = table_panel().child(
+            table_head()
+                .child(col().child(th(nsh_core::t!("infra3_objects_th_key"))))
+                .child(
+                    view()
+                        .w(px(88.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("backups.th_size"))),
+                )
+                .child(
+                    view()
+                        .w(px(110.0))
+                        .flex_none()
+                        .justify_end()
+                        .child(th(nsh_core::t!("backups.th_actions"))),
+                ),
+        );
         for obj in objects.iter() {
             let key_for_fetch = obj.key.clone();
             table = table.child(
@@ -866,10 +925,12 @@ pub(super) fn objects_modal(
                             .flex_none()
                             .child(td(format_size(obj.size))),
                     )
-                    .child(button_secondary_state(
-                        nsh_core::t!("backups.objects_fetch"),
-                        move || state.busy.get() || read_only(),
-                        move || fetch_remote_object(state, target_id, key_for_fetch.clone()),
+                    .child(view().w(px(110.0)).flex_none().justify_end().child(
+                        button_secondary_state(
+                            nsh_core::t!("backups.objects_fetch"),
+                            move || state.busy.get() || read_only(),
+                            move || fetch_remote_object(state, target_id, key_for_fetch.clone()),
+                        ),
                     )),
             );
         }
@@ -927,9 +988,27 @@ pub(super) fn upload_modal(
             |_| {},
         ))));
     } else {
-        body = body.child(inline_alert(nsh_core::t!("backups.upload_none"), || {
-            Tone::Warning
-        }));
+        body = body.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(8.0))
+                .child(inline_alert(nsh_core::t!("backups.upload_none"), || {
+                    Tone::Warning
+                }))
+                .child(action_group().child(button_secondary_state(
+                    nsh_core::t!("infra3_upload_go_targets"),
+                    move || state.busy.get(),
+                    move || {
+                        if !state.busy.get_untracked() {
+                            state.dialog.set(None);
+                            state.tab.set(Tab::Targets);
+                            state.load_remote_targets();
+                        }
+                    },
+                ))),
+        );
     }
     let job_id = job.id;
     let footer = action_group()

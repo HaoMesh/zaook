@@ -1,5 +1,6 @@
 use super::*;
 use crate::hub_ui::{muted_text, paragraph, run_status, stamp};
+use nsh_core::t;
 
 #[derive(Deserialize, PartialEq)]
 pub(super) struct History {
@@ -33,11 +34,17 @@ pub(super) struct Report {
     failure: Option<String>,
 }
 
-fn verdict(status: &str) -> (&'static str, Tone) {
+fn verdict(status: &str) -> (String, Tone) {
     match status {
-        "verified_only" => ("仅校验，未验证导入", Tone::Warning),
-        "succeeded" => ("隔离演练通过", Tone::Success),
-        _ => run_status(status),
+        "verified_only" => (
+            t!("infra3_backup_drill_verdict_verified_only"),
+            Tone::Warning,
+        ),
+        "succeeded" => (t!("infra3_backup_drill_verdict_passed"), Tone::Success),
+        _ => {
+            let (label, tone) = run_status(status);
+            (label.to_string(), tone)
+        }
     }
 }
 
@@ -92,9 +99,9 @@ fn set_period(state: BackupState, id: i64, days: i64, selected: Option<i64>) {
             Ok(()) => {
                 state.notice.set(Some(
                     if days == 0 {
-                        "已关闭演练计划"
+                        t!("infra3_backup_drill_schedule_disabled")
                     } else {
-                        "已保存演练计划"
+                        t!("infra3_backup_drill_schedule_saved")
                     }
                     .into(),
                 ));
@@ -113,18 +120,18 @@ fn controls(state: BackupState, id: i64, history: &History) -> View {
     let current = schedule.map_or(0, |s| s.interval_days);
     let period = signal(current.to_string());
     let options = vec![
-        SelectItem::new("0", "关闭定时演练"),
-        SelectItem::new("1", "每天"),
-        SelectItem::new("7", "每 7 天"),
-        SelectItem::new("30", "每 30 天"),
+        SelectItem::new("0", t!("infra3_backup_drill_sched_off")),
+        SelectItem::new("1", t!("infra3_backup_drill_sched_daily")),
+        SelectItem::new("7", t!("infra3_backup_drill_sched_7")),
+        SelectItem::new("30", t!("infra3_backup_drill_sched_30")),
     ];
     let next = schedule.map_or_else(
-        || "暂无定时演练".into(),
+        || t!("infra3_backup_drill_next_none"),
         |s| {
-            format!(
-                "已设每 {} 天一次，下次 {}",
-                s.interval_days,
-                stamp(s.next_at)
+            t!(
+                "infra3_backup_drill_next_set",
+                days = s.interval_days,
+                time = stamp(s.next_at)
             )
         },
     );
@@ -133,7 +140,7 @@ fn controls(state: BackupState, id: i64, history: &History) -> View {
     if !read_only() {
         controls = controls
             .child(choice_field(
-                "计划周期（从保存时起）".into(),
+                t!("infra3_backup_drill_period"),
                 period,
                 options,
                 disabled,
@@ -143,7 +150,7 @@ fn controls(state: BackupState, id: i64, history: &History) -> View {
                 action_group()
                     .justify_end()
                     .child(button_secondary_state(
-                        "保存周期",
+                        t!("infra3_backup_drill_save_period"),
                         move || disabled() || period.get().parse::<i64>().ok() == Some(current),
                         move || {
                             if let Ok(days) = period.get_untracked().parse() {
@@ -152,7 +159,7 @@ fn controls(state: BackupState, id: i64, history: &History) -> View {
                         },
                     ))
                     .child(button_primary_state(
-                        "立即隔离演练",
+                        t!("infra3_backup_drill_run_now"),
                         disabled,
                         move || run(state, id),
                     )),
@@ -167,42 +174,63 @@ pub(super) fn modal(
     history: Rc<History>,
 ) -> impl IntoElement {
     let busy = move || state.busy.get();
-    let mut body=view().w_full().min_w(px(0.0)).flex_col().gap(px(SECTION_GAP))
-        .child(muted_text("仅在临时私有目录还原本机归档，完成后清理。不覆盖线上文件，不执行脚本；MySQL、PostgreSQL 只校验导出文件，不连接服务或导入。"))
-        .child(dynamic(move||state.error.get().map(error_state)))
-        .child(dynamic(move||state.busy.get().then(||muted_text("正在处理，请稍候…"))));
+    let mut body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(muted_text(t!("infra3_backup_drill_intro")))
+        .child(dynamic(move || state.error.get().map(error_state)))
+        .child(dynamic(move || {
+            state
+                .busy
+                .get()
+                .then(|| muted_text(t!("infra3_backup_drill_busy")))
+        }));
     if let Some(id) = selected {
         let title = state
             .items
             .with(|items| items.iter().find(|j| j.id == id).map(|j| j.name.clone()))
             .unwrap_or_default();
         body = body
-            .child(paragraph(format!("归档 #{id}  {title}")))
+            .child(paragraph(t!(
+                "infra3_backup_drill_archive",
+                id = id,
+                name = title
+            )))
             .child(controls(state, id, &history))
-            .child(muted_text("计划只针对这一份归档，归档删除后自动停止。"));
+            .child(muted_text(t!("infra3_backup_drill_schedule_note")));
     } else {
-        body = body.child(paragraph(format!(
-            "我的演练计划 · {} 项",
-            history.schedules.len()
+        body = body.child(paragraph(t!(
+            "infra3_backup_drill_plans_title",
+            count = history.schedules.len()
         )));
+        if history.schedules.is_empty() {
+            body = body.child(muted_text(t!("infra3_backup_drill_plans_empty")));
+        }
         for s in &history.schedules {
             let id = s.job_id;
             body = body.child(toolbar(
                 col()
-                    .child(td(format!(
-                        "#{}  {} · 每 {} 天",
-                        id, s.name, s.interval_days
+                    .child(td(t!(
+                        "infra3_backup_drill_plan_line",
+                        id = id,
+                        name = s.name,
+                        days = s.interval_days
                     )))
-                    .child(td_muted(format!("下次 {}", stamp(s.next_at)))),
+                    .child(td_muted(t!(
+                        "infra3_backup_drill_next_time",
+                        time = stamp(s.next_at)
+                    ))),
                 action_group().child(button_secondary_state(
-                    "关闭计划",
+                    t!("infra3_backup_drill_close_plan"),
                     move || busy() || read_only(),
                     move || set_period(state, id, 0, None),
                 )),
             ));
         }
     }
-    body = body.child(paragraph("演练报告 · 个人最近 100 份"));
+    body = body.child(paragraph(t!("infra3_backup_drill_reports_title")));
     let mut table = table_panel();
     let mut count = 0;
     for (index, item) in history
@@ -212,6 +240,11 @@ pub(super) fn modal(
         .filter(|(_, r)| selected.is_none_or(|id| id == r.job_id))
     {
         let (label, tone) = verdict(&item.status);
+        let mode = if item.scheduled {
+            t!("infra3_backup_drill_scheduled")
+        } else {
+            t!("infra3_backup_drill_manual")
+        };
         count += 1;
         let reports = history.clone();
         table = table.child(
@@ -220,52 +253,82 @@ pub(super) fn modal(
                     col()
                         .child(td(format!("#{}  {}", item.job_id, item.name)))
                         .child(td_muted(format!(
-                            "{} · {}",
+                            "{} · {} · {}",
                             stamp(item.finished_at),
-                            if item.scheduled { "定时" } else { "手动" }
+                            mode,
+                            kind_label(&item.kind)
                         ))),
                 )
                 .child(status_badge(label, move || tone))
-                .child(button_secondary_state("查看报告", busy, move || {
-                    state
-                        .dialog
-                        .set(Some(Dialog::Report(Rc::new(reports.items[index].clone()))))
-                })),
+                .child(button_secondary_state(
+                    t!("infra3_backup_drill_view_report"),
+                    busy,
+                    move || {
+                        state
+                            .dialog
+                            .set(Some(Dialog::Report(Rc::new(reports.items[index].clone()))))
+                    },
+                )),
         );
     }
     body = if count > 0 {
         body.child(table)
     } else {
-        body.child(muted_text("暂无演练记录。请选择备份列表中的「演练」开始。"))
+        body.child(empty_state(
+            t!("infra3_backup_drill_empty_title"),
+            Some(t!("infra3_backup_drill_empty_desc")),
+            None,
+        ))
     };
     let footer = action_group()
         .w_full()
         .justify_end()
-        .child(button_secondary_state("刷新记录", busy, move || {
-            open(state, selected)
-        }));
-    modal_frame(ModalFrame::new("恢复演练", 680.0, close_handler(state), body).footer(footer))
+        .child(button_secondary_state(
+            t!("infra3_backup_drill_refresh"),
+            busy,
+            move || open(state, selected),
+        ));
+    modal_frame(
+        ModalFrame::new(
+            t!("infra3_backup_drill_title"),
+            680.0,
+            close_handler(state),
+            body,
+        )
+        .footer(footer),
+    )
 }
 
 pub(super) fn report_modal(state: BackupState, report: Rc<Report>) -> impl IntoElement {
     let (label, tone) = verdict(&report.status);
+    let mode = if report.scheduled {
+        t!("infra3_backup_drill_scheduled")
+    } else {
+        t!("infra3_backup_drill_manual")
+    };
+    let mode_tone = if report.scheduled {
+        Tone::Info
+    } else {
+        Tone::Muted
+    };
+    let kind = kind_label(&report.kind);
     let mut body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
-        .child(status_badge(label, move || tone))
-        .child(paragraph(format!(
-            "{} · #{}  {}",
-            kind_label(&report.kind),
-            report.job_id,
-            report.name
-        )))
-        .child(muted_text(format!(
-            "{} · {} 至 {}",
-            if report.scheduled { "定时" } else { "手动" },
-            stamp(report.started_at),
-            stamp(report.finished_at)
+        .child(
+            chip_group()
+                .child(status_badge(label, move || tone))
+                .child(status_badge(kind, || Tone::Info))
+                .child(status_badge(mode.clone(), move || mode_tone)),
+        )
+        .child(paragraph(format!("#{}  {}", report.job_id, report.name)))
+        .child(muted_text(t!(
+            "infra3_backup_drill_report_range",
+            mode = mode,
+            start = stamp(report.started_at),
+            end = stamp(report.finished_at)
         )))
         .child(dynamic(move || state.error.get().map(error_state)));
     if let Some(reason) = &report.failure {
@@ -273,19 +336,27 @@ pub(super) fn report_modal(state: BackupState, report: Rc<Report>) -> impl IntoE
     }
     if !report.sha256.is_empty() {
         body = body
-            .child(muted_text(format!(
-                "{} 个条目 · 解压后 {}",
-                report.entries,
-                format_size(report.unpacked_bytes)
+            .child(muted_text(t!(
+                "infra3_backup_drill_report_archive",
+                entries = report.entries,
+                size = format_size(report.unpacked_bytes)
             )))
-            .child(muted_text(format!("归档 SHA-256：{}", report.sha256)));
+            .child(muted_text(t!(
+                "infra3_backup_drill_report_sha",
+                sha = report.sha256
+            )));
     }
     for check in &report.checks {
         body = body.child(paragraph(check.clone()));
     }
     body = body.child(
         card()
-            .child(paragraph("差异摘要"))
+            .child(
+                text(t!("infra3_backup_drill_difference_title"))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().foreground),
+            )
             .child(muted_text(report.difference.clone())),
     );
     let url = format!("{}{API}/drills/{}/download", crate::api_base(), report.id);
@@ -293,18 +364,18 @@ pub(super) fn report_modal(state: BackupState, report: Rc<Report>) -> impl IntoE
         .w_full()
         .justify_end()
         .child(button_secondary_state(
-            "全部记录",
+            t!("infra3_backup_drill_all_reports"),
             move || state.busy.get(),
             move || open(state, None),
         ))
         .child(button_primary_state(
-            "下载 JSON 报告",
+            t!("infra3_backup_drill_download"),
             move || state.busy.get(),
             move || open_url(&url),
         ));
     modal_frame(
         ModalFrame::new(
-            format!("演练报告 #{}", report.id),
+            t!("infra3_backup_drill_report_title", id = report.id),
             660.0,
             close_handler(state),
             body,

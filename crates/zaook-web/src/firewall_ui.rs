@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 use crate::{
     icons::{Icon, ui_icon},
     ui::{
-        ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
-        field_group, filter_chip, icon_button, icon_button_danger, inline_alert, modal_frame,
-        status_badge, text_field,
+        ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state,
+        button_secondary_state, field_group, filter_chip, icon_button, icon_button_danger,
+        inline_alert, modal_frame, status_badge, text_field,
     },
     ui_layout::{
         SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
@@ -110,12 +110,12 @@ impl IpBan {
         }
     }
 
-    fn source_label(&self) -> String {
+    fn source_badge(&self) -> (String, Tone) {
         match self.source.as_str() {
-            "login" => t!("firewall.ban_source_login"),
-            "ssh" => t!("firewall.ban_source_ssh"),
-            "firewall" => t!("firewall.ban_source_firewall"),
-            _ => t!("firewall.ban_source_manual"),
+            "login" => (t!("firewall.ban_source_login"), Tone::Info),
+            "ssh" => (t!("firewall.ban_source_ssh"), Tone::Warning),
+            "firewall" => (t!("firewall.ban_source_firewall"), Tone::Danger),
+            _ => (t!("firewall.ban_source_manual"), Tone::Muted),
         }
     }
 }
@@ -1072,8 +1072,8 @@ pub fn unified_page(
 
 fn page_view(state: State) -> View {
     let tabs = chip_group()
-        .w_full()
-        .min_w(px(0.0))
+        .flex_1()
+        .min_w(px(240.0))
         .child(filter_chip(
             t!("firewall.tab_rules"),
             move || state.tab.get() == Tab::Rules,
@@ -1215,6 +1215,14 @@ fn col() -> View {
     view().flex_1().min_w(px(0.0)).flex_col()
 }
 
+fn add_rule_disabled(state: State) -> bool {
+    state.disabled()
+        || state.status.with(|s| {
+            s.as_ref()
+                .is_some_and(|s| s.backend == "firewalld" && !s.active)
+        })
+}
+
 fn rules_summary(status: &Status) -> View {
     let allow = status
         .rules
@@ -1302,13 +1310,7 @@ fn rules_view(state: State) -> View {
                 ))
                 .child(button_primary_state(
                     t!("firewall.add"),
-                    move || {
-                        state.disabled()
-                            || state.status.with(|s| {
-                                s.as_ref()
-                                    .is_some_and(|s| s.backend == "firewalld" && !s.active)
-                            })
-                    },
+                    move || add_rule_disabled(state),
                     move || state.open(Dialog::Add(Editor::new(state.nftables()))),
                 )),
         ))
@@ -1326,7 +1328,7 @@ fn rules_view(state: State) -> View {
 fn rule_header() -> View {
     table_head()
         .child(fixed(76.0).child(th(t!("firewall.action"))))
-        .child(fixed(62.0).child(th(t!("firewall.protocol"))))
+        .child(fixed(76.0).child(th(t!("firewall.protocol"))))
         .child(col().child(th(t!("firewall.port"))))
         .child(col().child(th(t!("firewall.source"))))
         .child(col().child(th(t!("firewall.comment"))))
@@ -1349,10 +1351,32 @@ fn rule_rows(state: State) -> View {
         } else {
             t!("firewall.firewalld_inactive")
         };
-        return empty_state(t!("firewall.inactive"), Some(hint), None);
+        return empty_state(
+            t!("firewall.inactive"),
+            Some(hint),
+            Some(
+                button_primary_state(
+                    t!("firewall.enable"),
+                    move || state.disabled(),
+                    move || state.open(Dialog::Toggle(true)),
+                )
+                .into_element(),
+            ),
+        );
     }
     if status.rules.is_empty() {
-        return empty_state(t!("firewall.empty"), Some(t!("firewall.empty_hint")), None);
+        return empty_state(
+            t!("firewall.empty"),
+            Some(t!("firewall.empty_hint")),
+            Some(
+                button_primary_state(
+                    t!("firewall.add"),
+                    move || add_rule_disabled(state),
+                    move || state.open(Dialog::Add(Editor::new(state.nftables()))),
+                )
+                .into_element(),
+            ),
+        );
     }
     let narrow = window().width.0 < 680.0;
     view().w_full().flex_col().children(
@@ -1370,8 +1394,21 @@ fn rule_row(state: State, rule: &Rule, narrow: bool) -> View {
     } else {
         rule.protocol.to_ascii_uppercase()
     };
+    let protocol_tone = if rule.protocol.is_empty() {
+        Tone::Muted
+    } else {
+        Tone::Info
+    };
     let destination = rule.destination();
     let source = rule.source();
+    let source_tone = if matches!(
+        rule.source.as_str(),
+        "Anywhere" | "Anywhere (v6)" | "*" | ""
+    ) {
+        Tone::Muted
+    } else {
+        Tone::Info
+    };
     let comment = if rule.comment.is_empty() {
         t!("common.unknown")
     } else {
@@ -1402,19 +1439,19 @@ fn rule_row(state: State, rule: &Rule, narrow: bool) -> View {
                     .child(
                         action_group()
                             .child(badge)
-                            .child(td(protocol))
+                            .child(status_badge(protocol, move || protocol_tone))
+                            .child(status_badge(source, move || source_tone))
                             .child(td(destination)),
                     )
-                    .child(td_muted(source))
                     .child(td_muted(comment)),
             )
             .child(delete);
     }
     table_row()
         .child(fixed(76.0).child(badge))
-        .child(fixed(62.0).child(td(protocol)))
+        .child(fixed(76.0).child(status_badge(protocol, move || protocol_tone)))
         .child(col().child(td(destination)))
-        .child(col().child(td_muted(source)))
+        .child(col().child(status_badge(source, move || source_tone)))
         .child(col().child(td_muted(comment)))
         .child(delete)
 }
@@ -1504,7 +1541,14 @@ fn ban_rows(state: State) -> View {
         return empty_state(
             t!("firewall.ban_empty"),
             Some(t!("firewall.ban_empty_desc")),
-            None,
+            Some(
+                button_primary_state(
+                    t!("firewall.ban_add"),
+                    move || state.write_disabled(),
+                    move || state.open(Dialog::BanAdd(BanEditor::new(String::new()))),
+                )
+                .into_element(),
+            ),
         );
     }
     let narrow = window().width.0 < 680.0;
@@ -1523,7 +1567,7 @@ fn ban_row(state: State, ban: &IpBan, narrow: bool) -> View {
     } else {
         ban.reason.clone()
     };
-    let source = ban.source_label();
+    let (source, source_tone) = ban.source_badge();
     let failed = ban.failed_count.to_string();
     let expires = ban_expires(ban);
     let id = ban.id;
@@ -1568,7 +1612,7 @@ fn ban_row(state: State, ban: &IpBan, narrow: bool) -> View {
                         action_group()
                             .child(td_mono(ip))
                             .child(badge)
-                            .child(status_badge(source, || Tone::Info)),
+                            .child(status_badge(source, move || source_tone)),
                     )
                     .child(td_muted(reason))
                     .child(td_muted(format!("{failed} · {expires}"))),
@@ -1578,7 +1622,7 @@ fn ban_row(state: State, ban: &IpBan, narrow: bool) -> View {
     table_row()
         .child(fixed(140.0).child(td_mono(ip)))
         .child(col().child(td_muted(reason)))
-        .child(fixed(92.0).child(status_badge(source, || Tone::Info)))
+        .child(fixed(92.0).child(status_badge(source, move || source_tone)))
         .child(fixed(72.0).child(td_muted(failed)))
         .child(fixed(130.0).child(td_muted(expires)))
         .child(fixed(96.0).child(badge))
@@ -1657,7 +1701,7 @@ fn forward_header() -> View {
         .child(fixed(110.0).child(th(t!("firewall.fwd_listen"))))
         .child(col().child(th(t!("firewall.fwd_target_host"))))
         .child(fixed(90.0).child(th(t!("firewall.fwd_target_port"))))
-        .child(fixed(68.0).child(th(t!("firewall.fwd_protocol"))))
+        .child(fixed(76.0).child(th(t!("firewall.fwd_protocol"))))
         .child(fixed(110.0).child(th(t!("firewall.fwd_status"))))
         .child(fixed(48.0).justify_end().child(th(t!("firewall.actions"))))
 }
@@ -1670,7 +1714,14 @@ fn forward_rows(state: State) -> View {
         return empty_state(
             t!("firewall.fwd_empty"),
             Some(t!("firewall.fwd_empty_desc")),
-            None,
+            Some(
+                button_primary_state(
+                    t!("firewall.fwd_add"),
+                    move || state.write_disabled(),
+                    move || state.open(Dialog::ForwardAdd(ForwardEditor::new())),
+                )
+                .into_element(),
+            ),
         );
     }
     let narrow = window().width.0 < 680.0;
@@ -1691,6 +1742,7 @@ fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
     let target = forward.target_host.clone();
     let target_port = forward.target_port.to_string();
     let proto = forward.protocol.to_ascii_uppercase();
+    let proto_tone = Tone::Info;
     let id = forward.id;
     let desc = format!(
         "{}:{} -> {}:{}",
@@ -1723,7 +1775,7 @@ fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
         .child(fixed(110.0).child(td_mono(listen)))
         .child(col().child(td_mono(target)))
         .child(fixed(90.0).child(td_muted(target_port)))
-        .child(fixed(68.0).child(td(proto)))
+        .child(fixed(76.0).child(status_badge(proto, move || proto_tone)))
         .child(fixed(110.0).child(badge))
         .child(actions)
 }
@@ -1829,7 +1881,14 @@ fn security_report_view(state: State) -> View {
                 None => empty_state(
                     t!("firewall.scan_no_report"),
                     Some(t!("firewall.scan_hint")),
-                    None,
+                    Some(
+                        button_primary_state(
+                            t!("firewall.scan_start"),
+                            move || state.write_disabled(),
+                            move || state.run_scan(),
+                        )
+                        .into_element(),
+                    ),
                 ),
             }
         }))
@@ -2244,6 +2303,20 @@ fn bulk_editor(state: State, ed: BulkEditor) -> View {
         }))
 }
 
+fn danger_confirm(
+    label: impl IntoReactive<SharedString> + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    press: impl Fn() + 'static,
+) -> View {
+    view()
+        .opacity(move || if disabled() { 0.5_f32 } else { 1.0_f32 })
+        .child(button_danger(label, move || {
+            if !disabled() {
+                press();
+            }
+        }))
+}
+
 fn modal(state: State, dialog: Dialog) -> impl IntoElement {
     let close = Rc::new(move || state.close());
     let footer_dialog = dialog.clone();
@@ -2281,7 +2354,7 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 (t!("firewall.disable"), t!("firewall.disable_warning"))
             };
             body = body.child(inline_alert(warning, || Tone::Warning));
-            (label.clone(), label, 480.0, true)
+            (label.clone(), label, 480.0, !enabled)
         }
         Dialog::Reload => {
             body = body.child(inline_alert(t!("firewall.reload_warning"), || {
@@ -2414,6 +2487,11 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                     move || {
                         action_group()
                             .child(button_secondary_state(
+                                t!("common.cancel"),
+                                move || state.busy.get(),
+                                move || state.close(),
+                            ))
+                            .child(button_secondary_state(
                                 t!("firewall.bulk_preview"),
                                 idle,
                                 move || state.preview_bulk(ed),
@@ -2422,11 +2500,6 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                                 t!("firewall.bulk_apply"),
                                 move || !can_apply(),
                                 move || state.open(Dialog::BulkConfirm(ed)),
-                            ))
-                            .child(button_secondary_state(
-                                t!("common.cancel"),
-                                move || state.busy.get(),
-                                move || state.close(),
                             ))
                     },
                 ))
@@ -2438,25 +2511,27 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                     )
                 }))
         }
-        Dialog::BulkConfirm(ed) => action_group()
-            .w_full()
-            .justify_end()
-            .child(button_secondary_state(
-                t!("common.cancel"),
-                move || state.busy.get(),
-                move || state.open(Dialog::Bulk(ed)),
-            ))
-            .child(button_danger_outline(
-                move || {
-                    if state.busy.get() {
-                        t!("firewall.bulk_applying")
-                    } else {
-                        t!("firewall.bulk_confirm_apply")
-                    }
-                },
-                move || state.busy.get() || read_only(),
-                move || state.apply_bulk(ed),
-            )),
+        Dialog::BulkConfirm(ed) => {
+            let disabled = move || state.write_disabled();
+            let label = move || {
+                if state.busy.get() {
+                    t!("firewall.bulk_applying")
+                } else {
+                    t!("firewall.bulk_confirm_apply")
+                }
+            };
+            action_group()
+                .w_full()
+                .justify_end()
+                .child(button_secondary_state(
+                    t!("common.cancel"),
+                    move || state.busy.get(),
+                    move || state.open(Dialog::Bulk(ed)),
+                ))
+                .child(danger_confirm(label, disabled, move || {
+                    state.apply_bulk(ed)
+                }))
+        }
         _ => {
             let disabled = move || state.busy.get();
             let label = move || {
@@ -2476,20 +2551,19 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 Some(Dialog::ForwardDelete { id, .. }) => state.delete_forward(id),
                 _ => state.submit(),
             };
-            let confirm = if danger {
-                button_danger_outline(label, disabled, press)
-            } else {
-                button_primary_state(label, disabled, press)
-            };
-            action_group()
+            let footer = action_group()
                 .w_full()
                 .justify_end()
                 .child(button_secondary_state(
                     t!("common.cancel"),
                     disabled,
                     move || state.close(),
-                ))
-                .child(confirm)
+                ));
+            if danger {
+                footer.child(danger_confirm(label, disabled, press))
+            } else {
+                footer.child(button_primary_state(label, disabled, press))
+            }
         }
     };
     modal_frame(ModalFrame::new(title, width, close, body).footer(footer))
@@ -2581,7 +2655,11 @@ fn crowdsec_view(state: State) -> View {
             action_group()
                 .child(status_badge(t!("firewall.crowdsec_title"), || Tone::Info))
                 .child(status_badge(cscli_badge, move || cscli_tone)),
-            action_group(),
+            action_group().child(button_secondary_state(
+                t!("common.refresh"),
+                move || state.busy.get(),
+                move || state.load_crowdsec(),
+            )),
         ))
         .child(section(
             t!("firewall.crowdsec_status_title"),

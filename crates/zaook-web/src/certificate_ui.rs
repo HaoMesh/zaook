@@ -100,8 +100,17 @@ impl CertItem {
         };
         status_badge(caption, move || tone)
     }
+    fn source_tone(&self) -> Tone {
+        match self.source.as_str() {
+            "acme" => Tone::Info,
+            "selfsigned" => Tone::Success,
+            _ if self.discovered => Tone::Muted,
+            _ => Tone::Warning,
+        }
+    }
     fn source_badge(&self) -> View {
-        status_badge(self.source_label(), || Tone::Info)
+        let tone = self.source_tone();
+        status_badge(self.source_label(), move || tone)
     }
     fn auto_badge(&self) -> View {
         let label = self.auto_label();
@@ -811,10 +820,25 @@ fn table(state: State) -> View {
             if state.error.get().is_some() {
                 return view();
             }
+            let action = state.manage.then(|| {
+                action_group()
+                    .child(button_primary_state(
+                        t!("certificate.issue"),
+                        move || state.loading.get(),
+                        move || state.open(Dialog::Issue),
+                    ))
+                    .child(button_secondary(t!("certificate.upload"), move || {
+                        state.open(Dialog::Upload)
+                    }))
+                    .child(button_secondary(t!("certificate.acme_issue"), move || {
+                        state.open(Dialog::Acme)
+                    }))
+                    .into_element()
+            });
             return table_panel().child(empty_state(
                 t!("certificate.empty_title"),
                 Some(t!("certificate.empty_desc")),
-                None,
+                action,
             ));
         }
         let mut panel = table_panel();
@@ -1076,26 +1100,30 @@ fn bind_form(state: State, c: &CertItem) -> View {
     if let Some(error) = state.site_error.get() {
         return body.child(error_state(error));
     }
-    body = body.child(th(t!("certificate.bind_target")));
     state.sites.with(|sites| {
-        let mut empty = true;
-        for site in sites
+        let available: Vec<_> = sites
             .iter()
             .filter(|s| s.enabled && !c.website_ids.contains(&s.id))
-        {
-            empty = false;
-            let id = site.id;
-            body = body.child(toolbar(
-                filter_chip(
-                    site.name.clone(),
-                    move || state.site_id.get() == Some(id),
-                    move || state.site_id.set(Some(id)),
-                ),
-                td_muted(site.domains.join(", ")),
+            .collect();
+        if available.is_empty() {
+            body = body.child(empty_state(
+                t!("certificate.bind_target"),
+                Some(t!("certificate.no_available")),
+                None,
             ));
-        }
-        if empty {
-            body = body.child(td_muted(t!("certificate.no_available")));
+        } else {
+            body = body.child(th(t!("certificate.bind_target")));
+            for site in available {
+                let id = site.id;
+                body = body.child(toolbar(
+                    filter_chip(
+                        site.name.clone(),
+                        move || state.site_id.get() == Some(id),
+                        move || state.site_id.set(Some(id)),
+                    ),
+                    td_muted(site.domains.join(", ")),
+                ));
+            }
         }
         body
     })
@@ -1128,17 +1156,37 @@ fn acme_editor(state: State) -> View {
 
     let account_list = dynamic(move || {
         let list = accounts.get();
+        if list.is_empty() {
+            return empty_state(
+                t!("infra3_acme_accounts_empty_title"),
+                Some(t!("infra3_acme_accounts_empty_desc")),
+                None,
+            );
+        }
         let mut col = view().w_full().flex_col().gap(px(4.0));
         for account in list.iter() {
             let id = account.id;
             let name = account.name.clone();
             let st = delete_account_state;
-            col = col.child(toolbar(
-                filter_chip(
-                    format!("{} · {}", account.name, account.directory_url),
+            let left = view()
+                .flex_1()
+                .min_w(px(160.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(filter_chip(
+                    account.name.clone(),
                     move || selected_account.get() == Some(id),
                     move || selected_account.set(Some(id)),
-                ),
+                ))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(td_muted(account.directory_url.clone())),
+                );
+            col = col.child(toolbar(
+                left,
                 button_secondary(t!("certificate.delete"), move || {
                     st.open(Dialog::DeleteAcmeAccount(id, name.clone()))
                 }),
@@ -1148,17 +1196,34 @@ fn acme_editor(state: State) -> View {
     });
     let dns_list = dynamic(move || {
         let list = dns_accounts.get();
+        if list.is_empty() {
+            return empty_state(
+                t!("infra3_acme_dns_empty_title"),
+                Some(t!("infra3_acme_dns_empty_desc")),
+                None,
+            );
+        }
         let mut col = view().w_full().flex_col().gap(px(4.0));
         for account in list.iter() {
             let id = account.id;
             let name = account.name.clone();
             let st = delete_dns_state;
-            col = col.child(toolbar(
-                filter_chip(
-                    format!("{} · {}", account.name, account.provider),
+            let provider_tone = if account.provider == "webhook" {
+                Tone::Warning
+            } else {
+                Tone::Info
+            };
+            let left = action_group()
+                .child(filter_chip(
+                    account.name.clone(),
                     move || selected_dns.get() == Some(id),
                     move || selected_dns.set(Some(id)),
-                ),
+                ))
+                .child(status_badge(account.provider.clone(), move || {
+                    provider_tone
+                }));
+            col = col.child(toolbar(
+                left,
                 button_secondary(t!("certificate.delete"), move || {
                     st.open(Dialog::DeleteDnsAccount(id, name.clone()))
                 }),
@@ -1168,19 +1233,32 @@ fn acme_editor(state: State) -> View {
     });
     let order_list = dynamic(move || {
         let list = orders.get();
+        if list.is_empty() {
+            return empty_state(
+                t!("infra3_acme_orders_empty_title"),
+                Some(t!("infra3_acme_orders_empty_desc")),
+                None,
+            );
+        }
         let mut col = view().w_full().flex_col().gap(px(4.0));
         for order in list.iter() {
             let (status_label, status_tone) = acme_order_status(&order.status);
             col = col.child(
                 view()
                     .w_full()
+                    .min_w(px(0.0))
                     .flex_row()
                     .items_center()
                     .flex_wrap()
                     .gap(px(8.0))
                     .child(status_badge(status_label, move || status_tone))
                     .child(td(format!("#{} {}", order.id, order.name)))
-                    .child(td_muted(format!("{} · {}", order.challenge, order.detail))),
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(120.0))
+                            .child(td_muted(format!("{} · {}", order.challenge, order.detail))),
+                    ),
             );
         }
         col

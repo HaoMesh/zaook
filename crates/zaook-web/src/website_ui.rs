@@ -633,6 +633,14 @@ fn kind_description(kind: &str) -> SharedString {
     SharedString::from(nsh_core::t!(key))
 }
 
+fn kind_tone(kind: &str) -> Tone {
+    match normalize_kind(kind) {
+        "php" => Tone::Success,
+        "proxy" => Tone::Warning,
+        _ => Tone::Info,
+    }
+}
+
 fn kind_tabs(state: WebsiteState) -> View {
     let active = state.kind_filter;
     let items = state.items;
@@ -868,6 +876,10 @@ fn body_view(state: WebsiteState) -> View {
             .count();
         action_group()
             .child(status_badge(
+                t!("infra3_website_total", count = items.len()),
+                || Tone::Info,
+            ))
+            .child(status_badge(
                 format!("{} {enabled}", t!("website.status_enabled")),
                 move || {
                     if enabled > 0 {
@@ -963,16 +975,28 @@ fn body_view(state: WebsiteState) -> View {
                     return empty_state(
                         nsh_core::t!("website.search_empty_title"),
                         Some(nsh_core::t!("website.search_empty_desc").to_string()),
-                        None,
+                        Some(
+                            button_secondary(t!("infra3_website_clear_search"), move || {
+                                state.search.set(String::new());
+                            })
+                            .into_element(),
+                        ),
                     );
                 }
                 return empty_state(
                     nsh_core::t!("website.empty_title_kind", kind = kind_label(&kind)),
                     Some(nsh_core::t!("website.empty_desc_kind").to_string()),
-                    None,
+                    Some(
+                        button_primary_state(
+                            nsh_core::t!("website.create_for_kind", kind = kind_label(&kind)),
+                            move || loading.get() || state.busy_id.get() != 0,
+                            move || state.open_create(),
+                        )
+                        .into_element(),
+                    ),
                 );
             }
-            return view();
+            return loading_state(nsh_core::t!("website.loading"));
         }
         let apps = state.apps.get();
         view()
@@ -994,8 +1018,8 @@ fn body_view(state: WebsiteState) -> View {
         .child(summary)
         .child(toolbar(
             view()
-                .w_full()
-                .min_w(px(0.0))
+                .flex_1()
+                .min_w(px(240.0))
                 .flex_row()
                 .items_center()
                 .flex_wrap()
@@ -1131,7 +1155,10 @@ fn site_row(
         ),
         _ => item.root_dir.clone(),
     };
-    let kind_badge = Some(status_badge(site_kind_label(&item), || Tone::Info));
+    let kind_tone_value = kind_tone(&item.kind);
+    let kind_badge = Some(status_badge(site_kind_label(&item), move || {
+        kind_tone_value
+    }));
     let waf_badge = item
         .settings
         .as_ref()

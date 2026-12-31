@@ -247,6 +247,12 @@ impl FindingsState {
         self.load();
     }
 
+    pub(super) fn clear_filters(self) {
+        self.status_filter.set("".into());
+        self.severity_filter.set("".into());
+        self.load();
+    }
+
     pub(super) fn selected_finding(self) -> Option<SecurityFinding> {
         let id = self.detail_id.get()?;
         self.items
@@ -506,6 +512,20 @@ fn findings_rows(fs: FindingsState, write_disabled: impl Fn() -> bool + Copy + '
     let sev = fs.severity_filter.get();
     let filtered = filter_findings(&data.items, st.as_ref(), sev.as_ref());
     if filtered.is_empty() {
+        if !st.is_empty() || !sev.is_empty() {
+            return empty_state(
+                t!("infra3_finding_filter_empty_title"),
+                Some(t!("infra3_finding_filter_empty_desc")),
+                Some(
+                    button_secondary_state(
+                        t!("infra3_finding_clear_filter"),
+                        || false,
+                        move || fs.clear_filters(),
+                    )
+                    .into_element(),
+                ),
+            );
+        }
         return empty_state(
             t!("firewall.finding_empty"),
             Some(t!("firewall.finding_empty_desc")),
