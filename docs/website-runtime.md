@@ -42,6 +42,24 @@
 | `env` | string | `""` | ≤4096 字节、≤64 行非空，每行 `KEY=VALUE`（KEY 匹配 `[A-Za-z_][A-Za-z0-9_]*`，VALUE 允许 `=`、空值，不含控制字符） |
 | `auto_restart` | bool | `true` | `true` → systemd `Restart=on-failure`，`false` → `Restart=no` |
 
+## `settings.auth` 字段（目录保护 / Basic Auth）
+
+对标宝塔面板「网站目录保护 / 密码访问」，对整站 server 块启用 HTTP Basic Auth：
+
+| 字段 | 类型 | 默认 | 说明 / 校验 |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | `true` 时向 Nginx server 块注入 `auth_basic "zaook protected";` 与 `auth_basic_user_file <htpasswd_dir>/<name>.htpasswd;`；`false` 时清空 `username` 与 `password_hash`，配置不再引用 htpasswd |
+| `username` | string | `""` | 启用时必填，1-64 字节，仅 `[A-Za-z0-9_.-]` 且不以 `-` 开头或结尾 |
+| `password_hash` | string | `""` | 仅服务端保存 APR1 哈希（`$apr1$<salt>$<digest>`）；响应、数据库和审计日志绝不返回或记录明文密码 |
+| `password` | string（仅写入） | `""` | 表单提交字段，`settings.auth.password` 经 stdin 传给 `openssl passwd -apr1 -salt <8 位随机字母数字> -stdin` 生成哈希后立即丢弃、不序列化；非空时须 8-128 字节且无控制字符；编辑时留空且已有 `password_hash` 则保留原哈希 |
+
+htpasswd 文件与环境变量：
+
+- 目录：`ZAOOK_WEBSITE_HTPASSWD_DIR`，默认 `/etc/nginx/zaook-htpasswd`；文件路径 `<dir>/<name>.htpasswd`，权限 `0600`，内容 `<username>:<password_hash>\n`，拒绝软链接。
+- OpenSSL 可执行文件：`ZAOOK_OPENSSL_BIN`，默认 `openssl`；密码只经 stdin 传递，不进入 argv 或进程列表，命令失败/输出不符合 `$apr1$` 形式时返回 400 `website_auth_hash_failed`（错误信息经脱敏）。
+- 保存/改名/启用时先捕获原 htpasswd 与 Nginx 配置快照，按需写入新 htpasswd，再 `nginx -t`、`nginx -s reload`；任一失败按快照恢复 htpasswd（或删除新建文件）与 Nginx 配置并回滚数据库事务。停用或关闭 Basic Auth 时可保留 htpasswd 文件但配置不引用；删除站点时删除对应 htpasswd 文件。
+- 渲染接口 `render_config` 通过 `WebsitePaths::from_env().htpasswd_dir` 计算 htpasswd 路径；实际发布使用同一 `WebsitePaths` 实例。
+
 保存站点时对需要 `root_dir` 的类型尽力执行 `create_dir_all`（无权限或卷未挂载时不阻断保存，Nginx/systemd 会如实暴露运行时错误）；若路径存在但不是目录，返回 400 `website_root_unavailable`。删除站点不删除站点目录。
 
 ## systemd 脚本与单元
@@ -105,6 +123,11 @@ export KEY='VALUE'
 | `website_index_files` | 默认文档超过 8 个、超长或含非法字符 |
 | `website_force_https_port` | 开启强制 HTTPS 时站点监听端口仍为 80 |
 | `website_root_unavailable` | 站点根目录存在但不是目录 |
+| `website_auth_username` | 目录保护用户名超长、为空、含非法字符或以 `-` 开头/结尾 |
+| `website_auth_password` | 目录保护密码不足 8 字节、超过 128 字节或含控制字符 |
+| `website_auth_password_required` | 启用目录保护时既未提交密码也无既有 APR1 哈希 |
+| `website_auth_hash_failed` | OpenSSL APR1 调用失败或输出不是 `$apr1$` 形式 |
+| `website_auth_path` | htpasswd 目录或文件路径为软链接/非普通文件 |
 | `app_invalid_action` | 应用操作不是 start/stop/restart |
 | `website_not_runtime` | 对非托管应用站点执行应用操作或读取应用日志 |
 | `website_disabled` | 站点已禁用时执行应用启停 |

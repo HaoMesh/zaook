@@ -1902,6 +1902,8 @@ mod tests {
                 app_unit_dir: app.root.join("units"),
                 systemctl_bin: "/bin/true".into(),
                 journalctl_bin: "/bin/true".into(),
+                htpasswd_dir: app.root.join("htpasswd"),
+                openssl_bin: "openssl".into(),
             },
         )
         .await

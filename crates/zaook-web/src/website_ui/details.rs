@@ -35,6 +35,17 @@ impl Default for AppCfg {
     }
 }
 
+/// Server returns `enabled`, `username`, `password_hash`; the form never echoes hash or password.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub(crate) struct AuthCfg {
+    #[serde(default)]
+    pub(super) enabled: bool,
+    #[serde(default)]
+    pub(super) username: String,
+    #[serde(default)]
+    pub(super) password_hash: String,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct Settings {
     #[serde(default)]
@@ -73,6 +84,8 @@ pub(crate) struct Settings {
     pub(super) hsts: bool,
     #[serde(default)]
     pub(super) app: AppCfg,
+    #[serde(default)]
+    pub(super) auth: AuthCfg,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -164,6 +177,10 @@ pub(super) struct Draft {
     pub(super) app_port: Signal<String>,
     pub(super) app_env: Signal<String>,
     pub(super) app_auto_restart: Signal<bool>,
+    pub(super) auth_enabled: Signal<bool>,
+    pub(super) auth_username: Signal<String>,
+    pub(super) auth_password: Signal<String>,
+    pub(super) auth_has_hash: Signal<bool>,
 }
 
 fn tokens(input: String) -> Vec<String> {
@@ -201,6 +218,7 @@ impl Draft {
             force_https: false,
             hsts: false,
             app: AppCfg::default(),
+            auth: AuthCfg::default(),
         });
         Self {
             owner: Owner::current(),
@@ -234,6 +252,10 @@ impl Draft {
             }),
             app_env: signal(s.app.env),
             app_auto_restart: signal(s.app.auto_restart),
+            auth_enabled: signal(s.auth.enabled),
+            auth_username: signal(s.auth.username.clone()),
+            auth_password: signal(String::new()),
+            auth_has_hash: signal(!s.auth.password_hash.is_empty()),
         }
     }
 
@@ -271,11 +293,44 @@ impl Draft {
                 "env":self.app_env.get_untracked(),
                 "auto_restart":self.app_auto_restart.get_untracked(),
             },
+            "auth":{
+                "enabled":self.auth_enabled.get_untracked(),
+                "username":self.auth_username.get_untracked().trim(),
+                "password":self.auth_password.get_untracked(),
+            },
         })
     }
 
     pub(super) fn php_fpm_value(self) -> String {
         self.php_fpm.get_untracked().trim().to_string()
+    }
+
+    /// Mirror the server's Basic Auth checks for a friendlier form error.
+    pub(super) fn validate_auth(self) -> Result<(), String> {
+        if !self.auth_enabled.get_untracked() {
+            return Ok(());
+        }
+        let username = self.auth_username.get_untracked();
+        let username = username.trim();
+        let bytes = username.as_bytes();
+        if !(1..=64).contains(&bytes.len())
+            || bytes.starts_with(b"-")
+            || bytes.ends_with(b"-")
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.".contains(b))
+        {
+            return Err(t!("website.err_auth_username"));
+        }
+        let password = self.auth_password.get_untracked();
+        if !password.is_empty() {
+            if !(8..=128).contains(&password.len()) || password.chars().any(char::is_control) {
+                return Err(t!("website.err_auth_password"));
+            }
+        } else if !self.auth_has_hash.get_untracked() {
+            return Err(t!("website.err_auth_password_required"));
+        }
+        Ok(())
     }
 
     /// Client-side validation for runtime project settings; the server repeats
@@ -1032,6 +1087,8 @@ mod tests {
                 .into(),
             ]);
             draft.error_log.set(false);
+            draft.auth_enabled.set(true);
+            draft.auth_username.set("webmaster".into());
             let payload = draft.payload();
             assert_eq!(payload["hotlink"]["suffixes"], json!(["jpg", "png", "mp4"]));
             assert_eq!(
@@ -1043,8 +1100,50 @@ mod tests {
             assert_eq!(payload["error_log"], false);
             assert_eq!(payload["app"]["port"], 0);
             assert_eq!(payload["app"]["auto_restart"], true);
+            assert_eq!(payload["auth"]["enabled"], true);
+            assert_eq!(payload["auth"]["username"], "webmaster");
+            assert_eq!(payload["auth"]["password"], "");
+            assert!(payload["auth"].get("password_hash").is_none());
             let settings = serde_json::from_value(payload.clone()).unwrap();
             assert_eq!(Draft::new(Some(&settings)).payload(), payload);
+        });
+    }
+
+    #[test]
+    fn auth_draft_payload_is_write_only_and_keeps_existing_password() {
+        crate::with_page_owner(|| {
+            let draft = Draft::new(None);
+            draft.auth_enabled.set(true);
+            draft.auth_username.set("-bad".into());
+            draft.auth_password.set("short".into());
+            assert!(draft.validate_auth().is_err(), "bad username");
+            draft.auth_username.set("webmaster".into());
+            assert_eq!(
+                draft.validate_auth().unwrap_err().to_string(),
+                t!("website.err_auth_password").to_string()
+            );
+            draft.auth_password.set(String::new());
+            assert_eq!(
+                draft.validate_auth().unwrap_err().to_string(),
+                t!("website.err_auth_password_required").to_string()
+            );
+            draft.auth_password.set("long-enough-pass".into());
+            assert!(draft.validate_auth().is_ok());
+            let payload = draft.payload();
+            assert_eq!(payload["auth"]["password"], "long-enough-pass");
+            let mut server_response = payload.clone();
+            server_response["auth"]["password_hash"] =
+                json!("$apr1$abcdefgh$7baUNtevkba5QtA8nxLi2/");
+            let settings: Settings = serde_json::from_value(server_response).unwrap();
+            let reopened = Draft::new(Some(&settings));
+            assert_eq!(reopened.auth_password.get_untracked(), "");
+            assert!(reopened.auth_has_hash.get_untracked());
+            assert!(
+                reopened.validate_auth().is_ok(),
+                "blank password keeps hash"
+            );
+            assert_eq!(reopened.payload()["auth"]["password"], "");
+            assert!(reopened.payload()["auth"].get("password_hash").is_none());
         });
     }
 }

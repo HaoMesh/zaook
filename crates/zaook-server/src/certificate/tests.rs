@@ -37,6 +37,8 @@ fn nginx(dir: &Path, fail: &str) -> WebsitePaths {
         app_unit_dir: dir.join("units"),
         systemctl_bin: "/bin/true".into(),
         journalctl_bin: "/bin/true".into(),
+        htpasswd_dir: dir.join("htpasswd"),
+        openssl_bin: "openssl".into(),
     }
 }
 

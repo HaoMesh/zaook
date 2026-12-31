@@ -15,8 +15,8 @@ pub(crate) mod details;
 
 use crate::ui::{
     ModalFrame, Tone, button_danger, button_primary_state, button_secondary,
-    button_secondary_state, field_group, filter_chip, inline_alert, modal_frame, status_badge,
-    text_field,
+    button_secondary_state, field_group, filter_chip, inline_alert, modal_frame, password_field,
+    status_badge, text_field,
 };
 use crate::ui_layout::{
     action_group, chip_group, empty_state, error_state, form_cell, form_grid, loading_state,
@@ -234,6 +234,7 @@ impl WebsiteEditor {
         if is_runtime_kind(&kind) {
             self.draft.validate_runtime(port)?;
         }
+        self.draft.validate_auth()?;
         if !self.ssl_cert.get_untracked().trim().is_empty()
             && self.draft.force_https.get_untracked()
             && port == 80
@@ -1252,6 +1253,37 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                     ))
             },
         ))
+        .child(field_group(
+            t!("website.auth_title"),
+            chip_group().child(filter_chip(
+                t!("website.auth_enable"),
+                move || draft.auth_enabled.get(),
+                move || draft.auth_enabled.update(|v| *v = !*v),
+            )),
+            Some(t!("website.auth_hint")),
+        ))
+        .child(when(
+            move || draft.auth_enabled.get(),
+            move || {
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(text_input(
+                        t!("website.auth_username"),
+                        "admin".into(),
+                        draft.auth_username,
+                    ))
+                    .child(field_group(
+                        t!("website.auth_password"),
+                        password_field(t!("website.auth_hint"), draft.auth_password, move |v| {
+                            draft.auth_password.set(v)
+                        }),
+                        None,
+                    ))
+            },
+        ))
         .child(chip_group().child(filter_chip(
             t!("website.field_enabled"),
             move || ed.enabled.get(),
@@ -1366,6 +1398,7 @@ mod tests {
                 ("website.logs", "website.access_switch"),
                 ("website.config", "website.opt_gzip"),
                 ("website.basic", "website.field_ssl_cert"),
+                ("website.auth_enable", "website.auth_username"),
             ] {
                 let mut node = mounted
                     .iter()
@@ -1483,6 +1516,46 @@ mod tests {
             let body = ed.payload().unwrap();
             assert_eq!(body["kind"], "python");
             assert_eq!(body["settings"]["app"]["port"], 8000);
+        });
+    }
+
+    #[test]
+    fn auth_payload_is_write_only_and_validated() {
+        crate::with_page_owner(|| {
+            let item = WebsiteItem {
+                id: 12,
+                name: "secure".into(),
+                domains: vec!["secure.test".into()],
+                kind: "static".into(),
+                root_dir: "/srv/secure".into(),
+                listen_port: 80,
+                enabled: true,
+                settings: Some(
+                    serde_json::from_value(json!({
+                        "auth":{"enabled":true,"username":"webmaster","password_hash":"$apr1$abcdefgh$7baUNtevkba5QtA8nxLi2/"}
+                    }))
+                    .unwrap(),
+                ),
+                ..WebsiteItem::default()
+            };
+            let ed = WebsiteEditor::new(Some(&item), "static");
+            let body = ed.payload().unwrap();
+            assert_eq!(
+                body["settings"]["auth"],
+                json!({
+                    "enabled":true,"username":"webmaster","password":""
+                })
+            );
+            assert!(body["settings"]["auth"].get("password_hash").is_none());
+            ed.draft.auth_password.set("1234".into());
+            assert!(ed.payload().is_err(), "short password rejected");
+            ed.draft.auth_password.set("long-enough-pass".into());
+            assert_eq!(
+                ed.payload().unwrap()["settings"]["auth"]["password"],
+                "long-enough-pass"
+            );
+            ed.draft.auth_username.set(String::new());
+            assert!(ed.payload().is_err(), "username required");
         });
     }
 }

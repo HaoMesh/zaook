@@ -6,8 +6,11 @@
 
 use std::{
     fs,
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -36,7 +39,7 @@ mod logs;
 mod rules;
 mod runtimes;
 pub use app::{AppLogs, AppStateItem};
-pub use rules::{App, Hotlink, Proxy, Redirect, Settings};
+pub use rules::{App, Auth, Hotlink, Proxy, Redirect, Settings};
 pub use runtimes::{RuntimeInventory, RuntimeTool};
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -85,6 +88,8 @@ pub struct WebsitePaths {
     pub app_unit_dir: PathBuf,
     pub systemctl_bin: PathBuf,
     pub journalctl_bin: PathBuf,
+    pub htpasswd_dir: PathBuf,
+    pub openssl_bin: PathBuf,
 }
 
 impl WebsitePaths {
@@ -107,6 +112,12 @@ impl WebsitePaths {
         let journalctl_bin = std::env::var_os("ZAOOK_JOURNALCTL_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("journalctl"));
+        let htpasswd_dir = std::env::var_os("ZAOOK_WEBSITE_HTPASSWD_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/etc/nginx/zaook-htpasswd"));
+        let openssl_bin = std::env::var_os("ZAOOK_OPENSSL_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("openssl"));
         Self {
             conf_dir,
             nginx_bin,
@@ -114,6 +125,8 @@ impl WebsitePaths {
             app_unit_dir,
             systemctl_bin,
             journalctl_bin,
+            htpasswd_dir,
+            openssl_bin,
         }
     }
 }
@@ -122,6 +135,10 @@ const KINDS: [&str; 7] = ["static", "php", "proxy", "node", "python", "go", "oth
 
 fn config_file_name(name: &str) -> String {
     format!("zaook-{name}.conf")
+}
+
+fn htpasswd_file_name(name: &str) -> String {
+    format!("{name}.htpasswd")
 }
 
 // ---------------------------------------------------------------------------
@@ -251,6 +268,126 @@ fn valid_upstream(upstream: &str) -> bool {
     !host.contains('*') && valid_domain(host)
 }
 
+// ---------------------------------------------------------------------------
+// Basic Auth / APR1
+// ---------------------------------------------------------------------------
+
+fn valid_auth_username(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && !bytes.starts_with(b"-")
+        && !bytes.ends_with(b"-")
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.".contains(b))
+}
+
+fn valid_apr1(hash: &str) -> bool {
+    let Some(rest) = hash.strip_prefix("$apr1$") else {
+        return false;
+    };
+    let Some((salt, digest)) = rest.split_once('$') else {
+        return false;
+    };
+    let apr1_char = |b: u8| b.is_ascii_alphanumeric() || b == b'.' || b == b'/';
+    !salt.is_empty()
+        && salt.len() <= 8
+        && salt.bytes().all(apr1_char)
+        && digest.len() == 22
+        && digest.bytes().all(apr1_char)
+}
+
+fn apr1_salt() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut state = nanos
+        ^ ((std::process::id() as u64) << 32)
+        ^ COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if state == 0 {
+        state = 1;
+    }
+    let mut salt = String::with_capacity(8);
+    for _ in 0..8 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        salt.push(ALPHABET[(state as usize) % ALPHABET.len()] as char);
+    }
+    salt
+}
+
+/// Hash a password with `openssl passwd -apr1 -salt <8 alnum> -stdin`.
+/// The password is passed only on stdin, never in argv or error messages.
+fn apr1_hash(paths: &WebsitePaths, password: &str) -> Result<String, AppError> {
+    let fail = || {
+        invalid(
+            "website_auth_hash_failed",
+            "密码哈希生成失败，请检查 openssl 是否可用",
+        )
+    };
+    let salt = apr1_salt();
+    let mut child = Command::new(&paths.openssl_bin)
+        .args(["passwd", "-apr1", "-salt", &salt, "-stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| fail())?;
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(password.as_bytes()).is_err()
+    {
+        let _ = child.wait();
+        return Err(fail());
+    }
+    let output = child.wait_with_output().map_err(|_| fail())?;
+    let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || !valid_apr1(&hash) {
+        return Err(fail());
+    }
+    Ok(hash)
+}
+
+/// Consume the write-only `password` field, validate credentials and store APR1 only.
+fn normalize_auth(auth: &mut Auth) -> Result<(), AppError> {
+    let password = std::mem::take(&mut auth.password);
+    if !auth.enabled {
+        auth.username.clear();
+        auth.password_hash.clear();
+        return Ok(());
+    }
+    if !valid_auth_username(&auth.username) {
+        return Err(invalid(
+            "website_auth_username",
+            "保护用户名需为 1-64 字节，仅允许字母、数字及 _ . -，且不能以 - 开头或结尾",
+        ));
+    }
+    if !password.is_empty() {
+        if !(8..=128).contains(&password.len()) || password.chars().any(char::is_control) {
+            return Err(invalid(
+                "website_auth_password",
+                "保护密码需为 8-128 字节且不含控制字符",
+            ));
+        }
+        auth.password_hash = apr1_hash(&WebsitePaths::from_env(), &password)?;
+    }
+    if auth.password_hash.is_empty() {
+        return Err(invalid(
+            "website_auth_password_required",
+            "启用目录保护时必须设置密码",
+        ));
+    }
+    if auth.password_hash.contains(':') || auth.password_hash.chars().any(char::is_control) {
+        return Err(invalid("website_auth_hash_failed", "密码哈希格式不合法"));
+    }
+    Ok(())
+}
+
 /// 校验输入并归一化（去空白、默认端口 80、去重域名）。
 pub fn validate_input(input: &WebsiteInput) -> Result<Website, AppError> {
     let name = input.name.trim().to_ascii_lowercase();
@@ -345,6 +482,7 @@ pub fn validate_input(input: &WebsiteInput) -> Result<Website, AppError> {
         ));
     }
     settings.validate()?;
+    normalize_auth(&mut settings.auth)?;
     if kind == "php" && settings.php_fpm.trim().is_empty() {
         return Err(invalid(
             "website_php_fpm_required",
@@ -379,6 +517,10 @@ pub fn validate_input(input: &WebsiteInput) -> Result<Website, AppError> {
 
 /// 生成站点 Nginx 配置文本；所有字段均已通过 [`validate_input`] 校验。
 pub fn render_config(site: &Website) -> String {
+    render_config_in(site, &rules::htpasswd_dir())
+}
+
+fn render_config_in(site: &Website, htpasswd_dir: &Path) -> String {
     let mut out = String::new();
     out.push_str("# Managed by zaook website module. Do not edit by hand.\n");
     out.push_str(&format!("# site: {}\n", site.name));
@@ -420,7 +562,7 @@ pub fn render_config(site: &Website) -> String {
             );
         }
     }
-    rules::render(&mut out, site);
+    rules::render(&mut out, site, htpasswd_dir);
     out.push_str("}\n");
     out
 }
@@ -514,7 +656,6 @@ pub fn nginx_status(paths: &WebsitePaths) -> NginxStatus {
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
-    use std::io::Write;
     let tmp = path.with_extension("conf.tmp");
     let mut file = fs::File::create_new(&tmp)?;
     if let Err(err) = file.write_all(bytes).and_then(|_| fs::rename(&tmp, path)) {
@@ -560,6 +701,91 @@ impl Snapshot {
     }
 }
 
+/// Snapshot of `<htpasswd_dir>/<name>.htpasswd`, 0600, no symlinks.
+struct HtpasswdSnapshot {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+impl HtpasswdSnapshot {
+    fn capture(paths: &WebsitePaths, name: &str) -> Result<Self, AppError> {
+        if !valid_name(name) {
+            return Err(invalid("website_invalid_name", "非法站点名称"));
+        }
+        let dir = &paths.htpasswd_dir;
+        if let Ok(meta) = dir.symlink_metadata()
+            && (meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(invalid(
+                "website_auth_path",
+                "htpasswd 目录不能是软链接或非目录",
+            ));
+        }
+        let path = dir.join(htpasswd_file_name(name));
+        let bytes = match path.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(invalid(
+                    "website_auth_path",
+                    "htpasswd 文件不能是软链接或非普通文件",
+                ));
+            }
+            Ok(_) => Some(fs::read(&path)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { path, bytes })
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<(), AppError> {
+        if let Ok(meta) = self.path.symlink_metadata()
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(invalid(
+                "website_auth_path",
+                "htpasswd 文件不能是软链接或非普通文件",
+            ));
+        }
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = self.path.with_extension("htpasswd.tmp");
+        if let Ok(meta) = tmp.symlink_metadata() {
+            if meta.file_type().is_symlink() {
+                return Err(invalid(
+                    "website_auth_path",
+                    "htpasswd 临时文件不能是软链接",
+                ));
+            }
+            fs::remove_file(&tmp)?;
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let result = file.write_all(bytes).and_then(|_| {
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            fs::rename(&tmp, &self.path)
+        });
+        if let Err(err) = result {
+            let _ = fs::remove_file(tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn remove(&self) -> Result<(), AppError> {
+        unlink(&self.path)
+    }
+
+    fn restore(&self) -> Result<(), AppError> {
+        match &self.bytes {
+            Some(bytes) => self.write(bytes),
+            None => self.remove(),
+        }
+    }
+}
+
 // The caller holds the SQLite write transaction until after reload. Stage both
 // names together, so a failed rename never removes the live site's config.
 fn publish(
@@ -576,15 +802,36 @@ fn publish(
         .filter(|s| s.name != name)
         .map(|s| Snapshot::capture(paths, &s.name))
         .transpose()?;
+    let auth_old = HtpasswdSnapshot::capture(paths, name)?;
+    let auth_renamed = candidate
+        .filter(|s| s.name != name)
+        .map(|s| HtpasswdSnapshot::capture(paths, &s.name))
+        .transpose()?;
     let target = renamed.as_ref().unwrap_or(&old);
+    let auth_target = auth_renamed.as_ref().unwrap_or(&auth_old);
     let had_config = old.bytes.is_some();
     let mut reloaded = false;
     let change = (|| {
         if had_config && (renamed.is_some() || candidate.is_none()) {
             unlink(&old.path)?;
         }
+        if renamed.is_some() || candidate.is_none() {
+            auth_old.remove()?;
+        }
         if let Some(site) = candidate {
-            write_file(&target.path, render_config(site).as_bytes())?;
+            if site.enabled && site.settings.auth.enabled {
+                let content = format!(
+                    "{}:{}\n",
+                    site.settings.auth.username, site.settings.auth.password_hash
+                );
+                if auth_target.bytes.as_deref() != Some(content.as_bytes()) {
+                    auth_target.write(content.as_bytes())?;
+                }
+            }
+            write_file(
+                &target.path,
+                render_config_in(site, &paths.htpasswd_dir).as_bytes(),
+            )?;
             nginx_test(paths)?;
             if !site.enabled {
                 // A disabled draft must also pass -t but must never be loaded.
@@ -609,7 +856,13 @@ fn publish(
         let restored = renamed
             .as_ref()
             .map_or(Ok(()), Snapshot::restore)
-            .and(old.restore());
+            .and(
+                auth_renamed
+                    .as_ref()
+                    .map_or(Ok(()), HtpasswdSnapshot::restore),
+            )
+            .and(old.restore())
+            .and(auth_old.restore());
         let rollback = restored.and_then(|_| {
             if reloaded {
                 nginx_test(paths)?;
@@ -789,8 +1042,24 @@ pub async fn create_site(
         .await
 }
 
+fn strip_auth_password(input: &mut WebsiteInput) {
+    if let Some(settings) = input.settings.as_mut() {
+        settings.auth.password.clear();
+    }
+}
+
 fn edited(input: &WebsiteInput, old: &Website) -> Result<Website, AppError> {
-    let mut site = validate_input(input)?;
+    let mut input = input.clone();
+    if let Some(settings) = input.settings.as_mut()
+        && settings.auth.password.is_empty()
+        && settings.auth.password_hash.is_empty()
+    {
+        settings
+            .auth
+            .password_hash
+            .clone_from(&old.settings.auth.password_hash);
+    }
+    let mut site = validate_input(&input)?;
     if input.settings.is_none() {
         site.settings.clone_from(&old.settings);
     }
@@ -863,10 +1132,11 @@ async fn create(
     payload: Result<Json<WebsiteInput>, JsonRejection>,
 ) -> Reply<Website> {
     let started = Instant::now();
-    let Json(input) = payload.map_err(|_| bad_request())?;
+    let Json(mut input) = payload.map_err(|_| bad_request())?;
     let detail = json!({"domains":input.domains,"kind":input.kind,"listen_port":input.listen_port,"enabled":input.enabled});
     let result = async {
         let site = validate_input(&input)?;
+        strip_auth_password(&mut input);
         for domain in &site.domains {
             if !crate::resource_scope::is_resource_allowed(
                 &access.state.db,
@@ -910,7 +1180,7 @@ async fn update(
 ) -> Reply<Website> {
     let _guard = SITE_CHANGES.lock().await;
     let started = Instant::now();
-    let Json(input) = payload.map_err(|_| bad_request())?;
+    let Json(mut input) = payload.map_err(|_| bad_request())?;
     let name = sanitize_text(&input.name);
     let old = get_site(&access.state.db, id)
         .await?
@@ -923,6 +1193,13 @@ async fn update(
         ));
     }
     let candidate = validate_input(&input)?;
+    if let Some(settings) = input.settings.as_mut() {
+        settings.auth.password.clear();
+        settings
+            .auth
+            .password_hash
+            .clone_from(&candidate.settings.auth.password_hash);
+    }
     for domain in &candidate.domains {
         if !crate::resource_scope::is_resource_allowed(
             &access.state.db,
@@ -1230,6 +1507,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
+    static AUTH_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     pub(super) fn temp_dir(label: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
@@ -1286,6 +1564,32 @@ mod tests {
         script
     }
 
+    pub(super) fn fake_openssl(dir: &Path) -> PathBuf {
+        let script = dir.join("openssl");
+        let body = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > '{d}/openssl.argv'\n\
+             if [ -f '{d}/openssl.rc' ] && [ \"$(cat '{d}/openssl.rc')\" != '0' ]; then\n\
+                 echo 'simulated openssl failure' >&2; exit 1; fi\n\
+             argv=''\n\
+             for arg in \"$@\"; do argv=\"$argv $arg\"; done\n\
+             case \"$argv\" in\n\
+                 ' passwd -apr1 -salt '*) ;;\n\
+                 *) echo 'bad argv' >&2; exit 1 ;;\n\
+             esac\n\
+             cat > '{d}/openssl.stdin'\n\
+             salt=''\n\
+             shift 3; salt=\"$1\"\n\
+             if [ -f '{d}/openssl.bad_output' ]; then echo 'not-an-apr1-hash'; exit 0; fi\n\
+             printf '$apr1$%s$7baUNtevkba5QtA8nxLi2/\\n' \"$salt\"\n\
+             exit 0\n",
+            d = dir.display()
+        );
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
     pub(super) fn paths(dir: &Path, test_code: i32, reload_code: i32) -> WebsitePaths {
         WebsitePaths {
             conf_dir: dir.join("conf.d"),
@@ -1294,6 +1598,8 @@ mod tests {
             app_unit_dir: dir.join("units"),
             systemctl_bin: fake_systemctl(dir),
             journalctl_bin: fake_journalctl(dir),
+            htpasswd_dir: dir.join("htpasswd"),
+            openssl_bin: fake_openssl(dir),
         }
     }
 
@@ -2145,6 +2451,287 @@ mod tests {
                 .iter()
                 .all(|t| t["value"] != format!("{}/node-disabled", bins.display()))
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apr1_hash_passes_password_only_on_stdin() {
+        let dir = temp_dir("apr1");
+        let p = paths(&dir, 0, 0);
+        let password = "s3cret-passphrase";
+        let hash = apr1_hash(&p, password).unwrap();
+        assert!(valid_apr1(&hash), "{hash}");
+        let argv: Vec<String> = fs::read_to_string(dir.join("openssl.argv"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(argv.len(), 5);
+        assert_eq!(argv[0], "passwd");
+        assert_eq!(argv[1], "-apr1");
+        assert_eq!(argv[2], "-salt");
+        assert_eq!(argv[3].len(), 8);
+        assert!(argv[3].bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert_eq!(argv[4], "-stdin");
+        assert!(!argv.join(" ").contains(password));
+        assert_eq!(
+            fs::read_to_string(dir.join("openssl.stdin")).unwrap(),
+            password
+        );
+        assert_eq!(hash, format!("$apr1${}$7baUNtevkba5QtA8nxLi2/", argv[3]));
+
+        fs::write(dir.join("openssl.bad_output"), "1").unwrap();
+        assert_eq!(
+            apr1_hash(&p, password).unwrap_err().code(),
+            "website_auth_hash_failed"
+        );
+        fs::remove_file(dir.join("openssl.bad_output")).unwrap();
+        fs::write(dir.join("openssl.rc"), "1").unwrap();
+        assert_eq!(
+            apr1_hash(&p, password).unwrap_err().code(),
+            "website_auth_hash_failed"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_input_auth_validation_and_redaction() {
+        let _env = AUTH_ENV.blocking_lock();
+        let dir = temp_dir("auth-validate");
+        let p = paths(&dir, 0, 0);
+        unsafe {
+            std::env::set_var("ZAOOK_OPENSSL_BIN", &p.openssl_bin);
+        }
+        let auth_input = |enabled, username: &str, password: &str, hash: &str| {
+            let mut input = sample_input();
+            input.settings = Some(Settings {
+                auth: Auth {
+                    enabled,
+                    username: username.into(),
+                    password: password.into(),
+                    password_hash: hash.into(),
+                },
+                ..Default::default()
+            });
+            input
+        };
+
+        let site =
+            validate_input(&auth_input(true, "admin_1.test", "long-enough-pass", "")).unwrap();
+        assert!(site.settings.auth.enabled);
+        assert_eq!(site.settings.auth.username, "admin_1.test");
+        assert!(valid_apr1(&site.settings.auth.password_hash));
+        assert!(site.settings.auth.password.is_empty());
+        let json = serde_json::to_value(&site).unwrap();
+        assert!(json["settings"]["auth"].get("password").is_none());
+        assert!(!json.to_string().contains("long-enough-pass"));
+
+        assert_eq!(
+            validate_input(&auth_input(true, "admin", "", ""))
+                .unwrap_err()
+                .code(),
+            "website_auth_password_required"
+        );
+        for bad_user in ["", "-admin", "admin-", "a b", "a/b", &"a".repeat(65)] {
+            assert_eq!(
+                validate_input(&auth_input(true, bad_user, "long-enough-pass", ""))
+                    .unwrap_err()
+                    .code(),
+                "website_auth_username",
+                "{bad_user}"
+            );
+        }
+        for bad_pass in ["short", &"x".repeat(129), "has\ncontrol"] {
+            assert_eq!(
+                validate_input(&auth_input(true, "admin", bad_pass, ""))
+                    .unwrap_err()
+                    .code(),
+                "website_auth_password"
+            );
+        }
+        let disabled = validate_input(&auth_input(
+            false,
+            "admin",
+            "long-enough-pass",
+            "$apr1$abc$digest",
+        ))
+        .unwrap();
+        assert!(disabled.settings.auth.username.is_empty());
+        assert!(disabled.settings.auth.password_hash.is_empty());
+
+        let hash = site.settings.auth.password_hash.clone();
+        let kept = validate_input(&auth_input(true, "admin_1.test", "", &hash)).unwrap();
+        assert_eq!(kept.settings.auth.password_hash, hash);
+        assert_eq!(
+            validate_input(&auth_input(true, "admin", "", "bad:hash"))
+                .unwrap_err()
+                .code(),
+            "website_auth_hash_failed"
+        );
+
+        unsafe {
+            std::env::remove_var("ZAOOK_OPENSSL_BIN");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn basic_auth_lifecycle_htpasswd_and_rollback() {
+        let _env = AUTH_ENV.lock().await;
+        let dir = temp_dir("auth-lifecycle");
+        let db = Db::open_async(dir.join("test.db")).await.unwrap();
+        let p = paths(&dir, 0, 0);
+        unsafe {
+            std::env::set_var("ZAOOK_WEBSITE_HTPASSWD_DIR", &p.htpasswd_dir);
+            std::env::set_var("ZAOOK_OPENSSL_BIN", &p.openssl_bin);
+        }
+        let mut input = sample_input();
+        input.settings = Some(Settings {
+            auth: Auth {
+                enabled: true,
+                username: "webmaster".into(),
+                password: "first-password".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let site = validate_input(&input).unwrap();
+        let saved = create_site(&db, &p, &site).await.unwrap();
+        let hp = p.htpasswd_dir.join("blog.htpasswd");
+        let first = fs::read_to_string(&hp).unwrap();
+        assert_eq!(
+            first,
+            format!("webmaster:{}\n", saved.settings.auth.password_hash)
+        );
+        assert_eq!(
+            fs::metadata(&hp).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let conf = fs::read_to_string(p.conf_dir.join("zaook-blog.conf")).unwrap();
+        assert!(conf.contains("auth_basic \"zaook protected\";"));
+        assert!(conf.contains(&format!("auth_basic_user_file {};", hp.display())));
+        assert!(render_config(&saved).contains(&format!("auth_basic_user_file {};", hp.display())));
+        assert!(!conf.contains("first-password"));
+
+        let mut change = sample_input();
+        change.settings = Some(Settings {
+            auth: Auth {
+                enabled: true,
+                username: "webmaster".into(),
+                password: "second-password".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let id = saved.id;
+        let bad_dir = temp_dir("auth-bad");
+        let mut bad = paths(&bad_dir, 1, 0);
+        bad.conf_dir = p.conf_dir.clone();
+        bad.htpasswd_dir = p.htpasswd_dir.clone();
+        let change_bad = change.clone();
+        let err = db
+            .with_conn(move |c| save_site(c, &bad, id, |old| edited(&change_bad, old.unwrap())))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "nginx_config_invalid");
+        assert_eq!(fs::read_to_string(&hp).unwrap(), first);
+        assert_eq!(get_site(&db, id).await.unwrap().unwrap(), saved);
+        assert_eq!(
+            fs::read_to_string(dir.join("openssl.stdin")).unwrap(),
+            "second-password"
+        );
+
+        let p2 = p.clone();
+        let change_ok = change.clone();
+        let updated = db
+            .with_conn(move |c| save_site(c, &p2, id, |old| edited(&change_ok, old.unwrap())))
+            .await
+            .unwrap();
+        assert_ne!(
+            updated.settings.auth.password_hash,
+            saved.settings.auth.password_hash
+        );
+        assert_eq!(
+            fs::read_to_string(&hp).unwrap(),
+            format!("webmaster:{}\n", updated.settings.auth.password_hash)
+        );
+
+        let mut rename = sample_input();
+        rename.name = "renamed".into();
+        rename.settings = Some(Settings {
+            auth: Auth {
+                enabled: true,
+                username: "webmaster".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let p3 = p.clone();
+        let id2 = updated.id;
+        db.with_conn(move |c| save_site(c, &p3, id2, |old| edited(&rename, old.unwrap())))
+            .await
+            .unwrap();
+        assert!(!hp.exists());
+        let new_hp = p.htpasswd_dir.join("renamed.htpasswd");
+        assert_eq!(
+            fs::read_to_string(&new_hp).unwrap(),
+            format!("webmaster:{}\n", updated.settings.auth.password_hash)
+        );
+        assert!(
+            fs::read_to_string(p.conf_dir.join("zaook-renamed.conf"))
+                .unwrap()
+                .contains(&format!("auth_basic_user_file {};", new_hp.display()))
+        );
+
+        let id3 = updated.id;
+        let mut bad_delete = paths(&bad_dir, 1, 0);
+        bad_delete.conf_dir = p.conf_dir.clone();
+        bad_delete.htpasswd_dir = p.htpasswd_dir.clone();
+        assert!(
+            db.with_conn(move |c| {
+                let tx = rusqlite::Transaction::new_unchecked(
+                    c,
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                tx.execute("DELETE FROM websites WHERE id = ?1", [id3])?;
+                publish(&bad_delete, "renamed", None, || Ok(tx.commit()?))?;
+                Ok(())
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(&new_hp).unwrap(),
+            format!("webmaster:{}\n", updated.settings.auth.password_hash)
+        );
+
+        let p4 = p.clone();
+        db.with_conn(move |c| {
+            let tx =
+                rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM websites WHERE id = ?1", [id3])?;
+            publish(&p4, "renamed", None, || Ok(tx.commit()?))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(!new_hp.exists());
+
+        let outside = dir.join("outside.htpasswd");
+        fs::write(&outside, "evil:x\n").unwrap();
+        let link = p.htpasswd_dir.join("blog.htpasswd");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert_eq!(
+            apply_site(&p, &site).unwrap_err().code(),
+            "website_auth_path"
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "evil:x\n");
+
+        unsafe {
+            std::env::remove_var("ZAOOK_WEBSITE_HTPASSWD_DIR");
+            std::env::remove_var("ZAOOK_OPENSSL_BIN");
+        }
+        let _ = fs::remove_dir_all(&bad_dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }
