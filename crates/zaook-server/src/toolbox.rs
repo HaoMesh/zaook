@@ -1,4 +1,4 @@
-//! 工具箱：网络检测（端口 / DNS / 路由追踪）、系统清理与 Supervisor 进程管理。
+//! 工具箱：网络检测（端口 / DNS / 路由追踪）、系统清理、Supervisor 进程管理与系统配置（Hosts / Swap）。
 //!
 //! 所有外部命令均使用固定可执行文件 + 参数数组执行，不经过 shell；主机名、
 //! 域名、程序名与清理项均在入口严格校验。清理只作用于固定白名单目录与受控
@@ -48,6 +48,9 @@ const LOG_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const COMMAND_TIMEOUT_SECS: u64 = 5;
 const CLEANUP_COMMAND_TIMEOUT_SECS: u64 = 120;
 const MAX_TEXT_CHARS: usize = 320;
+const MAX_HOSTS_BYTES: usize = 64 * 1024;
+const MIN_SWAP_MB: i64 = 128;
+const MAX_SWAP_MB: i64 = 16384;
 
 const DNS_TYPE_A: u16 = 1;
 const DNS_TYPE_CNAME: u16 = 5;
@@ -76,6 +79,11 @@ pub(crate) fn routes() -> Router<crate::api::AppState> {
         .route(
             "/toolbox/supervisor/programs/{name}/restart",
             post(supervisor_restart),
+        )
+        .route("/toolbox/hosts", get(hosts_get).put(hosts_update))
+        .route(
+            "/toolbox/swap",
+            get(swap_status).post(swap_create).delete(swap_remove),
         )
 }
 
@@ -125,6 +133,14 @@ pub struct ToolboxPaths {
     pub supervisorctl_bin: Option<PathBuf>,
     pub systemctl_bin: Option<PathBuf>,
     pub supervisor_service: String,
+    pub hosts_file: PathBuf,
+    pub meminfo_file: PathBuf,
+    pub swaps_file: PathBuf,
+    pub swap_file: PathBuf,
+    pub fallocate_bin: Option<PathBuf>,
+    pub mkswap_bin: Option<PathBuf>,
+    pub swapon_bin: Option<PathBuf>,
+    pub swapoff_bin: Option<PathBuf>,
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -186,6 +202,14 @@ impl ToolboxPaths {
                 .ok()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| "supervisor".to_string()),
+            hosts_file: env_path("ZAOOK_TOOLBOX_HOSTS_FILE", "/etc/hosts"),
+            meminfo_file: env_path("ZAOOK_TOOLBOX_MEMINFO_FILE", "/proc/meminfo"),
+            swaps_file: env_path("ZAOOK_TOOLBOX_SWAPS_FILE", "/proc/swaps"),
+            swap_file: env_path("ZAOOK_TOOLBOX_SWAP_FILE", "/swapfile"),
+            fallocate_bin: env_bin("ZAOOK_TOOLBOX_FALLOCATE_BIN", &["fallocate"]),
+            mkswap_bin: env_bin("ZAOOK_TOOLBOX_MKSWAP_BIN", &["mkswap"]),
+            swapon_bin: env_bin("ZAOOK_TOOLBOX_SWAPON_BIN", &["swapon"]),
+            swapoff_bin: env_bin("ZAOOK_TOOLBOX_SWAPOFF_BIN", &["swapoff"]),
         }
     }
 }
@@ -2327,6 +2351,496 @@ async fn supervisor_restart(
     supervisor_action(access, name, "restart").await
 }
 
+// ---------------------------------------------------------------------------
+// 系统配置：hosts 校验式编辑与受管 Swap 文件管理
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostsEntry {
+    pub ip: String,
+    pub hosts: Vec<String>,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostsData {
+    pub path: String,
+    pub content: String,
+    pub entries: Vec<HostsEntry>,
+    pub size_bytes: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostsUpdateRequest {
+    pub content: String,
+}
+
+fn valid_hosts_name(raw: &str) -> bool {
+    (1..=253).contains(&raw.len())
+        && !raw.starts_with('-')
+        && !raw.ends_with('-')
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+fn parse_hosts_line(raw: &str) -> Result<Option<HostsEntry>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(None);
+    }
+    let (body, comment) = match raw.split_once('#') {
+        Some((body, comment)) => (body, comment.trim()),
+        None => (raw, ""),
+    };
+    let mut parts = body.split_whitespace();
+    let Some(ip_raw) = parts.next() else {
+        return Ok(None);
+    };
+    let Ok(ip) = ip_raw.parse::<IpAddr>() else {
+        return Err("toolbox_hosts_invalid_ip");
+    };
+    let hosts: Vec<String> = parts.map(str::to_string).collect();
+    if hosts.is_empty() {
+        return Err("toolbox_hosts_invalid_line");
+    }
+    if !hosts.iter().all(|host| valid_hosts_name(host)) {
+        return Err("toolbox_hosts_invalid_name");
+    }
+    Ok(Some(HostsEntry {
+        ip: ip.to_string(),
+        hosts,
+        comment: comment.to_string(),
+    }))
+}
+
+fn normalize_hosts_content(content: &str) -> String {
+    content.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn validate_hosts_content(content: &str) -> Result<Vec<HostsEntry>, AppError> {
+    if content.len() > MAX_HOSTS_BYTES {
+        return Err(invalid(
+            "toolbox_hosts_too_large",
+            format!("Hosts 内容超过 {MAX_HOSTS_BYTES} 字节上限"),
+        ));
+    }
+    if content
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err(invalid(
+            "toolbox_hosts_invalid_char",
+            "Hosts 内容包含非法控制字符",
+        ));
+    }
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        match parse_hosts_line(line) {
+            Ok(Some(entry)) => entries.push(entry),
+            Ok(None) => {}
+            Err(code) => return Err(invalid(code, "Hosts 内容格式无效")),
+        }
+    }
+    Ok(entries)
+}
+
+fn write_hosts_file(path: &Path, content: &str) -> Result<(), AppError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(invalid("toolbox_hosts_symlink", "拒绝写入符号链接"));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(invalid(
+                "toolbox_hosts_invalid_path",
+                "Hosts 路径不是普通文件",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(AppError::Io(error)),
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("toolbox_hosts_invalid_path", "Hosts 路径无效"))?;
+    let tmp = parent.join(format!(".hosts.tmp.{}", crate::auth::random_hex(8)));
+    if let Err(error) = fs::write(&tmp, content) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AppError::Io(error));
+    }
+    if let Err(error) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AppError::Io(error));
+    }
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(invalid("toolbox_hosts_symlink", "拒绝写入符号链接"));
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AppError::Io(error));
+    }
+    Ok(())
+}
+
+fn read_hosts_data(paths: &ToolboxPaths) -> Result<HostsData, AppError> {
+    let content = match fs::read_to_string(&paths.hosts_file) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(AppError::Io(error)),
+    };
+    let entries = content
+        .lines()
+        .filter_map(|line| parse_hosts_line(line).ok().flatten())
+        .collect();
+    Ok(HostsData {
+        path: paths.hosts_file.display().to_string(),
+        size_bytes: content.len(),
+        content,
+        entries,
+    })
+}
+
+fn update_hosts_for(paths: &ToolboxPaths, raw: &str) -> Result<HostsData, AppError> {
+    let content = normalize_hosts_content(raw);
+    let entries = validate_hosts_content(&content)?;
+    write_hosts_file(&paths.hosts_file, &content)?;
+    Ok(HostsData {
+        path: paths.hosts_file.display().to_string(),
+        size_bytes: content.len(),
+        content,
+        entries,
+    })
+}
+
+async fn hosts_get(_access: FileAccess) -> Reply<HostsData> {
+    let paths = ToolboxPaths::from_env();
+    let data = read_hosts_data(&paths)?;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn hosts_update(
+    access: FileAccess,
+    payload: Result<Json<HostsUpdateRequest>, JsonRejection>,
+) -> Reply<HostsData> {
+    let started = Instant::now();
+    let paths = ToolboxPaths::from_env();
+    let target = paths.hosts_file.display().to_string();
+    let mut detail = json!({"path": target});
+    let result: Result<HostsData, AppError> = async {
+        let Json(request) = payload.map_err(bad_request)?;
+        let data = update_hosts_for(&paths, &request.content)?;
+        detail["entries"] = json!(data.entries.len());
+        detail["size_bytes"] = json!(data.size_bytes);
+        Ok(data)
+    }
+    .await;
+    let data = audited_run(
+        &access,
+        "system",
+        "toolbox.hosts.update",
+        &target,
+        detail,
+        started,
+        result,
+    )
+    .await?;
+    Ok(Json(ApiResponse { data }))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SwapDevice {
+    pub path: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub used_bytes: u64,
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SwapStatus {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+    pub managed_path: String,
+    pub managed_active: bool,
+    pub tools_available: bool,
+    pub devices: Vec<SwapDevice>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwapCreateRequest {
+    pub size_mb: i64,
+}
+
+fn parse_kib_value(raw: &str) -> Option<u64> {
+    raw.parse::<u64>()
+        .ok()
+        .map(|value| value.saturating_mul(1024))
+}
+
+fn parse_meminfo_swap(raw: &str) -> (u64, u64) {
+    let mut total = 0u64;
+    let mut free = 0u64;
+    for line in raw.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let number = value.split_whitespace().next().unwrap_or("");
+        match key.trim() {
+            "SwapTotal" => total = parse_kib_value(number).unwrap_or(0),
+            "SwapFree" => free = parse_kib_value(number).unwrap_or(0),
+            _ => {}
+        }
+    }
+    (total, free.min(total))
+}
+
+fn parse_swaps(raw: &str) -> Vec<SwapDevice> {
+    let mut devices = Vec::new();
+    for line in raw.lines().skip(1) {
+        let mut parts = line.split_whitespace();
+        let (Some(path), Some(kind), Some(size), Some(used), Some(priority)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        let (Some(size_bytes), Some(used_bytes), Ok(priority)) = (
+            parse_kib_value(size),
+            parse_kib_value(used),
+            priority.parse::<i32>(),
+        ) else {
+            continue;
+        };
+        devices.push(SwapDevice {
+            path: path.to_string(),
+            kind: kind.to_string(),
+            size_bytes,
+            used_bytes,
+            priority,
+        });
+    }
+    devices
+}
+
+fn swap_tools_available(paths: &ToolboxPaths) -> bool {
+    [&paths.fallocate_bin, &paths.mkswap_bin, &paths.swapon_bin]
+        .iter()
+        .all(|bin| bin.as_ref().is_some_and(|path| is_executable_file(path)))
+}
+
+async fn swap_status_for(paths: &ToolboxPaths) -> SwapStatus {
+    let meminfo = fs::read_to_string(&paths.meminfo_file).unwrap_or_default();
+    let swaps = fs::read_to_string(&paths.swaps_file).unwrap_or_default();
+    let (total_bytes, free_bytes) = parse_meminfo_swap(&meminfo);
+    let used_bytes = total_bytes.saturating_sub(free_bytes);
+    let devices = parse_swaps(&swaps);
+    let managed_path = paths.swap_file.display().to_string();
+    let managed_active = devices.iter().any(|device| device.path == managed_path);
+    SwapStatus {
+        total_bytes,
+        used_bytes,
+        free_bytes,
+        managed_path,
+        managed_active,
+        tools_available: swap_tools_available(paths),
+        devices,
+    }
+}
+
+async fn run_swap_step(program: &Path, args: &[&str], step: &str) -> Result<(), AppError> {
+    match run_command(program, args, CLEANUP_COMMAND_TIMEOUT_SECS).await {
+        Ok(output) if output.ok => Ok(()),
+        Ok(output) => Err(AppError::api(
+            StatusCode::BAD_GATEWAY,
+            "toolbox_swap_create_failed",
+            format!(
+                "{step} 失败（退出码 {}），已清理残留文件",
+                output.code.unwrap_or(-1)
+            ),
+        )),
+        Err(error) => Err(AppError::api(
+            StatusCode::BAD_GATEWAY,
+            "toolbox_swap_create_failed",
+            format!("{step} 执行失败：{}", truncate_text(&error, 120)),
+        )),
+    }
+}
+
+fn cleanup_managed_swap_file(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            let _ = fs::remove_file(path);
+        }
+        _ => {}
+    }
+}
+
+async fn create_swap_for(paths: &ToolboxPaths, size_mb: i64) -> Result<SwapStatus, AppError> {
+    if !(MIN_SWAP_MB..=MAX_SWAP_MB).contains(&size_mb) {
+        return Err(invalid(
+            "toolbox_swap_invalid_size",
+            format!("Swap 容量必须为 {MIN_SWAP_MB}-{MAX_SWAP_MB} MB"),
+        ));
+    }
+    let (Some(fallocate), Some(mkswap), Some(swapon)) = (
+        paths.fallocate_bin.as_ref(),
+        paths.mkswap_bin.as_ref(),
+        paths.swapon_bin.as_ref(),
+    ) else {
+        return Err(invalid(
+            "toolbox_swap_tools_missing",
+            "缺少 fallocate / mkswap / swapon 工具",
+        ));
+    };
+    let status = swap_status_for(paths).await;
+    if status.managed_active {
+        return Err(invalid("toolbox_swap_active", "受管 Swap 已处于激活状态"));
+    }
+    if fs::symlink_metadata(&paths.swap_file).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(invalid("toolbox_swap_symlink", "拒绝操作符号链接路径"));
+    }
+    if fs::symlink_metadata(&paths.swap_file).is_ok() {
+        return Err(invalid("swap_exists", "受管 Swap 文件已存在"));
+    }
+    let path = paths.swap_file.display().to_string();
+    let size = format!("{size_mb}M");
+    let result: Result<(), AppError> = async {
+        run_swap_step(fallocate, &["-l", &size, &path], "fallocate").await?;
+        if let Err(error) = fs::set_permissions(&paths.swap_file, fs::Permissions::from_mode(0o600))
+        {
+            return Err(AppError::api(
+                StatusCode::BAD_GATEWAY,
+                "toolbox_swap_create_failed",
+                format!("设置 Swap 文件权限失败：{error}"),
+            ));
+        }
+        run_swap_step(mkswap, &[&path], "mkswap").await?;
+        run_swap_step(swapon, &[&path], "swapon").await?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        cleanup_managed_swap_file(&paths.swap_file);
+        return Err(error);
+    }
+    Ok(swap_status_for(paths).await)
+}
+
+async fn remove_swap_for(paths: &ToolboxPaths) -> Result<SwapStatus, AppError> {
+    if fs::symlink_metadata(&paths.swap_file).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(invalid("toolbox_swap_symlink", "拒绝操作符号链接路径"));
+    }
+    let status = swap_status_for(paths).await;
+    let exists = fs::symlink_metadata(&paths.swap_file).is_ok();
+    if !status.managed_active && !exists {
+        return Err(invalid("swap_not_found", "未找到受管 Swap"));
+    }
+    let path = paths.swap_file.display().to_string();
+    if status.managed_active {
+        let Some(swapoff) = paths
+            .swapoff_bin
+            .as_ref()
+            .filter(|bin| is_executable_file(bin))
+        else {
+            return Err(invalid("toolbox_swap_tools_missing", "缺少 swapoff 工具"));
+        };
+        match run_command(swapoff, &[&path], CLEANUP_COMMAND_TIMEOUT_SECS).await {
+            Ok(output) if output.ok => {}
+            Ok(output) => {
+                return Err(AppError::api(
+                    StatusCode::BAD_GATEWAY,
+                    "toolbox_swap_remove_failed",
+                    format!("swapoff 失败（退出码 {}）", output.code.unwrap_or(-1)),
+                ));
+            }
+            Err(error) => {
+                return Err(AppError::api(
+                    StatusCode::BAD_GATEWAY,
+                    "toolbox_swap_remove_failed",
+                    format!("swapoff 执行失败：{}", truncate_text(&error, 120)),
+                ));
+            }
+        }
+    }
+    match fs::symlink_metadata(&paths.swap_file) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(invalid("toolbox_swap_symlink", "拒绝操作符号链接路径"));
+        }
+        Ok(meta) if meta.is_file() => {
+            fs::remove_file(&paths.swap_file).map_err(AppError::Io)?;
+        }
+        Ok(_) => {
+            return Err(invalid(
+                "toolbox_swap_invalid_path",
+                "受管 Swap 路径不是普通文件",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(AppError::Io(error)),
+    }
+    Ok(swap_status_for(paths).await)
+}
+
+async fn swap_status(_access: FileAccess) -> Reply<SwapStatus> {
+    let paths = ToolboxPaths::from_env();
+    let data = swap_status_for(&paths).await;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn swap_create(
+    access: FileAccess,
+    payload: Result<Json<SwapCreateRequest>, JsonRejection>,
+) -> Reply<SwapStatus> {
+    let started = Instant::now();
+    let paths = ToolboxPaths::from_env();
+    let target = paths.swap_file.display().to_string();
+    let mut detail = json!({"path": target});
+    let result: Result<SwapStatus, AppError> = async {
+        let Json(request) = payload.map_err(bad_request)?;
+        detail["size_mb"] = json!(request.size_mb);
+        let data = create_swap_for(&paths, request.size_mb).await?;
+        detail["total_bytes"] = json!(data.total_bytes);
+        Ok(data)
+    }
+    .await;
+    let data = audited_run(
+        &access,
+        "system",
+        "toolbox.swap.create",
+        &target,
+        detail,
+        started,
+        result,
+    )
+    .await?;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn swap_remove(access: FileAccess) -> Reply<SwapStatus> {
+    let started = Instant::now();
+    let paths = ToolboxPaths::from_env();
+    let target = paths.swap_file.display().to_string();
+    let result = remove_swap_for(&paths).await;
+    let data = audited_run(
+        &access,
+        "system",
+        "toolbox.swap.remove",
+        &target,
+        json!({"path": target}),
+        started,
+        result,
+    )
+    .await?;
+    Ok(Json(ApiResponse { data }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2365,6 +2879,14 @@ mod tests {
             supervisorctl_bin: None,
             systemctl_bin: None,
             supervisor_service: "supervisor".to_string(),
+            hosts_file: root.join("hosts"),
+            meminfo_file: root.join("meminfo"),
+            swaps_file: root.join("swaps"),
+            swap_file: root.join("swapfile"),
+            fallocate_bin: None,
+            mkswap_bin: None,
+            swapon_bin: None,
+            swapoff_bin: None,
         }
     }
 
@@ -3017,5 +3539,272 @@ beta FATAL Exited too quickly
                 .records
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn hosts_parsing_and_atomic_update_reject_invalid_content() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("hosts");
+        let mut paths = blank_paths(&root);
+        paths.hosts_file = root.join("etc").join("hosts");
+        fs::create_dir_all(paths.hosts_file.parent().unwrap()).unwrap();
+
+        let missing = read_hosts_data(&paths).unwrap();
+        assert_eq!(missing.content, "");
+        assert!(missing.entries.is_empty());
+        assert_eq!(missing.size_bytes, 0);
+        assert_eq!(missing.path, paths.hosts_file.display().to_string());
+
+        let raw = "# static mappings\r\n\
+                   127.0.0.1 localhost localhost.localdomain # loopback\r\n\
+                   ::1 ip6-localhost\t# ipv6\n\
+                   \n\
+                   192.168.1.10 app.internal # app\n";
+        let updated = update_hosts_for(&paths, raw).unwrap();
+        assert_eq!(updated.entries.len(), 3);
+        assert_eq!(updated.entries[0].ip, "127.0.0.1");
+        assert_eq!(
+            updated.entries[0].hosts,
+            vec!["localhost", "localhost.localdomain"]
+        );
+        assert_eq!(updated.entries[0].comment, "loopback");
+        assert_eq!(updated.entries[1].ip, "::1");
+        assert_eq!(updated.entries[1].hosts, vec!["ip6-localhost"]);
+        assert_eq!(updated.entries[1].comment, "ipv6");
+        assert_eq!(updated.entries[2].ip, "192.168.1.10");
+        assert_eq!(updated.entries[2].hosts, vec!["app.internal"]);
+        assert!(!updated.content.contains('\r'));
+        assert_eq!(updated.size_bytes, updated.content.len());
+        assert_eq!(
+            fs::read_to_string(&paths.hosts_file).unwrap(),
+            updated.content
+        );
+        assert_eq!(
+            fs::metadata(&paths.hosts_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::read_dir(paths.hosts_file.parent().unwrap())
+                .unwrap()
+                .count(),
+            1,
+            "temporary file must be cleaned up"
+        );
+        assert_eq!(read_hosts_data(&paths).unwrap(), updated);
+
+        let cases = [
+            ("999.1.1.1 bad\n", "toolbox_hosts_invalid_ip"),
+            ("1.2.3.4.5 bad\n", "toolbox_hosts_invalid_ip"),
+            ("127.0.0.1\n", "toolbox_hosts_invalid_line"),
+            ("127.0.0.1 -bad\n", "toolbox_hosts_invalid_name"),
+            ("127.0.0.1 bad-\n", "toolbox_hosts_invalid_name"),
+            ("127.0.0.1 bad_name\n", "toolbox_hosts_invalid_name"),
+            ("127.0.0.1 localhost\0\n", "toolbox_hosts_invalid_char"),
+            (
+                "127.0.0.1 localhost\u{0007}\n",
+                "toolbox_hosts_invalid_char",
+            ),
+            (
+                "127.0.0.1 localhost\u{007f}\n",
+                "toolbox_hosts_invalid_char",
+            ),
+            (
+                &format!("127.0.0.1 {}\n", "a".repeat(MAX_HOSTS_BYTES)),
+                "toolbox_hosts_too_large",
+            ),
+        ];
+        for (bad, expected) in cases {
+            let error = update_hosts_for(&paths, bad).unwrap_err();
+            assert_eq!(error.code(), expected, "input {bad:?}");
+        }
+        assert_eq!(
+            fs::read_to_string(&paths.hosts_file).unwrap(),
+            updated.content
+        );
+
+        let link = root.join("hosts-link");
+        symlink(&paths.hosts_file, &link).unwrap();
+        let mut linked = paths.clone();
+        linked.hosts_file = link;
+        let error = update_hosts_for(&linked, "10.0.0.1 evil.test\n").unwrap_err();
+        assert_eq!(error.code(), "toolbox_hosts_symlink");
+        assert_eq!(
+            fs::read_to_string(&paths.hosts_file).unwrap(),
+            updated.content
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parses_meminfo_and_swaps_as_bytes() {
+        let (total, free) = parse_meminfo_swap(
+            "MemTotal:       8000000 kB\nSwapTotal:       2097152 kB\nSwapFree:        1994248 kB\n",
+        );
+        assert_eq!(total, 2097152 * 1024);
+        assert_eq!(free, 1994248 * 1024);
+        assert_eq!(total - free, 102904 * 1024);
+
+        let devices = parse_swaps(
+            "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n\
+             /dev/sdc                               partition\t2097148\t102536\t-2\n\
+             /swapfile                              file\t\t524284\t0\t-3\n",
+        );
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].path, "/dev/sdc");
+        assert_eq!(devices[0].kind, "partition");
+        assert_eq!(devices[0].size_bytes, 2097148 * 1024);
+        assert_eq!(devices[0].used_bytes, 102536 * 1024);
+        assert_eq!(devices[0].priority, -2);
+        assert_eq!(devices[1].kind, "file");
+        assert_eq!(devices[1].size_bytes, 524284 * 1024);
+    }
+
+    fn swap_test_paths(root: &Path) -> ToolboxPaths {
+        let paths = blank_paths(root);
+        fs::write(
+            &paths.meminfo_file,
+            "SwapTotal:       2097152 kB\nSwapFree:        1994248 kB\n",
+        )
+        .unwrap();
+        fs::write(
+            &paths.swaps_file,
+            "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n\
+             /dev/sdc                               partition\t2097148\t102536\t-2\n",
+        )
+        .unwrap();
+        paths
+    }
+
+    fn install_fake_swap_tools(root: &Path, paths: &mut ToolboxPaths) {
+        let swaps = paths.swaps_file.display();
+        paths.fallocate_bin = Some(write_script(
+            root,
+            "fallocate",
+            "[ \"$1\" = -l ] || exit 2\ncase \"$2\" in *M) ;; *) exit 2 ;; esac\n: > \"$3\"",
+        ));
+        paths.mkswap_bin = Some(write_script(
+            root,
+            "mkswap",
+            "[ -f \"$1\" ] || exit 3\necho SWAPSPACE2 >> \"$1\"",
+        ));
+        paths.swapon_bin = Some(write_script(
+            root,
+            "swapon",
+            &format!(
+                "[ -f \"$1\" ] || exit 4\nprintf '%s file 524284 0 -3\\n' \"$1\" >> '{swaps}'"
+            ),
+        ));
+        paths.swapoff_bin = Some(write_script(
+            root,
+            "swapoff",
+            &format!(
+                "grep -v -F \"$1\" '{swaps}' > '{swaps}.new' || true\nmv '{swaps}.new' '{swaps}'"
+            ),
+        ));
+    }
+
+    #[tokio::test]
+    async fn creates_and_removes_managed_swap_with_fake_tools() {
+        let root = temp_root("swap");
+        let paths = swap_test_paths(&root);
+        let status = swap_status_for(&paths).await;
+        assert_eq!(status.total_bytes, 2097152 * 1024);
+        assert_eq!(status.used_bytes, 102904 * 1024);
+        assert_eq!(status.free_bytes, 1994248 * 1024);
+        assert!(!status.tools_available);
+        assert!(!status.managed_active);
+        assert_eq!(status.devices.len(), 1);
+        assert_eq!(status.managed_path, paths.swap_file.display().to_string());
+
+        assert_eq!(
+            create_swap_for(&paths, 64).await.unwrap_err().code(),
+            "toolbox_swap_invalid_size"
+        );
+        assert_eq!(
+            create_swap_for(&paths, 20000).await.unwrap_err().code(),
+            "toolbox_swap_invalid_size"
+        );
+        assert_eq!(
+            create_swap_for(&paths, 512).await.unwrap_err().code(),
+            "toolbox_swap_tools_missing"
+        );
+        assert_eq!(
+            remove_swap_for(&paths).await.unwrap_err().code(),
+            "swap_not_found"
+        );
+
+        let mut paths = paths;
+        install_fake_swap_tools(&root, &mut paths);
+        fs::write(&paths.swap_file, b"existing").unwrap();
+        assert_eq!(
+            create_swap_for(&paths, 512).await.unwrap_err().code(),
+            "swap_exists"
+        );
+        fs::remove_file(&paths.swap_file).unwrap();
+
+        let created = create_swap_for(&paths, 512).await.unwrap();
+        assert!(created.tools_available);
+        assert!(created.managed_active);
+        assert_eq!(created.devices.len(), 2);
+        assert_eq!(
+            created.devices[1].path,
+            paths.swap_file.display().to_string()
+        );
+        assert_eq!(created.devices[1].kind, "file");
+        assert_eq!(
+            fs::metadata(&paths.swap_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            create_swap_for(&paths, 512).await.unwrap_err().code(),
+            "toolbox_swap_active"
+        );
+
+        let removed = remove_swap_for(&paths).await.unwrap();
+        assert!(!removed.managed_active);
+        assert_eq!(removed.devices.len(), 1);
+        assert!(!paths.swap_file.exists());
+        assert_eq!(
+            remove_swap_for(&paths).await.unwrap_err().code(),
+            "swap_not_found"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mkswap_failure_cleans_up_residual_swap_file() {
+        let root = temp_root("swap-fail");
+        let mut paths = swap_test_paths(&root);
+        let swaps = paths.swaps_file.display();
+        paths.fallocate_bin = Some(write_script(
+            &root,
+            "fallocate",
+            "[ \"$1\" = -l ] || exit 2\n: > \"$3\"",
+        ));
+        paths.mkswap_bin = Some(write_script(
+            &root,
+            "mkswap",
+            "echo mkswap failed >&2\nexit 7",
+        ));
+        paths.swapon_bin = Some(write_script(
+            &root,
+            "swapon",
+            &format!("printf '%s file 524284 0 -3\\n' \"$1\" >> '{swaps}'"),
+        ));
+
+        let error = create_swap_for(&paths, 512).await.unwrap_err();
+        assert_eq!(error.code(), "toolbox_swap_create_failed");
+        assert!(!error.public_message().contains("mkswap failed"));
+        assert!(!paths.swap_file.exists());
+        let status = swap_status_for(&paths).await;
+        assert!(!status.managed_active);
+        assert_eq!(status.devices.len(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 }
