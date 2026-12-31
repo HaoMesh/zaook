@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
-use crate::ui::{Tone, inline_alert};
+use crate::ui::{Tone, inline_alert, status_badge, tone_dot, tone_fg};
 
 thread_local! {
     /// 当前正在渲染的页面标题/副标题，由 [`with_page_heading`] 设置、[`page_shell`] 消费。
@@ -34,7 +34,7 @@ fn page_heading(title: String, subtitle: String) -> View {
         .w_full()
         .min_w(px(0.0))
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(4.0))
         .child(
             text(title)
                 .text_size(px(TITLE_SIZE))
@@ -327,7 +327,7 @@ pub fn split_content(body: impl IntoElement) -> View {
 /// 左侧导航分组标题。
 #[allow(dead_code)]
 pub fn side_nav_label(label: impl IntoReactive<SharedString> + 'static) -> View {
-    view().w_full().px(px(10.0)).pt(px(8.0)).pb(px(4.0)).child(
+    view().w_full().px(px(10.0)).pt(px(10.0)).pb(px(6.0)).child(
         text(label)
             .text_size(px(CAPTION_SIZE))
             .font_weight(FontWeight::MEDIUM)
@@ -344,26 +344,37 @@ pub fn side_nav_item(
     button()
         .w_full()
         .h(px(32.0))
+        .relative()
         .px(px(10.0))
         .flex_row()
         .items_center()
         .rounded(px(6.0))
         .bg(move || {
             if active() {
-                theme().accent
+                tone_fg(Tone::Info).opacity(0.10)
             } else {
                 theme().accent.opacity(0.0)
             }
         })
-        .hover(move |s| s.bg(move || theme().accent.opacity(0.55)))
+        .hover(move |s| s.bg(move || tone_fg(Tone::Info).opacity(0.08)))
         .on_press(on_press)
+        .child(when(active, move || {
+            view()
+                .absolute()
+                .left(px(0.0))
+                .top(px(6.0))
+                .bottom(px(6.0))
+                .w(px(2.0))
+                .rounded_full()
+                .bg(move || tone_fg(Tone::Info))
+        }))
         .child(
             text(label)
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if active() {
-                        theme().foreground
+                        tone_fg(Tone::Info)
                     } else {
                         theme().muted_foreground
                     }
@@ -474,13 +485,25 @@ pub fn empty_state(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(6.0))
-        .px(px(16.0))
-        .py(px(32.0))
+        .gap(px(8.0))
+        .px(px(20.0))
+        .py(px(36.0))
+        .child(
+            view()
+                .w(px(34.0))
+                .h(px(34.0))
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded(px(999.0))
+                .bg(move || theme().muted)
+                .child(tone_dot(|| Tone::Muted)),
+        )
         .child(
             text(title)
                 .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().foreground),
         );
     if let Some(desc) = desc
@@ -493,12 +516,12 @@ pub fn empty_state(
         );
     }
     if let Some(action) = action {
-        col = col.child(view().mt(px(4.0)).child(action));
+        col = col.child(view().mt(px(6.0)).child(action));
     }
     col
 }
 
-/// 加载态：居中次要文字。
+/// 加载态：语义化进行中标签。
 pub fn loading_state(label: impl IntoReactive<SharedString> + 'static) -> View {
     view()
         .w_full()
@@ -506,17 +529,25 @@ pub fn loading_state(label: impl IntoReactive<SharedString> + 'static) -> View {
         .flex_row()
         .items_center()
         .justify_center()
-        .py(px(28.0))
-        .child(
-            text(label)
-                .text_size(px(BODY_SIZE))
-                .text_color(move || theme().muted_foreground),
-        )
+        .py(px(30.0))
+        .child(status_badge(label, || Tone::Info))
 }
 
-/// 错误态：统一危险色提示条。
+/// 错误态：语义标签 + 危险色提示条。
 pub fn error_state(message: impl IntoReactive<SharedString> + 'static) -> View {
-    inline_alert(message, || Tone::Danger)
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .child(status_badge(nsh_core::t!("chrome2_error"), || Tone::Danger)),
+        )
+        .child(inline_alert(message, || Tone::Danger))
 }
 
 // ---------------------------------------------------------------------------

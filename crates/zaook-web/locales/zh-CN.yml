@@ -3781,3 +3781,7 @@ bot_ui:
   hook_name_invalid: "触发器名称不能为空且不超过 64 字。"
   hook_task_invalid: "任务说明不能超过 500 字。"
   hook_cooldown_invalid: "请填写 60–86400 之间的整数秒。"
+
+chrome2_error: "错误"
+chrome2_command_danger: "危险操作"
+chrome2_command_empty: "没有匹配的命令"
