@@ -238,11 +238,8 @@ fn target_kind_label(kind: &str) -> String {
 }
 
 fn target_kind_tone(kind: &str) -> Tone {
-    match kind {
-        "s3" => Tone::Info,
-        "webdav" => Tone::Warning,
-        _ => Tone::Muted,
-    }
+    let _ = kind;
+    Tone::Info
 }
 
 fn target_location(target: &RemoteTarget) -> String {
@@ -593,13 +590,15 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
                 .flex_none()
                 .flex_col()
                 .gap(px(2.0))
-                .child(td(name))
-                .child(if enabled {
-                    view().into_element()
-                } else {
-                    status_badge(nsh_core::t!("backups.target_disabled"), || Tone::Danger)
-                        .into_element()
-                }),
+                .child(with_tip(td(name.clone()), name))
+                .child(status_badge(
+                    if enabled {
+                        nsh_core::t!("infra4_backup_target_enabled")
+                    } else {
+                        nsh_core::t!("backups.target_disabled")
+                    },
+                    move || if enabled { Tone::Success } else { Tone::Danger },
+                )),
         )
         .child(
             view()
@@ -609,7 +608,7 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
                     kind_badge_tone
                 })),
         )
-        .child(col().child(td_muted(location)))
+        .child(col().child(with_tip(td_muted(location.clone()), location)))
         .child(
             view()
                 .w(px(200.0))
@@ -617,7 +616,7 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
                 .flex_col()
                 .gap(px(2.0))
                 .child(status_badge(check_label, move || check_tone))
-                .child(td_muted(check_sub)),
+                .child(with_tip(td_muted(check_sub.clone()), check_sub)),
         )
         .child(
             action_group()
@@ -625,7 +624,13 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
                 .flex_none()
                 .justify_end()
                 .child(button_secondary_state(
-                    nsh_core::t!("backups.target_test"),
+                    move || {
+                        if state.busy.get() {
+                            nsh_core::t!("infra4_processing")
+                        } else {
+                            nsh_core::t!("backups.target_test")
+                        }
+                    },
                     move || state.busy.get() || read_only(),
                     move || test_target(state, t_test.clone()),
                 ))
@@ -813,7 +818,13 @@ pub(super) fn form_modal(state: BackupState, form: TargetForm) -> impl IntoEleme
             move || cancel(),
         ))
         .child(button_primary_state(
-            nsh_core::t!("backups.target_save"),
+            move || {
+                if state.busy.get() {
+                    nsh_core::t!("common.saving")
+                } else {
+                    nsh_core::t!("backups.target_save")
+                }
+            },
             move || state.busy.get() || read_only(),
             move || save_target(state, form),
         ));
@@ -842,7 +853,9 @@ pub(super) fn delete_modal(state: BackupState, target: RemoteTarget) -> impl Int
             text(SharedString::from(desc))
                 .text_size(px(13.0))
                 .text_color(move || theme().foreground),
-        );
+        )
+        .child(dynamic(move || state.error.get().map(error_state)));
+    let delete_label = title.clone();
     let footer = action_group()
         .w_full()
         .justify_end()
@@ -854,11 +867,20 @@ pub(super) fn delete_modal(state: BackupState, target: RemoteTarget) -> impl Int
         .child(
             view()
                 .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
-                .child(button_danger(title.clone(), move || {
-                    if !state.busy.get_untracked() {
-                        delete_target(state, target.clone());
-                    }
-                })),
+                .child(button_danger(
+                    move || {
+                        if state.busy.get() {
+                            nsh_core::t!("infra4_deleting")
+                        } else {
+                            delete_label.clone()
+                        }
+                    },
+                    move || {
+                        if !state.busy.get_untracked() {
+                            delete_target(state, target.clone());
+                        }
+                    },
+                )),
         );
     modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
 }
@@ -916,7 +938,7 @@ pub(super) fn objects_modal(
                 table_row()
                     .child(
                         col()
-                            .child(td(obj.key.clone()))
+                            .child(with_tip(td(obj.key.clone()), obj.key.clone()))
                             .child(td_muted(obj.last_modified.clone())),
                     )
                     .child(
@@ -927,7 +949,13 @@ pub(super) fn objects_modal(
                     )
                     .child(view().w(px(110.0)).flex_none().justify_end().child(
                         button_secondary_state(
-                            nsh_core::t!("backups.objects_fetch"),
+                            move || {
+                                if state.busy.get() {
+                                    nsh_core::t!("infra4_processing")
+                                } else {
+                                    nsh_core::t!("backups.objects_fetch")
+                                }
+                            },
                             move || state.busy.get() || read_only(),
                             move || fetch_remote_object(state, target_id, key_for_fetch.clone()),
                         ),
@@ -1020,7 +1048,13 @@ pub(super) fn upload_modal(
             move || cancel(),
         ))
         .child(button_primary_state(
-            nsh_core::t!("backups.upload_submit"),
+            move || {
+                if state.busy.get() {
+                    nsh_core::t!("infra4_submitting")
+                } else {
+                    nsh_core::t!("backups.upload_submit")
+                }
+            },
             move || !has_targets || state.busy.get() || read_only(),
             move || submit_upload(state, job_id, target_id, error),
         ));

@@ -21,6 +21,34 @@ use crate::{
 
 const API: &str = "/api/v1/certificates";
 
+/// 截断的域名、路径与账户地址通过悬停提示保留完整内容。
+fn with_tip(content: impl IntoElement, tip: String) -> View {
+    view()
+        .min_w(px(0.0))
+        .max_w_full()
+        .child(
+            view()
+                .min_w(px(0.0))
+                .max_w_full()
+                .overflow_hidden()
+                .child(content),
+        )
+        .tooltip(
+            view()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .child(
+                    text(tip)
+                        .text_size(px(11.5))
+                        .text_color(move || theme().foreground),
+                ),
+        )
+}
+
 #[derive(Deserialize, PartialEq)]
 struct CertItem {
     id: i64,
@@ -102,10 +130,8 @@ impl CertItem {
     }
     fn source_tone(&self) -> Tone {
         match self.source.as_str() {
-            "acme" => Tone::Info,
-            "selfsigned" => Tone::Success,
-            _ if self.discovered => Tone::Muted,
-            _ => Tone::Warning,
+            "" if !self.discovered => Tone::Muted,
+            _ => Tone::Info,
         }
     }
     fn source_badge(&self) -> View {
@@ -874,6 +900,7 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
             column()
         }
     };
+    let site_names = state.site_names(item);
     let data = view()
         .w_full()
         .min_w(px(0.0))
@@ -882,8 +909,11 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
         .gap(px(12.0))
         .child(
             field(t!("certificate.col_domains"))
-                .child(td(item.primary_domain.clone()))
-                .child(td_muted(item.san())),
+                .child(with_tip(
+                    td(item.primary_domain.clone()),
+                    item.primary_domain.clone(),
+                ))
+                .child(with_tip(td_muted(item.san()), item.san())),
         )
         .child(
             field(t!("certificate.col_issuer"))
@@ -892,7 +922,7 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
                         .child(item.source_badge())
                         .child(status_badge(item.key_type.clone(), || Tone::Info)),
                 )
-                .child(td_muted(item.issuer.clone())),
+                .child(with_tip(td_muted(item.issuer.clone()), item.issuer.clone())),
         )
         .child(
             field(t!("certificate.col_validity"))
@@ -901,8 +931,8 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
         )
         .child(
             field(t!("certificate.col_sites"))
-                .child(td(state.site_names(item)))
-                .child(td_muted(item.name.clone())),
+                .child(with_tip(td(site_names.clone()), site_names))
+                .child(with_tip(td_muted(item.name.clone()), item.name.clone())),
         );
     let details = item.clone();
     let mut actions = action_group()
@@ -1046,13 +1076,20 @@ fn badge_kv_row(label: String, badge: View) -> View {
 }
 
 fn details(state: State, c: &CertItem) -> View {
+    let row_tip = |label: String, value: String| {
+        let text_tip = value.clone();
+        with_tip(kv_row(label, value), text_tip)
+    };
     let mut body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(4.0))
-        .child(toolbar(td(c.name.clone()), c.badge()))
-        .child(kv_row(t!("certificate.primary"), c.primary_domain.clone()))
+        .child(toolbar(
+            with_tip(td(c.name.clone()), c.name.clone()),
+            c.badge(),
+        ))
+        .child(row_tip(t!("certificate.primary"), c.primary_domain.clone()))
         .child(field_group(
             t!("certificate.san"),
             text(c.san())
@@ -1060,21 +1097,21 @@ fn details(state: State, c: &CertItem) -> View {
                 .text_color(move || theme().foreground),
             None,
         ))
-        .child(kv_row(t!("certificate.subject"), c.subject.clone()))
-        .child(kv_row(t!("certificate.issuer"), c.issuer.clone()))
+        .child(row_tip(t!("certificate.subject"), c.subject.clone()))
+        .child(row_tip(t!("certificate.issuer"), c.issuer.clone()))
         .child(badge_kv_row(t!("certificate.source"), c.source_badge()))
         .child(badge_kv_row(
             t!("certificate.algorithm"),
             status_badge(c.key_type.clone(), || Tone::Info),
         ))
-        .child(kv_row(t!("certificate.col_validity"), c.validity()))
-        .child(kv_row(t!("certificate.created"), fmt_date(c.created_at)))
-        .child(kv_row(t!("certificate.col_sites"), state.site_names(c)))
+        .child(row_tip(t!("certificate.col_validity"), c.validity()))
+        .child(row_tip(t!("certificate.created"), fmt_date(c.created_at)))
+        .child(row_tip(t!("certificate.col_sites"), state.site_names(c)))
         .child(badge_kv_row(t!("certificate.auto"), c.auto_badge()))
-        .child(kv_row(t!("certificate.path"), c.path.clone()));
+        .child(row_tip(t!("certificate.path"), c.path.clone()));
     if c.managed {
         body = body
-            .child(kv_row(t!("certificate.root"), state.ca_path.get()))
+            .child(row_tip(t!("certificate.root"), state.ca_path.get()))
             .child(td_muted(t!("certificate.ca_hint")));
         if !c.website_ids.is_empty() {
             body = body.child(td_muted(t!("certificate.in_use")));
@@ -1089,13 +1126,18 @@ fn details(state: State, c: &CertItem) -> View {
 }
 
 fn bind_form(state: State, c: &CertItem) -> View {
+    let primary = c.primary_domain.clone();
+    let san = c.san();
     let mut body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(10.0))
-        .child(kv_row(t!("certificate.primary"), c.primary_domain.clone()))
-        .child(kv_row(t!("certificate.san"), c.san()))
+        .child(with_tip(
+            kv_row(t!("certificate.primary"), primary.clone()),
+            primary,
+        ))
+        .child(with_tip(kv_row(t!("certificate.san"), san.clone()), san))
         .child(inline_alert(t!("certificate.bind_hint"), || Tone::Warning));
     if let Some(error) = state.site_error.get() {
         return body.child(error_state(error));
@@ -1115,13 +1157,14 @@ fn bind_form(state: State, c: &CertItem) -> View {
             body = body.child(th(t!("certificate.bind_target")));
             for site in available {
                 let id = site.id;
+                let domains = site.domains.join(", ");
                 body = body.child(toolbar(
                     filter_chip(
                         site.name.clone(),
                         move || state.site_id.get() == Some(id),
                         move || state.site_id.set(Some(id)),
                     ),
-                    td_muted(site.domains.join(", ")),
+                    with_tip(td_muted(domains.clone()), domains),
                 ));
             }
         }
@@ -1179,17 +1222,17 @@ fn acme_editor(state: State) -> View {
                     move || selected_account.get() == Some(id),
                     move || selected_account.set(Some(id)),
                 ))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(td_muted(account.directory_url.clone())),
-                );
+                .child(view().flex_1().min_w(px(0.0)).child(with_tip(
+                    td_muted(account.directory_url.clone()),
+                    account.directory_url.clone(),
+                )));
             col = col.child(toolbar(
                 left,
-                button_secondary(t!("certificate.delete"), move || {
-                    st.open(Dialog::DeleteAcmeAccount(id, name.clone()))
-                }),
+                button_danger_outline(
+                    t!("certificate.delete"),
+                    move || busy.get(),
+                    move || st.open(Dialog::DeleteAcmeAccount(id, name.clone())),
+                ),
             ));
         }
         col
@@ -1208,8 +1251,8 @@ fn acme_editor(state: State) -> View {
             let id = account.id;
             let name = account.name.clone();
             let st = delete_dns_state;
-            let provider_tone = if account.provider == "webhook" {
-                Tone::Warning
+            let provider_tone = if account.provider.is_empty() {
+                Tone::Muted
             } else {
                 Tone::Info
             };
@@ -1224,9 +1267,11 @@ fn acme_editor(state: State) -> View {
                 }));
             col = col.child(toolbar(
                 left,
-                button_secondary(t!("certificate.delete"), move || {
-                    st.open(Dialog::DeleteDnsAccount(id, name.clone()))
-                }),
+                button_danger_outline(
+                    t!("certificate.delete"),
+                    move || busy.get(),
+                    move || st.open(Dialog::DeleteDnsAccount(id, name.clone())),
+                ),
             ));
         }
         col
@@ -1243,6 +1288,8 @@ fn acme_editor(state: State) -> View {
         let mut col = view().w_full().flex_col().gap(px(4.0));
         for order in list.iter() {
             let (status_label, status_tone) = acme_order_status(&order.status);
+            let order_name = format!("#{} {}", order.id, order.name);
+            let detail = format!("{} · {}", order.challenge, order.detail);
             col = col.child(
                 view()
                     .w_full()
@@ -1252,12 +1299,13 @@ fn acme_editor(state: State) -> View {
                     .flex_wrap()
                     .gap(px(8.0))
                     .child(status_badge(status_label, move || status_tone))
-                    .child(td(format!("#{} {}", order.id, order.name)))
+                    .child(status_badge(order.challenge.clone(), || Tone::Info))
+                    .child(with_tip(td(order_name.clone()), order_name))
                     .child(
                         view()
                             .flex_1()
                             .min_w(px(120.0))
-                            .child(td_muted(format!("{} · {}", order.challenge, order.detail))),
+                            .child(with_tip(td_muted(detail.clone()), detail)),
                     ),
             );
         }
@@ -1293,6 +1341,9 @@ fn acme_editor(state: State) -> View {
         .flex_col()
         .gap(px(10.0))
         .child(inline_alert(t!("certificate.acme_hint"), || Tone::Warning))
+        .child(dynamic(move || {
+            error.get().map(|e| inline_alert(e, || Tone::Danger))
+        }))
         .child(
             text(t!("certificate.acme_accounts_title"))
                 .text_size(px(12.0))
@@ -1327,7 +1378,13 @@ fn acme_editor(state: State) -> View {
                     None,
                 )))
                 .child(form_cell(button_secondary_state(
-                    t!("certificate.acme_add_account"),
+                    move || {
+                        if busy.get() {
+                            nsh_core::t!("common.saving")
+                        } else {
+                            nsh_core::t!("certificate.acme_add_account")
+                        }
+                    },
                     move || busy.get(),
                     move || create_account_state.create_acme_account(),
                 ))),
@@ -1362,7 +1419,13 @@ fn acme_editor(state: State) -> View {
                     None,
                 )))
                 .child(form_cell(button_secondary_state(
-                    t!("certificate.acme_add_dns"),
+                    move || {
+                        if busy.get() {
+                            nsh_core::t!("common.saving")
+                        } else {
+                            nsh_core::t!("certificate.acme_add_dns")
+                        }
+                    },
                     move || busy.get(),
                     move || create_dns_state.create_dns_account(),
                 ))),
@@ -1408,9 +1471,6 @@ fn acme_editor(state: State) -> View {
             move || notice.get(),
             move || inline_alert(t!("certificate.acme_success"), || Tone::Success),
         ))
-        .child(dynamic(move || {
-            error.get().map(|e| inline_alert(e, || Tone::Danger))
-        }))
 }
 
 fn modal(state: State, dialog: Dialog) -> impl IntoElement {
@@ -1478,7 +1538,13 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
             ));
         if matches!(dialog, Dialog::Acme) {
             frame = frame.footer(footer.child(button_primary_state(
-                t!("certificate.acme_issue"),
+                move || {
+                    if state.busy.get() {
+                        t!("certificate.busy")
+                    } else {
+                        t!("certificate.acme_issue")
+                    }
+                },
                 move || state.busy.get(),
                 move || state.submit_acme(),
             )));
@@ -1493,7 +1559,15 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
         };
         let submit = move || state.submit(dialog.clone());
         frame = frame.footer(if deleting {
-            footer.child(button_danger(label, submit))
+            footer.child(
+                view()
+                    .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
+                    .child(button_danger(label, move || {
+                        if !state.busy.get_untracked() {
+                            submit();
+                        }
+                    })),
+            )
         } else {
             footer.child(button_primary_state(
                 label,

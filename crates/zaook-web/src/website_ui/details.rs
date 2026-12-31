@@ -819,7 +819,13 @@ fn app_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
     let unit = format!("zaook-app-{}.service", ed.name.get_untracked());
     let action_btn = |label: String, action: &'static str| {
         button_secondary_state(
-            label,
+            move || {
+                if state.app_busy.get() == id {
+                    t!("infra4_processing")
+                } else {
+                    label.clone()
+                }
+            },
             move || state.app_busy.get() == id,
             move || state.app_action(id, action),
         )
@@ -1331,17 +1337,23 @@ fn waf_test_card(draft: Draft) -> View {
                 )))
                 .child(form_cell(field_group(
                     t!("website.waf_test_query"),
-                    text_field(String::new(), query, move |v| query.set(v)),
+                    text_field("id=1&next=/admin".into(), query, move |v| query.set(v)),
                     None,
                 )))
                 .child(form_cell(field_group(
                     t!("website.waf_test_ua"),
-                    text_field(String::new(), user_agent, move |v| user_agent.set(v)),
+                    text_field("curl/8.0".into(), user_agent, move |v| user_agent.set(v)),
                     None,
                 ))),
         )
         .child(action_group().child(button_primary_state(
-            t!("website.waf_test_btn"),
+            move || {
+                if busy.get() {
+                    t!("infra4_processing")
+                } else {
+                    t!("website.waf_test_btn")
+                }
+            },
             move || busy.get(),
             run,
         )))
@@ -1423,13 +1435,22 @@ fn blocked_ips_view(
                     .w(px(80.0))
                     .child(th(t!("website.blocked_status_col"))),
             )
-            .child(view().flex_none().w(px(96.0)).child(td(""))),
+            .child(
+                view()
+                    .flex_none()
+                    .w(px(96.0))
+                    .child(th(t!("website.col_actions"))),
+            ),
     );
     for item in ips {
         let ip = item.ip.clone();
         table = table.child(
             table_row()
-                .child(view().flex_1().child(td(item.ip.clone())))
+                .child(
+                    view()
+                        .flex_1()
+                        .child(with_tip(td(item.ip.clone()), item.ip.clone())),
+                )
                 .child(
                     view()
                         .flex_none()
@@ -1442,7 +1463,7 @@ fn blocked_ips_view(
                         .w(px(80.0))
                         .child(status_code_badge(item.last_status)),
                 )
-                .child(view().flex_none().w(px(96.0)).child(button_secondary_state(
+                .child(view().flex_none().w(px(96.0)).child(button_danger_outline(
                     t!("website.blocked_ban"),
                     move || read_only || busy,
                     {
@@ -1491,6 +1512,15 @@ impl Logs {
         } else {
             out
         }
+    }
+
+    fn match_count(&self, errors: bool, keyword: &str) -> usize {
+        let lines = if errors { &self.error } else { &self.access };
+        let key = keyword.trim().to_lowercase();
+        lines
+            .iter()
+            .filter(|s| key.is_empty() || s.to_lowercase().contains(&key))
+            .count()
     }
 }
 
@@ -1589,7 +1619,9 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                     ban_notice.set(Some(SharedString::from(message)));
                 }
                 Err(err) => {
-                    ban_preview.set(None);
+                    if !confirm {
+                        ban_preview.set(None);
+                    }
                     ban_error.set(Some(err));
                 }
             }
@@ -1622,9 +1654,9 @@ fn logs_tab(ed: WebsiteEditor) -> View {
             let result: Result<(), String> =
                 crate::api_delete_ok_authed(&format!("/api/v1/website/{id}/logs")).await;
             clear_busy.set(false);
-            clear_confirm.set(false);
             match result {
                 Ok(()) => {
+                    clear_confirm.set(false);
                     clear_notice.set(Some(SharedString::from(
                         t!("website.logs_cleared").to_string(),
                     )));
@@ -1689,24 +1721,29 @@ fn logs_tab(ed: WebsiteEditor) -> View {
             move || ban_preview.get().is_some(),
             move || {
                 let st_confirm = request_ban;
-                let on_close: Rc<dyn Fn()> = Rc::new(move || ban_preview.set(None));
+                let on_close: Rc<dyn Fn()> = Rc::new(move || {
+                    ban_preview.set(None);
+                    ban_error.set(None);
+                });
                 let cancel = on_close.clone();
-                let body = stack().child(dynamic(move || {
-                    let (ip, plan) = ban_preview.get().unwrap_or_default();
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(text(nsh_core::t!(
-                            "website.blocked_ban_confirm_desc",
-                            ip = ip
-                        )))
-                        .child(
-                            text(nsh_core::t!("website.blocked_ban_plan", plan = plan))
-                                .text_size(px(12.0))
-                                .text_color(|| theme().muted_foreground),
-                        )
-                }));
+                let body = stack()
+                    .child(dynamic(move || {
+                        let (ip, plan) = ban_preview.get().unwrap_or_default();
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(text(nsh_core::t!(
+                                "website.blocked_ban_confirm_desc",
+                                ip = ip
+                            )))
+                            .child(
+                                text(nsh_core::t!("website.blocked_ban_plan", plan = plan))
+                                    .text_size(px(12.0))
+                                    .text_color(|| theme().muted_foreground),
+                            )
+                    }))
+                    .child(dynamic(move || ban_error.get().map(error_state)));
                 let footer = view()
                     .w_full()
                     .flex_row()
@@ -1717,15 +1754,26 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                         move || ban_busy.get(),
                         move || cancel(),
                     ))
-                    .child(button_primary_state(
-                        t!("website.blocked_ban_confirm_btn"),
-                        move || ban_busy.get(),
-                        move || {
-                            if let Some((ip, _)) = ban_preview.get_untracked() {
-                                st_confirm(ip, true);
-                            }
-                        },
-                    ));
+                    .child(
+                        view()
+                            .opacity(move || if ban_busy.get() { 0.5_f32 } else { 1.0_f32 })
+                            .child(button_danger(
+                                move || {
+                                    if ban_busy.get() {
+                                        t!("infra4_website_banning")
+                                    } else {
+                                        t!("website.blocked_ban_confirm_btn")
+                                    }
+                                },
+                                move || {
+                                    if !ban_busy.get_untracked()
+                                        && let Some((ip, _)) = ban_preview.get_untracked()
+                                    {
+                                        st_confirm(ip, true);
+                                    }
+                                },
+                            )),
+                    );
                 modal_frame(
                     ModalFrame::new(
                         t!("website.blocked_ban_confirm_title"),
@@ -1740,13 +1788,17 @@ fn logs_tab(ed: WebsiteEditor) -> View {
         .child(when(
             move || clear_confirm.get(),
             move || {
-                let on_close: Rc<dyn Fn()> = Rc::new(move || clear_confirm.set(false));
+                let on_close: Rc<dyn Fn()> = Rc::new(move || {
+                    clear_confirm.set(false);
+                    clear_error.set(None);
+                });
                 let cancel = on_close.clone();
                 let body = stack()
                     .child(text(t!("website.logs_clear_desc")))
                     .child(inline_alert(t!("website.logs_clear_confirm"), || {
                         Tone::Warning
-                    }));
+                    }))
+                    .child(dynamic(move || clear_error.get().map(error_state)));
                 let footer = view()
                     .w_full()
                     .flex_row()
@@ -1761,7 +1813,13 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                         view()
                             .opacity(move || if clear_busy.get() { 0.5_f32 } else { 1.0_f32 })
                             .child(button_danger(
-                                t!("website.logs_clear_confirm_btn"),
+                                move || {
+                                    if clear_busy.get() {
+                                        t!("infra4_website_logs_clearing")
+                                    } else {
+                                        t!("website.logs_clear_confirm_btn")
+                                    }
+                                },
                                 move || {
                                     if !clear_busy.get_untracked() {
                                         request_clear();
@@ -1778,16 +1836,22 @@ fn logs_tab(ed: WebsiteEditor) -> View {
         .child(dynamic(move || logs.with(traffic_table)))
         .child(toolbar(
             chip_group()
-                .child(filter_chip(
-                    t!("website.access"),
-                    move || !errors.get(),
-                    move || errors.set(false),
-                ))
-                .child(filter_chip(
-                    t!("website.error"),
-                    move || errors.get(),
-                    move || errors.set(true),
-                )),
+                .child(dynamic(move || {
+                    let count = logs.with(|data| data.access.len());
+                    filter_chip(
+                        format!("{} ({count})", t!("website.access")),
+                        move || !errors.get(),
+                        move || errors.set(false),
+                    )
+                }))
+                .child(dynamic(move || {
+                    let count = logs.with(|data| data.error.len());
+                    filter_chip(
+                        format!("{} ({count})", t!("website.error")),
+                        move || errors.get(),
+                        move || errors.set(true),
+                    )
+                })),
             action_group()
                 .child(toggle(t!("website.live"), live))
                 .child(button_secondary_state(
@@ -1805,8 +1869,26 @@ fn logs_tab(ed: WebsiteEditor) -> View {
             query.set(v)
         }))
         .child(dynamic(move || failure.get().map(error_state)))
-        .child(code_block(move || {
-            logs.with(|data| data.filtered(errors.get(), &query.get()))
+        .child(dynamic(move || {
+            let has_match = logs.with(|data| data.match_count(errors.get(), &query.get()) > 0);
+            if has_match {
+                code_block(move || logs.with(|data| data.filtered(errors.get(), &query.get())))
+                    .into_element()
+            } else {
+                empty_state(
+                    t!("infra4_website_logs_empty_title"),
+                    Some(t!("infra4_website_logs_empty_desc")),
+                    Some(
+                        button_secondary_state(
+                            t!("infra3_website_clear_search"),
+                            move || query.get().trim().is_empty(),
+                            move || query.set(String::new()),
+                        )
+                        .into_element(),
+                    ),
+                )
+                .into_element()
+            }
         }))
 }
 

@@ -14,13 +14,13 @@ use serde_json::{Value, json};
 pub(crate) mod details;
 
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_primary_state, button_secondary,
+    ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state, button_secondary,
     button_secondary_state, field_group, filter_chip, inline_alert, modal_frame, password_field,
     status_badge, text_field,
 };
 use crate::ui_layout::{
-    action_group, chip_group, empty_state, error_state, form_cell, form_grid, loading_state,
-    page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
+    SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
+    loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
 };
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -102,6 +102,34 @@ pub struct WebsiteListData {
 /// lets the user choose pure static or a PHP-FPM version.
 pub(crate) const WEBSITE_KINDS: [&str; 6] =
     ["traditional", "node", "python", "go", "other", "proxy"];
+
+/// 截断的站点名称、域名与根目录通过悬停提示保留完整内容。
+fn with_tip(content: impl IntoElement, tip: String) -> View {
+    view()
+        .min_w(px(0.0))
+        .max_w_full()
+        .child(
+            view()
+                .min_w(px(0.0))
+                .max_w_full()
+                .overflow_hidden()
+                .child(content),
+        )
+        .tooltip(
+            view()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .child(
+                    text(tip)
+                        .text_size(px(11.5))
+                        .text_color(move || theme().foreground),
+                ),
+        )
+}
 
 fn is_runtime_kind(kind: &str) -> bool {
     matches!(kind, "node" | "python" | "go" | "other")
@@ -467,6 +495,7 @@ impl WebsiteState {
     }
 
     fn ask_delete(self, target: Rc<DeleteTarget>) {
+        self.error.set(None);
         self.confirm.set(Some(target));
     }
 
@@ -504,13 +533,14 @@ impl WebsiteState {
         }
         let id = target.id;
         self.busy_id.set(id);
-        self.confirm.set(None);
+        self.error.set(None);
         crate::spawn_root(self.owner, async move {
             let path = format!("/api/v1/websites/{id}");
             let res = crate::api_delete_ok_authed(&path).await;
             self.busy_id.set(0);
             match res {
                 Ok(()) => {
+                    self.confirm.set(None);
                     self.notice.set(Some(SharedString::from(nsh_core::t!(
                         "website.deleted_toast"
                     ))));
@@ -634,11 +664,8 @@ fn kind_description(kind: &str) -> SharedString {
 }
 
 fn kind_tone(kind: &str) -> Tone {
-    match normalize_kind(kind) {
-        "php" => Tone::Success,
-        "proxy" => Tone::Warning,
-        _ => Tone::Info,
-    }
+    let _ = kind;
+    Tone::Info
 }
 
 fn kind_tabs(state: WebsiteState) -> View {
@@ -1033,12 +1060,24 @@ fn body_view(state: WebsiteState) -> View {
                 ),
             action_group()
                 .child(button_secondary_state(
-                    t!("website.nginx_test_btn"),
+                    move || {
+                        if state.nginx_busy.get() {
+                            t!("infra4_processing")
+                        } else {
+                            t!("website.nginx_test_btn")
+                        }
+                    },
                     move || state.nginx_busy.get(),
                     move || state.nginx_action("test"),
                 ))
                 .child(button_secondary_state(
-                    t!("website.nginx_reload_btn"),
+                    move || {
+                        if state.nginx_busy.get() {
+                            t!("infra4_processing")
+                        } else {
+                            t!("website.nginx_reload_btn")
+                        }
+                    },
                     move || state.nginx_busy.get(),
                     move || state.nginx_action("reload"),
                 ))
@@ -1104,17 +1143,27 @@ fn site_row(
         }));
     }
     actions = actions.child(button_secondary_state(
-        if enabled {
-            t!("website.btn_disable")
-        } else {
-            t!("website.btn_enable")
+        move || {
+            if state.busy_id.get() == id {
+                t!("infra4_processing")
+            } else if enabled {
+                t!("website.btn_disable")
+            } else {
+                t!("website.btn_enable")
+            }
         },
         move || state.busy_id.get() == id,
         move || state.toggle(id, !enabled),
     ));
     if runtime && enabled {
         actions = actions.child(button_secondary_state(
-            t!("website.app_restart"),
+            move || {
+                if state.app_busy.get() == id {
+                    t!("infra4_processing")
+                } else {
+                    t!("website.app_restart")
+                }
+            },
             move || state.app_busy.get() == id,
             move || state.app_action(id, "restart"),
         ));
@@ -1123,9 +1172,11 @@ fn site_row(
         .child(button_secondary(t!("website.btn_edit"), move || {
             state.open_edit(edit_item.clone())
         }))
-        .child(button_danger(t!("website.btn_delete"), move || {
-            state.ask_delete(delete_item.clone())
-        }));
+        .child(button_danger_outline(
+            t!("website.btn_delete"),
+            move || state.busy_id.get() != 0,
+            move || state.ask_delete(delete_item.clone()),
+        ));
     let status = status_badge(
         if enabled {
             t!("website.status_enabled")
@@ -1175,13 +1226,18 @@ fn site_row(
         if let Some(badge) = waf_badge.clone() {
             badges = badges.child(badge);
         }
+        let domains_line = format!("{} · :{}", domains, item.listen_port);
         return table_row()
             .flex_col()
             .items_start()
             .gap(px(6.0))
-            .child(action_group().child(td(item.name.clone())).child(badges))
-            .child(td_muted(format!("{} :{}", domains, item.listen_port)))
-            .child(td_muted(root_hint))
+            .child(
+                action_group()
+                    .child(with_tip(td(item.name.clone()), item.name.clone()))
+                    .child(badges),
+            )
+            .child(with_tip(td_muted(domains_line.clone()), domains_line))
+            .child(with_tip(td_muted(root_hint.clone()), root_hint))
             .child(actions);
     }
     let name_col = view()
@@ -1189,8 +1245,8 @@ fn site_row(
         .flex_none()
         .flex_col()
         .gap(px(2.0))
-        .child(td(item.name.clone()))
-        .child(td_muted(root_hint));
+        .child(with_tip(td(item.name.clone()), item.name.clone()))
+        .child(with_tip(td_muted(root_hint.clone()), root_hint));
     let mut status_col = view()
         .w(px(124.0))
         .flex_none()
@@ -1209,7 +1265,12 @@ fn site_row(
 
     table_row()
         .child(name_col)
-        .child(view().flex_1().min_w(px(160.0)).child(td(domains)))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(160.0))
+                .child(with_tip(td(domains.clone()), domains)),
+        )
         .child(
             view()
                 .w(px(96.0))
@@ -1606,6 +1667,7 @@ fn delete_modal(state: WebsiteState, target: Rc<DeleteTarget>) -> impl IntoEleme
     let closing = state;
     let on_close: Rc<dyn Fn()> = Rc::new(move || {
         if closing.busy_id.get_untracked() == 0 {
+            closing.error.set(None);
             closing.confirm.set(None);
         }
     });
@@ -1615,7 +1677,7 @@ fn delete_modal(state: WebsiteState, target: Rc<DeleteTarget>) -> impl IntoEleme
         .w_full()
         .min_w(px(0.0))
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(SECTION_GAP))
         .child(
             text(SharedString::from(nsh_core::t!(
                 "website.delete_desc",
@@ -1623,7 +1685,8 @@ fn delete_modal(state: WebsiteState, target: Rc<DeleteTarget>) -> impl IntoEleme
             )))
             .text_size(px(13.0))
             .text_color(move || theme().foreground),
-        );
+        )
+        .child(dynamic(move || state.error.get().map(error_state)));
     let footer = view()
         .w_full()
         .flex_row()
@@ -1632,13 +1695,33 @@ fn delete_modal(state: WebsiteState, target: Rc<DeleteTarget>) -> impl IntoEleme
         .gap(px(8.0))
         .child(button_secondary_state(
             nsh_core::t!("common.cancel"),
-            || false,
+            move || state.busy_id.get() != 0,
             move || cancel_btn(),
         ))
-        .child(button_danger(
-            nsh_core::t!("website.btn_confirm_delete"),
-            move || state.confirm_delete(target_for_confirm.clone()),
-        ));
+        .child(
+            view()
+                .opacity(move || {
+                    if state.busy_id.get() != 0 {
+                        0.5_f32
+                    } else {
+                        1.0_f32
+                    }
+                })
+                .child(button_danger(
+                    move || {
+                        if state.busy_id.get() != 0 {
+                            nsh_core::t!("infra4_deleting")
+                        } else {
+                            nsh_core::t!("website.btn_confirm_delete")
+                        }
+                    },
+                    move || {
+                        if state.busy_id.get_untracked() == 0 {
+                            state.confirm_delete(target_for_confirm.clone());
+                        }
+                    },
+                )),
+        );
     modal_frame(
         ModalFrame::new(nsh_core::t!("website.delete_title"), 440.0, on_close, body).footer(footer),
     )

@@ -138,8 +138,18 @@ pub(super) fn severity_badge(severity: &str) -> (String, Tone) {
         "high" => (t!("firewall.scan_severity_high"), Tone::Danger),
         "medium" => (t!("firewall.scan_severity_medium"), Tone::Warning),
         "low" => (t!("firewall.scan_severity_low"), Tone::Info),
+        "info" => (t!("firewall.scan_severity_info"), Tone::Info),
         _ => (t!("firewall.scan_severity_info"), Tone::Muted),
     }
+}
+
+fn mono_block(value: String) -> impl IntoElement {
+    text(value)
+        .w_full()
+        .min_w(px(0.0))
+        .font_family(crate::ui::mono_font)
+        .text_size(px(12.0))
+        .text_color(move || theme().foreground)
 }
 
 pub(super) fn poe_badge(poe: &str) -> (String, Tone) {
@@ -447,7 +457,7 @@ pub(super) fn findings_view(
         )
         .child(
             table_panel()
-                .child(when(|| window().width.0 >= 680.0, findings_header))
+                .child(when(|| window().width.0 >= 760.0, findings_header))
                 .child(dynamic(move || findings_rows(fs, write_disabled))),
         )
 }
@@ -532,7 +542,7 @@ fn findings_rows(fs: FindingsState, write_disabled: impl Fn() -> bool + Copy + '
             None,
         );
     }
-    let narrow = window().width.0 < 680.0;
+    let narrow = window().width.0 < 760.0;
     view().w_full().flex_col().children(
         filtered
             .into_iter()
@@ -592,7 +602,7 @@ fn finding_row(
                             .child(status_badge(st_label, move || st_tone))
                             .child(status_badge(poe_label, move || poe_tone)),
                     )
-                    .child(td(title))
+                    .child(with_tip(td(title.clone()), title.clone()))
                     .child(td_muted(format!(
                         "{code} · {} {retest_count}",
                         t!("firewall.finding_col_retests")
@@ -604,7 +614,11 @@ fn finding_row(
 
     table_row()
         .child(fixed(72.0).child(status_badge(sev_label, move || sev_tone)))
-        .child(col().child(td(title)).child(td_muted(code)))
+        .child(
+            col()
+                .child(with_tip(td(title.clone()), title))
+                .child(with_tip(td_muted(code.clone()), code)),
+        )
         .child(fixed(92.0).child(status_badge(poe_label, move || poe_tone)))
         .child(fixed(92.0).child(status_badge(st_label, move || st_tone)))
         .child(fixed(72.0).child(td_muted(retest_count)))
@@ -633,12 +647,13 @@ pub(super) fn detail_modal(
     } else {
         view()
             .w_full()
+            .min_w(px(0.0))
             .p(px(10.0))
             .rounded(px(6.0))
             .border_1()
             .border_color(move || theme().border)
             .bg(move || theme().background)
-            .child(td_mono(finding.evidence.clone()))
+            .child(mono_block(finding.evidence.clone()))
     };
 
     let status_selector = chip_group().children(allowed.into_iter().map(|key| {
@@ -674,7 +689,7 @@ pub(super) fn detail_modal(
                     .border_b_1()
                     .border_color(move || theme().border)
                     .child(meta)
-                    .child(td_mono(r.evidence.clone()))
+                    .child(mono_block(r.evidence.clone()))
             }))
     };
 
@@ -689,7 +704,14 @@ pub(super) fn detail_modal(
                 .child(status_badge(poe_label, move || poe_tone))
                 .child(status_badge(st_label, move || st_tone)),
         )
-        .child(td(finding.title.clone()))
+        .child(
+            text(finding.title.clone())
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
         .child(
             chip_group()
                 .child(td_muted(t!(
@@ -722,6 +744,8 @@ pub(super) fn detail_modal(
                 fs.edit_notes,
                 move |v| fs.edit_notes.set(v),
             )
+            .multiline(true)
+            .h(px(96.0))
             .readonly(move || fs.saving.get() || write_disabled()),
             None,
         ))
