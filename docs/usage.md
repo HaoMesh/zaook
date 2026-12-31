@@ -444,6 +444,7 @@
 - **写工具**：服务重启、备份创建、证书续签、应用重启、邮件入队及 Agent 房间操作均须逐项审批。批准前核对目标、参数与风险；目标变化后应重新发起。邮件入队不代表已送达；服务状态或端口无法核实时请人工复查。
 - **外部渠道**（`#/channels`）：Telegram、飞书群机器人、Slack 仅在手工预览并确认后发送选中事件的标题、级别和编号，不发送详情。预览 120 秒内一次有效。GitHub 按需读取身份与最近更新的仓库摘要；「读取 GitHub MCP 目录」使用该渠道的令牌访问 [GitHub 官方只读端点](https://github.com/github/github-mcp-server/blob/main/docs/remote-server.md)，仅发现工具，不执行工具。其他 MCP 目录可离线导入一页 `tools/list` JSON。
 - **多服务器节点**（「资源中心 → 服务器」）：支持登记仅私钥认证的远程 SSH 节点、资源分组管理、连通性测试、只读健康巡检与批量巡检，私钥加密存储且永不回显。
+- **内置只读 MCP Server**：可通过 `POST /api/v1/mcp` 配合最小权限只读 API Key 供 Claude / Cursor / VS Code 调用只读工具，配置与审计说明见 [MCP Server 指南](mcp-server.md)。
 
 ### 2.14 恢复演练
 

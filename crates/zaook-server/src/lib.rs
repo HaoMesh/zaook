@@ -38,6 +38,7 @@ mod hub;
 mod hub_common;
 pub mod mail;
 pub mod mailagg;
+pub mod mcp_server;
 pub mod metrics;
 pub mod modules;
 pub mod network;
@@ -229,6 +230,7 @@ pub fn api_router(state: api::AppState) -> Router {
         .merge(diskscan::quarantine_routes())
         .merge(bots::routes())
         .merge(tooling::routes())
+        .merge(mcp_server::routes())
         .merge(triggers::routes())
         .merge(events::routes())
         .fallback(api::api_not_found)
