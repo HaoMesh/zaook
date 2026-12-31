@@ -137,15 +137,11 @@ struct Session {
 
 thread_local! {
     static PENDING_CONTAINER: RefCell<Option<String>> = const { RefCell::new(None) };
-    static PENDING_CONTAINER_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
 pub fn open_container_session(container: String) {
     PENDING_CONTAINER.with(|slot| {
         *slot.borrow_mut() = Some(container);
-    });
-    PENDING_CONTAINER_SEQ.with(|seq| {
-        seq.set(seq.get().wrapping_add(1));
     });
     crate::navigate("terminal");
 }
@@ -191,9 +187,6 @@ struct Pane {
     out_buf: RefCell<Vec<u8>>,
     #[cfg(target_arch = "wasm32")]
     draining: Cell<bool>,
-    #[cfg(target_arch = "wasm32")]
-    #[allow(dead_code)]
-    dropped: Cell<u64>,
 }
 
 struct Tab {
@@ -328,8 +321,6 @@ impl Pane {
                 out_buf: RefCell::new(Vec::new()),
                 #[cfg(target_arch = "wasm32")]
                 draining: Cell::new(false),
-                #[cfg(target_arch = "wasm32")]
-                dropped: Cell::new(0),
             })
         })
         .1
@@ -437,41 +428,6 @@ impl TerminalState {
         } else {
             pane.emulator.borrow_mut().feed(b"\x1bc");
         }
-    }
-
-    /// B 包 3.4：把当前聚焦窗格最近 `max_lines` 行交给后续 AI 助手使用。
-    #[allow(dead_code)]
-    pub(crate) fn context_for_ai(&self, max_lines: usize) -> Option<String> {
-        let text = self.current()?.full_text();
-        let tail = text::tail_lines(&text, max_lines);
-        (!tail.trim().is_empty()).then_some(tail)
-    }
-
-    /// 选中文本置前，随后附上最近 `max_lines` 行终端输出；两者皆空返回 None。
-    #[allow(dead_code)]
-    pub(crate) fn context_with_selection(
-        &self,
-        max_lines: usize,
-        selection: Option<&str>,
-    ) -> Option<String> {
-        let selected = selection.map(str::trim).filter(|value| !value.is_empty());
-        let body = self.context_for_ai(max_lines);
-        if selected.is_none() && body.is_none() {
-            return None;
-        }
-        let mut out = String::new();
-        if let Some(selected) = selected {
-            out.push_str(&t!("terminal_ui.ai_selection_header").to_string());
-            out.push('\n');
-            out.push_str(selected);
-            out.push_str("\n\n");
-        }
-        if let Some(body) = body {
-            out.push_str(&t!("terminal_ui.ai_output_header", lines = max_lines).to_string());
-            out.push('\n');
-            out.push_str(&body);
-        }
-        Some(out)
     }
 
     /// 只控制前台输入；PTY 的接收、VT 查询回复及尺寸同步不依赖焦点。

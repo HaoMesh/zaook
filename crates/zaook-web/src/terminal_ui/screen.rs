@@ -83,10 +83,6 @@ impl Pane {
             let mut buf = self.out_buf.borrow_mut();
             let take = text::accept_output(buf.len(), bytes.len());
             buf.extend_from_slice(&bytes[..take]);
-            if take < bytes.len() {
-                self.dropped
-                    .set(self.dropped.get() + (bytes.len() - take) as u64);
-            }
             if !self.draining.get() && buf.len() <= text::OUTPUT_CHUNK_BYTES {
                 // 常规输出同步写入，不引入定时器延迟（后台标签页定时器会被节流）；
                 // 只有单帧或积压超过 64 KiB 时才走分批排空。

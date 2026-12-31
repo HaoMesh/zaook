@@ -226,6 +226,12 @@ impl Scan {
             self.tab.set(ScanTab::Overview);
             self.phase.set(Phase::Idle);
         }
+        self.id.set(String::new());
+    }
+
+    fn active_scan(self, id: &str) -> bool {
+        self.phase.with_untracked(|phase| *phase == Phase::Running)
+            && self.id.with_untracked(|current| current == id)
     }
 
     pub(super) fn report_id(self) -> Option<String> {
@@ -331,6 +337,9 @@ impl Scan {
             set_timeout(Duration::from_millis(600), move || {
                 crate::spawn_root(self.owner, async move {
                     let query = encode(&id);
+                    if !self.active_scan(&id) {
+                        return;
+                    }
                     let status =
                         match request::<Status>("GET", &format!("scan/status?id={query}"), None)
                             .await
@@ -339,6 +348,9 @@ impl Scan {
                             Ok(_) => return self.fail(nsh_core::t!("files_ui.scan_invalid")),
                             Err(e) => return self.fail(e),
                         };
+                    if !self.active_scan(&id) {
+                        return;
+                    }
                     let phase = status.state;
                     let error = status.error.clone();
                     self.progress.set(Some(status));
@@ -2390,6 +2402,26 @@ mod tests {
             assert_eq!(s.zoom_center.get_untracked(), (0.5, 0.5));
             assert_eq!(s.info_tab.get_untracked(), InfoTab::Detail);
             assert!(!s.treemap_active.get_untracked());
+        });
+    }
+
+    #[test]
+    fn scan_invalidate_discards_stale_polls() {
+        crate::with_page_owner(|| {
+            let s = Scan::new(Owner::current());
+            s.phase.set(Phase::Running);
+            s.id.set("scan-old".into());
+            assert!(s.active_scan("scan-old"));
+            assert!(!s.active_scan("scan-other"));
+
+            s.invalidate();
+            assert!(!s.active_scan("scan-old"));
+            assert_eq!(s.id.get_untracked(), "");
+
+            s.phase.set(Phase::Running);
+            s.id.set("scan-new".into());
+            assert!(s.active_scan("scan-new"));
+            assert!(!s.active_scan("scan-old"));
         });
     }
 }

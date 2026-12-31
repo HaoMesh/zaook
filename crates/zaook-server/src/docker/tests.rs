@@ -524,6 +524,8 @@ fn diff_handles_over_limit_inputs_without_line_output() {
 
 #[test]
 fn names_backups_with_collision_suffix_and_matches_target() {
+    let path = std::path::Path::new("/srv/appA/docker-compose.yml");
+    let key = super::compose::backup_key(path);
     assert_eq!(
         super::compose::backup_file_name("1700", "docker-compose.yml", 0),
         "1700-docker-compose.yml"
@@ -537,44 +539,56 @@ fn names_backups_with_collision_suffix_and_matches_target() {
         "1700-pre-rollback-docker-compose.yml"
     );
     assert!(super::compose::backup_matches(
-        "1700-docker-compose.yml",
-        "docker-compose.yml"
+        &format!("1700-{key}-docker-compose.yml"),
+        "docker-compose.yml",
+        &key
     ));
     assert!(super::compose::backup_matches(
-        "1700-pre-rollback-docker-compose.yml",
-        "docker-compose.yml"
+        &format!("1700-pre-rollback-{key}-docker-compose.yml"),
+        "docker-compose.yml",
+        &key
     ));
     assert!(super::compose::backup_matches(
-        "1700-docker-compose.yml-1",
-        "docker-compose.yml"
+        &format!("1700-{key}-docker-compose.yml-1"),
+        "docker-compose.yml",
+        &key
     ));
     assert!(!super::compose::backup_matches(
         "1700-other.yml",
-        "docker-compose.yml"
+        "docker-compose.yml",
+        &key
     ));
     assert!(!super::compose::backup_matches(
+        "1700-docker-compose.yml",
         "docker-compose.yml",
-        "docker-compose.yml"
+        &key
+    ));
+    assert!(!super::compose::backup_matches(
+        "1700-docker-compose.yml",
+        "docker-compose.yml",
+        ""
     ));
 
     let tmp = TempDir::new("backups");
     let dir = tmp.canonical().join("backups/docker");
-    let first = super::compose::create_backup(&dir, "1700", "docker-compose.yml", b"one").unwrap();
-    let second = super::compose::create_backup(&dir, "1700", "docker-compose.yml", b"two").unwrap();
+    let prefix = format!("1700-{key}");
+    let pre_prefix = format!("1700-pre-rollback-{key}");
+    let first = super::compose::create_backup(&dir, &prefix, "docker-compose.yml", b"one").unwrap();
+    let second =
+        super::compose::create_backup(&dir, &prefix, "docker-compose.yml", b"two").unwrap();
     let pre =
-        super::compose::create_backup(&dir, "1700-pre-rollback", "docker-compose.yml", b"pre")
-            .unwrap();
+        super::compose::create_backup(&dir, &pre_prefix, "docker-compose.yml", b"pre").unwrap();
     assert_eq!(
         first.file_name().unwrap().to_str().unwrap(),
-        "1700-docker-compose.yml"
+        format!("1700-{key}-docker-compose.yml")
     );
     assert_eq!(
         second.file_name().unwrap().to_str().unwrap(),
-        "1700-docker-compose.yml-1"
+        format!("1700-{key}-docker-compose.yml-1")
     );
     assert_eq!(
         pre.file_name().unwrap().to_str().unwrap(),
-        "1700-pre-rollback-docker-compose.yml"
+        format!("1700-pre-rollback-{key}-docker-compose.yml")
     );
     assert_eq!(fs::read(&first).unwrap(), b"one");
     assert_eq!(fs::read(&second).unwrap(), b"two");
@@ -588,16 +602,69 @@ fn names_backups_with_collision_suffix_and_matches_target() {
     );
 
     fs::write(dir.join("1800-other.yml"), b"x").unwrap();
-    let listed = super::compose::list_backups(&dir, "docker-compose.yml");
+    let listed = super::compose::list_backups(&dir, path);
     let mut names: Vec<String> = listed.into_iter().map(|item| item.name).collect();
     names.sort();
     assert_eq!(
         names,
         vec![
-            "1700-docker-compose.yml".to_string(),
-            "1700-docker-compose.yml-1".to_string(),
-            "1700-pre-rollback-docker-compose.yml".to_string(),
+            format!("1700-{key}-docker-compose.yml"),
+            format!("1700-{key}-docker-compose.yml-1"),
+            format!("1700-pre-rollback-{key}-docker-compose.yml"),
         ]
+    );
+}
+
+#[test]
+fn compose_backups_are_isolated_between_projects_with_same_filename() {
+    let tmp = TempDir::new("project-isolation");
+    let dir = tmp.canonical().join("backups/docker");
+    let a = std::path::Path::new("/srv/appA/docker-compose.yml");
+    let b = std::path::Path::new("/srv/appB/docker-compose.yml");
+    let key_a = super::compose::backup_key(a);
+    let key_b = super::compose::backup_key(b);
+    assert_ne!(key_a, key_b);
+
+    let backup_a = super::compose::create_backup(
+        &dir,
+        &format!("1700-{key_a}"),
+        "docker-compose.yml",
+        b"project-a",
+    )
+    .unwrap();
+    let backup_b = super::compose::create_backup(
+        &dir,
+        &format!("1701-{key_b}"),
+        "docker-compose.yml",
+        b"project-b",
+    )
+    .unwrap();
+
+    let listed_a = super::compose::list_backups(&dir, a);
+    assert_eq!(listed_a.len(), 1);
+    assert_eq!(
+        listed_a[0].name,
+        backup_a.file_name().unwrap().to_str().unwrap()
+    );
+    let listed_b = super::compose::list_backups(&dir, b);
+    assert_eq!(listed_b.len(), 1);
+    assert_eq!(
+        listed_b[0].name,
+        backup_b.file_name().unwrap().to_str().unwrap()
+    );
+
+    let (resolved, _) =
+        super::compose::validate_backup_file(listed_a[0].name.as_str(), &dir, a).unwrap();
+    assert_eq!(resolved, backup_a);
+    rejected(
+        super::compose::validate_backup_file(listed_b[0].name.as_str(), &dir, a),
+        StatusCode::NOT_FOUND,
+        "compose_backup_not_found",
+    );
+    rejected(
+        super::compose::validate_backup_file(backup_b.to_str().unwrap(), &dir, a),
+        StatusCode::NOT_FOUND,
+        "compose_backup_not_found",
     );
 }
 
@@ -605,47 +672,52 @@ fn names_backups_with_collision_suffix_and_matches_target() {
 fn validates_backup_files_under_backup_dir() {
     let tmp = TempDir::new("rollback");
     let dir = tmp.canonical().join("backups/docker");
-    let backup = super::compose::create_backup(&dir, "1700", "docker-compose.yml", b"x").unwrap();
+    let path = std::path::Path::new("/srv/appA/docker-compose.yml");
+    let prefix = format!("1700-{}", super::compose::backup_key(path));
+    let backup = super::compose::create_backup(&dir, &prefix, "docker-compose.yml", b"x").unwrap();
     let (resolved, meta) =
-        super::compose::validate_backup_file(backup.to_str().unwrap(), &dir).unwrap();
+        super::compose::validate_backup_file(backup.to_str().unwrap(), &dir, path).unwrap();
     assert_eq!(resolved, backup);
     assert_eq!(meta.len(), 1);
 
     // Frontend passes the bare name returned by list_backups.
-    let (by_name, meta) =
-        super::compose::validate_backup_file(backup.file_name().unwrap().to_str().unwrap(), &dir)
-            .unwrap();
+    let (by_name, meta) = super::compose::validate_backup_file(
+        backup.file_name().unwrap().to_str().unwrap(),
+        &dir,
+        path,
+    )
+    .unwrap();
     assert_eq!(by_name, backup);
     assert_eq!(meta.len(), 1);
     rejected(
-        super::compose::validate_backup_file("..", &dir),
+        super::compose::validate_backup_file("..", &dir, path),
         StatusCode::BAD_REQUEST,
         "compose_invalid_path",
     );
 
     let evil = format!("{}/../evil.txt", dir.display());
     rejected(
-        super::compose::validate_backup_file(&evil, &dir),
+        super::compose::validate_backup_file(&evil, &dir, path),
         StatusCode::BAD_REQUEST,
         "compose_invalid_path",
     );
     let outside = tmp.canonical().join("evil.txt");
     fs::write(&outside, b"x").unwrap();
     rejected(
-        super::compose::validate_backup_file(outside.to_str().unwrap(), &dir),
+        super::compose::validate_backup_file(outside.to_str().unwrap(), &dir, path),
         StatusCode::BAD_REQUEST,
         "compose_invalid_path",
     );
     let missing = dir.join("missing-docker-compose.yml");
     rejected(
-        super::compose::validate_backup_file(missing.to_str().unwrap(), &dir),
+        super::compose::validate_backup_file(missing.to_str().unwrap(), &dir, path),
         StatusCode::NOT_FOUND,
         "compose_backup_not_found",
     );
     let too_big = dir.join("huge.txt");
     fs::write(&too_big, vec![b'a'; 512 * 1024 + 1]).unwrap();
     rejected(
-        super::compose::validate_backup_file(too_big.to_str().unwrap(), &dir),
+        super::compose::validate_backup_file(too_big.to_str().unwrap(), &dir, path),
         StatusCode::BAD_REQUEST,
         "compose_invalid_path",
     );
