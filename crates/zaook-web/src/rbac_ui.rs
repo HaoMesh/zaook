@@ -353,7 +353,7 @@ fn login_result_tone(result: &str) -> Tone {
     match result {
         "success" => Tone::Success,
         "failed" => Tone::Danger,
-        "locked" => Tone::Warning,
+        "locked" => Tone::Danger,
         _ => Tone::Muted,
     }
 }
@@ -754,7 +754,11 @@ fn role_row(state: &RolesCardState, confirm: RoleConfirm, role: RoleItem) -> Vie
                             move || builtin,
                             move || status_badge(nsh_core::t!("rbac.roles_builtin"), || Tone::Info),
                         ))
-                        .child(status_badge(SharedString::from(perm_badge), || Tone::Muted))
+                        .child(when(
+                            move || !builtin,
+                            || status_badge(t!("platform3_rbac_custom_role"), || Tone::Info),
+                        ))
+                        .child(status_badge(perm_badge, || Tone::Info))
                         .child(status_badge(
                             SharedString::from(
                                 nsh_core::t!("rbac.roles_user_count", count = user_count)
@@ -931,9 +935,7 @@ fn role_delete_confirm_modal(
                     nsh_core::t!("platform3_rbac_custom_role"),
                     || Tone::Info,
                 ))
-                .child(status_badge(SharedString::from(permissions), || {
-                    Tone::Muted
-                }))
+                .child(status_badge(permissions, || Tone::Info))
                 .child(status_badge(SharedString::from(users), || Tone::Muted)),
         )
         .child(inline_alert(
@@ -1096,6 +1098,9 @@ pub fn roles_card(state: &RolesCardState) -> View {
             }
             let list = items.get();
             if list.is_empty() {
+                if error.with(Option::is_some) {
+                    return view();
+                }
                 let open = on_open_create_empty.clone();
                 return empty_state(
                     nsh_core::t!("rbac.roles_empty"),
@@ -1215,7 +1220,7 @@ fn api_key_row(state: &ApiKeysCardState, item: ApiKeyItem) -> View {
                             status_tone
                         }))
                         .child(status_badge(SharedString::from(role), || Tone::Info))
-                        .child(status_badge(SharedString::from(scopes), || Tone::Muted)),
+                        .child(status_badge(scopes, || Tone::Info)),
                 )
                 .child(actions),
         )
@@ -1599,6 +1604,9 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
             }
             let list = items.get();
             if list.is_empty() {
+                if error.with(Option::is_some) {
+                    return view();
+                }
                 let open = on_open_create_empty.clone();
                 return empty_state(
                     nsh_core::t!("rbac.api_keys_empty"),
@@ -1864,7 +1872,7 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
             nsh_core::t!("rbac.login_logs_title").to_string(),
             nsh_core::t!("rbac.login_logs_desc").to_string(),
             action_group().child(button_secondary_state(
-                nsh_core::t!("common.refresh"),
+                working_label(t!("common.refresh"), move || loading.get()),
                 move || loading.get(),
                 move || refresh_loader(),
             )),

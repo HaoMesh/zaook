@@ -71,11 +71,11 @@ pub struct PickedAttachment {
 #[cfg(target_arch = "wasm32")]
 fn document_body() -> Result<Node, String> {
     let doc = Reflect::get(&js_sys::global(), &"document".into())
-        .map_err(|_| "浏览器不可用".to_string())?;
+        .map_err(|_| nsh_core::t!("platform6_attachment_document_body"))?;
     let doc: Document = doc.unchecked_into();
     doc.body()
-        .map_err(|_| "浏览器不可用".to_string())?
-        .ok_or_else(|| "浏览器不可用".to_string())
+        .map_err(|_| nsh_core::t!("platform6_attachment_document_body"))?
+        .ok_or_else(|| nsh_core::t!("platform6_attachment_document_body"))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -83,7 +83,7 @@ async fn read_file(file: File) -> Result<PickedAttachment, String> {
     let buffer: JsValue = file
         .array_buffer()
         .await
-        .map_err(|_| "读取文件失败".to_string())?;
+        .map_err(|_| nsh_core::t!("platform6_attachment_read_file"))?;
     let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
     Ok(PickedAttachment {
         filename: file.name(),
@@ -98,14 +98,14 @@ pub async fn pick_attachments() -> Result<Vec<PickedAttachment>, String> {
     {
         const MAX_BYTES: usize = 20 * 1024 * 1024;
         let input: Input = create_element("input")
-            .map_err(|_| "无法创建文件选择器".to_string())?
+            .map_err(|_| nsh_core::t!("platform6_attachment_pick_attachments"))?
             .unchecked_into();
         input.set_type("file");
         input.set_multiple(true);
         input.set_hidden(true);
         document_body()?
             .append_child(&input)
-            .map_err(|_| "无法挂载文件选择器".to_string())?;
+            .map_err(|_| nsh_core::t!("platform6_attachment_pick_attachments_2"))?;
 
         let (tx, rx) = oneshot::channel::<Vec<File>>();
         let tx = Rc::new(RefCell::new(Some(tx)));
@@ -134,16 +134,21 @@ pub async fn pick_attachments() -> Result<Vec<PickedAttachment>, String> {
         input.add_event_listener("change", on_change.as_ref());
         input.add_event_listener("cancel", on_cancel.as_ref());
         input.click();
-        let files = rx.await.map_err(|_| "文件选择已取消".to_string())?;
+        let files = rx
+            .await
+            .map_err(|_| nsh_core::t!("platform6_attachment_pick_attachments_3"))?;
         input.remove_event_listener("change", on_change.as_ref());
         input.remove();
         if files.len() > 10 {
-            return Err("一次最多选择 10 个附件".into());
+            return Err(nsh_core::t!("platform6_attachment_pick_attachments_4"));
         }
         let mut out = Vec::with_capacity(files.len());
         for file in files {
             if file.size() as usize > MAX_BYTES {
-                return Err(format!("附件 {} 超过 20 MiB 上限", file.name()));
+                return Err(nsh_core::t!(
+                    "platform6_attachment_pick_attachments_5",
+                    value = file.name()
+                ));
             }
             out.push(read_file(file).await?);
         }
@@ -151,7 +156,7 @@ pub async fn pick_attachments() -> Result<Vec<PickedAttachment>, String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        Err("附件选择仅支持浏览器环境".into())
+        Err(nsh_core::t!("platform6_attachment_pick_attachments_6"))
     }
 }
 

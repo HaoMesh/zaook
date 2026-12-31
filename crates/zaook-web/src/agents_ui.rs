@@ -193,6 +193,7 @@ enum ModalKind {
     AddMember,
     Handoff,
     Review(i64),
+    DisableWorkbench,
     Confirm(RoomAction),
 }
 
@@ -233,12 +234,12 @@ fn truncate_display(text: &str, max_chars: usize) -> String {
     format!("{head}…")
 }
 
-fn room_status_label(status: &str) -> &'static str {
+fn room_status_label(status: &str) -> String {
     match status {
-        "active" => "活跃",
-        "paused" => "已暂停",
-        "merging" => "合并中",
-        _ => "未知",
+        "active" => t!("platform6_agents_room_status_label_active"),
+        "paused" => t!("platform6_agents_room_status_label_paused"),
+        "merging" => t!("platform6_agents_room_status_label_merging"),
+        _ => t!("platform6_unknown"),
     }
 }
 
@@ -251,33 +252,34 @@ fn room_tone(status: &str) -> Tone {
     }
 }
 
-fn member_status_label(status: &str) -> &'static str {
+fn member_status_label(status: &str) -> String {
     match status {
-        "idle" => "空闲",
-        "running" => "运行中",
-        "error" => "异常",
-        "disabled" => "已停用",
-        _ => "未知",
+        "idle" => t!("platform6_agents_member_status_label_idle"),
+        "running" => t!("platform6_status_running"),
+        "error" => t!("platform6_agents_member_status_label_error"),
+        "disabled" => t!("intercept.disabled"),
+        _ => t!("platform6_unknown"),
     }
 }
 
 fn member_tone(status: &str) -> Tone {
     match status {
-        "running" => Tone::Info,
-        "error" => Tone::Danger,
+        "running" => Tone::Success,
+        "error" | "disabled" => Tone::Danger,
+        "idle" => Tone::Info,
         _ => Tone::Muted,
     }
 }
 
 fn merge_status_label(status: &str) -> String {
     match status {
-        "awaiting_approval" => "待审批".into(),
-        "gating" => "门禁检查".into(),
-        "merging" => "合并中".into(),
-        "merged" => "已合并".into(),
-        "failed" => "合并失败".into(),
-        "rolled_back" => "已回滚".into(),
-        "rejected" => "已驳回".into(),
+        "awaiting_approval" => t!("platform6_agents_merge_status_label_awaiting_approval"),
+        "gating" => t!("platform6_agents_merge_status_label_gating"),
+        "merging" => t!("platform6_agents_room_status_label_merging"),
+        "merged" => t!("platform6_agents_merge_status_label_merged"),
+        "failed" => t!("platform6_agents_merge_status_label_failed"),
+        "rolled_back" => t!("platform6_agents_merge_status_label_rolled_back"),
+        "rejected" => t!("platform6_agents_merge_status_label_rejected"),
         other => other.to_owned(),
     }
 }
@@ -498,6 +500,8 @@ impl AgentsState {
 
     fn refresh_all(self) {
         let st = self;
+        st.loading.set(true);
+        st.error.set(None);
         spawn(async move {
             st.load_status_inner().await;
             if st.enabled.get_untracked() {
@@ -656,8 +660,9 @@ impl AgentsState {
 
     fn toggle_enabled(self, on: bool) {
         let st = self;
-        st.busy.set(true);
-        st.clear_feedback();
+        if !st.begin_action() {
+            return;
+        }
         spawn(async move {
             let res = crate::api_post_authed::<StatusData>(
                 &format!("{API}/enabled"),
@@ -668,6 +673,7 @@ impl AgentsState {
             match res {
                 Ok(status) => {
                     st.enabled.set(status.enabled);
+                    st.modal.set(None);
                     st.toast.set(Some(if status.enabled {
                         nsh_core::t!("agents_ui.toast_enabled").to_string()
                     } else {
@@ -1214,7 +1220,7 @@ pub fn agents_subpage(sub: AgentSubpage) -> impl IntoElement {
                 ))
                 .child(when(
                     move || loading.get(),
-                    || loading_state("正在读取工作台数据…"),
+                    || loading_state(t!("platform6_agents_agents_subpage")),
                 ))
                 .child(when(
                     move || state.busy.get() && state.modal.with(Option::is_none),
@@ -1232,16 +1238,6 @@ pub fn agents_subpage(sub: AgentSubpage) -> impl IntoElement {
         .child(render_modals(state))
 }
 
-fn subpage_title(sub: AgentSubpage) -> &'static str {
-    match sub {
-        AgentSubpage::Rooms => "房间",
-        AgentSubpage::Merges => "合并队列",
-        AgentSubpage::Repos => "代码仓库",
-        AgentSubpage::Providers => "供应商与模型",
-        AgentSubpage::Settings => "Agent 设置",
-    }
-}
-
 fn subpage_summary(state: AgentsState, sub: AgentSubpage) -> AnyElement {
     let rooms = state.rooms;
     let merge_jobs = state.merge_jobs;
@@ -1251,13 +1247,18 @@ fn subpage_summary(state: AgentsState, sub: AgentSubpage) -> AnyElement {
     let loading = state.loading;
     dynamic(move || {
         if loading.get() {
-            return view().child(status_badge("正在读取概览…", || Tone::Info));
+            return view().child(status_badge(t!("platform6_agents_subpage_summary"), || {
+                Tone::Info
+            }));
         }
         let mut row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
         match sub {
             AgentSubpage::Rooms => {
                 let count = rooms.with(Vec::len);
-                row = row.child(status_badge(format!("房间 {count}"), || Tone::Info));
+                row = row.child(status_badge(
+                    t!("platform6_agents_subpage_summary_2", count = count),
+                    || Tone::Info,
+                ));
             }
             AgentSubpage::Merges => {
                 let jobs = merge_jobs.get();
@@ -1265,39 +1266,46 @@ fn subpage_summary(state: AgentsState, sub: AgentSubpage) -> AnyElement {
                     .iter()
                     .filter(|job| job.status == "awaiting_approval")
                     .count();
-                row = row.child(status_badge(format!("合并任务 {}", jobs.len()), || {
-                    Tone::Info
-                }));
+                row = row.child(status_badge(
+                    t!("platform6_agents_subpage_summary_3", count = jobs.len()),
+                    || Tone::Info,
+                ));
                 if awaiting > 0 {
-                    row = row.child(status_badge(format!("待审批 {awaiting}"), || {
-                        Tone::Warning
-                    }));
+                    row = row.child(status_badge(
+                        t!("platform6_agents_subpage_summary_4", awaiting = awaiting),
+                        || Tone::Warning,
+                    ));
                 }
             }
             AgentSubpage::Repos => {
                 let count = repos.with(Vec::len);
-                row = row.child(status_badge(format!("仓库 {count}"), || Tone::Info));
+                row = row.child(status_badge(
+                    t!("platform6_agents_subpage_summary_5", count = count),
+                    || Tone::Info,
+                ));
             }
             AgentSubpage::Providers => {
                 let probes = adapters.get();
                 let available = probes.iter().filter(|probe| probe.available).count();
-                row = row.child(status_badge(format!("适配器 {}", probes.len()), || {
-                    Tone::Info
-                }));
-                row = row.child(status_badge(format!("可用 {available}"), || {
-                    Tone::Success
-                }));
+                row = row.child(status_badge(
+                    t!("platform6_agents_subpage_summary_6", count = probes.len()),
+                    || Tone::Info,
+                ));
+                row = row.child(status_badge(
+                    t!("platform6_agents_subpage_summary_7", available = available),
+                    || Tone::Success,
+                ));
             }
             AgentSubpage::Settings => {
                 let active = enabled.get();
                 row = row.child(status_badge(
                     if active {
-                        "工作台已启用"
+                        t!("agents_ui.toast_enabled")
                     } else {
-                        "工作台已停用"
+                        t!("platform6_agents_subpage_summary_8")
                     },
                     move || {
-                        if active { Tone::Success } else { Tone::Muted }
+                        if active { Tone::Success } else { Tone::Danger }
                     },
                 ));
             }
@@ -1313,23 +1321,21 @@ fn subpage_toolbar(state: AgentsState, sub: AgentSubpage) -> View {
     let busy = state.busy;
     let enabled = state.enabled;
 
-    let title = text(subpage_title(sub))
-        .text_size(px(14.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(move || theme().card_foreground);
-
     let mut actions = view()
         .flex_row()
         .flex_wrap()
         .items_center()
         .gap(px(8.0))
         .child(button_secondary_state(
-            if sub == AgentSubpage::Providers {
-                "刷新探测".to_string()
-            } else {
-                nsh_core::t!("agents_ui.refresh").to_string()
-            },
-            move || busy.get(),
+            working_label(
+                if sub == AgentSubpage::Providers {
+                    t!("platform6_agents_refresh_providers")
+                } else {
+                    t!("agents_ui.refresh")
+                },
+                move || state.loading.get(),
+            ),
+            move || busy.get() || state.loading.get(),
             move || st_refresh.refresh_all(),
         ));
     match sub {
@@ -1349,16 +1355,7 @@ fn subpage_toolbar(state: AgentsState, sub: AgentSubpage) -> View {
         }
         AgentSubpage::Merges | AgentSubpage::Providers | AgentSubpage::Settings => {}
     }
-    toolbar(
-        view()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.0))
-            .child(title)
-            .child(subpage_summary(state, sub)),
-        actions,
-    )
+    toolbar(subpage_summary(state, sub), actions)
 }
 
 fn subpage_body(state: AgentsState, sub: AgentSubpage) -> View {
@@ -1487,7 +1484,7 @@ fn rooms_column(state: AgentsState) -> View {
                     move || {
                         empty_state(
                             nsh_core::t!("agents_ui.rooms_empty"),
-                            Some("点击顶部「新建 Room」，选择仓库与分支后即可开始协作。".into()),
+                            Some(t!("platform6_agents_rooms_column")),
                             Some(
                                 button_primary_state(
                                     nsh_core::t!("agents_ui.new_room"),
@@ -1570,7 +1567,7 @@ fn message_column(state: AgentsState) -> View {
             move || {
                 empty_state(
                     nsh_core::t!("agents_ui.select_room"),
-                    Some("从左侧选择已有 Room，或点击「新建 Room」创建协作空间。".into()),
+                    Some(t!("platform6_agents_message_column")),
                     None,
                 )
             },
@@ -1603,16 +1600,16 @@ fn message_column(state: AgentsState) -> View {
                                         .flex_col()
                                         .gap(px(6.0))
                                         .p(px(8.0))
-                                        .child(when(move || messages.get().is_empty(), move || {
-                                            empty_state(
-                                                nsh_core::t!("agents_ui.messages_empty"),
-                                                Some(
-                                                    "在下方输入消息并 @成员 发送；首条消息会派发给所选成员。"
-                                                        .into(),
-                                                ),
-                                                None,
-                                            )
-                                        }))
+                                        .child(when(
+                                            move || messages.get().is_empty(),
+                                            move || {
+                                                empty_state(
+                                                    nsh_core::t!("agents_ui.messages_empty"),
+                                                    Some(t!("platform6_agents_message_column_2")),
+                                                    None,
+                                                )
+                                            },
+                                        ))
                                         .child(each(
                                             messages,
                                             |m: &MessageRow| m.id,
@@ -1874,7 +1871,7 @@ fn member_strip(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> V
         .child(dynamic(move || {
             let d = detail.get()?;
             if d.members.is_empty() {
-                return Some(td_muted("暂无成员，请在右侧「成员座位」中添加。").into_element());
+                return Some(td_muted(t!("platform6_agents_member_strip")).into_element());
             }
             Some(
                 view()
@@ -2056,7 +2053,7 @@ fn members_card(state: AgentsState) -> View {
                 return Some(
                     empty_state(
                         nsh_core::t!("agents_ui.members_empty"),
-                        Some("点击右上角「添加成员」，选择可用供应商与模型后即可开始协作。".into()),
+                        Some(t!("platform6_agents_members_card")),
                         None,
                     )
                     .into_element(),
@@ -2187,9 +2184,7 @@ fn locks_card(state: AgentsState) -> View {
                 return Some(
                     empty_state(
                         nsh_core::t!("agents_ui.locks_empty"),
-                        Some(
-                            "在下方选择成员并填写路径 glob 后声明所有权，避免并行修改冲突。".into(),
-                        ),
+                        Some(t!("platform6_agents_locks_card")),
                         None,
                     )
                     .into_element(),
@@ -2291,7 +2286,7 @@ fn memory_card(state: AgentsState) -> View {
                 return Some(
                     empty_state(
                         nsh_core::t!("agents_ui.memory_empty"),
-                        Some("在下方记录共享笔记、决策或产物，房间内所有 Agent 均可读取。".into()),
+                        Some(t!("platform6_agents_memory_card")),
                         None,
                     )
                     .into_element(),
@@ -2319,11 +2314,9 @@ fn memory_card(state: AgentsState) -> View {
                                                 .to_string(),
                                             Tone::Info,
                                         ),
-                                        "artifact" => (
-                                            nsh_core::t!("agents_ui.memory_kind_artifact")
-                                                .to_string(),
-                                            Tone::Success,
-                                        ),
+                                        "artifact" => {
+                                            (t!("agents_ui.memory_kind_artifact"), Tone::Info)
+                                        }
                                         other => (other.to_owned(), Tone::Muted),
                                     };
                                     view()
@@ -2401,9 +2394,7 @@ fn merge_card(state: AgentsState) -> View {
                 return Some(
                     empty_state(
                         nsh_core::t!("agents_ui.merge_empty"),
-                        Some(
-                            "点击「入队合并」将当前房间分支加入队列，批准后执行门禁并合并。".into(),
-                        ),
+                        Some(t!("platform6_agents_merge_card")),
                         None,
                     )
                     .into_element(),
@@ -2446,10 +2437,11 @@ fn merge_job_view(
     let gate_text = truncate_display(&job.gate_output, 600);
     let awaiting = job.status == "awaiting_approval";
     let retryable = job.status == "failed" || job.status == "rolled_back";
-    let timing = format!(
-        "创建 {} · 完成 {}",
-        fmt_time(job.created_at),
-        job.finished_at
+    let timing = t!(
+        "platform6_agents_merge_job_view",
+        time = fmt_time(job.created_at),
+        value = job
+            .finished_at
             .map(fmt_time)
             .unwrap_or_else(|| "-".to_string())
     );
@@ -2496,9 +2488,10 @@ fn merge_job_view(
     }
     let mut actions = view().flex_row().flex_wrap().items_center().gap(px(6.0));
     if show_status_refresh {
-        actions = actions.child(button_secondary("刷新状态".to_string(), move || {
-            st_refresh.refresh_merge_job(jid)
-        }));
+        actions = actions.child(button_secondary(
+            t!("platform6_agents_merge_job_view_2"),
+            move || st_refresh.refresh_merge_job(jid),
+        ));
     }
     if awaiting || has_gate || has_error {
         actions = actions.child(button_secondary_state(
@@ -2536,7 +2529,7 @@ fn merge_queue_view(state: AgentsState) -> View {
 
     let enqueue_card = card()
         .child(
-            text("发起合并")
+            text(t!("platform6_agents_merge_queue_view"))
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
@@ -2551,11 +2544,12 @@ fn merge_queue_view(state: AgentsState) -> View {
                 return Some(
                     empty_state(
                         nsh_core::t!("agents_ui.rooms_empty"),
-                        Some("请先在「房间」页创建 Room，再回到这里将分支入队合并。".into()),
+                        Some(t!("platform6_agents_merge_queue_view_2")),
                         Some(
-                            button_secondary("前往房间".to_string(), move || {
-                                crate::navigate("agents/rooms")
-                            })
+                            button_secondary(
+                                t!("platform6_agents_merge_queue_view_3"),
+                                move || crate::navigate("agents/rooms"),
+                            )
                             .into_element(),
                         ),
                     )
@@ -2577,7 +2571,7 @@ fn merge_queue_view(state: AgentsState) -> View {
                             .items_end()
                             .gap(px(8.0))
                             .child(view().flex_1().min_w(px(200.0)).child(choice_field(
-                                "目标房间".to_string(),
+                                t!("platform6_agents_merge_queue_view_4"),
                                 merge_target,
                                 room_items,
                                 move || busy.get() || !enabled.get(),
@@ -2589,9 +2583,7 @@ fn merge_queue_view(state: AgentsState) -> View {
                                 move || st_enqueue.enqueue_merge_target(),
                             )),
                     )
-                    .child(td_muted(
-                        "选择房间后可将其分支入队合并；审批通过后执行门禁并合并到目标分支。",
-                    ))
+                    .child(td_muted(t!("platform6_agents_merge_queue_view_5")))
                     .into_element(),
             )
         }));
@@ -2620,7 +2612,7 @@ fn merge_queue_view(state: AgentsState) -> View {
                         .items_center()
                         .gap(px(6.0))
                         .child(filter_chip(
-                            format!("汇总 {}", jobs.len()),
+                            t!("platform6_agents_merge_queue_view_6", count = jobs.len()),
                             move || merge_filter.get().is_none(),
                             move || st_filter.merge_filter.set(None),
                         ));
@@ -2643,23 +2635,19 @@ fn merge_queue_view(state: AgentsState) -> View {
             let jobs = filter_merge_jobs(merge_jobs.get(), filter);
             if jobs.is_empty() {
                 let action = filter.map(|_| {
-                    button_secondary("查看全部合并".to_string(), move || {
+                    button_secondary(t!("platform6_agents_merge_queue_view_7"), move || {
                         st_filter.merge_filter.set(None)
                     })
                     .into_element()
                 });
                 let desc = if filter.is_some() {
-                    "当前房间没有合并任务，可切换到「汇总」查看全部队列。"
+                    t!("platform6_agents_merge_queue_view_8")
                 } else {
-                    "在上方选择房间并入队合并；批准后先运行门禁，通过后才合并到目标分支。"
+                    t!("platform6_agents_merge_queue_view_9")
                 };
                 return Some(
-                    empty_state(
-                        nsh_core::t!("agents_ui.merge_empty"),
-                        Some(desc.into()),
-                        action,
-                    )
-                    .into_element(),
+                    empty_state(nsh_core::t!("agents_ui.merge_empty"), Some(desc), action)
+                        .into_element(),
                 );
             }
             Some(
@@ -2720,10 +2708,7 @@ fn repos_view(state: AgentsState) -> View {
                 return Some(
                     empty_state(
                         nsh_core::t!("agents_ui.repos_empty"),
-                        Some(
-                            "点击「新建仓库」登记本地仓库根目录与门禁命令，随后即可创建 Room。"
-                                .into(),
-                        ),
+                        Some(t!("platform6_agents_repos_view")),
                         Some(
                             button_secondary_state(
                                 nsh_core::t!("agents_ui.new_repo"),
@@ -2794,7 +2779,8 @@ fn repos_view(state: AgentsState) -> View {
                                 None,
                             ))
                             .child(
-                                kv_row("默认分支".to_string(), branch).tooltip(text(branch_hint)),
+                                kv_row(t!("platform6_agents_repos_view_2"), branch)
+                                    .tooltip(text(branch_hint)),
                             )
                             .child(
                                 kv_row(nsh_core::t!("agents_ui.field_gate").to_string(), gate)
@@ -2815,21 +2801,19 @@ fn providers_view(state: AgentsState) -> View {
     let adapters = state.adapters;
     card()
         .child(
-            text(subpage_title(AgentSubpage::Providers))
+            text(t!("nav.agent_providers"))
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
         )
-        .child(td_muted(
-            "探测本机可用的 CLI 适配器（供应商）及其模型与能力；点击顶部「刷新探测」可重新探测。",
-        ))
+        .child(td_muted(t!("platform6_agents_providers_view")))
         .child(dynamic(move || {
             let items = adapters.get();
             if items.is_empty() {
                 return Some(
                     empty_state(
-                        "尚未探测到 CLI 适配器",
-                        Some("请确认服务端已安装受支持的 CLI 并加入 PATH，然后点击顶部「刷新探测」重试。".into()),
+                        t!("platform6_agents_providers_view_2"),
+                        Some(t!("platform6_agents_providers_view_3")),
                         None,
                     )
                     .into_element(),
@@ -2854,9 +2838,9 @@ fn providers_view(state: AgentsState) -> View {
 fn adapter_row(probe: AdapterProbe) -> View {
     let available = probe.available;
     let status_label = if available {
-        "可用".to_string()
+        t!("platform6_status_available")
     } else {
-        "不可用".to_string()
+        t!("platform6_agents_adapter_row")
     };
     let tone = if available {
         Tone::Success
@@ -2906,9 +2890,9 @@ fn adapter_row(probe: AdapterProbe) -> View {
                 )
                 .child(status_badge(move || status_label.clone(), move || tone)),
         )
-        .child(kv_row("二进制路径".to_string(), binary))
-        .child(kv_row("版本".to_string(), version))
-        .child(kv_row("模型".to_string(), models));
+        .child(kv_row(t!("platform6_agents_adapter_row_2"), binary))
+        .child(kv_row(t!("platform6_agents_adapter_row_3"), version))
+        .child(kv_row(t!("agents_ui.field_model"), models));
     if !tags.is_empty() {
         row = row.child(
             view()
@@ -2917,11 +2901,14 @@ fn adapter_row(probe: AdapterProbe) -> View {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .child(td_muted("能力标签"))
+                .child(td_muted(t!("platform6_agents_adapter_row_4")))
                 .children(tags.iter().map(|tag| {
-                    status_badge((*tag).to_string(), move || {
-                        if available { Tone::Info } else { Tone::Muted }
-                    })
+                    status_badge(
+                        t!(*tag),
+                        move || {
+                            if available { Tone::Info } else { Tone::Muted }
+                        },
+                    )
                 })),
         );
     }
@@ -2930,8 +2917,17 @@ fn adapter_row(probe: AdapterProbe) -> View {
 
 fn adapter_capability_tags(id: &str) -> &'static [&'static str] {
     match id {
-        "agy" => &["流式输出", "中断", "交接上下文"],
-        "omp" | "codex" => &["流式输出", "中断", "会话续跑", "交接上下文"],
+        "agy" => &[
+            "platform6_agent_cap_stream",
+            "platform6_agent_cap_interrupt",
+            "platform6_agent_cap_handoff",
+        ],
+        "omp" | "codex" => &[
+            "platform6_agent_cap_stream",
+            "platform6_agent_cap_interrupt",
+            "platform6_agent_cap_resume",
+            "platform6_agent_cap_handoff",
+        ],
         _ => &[],
     }
 }
@@ -2947,7 +2943,7 @@ fn settings_view(state: AgentsState) -> View {
 
     let toggle_card = card()
         .child(
-            text("工作台启停")
+            text(t!("platform6_agents_settings_view"))
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
@@ -2968,69 +2964,53 @@ fn settings_view(state: AgentsState) -> View {
                         .flex_col()
                         .gap(px(4.0))
                         .child(
-                            text("启用多 Agent 协作工作台")
+                            text(t!("platform6_agents_settings_view_2"))
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().foreground),
                         )
-                        .child(td_muted(
-                            "关闭后房间、消息、合并与 Agent 执行不可用；设置页与启停开关始终可用。",
-                        )),
+                        .child(td_muted(t!("platform6_agents_settings_view_3"))),
                 )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(status_badge(
+                .child(crate::ui_layout::action_group().child(dynamic(move || {
+                    let busy = move || st_toggle.busy.get();
+                    if enabled.get() {
+                        button_danger_outline(
+                            t!("platform6_agents_disable_workbench"),
+                            busy,
                             move || {
-                                if enabled.get() {
-                                    "已启用".to_string()
-                                } else {
-                                    "已停用".to_string()
-                                }
+                                st_toggle.clear_feedback();
+                                st_toggle.modal.set(Some(ModalKind::DisableWorkbench));
                             },
-                            move || {
-                                if enabled.get() {
-                                    Tone::Success
-                                } else {
-                                    Tone::Muted
-                                }
-                            },
-                        ))
-                        .child(filter_chip(
-                            "启用工作台".to_string(),
-                            move || enabled.get(),
-                            move || {
-                                if st_toggle.busy.get_untracked() {
-                                    return;
-                                }
-                                let next = !st_toggle.enabled.get_untracked();
-                                st_toggle.toggle_enabled(next);
-                            },
-                        )),
-                ),
+                        )
+                    } else {
+                        button_primary_state(
+                            working_label(t!("agents_ui.enable"), busy),
+                            busy,
+                            move || st_toggle.toggle_enabled(true),
+                        )
+                    }
+                }))),
         );
 
     let params_card = card()
         .child(
-            text("默认协作限制与运行参数")
+            text(t!("platform6_agents_settings_view_4"))
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
         )
-        .child(td_muted("以下为后端内置默认值，房间与成员按此约束运行。"))
+        .child(td_muted(t!("platform6_agents_settings_view_5")))
         .child(
             view().w_full().min_w(px(0.0)).flex_col().children(
                 runtime_params()
                     .into_iter()
-                    .map(|(label, value)| kv_row(label.to_string(), value)),
+                    .map(|(label, value)| kv_row(label, value)),
             ),
         );
 
     let health_card = card()
         .child(
-            text("适配器健康摘要")
+            text(t!("platform6_agents_settings_view_6"))
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
@@ -3048,29 +3028,57 @@ fn settings_view(state: AgentsState) -> View {
         .child(health_card)
 }
 
-fn runtime_params() -> Vec<(&'static str, String)> {
+fn runtime_params() -> Vec<(String, String)> {
     vec![
-        ("默认门禁命令", "bash scripts/check.sh".to_string()),
-        ("默认 worktree 根目录", "<仓库目录>-worktrees".to_string()),
-        ("交接上下文上限", "16 KB（16384 字节）".to_string()),
-        ("最大接力跳数", "4".to_string()),
-        ("单条消息最大派发轮次", "16".to_string()),
-        ("单次 Agent 运行超时", "600 秒".to_string()),
-        ("默认成员 Token 预算", "0（不限制）".to_string()),
-        ("门禁输出保留上限", "32 KB（32768 字节）".to_string()),
-        ("沙箱内存上限", "4096 MB".to_string()),
-        ("单文件大小上限", "512 MB".to_string()),
-        ("最大打开文件数", "1024".to_string()),
-        ("最大进程数", "256".to_string()),
+        (
+            t!("platform6_agents_runtime_params"),
+            "bash scripts/check.sh".to_string(),
+        ),
+        (
+            t!("platform6_agents_runtime_params_2"),
+            t!("platform6_agents_runtime_params_3"),
+        ),
+        (
+            t!("platform6_agents_runtime_params_4"),
+            t!("platform6_agents_runtime_params_5"),
+        ),
+        (t!("platform6_agents_runtime_params_6"), "4".to_string()),
+        (t!("platform6_agents_runtime_params_7"), "16".to_string()),
+        (
+            t!("platform6_agents_runtime_params_8"),
+            t!("platform6_agents_runtime_params_9"),
+        ),
+        (
+            t!("platform6_agents_runtime_params_10"),
+            t!("platform6_agents_runtime_params_11"),
+        ),
+        (
+            t!("platform6_agents_runtime_params_12"),
+            t!("platform6_agents_runtime_params_13"),
+        ),
+        (
+            t!("platform6_agents_runtime_params_14"),
+            "4096 MB".to_string(),
+        ),
+        (
+            t!("platform6_agents_runtime_params_15"),
+            "512 MB".to_string(),
+        ),
+        (t!("platform6_agents_runtime_params_16"), "1024".to_string()),
+        (t!("platform6_agents_runtime_params_17"), "256".to_string()),
     ]
 }
 
 fn adapter_health_summary(adapters: &[AdapterProbe]) -> String {
     if adapters.is_empty() {
-        return "尚未探测到供应商".to_string();
+        return t!("platform6_agents_adapter_health_summary");
     }
     let available = adapters.iter().filter(|a| a.available).count();
-    format!("可用 {available} / 共 {} 个适配器", adapters.len())
+    t!(
+        "platform6_agents_adapter_health_summary_2",
+        available = available,
+        count = adapters.len()
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3087,6 +3095,7 @@ fn render_modals(state: AgentsState) -> impl IntoElement {
             Some(ModalKind::AddMember) => add_member_modal(state).into_element(),
             Some(ModalKind::Handoff) => handoff_modal(state).into_element(),
             Some(ModalKind::Review(id)) => review_modal(state, id).into_element(),
+            Some(ModalKind::DisableWorkbench) => disable_workbench_modal(state).into_element(),
             Some(ModalKind::Confirm(action)) => room_action_modal(state, action).into_element(),
             None => view().into_element(),
         },
@@ -3156,7 +3165,7 @@ fn new_repo_modal(state: AgentsState) -> impl IntoElement {
         ));
     modal_frame(
         ModalFrame::new(nsh_core::t!("agents_ui.new_repo"), 460.0, on_close, body)
-            .subtitle("登记本机 Git 仓库；保存后可用于创建 Room 并生成隔离 worktree。")
+            .subtitle(t!("platform6_agents_new_repo_modal_subtitle"))
             .footer(
                 view()
                     .flex_row()
@@ -3279,7 +3288,7 @@ fn new_room_modal(state: AgentsState) -> impl IntoElement {
         );
     modal_frame(
         ModalFrame::new(nsh_core::t!("agents_ui.new_room"), 480.0, on_close, body)
-            .subtitle("Room 以 Git worktree 为边界；创建后可添加成员并开始协作。")
+            .subtitle(t!("platform6_agents_new_room_modal_subtitle"))
             .footer(
                 view()
                     .flex_row()
@@ -3419,7 +3428,7 @@ fn add_member_modal(state: AgentsState) -> impl IntoElement {
             let raw = state.member_budget.get();
             if !raw.trim().is_empty() && !matches!(raw.parse::<i64>(), Ok(0..)) {
                 Some(
-                    inline_alert("Token 预算须为非负整数，0 表示不限制。", || Tone::Warning)
+                    inline_alert(t!("platform6_agents_add_member_modal"), || Tone::Warning)
                         .into_element(),
                 )
             } else {
@@ -3451,7 +3460,7 @@ fn add_member_modal(state: AgentsState) -> impl IntoElement {
         );
     modal_frame(
         ModalFrame::new(nsh_core::t!("agents_ui.add_member"), 480.0, on_close, body)
-            .subtitle("选择可用供应商与模型；成员产生写操作时仍需逐次审批。")
+            .subtitle(t!("platform6_agents_add_member_modal_subtitle"))
             .footer(
                 view()
                     .flex_row()
@@ -3581,9 +3590,36 @@ fn review_modal(state: AgentsState, id: i64) -> impl IntoElement {
         ));
     modal_frame(
         ModalFrame::new(nsh_core::t!("agents_ui.review_job"), 640.0, close, body)
-            .subtitle("批准后先运行门禁，通过后才执行合并；驳回需填写原因。")
+            .subtitle(t!("platform6_agents_review_modal_subtitle"))
             .footer(footer),
     )
+}
+
+fn disable_workbench_modal(state: AgentsState) -> impl IntoElement {
+    let close = close_fn(state);
+    let cancel = close.clone();
+    let busy = move || state.busy.get();
+    let title = t!("platform6_agents_disable_workbench");
+    let body = view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(inline_alert(
+            t!("platform6_agents_disable_workbench_scope"),
+            || Tone::Danger,
+        ))
+        .child(dynamic(move || {
+            state.error.get().map(crate::ui_layout::error_state)
+        }));
+    let footer = crate::ui_layout::action_group()
+        .child(button_secondary_state(
+            t!("common.cancel"),
+            busy,
+            move || cancel(),
+        ))
+        .child(danger_confirmation(title.clone(), busy, move || {
+            state.toggle_enabled(false)
+        }));
+    modal_frame(ModalFrame::new(title, 460.0, close, body).footer(footer))
 }
 
 fn room_action_modal(state: AgentsState, action: RoomAction) -> impl IntoElement {
@@ -3684,7 +3720,7 @@ fn handoff_modal(state: AgentsState) -> impl IntoElement {
             on_close,
             body,
         )
-        .subtitle("预览仅注入目标成员的上下文草稿，不会自动发送消息。")
+        .subtitle(t!("platform6_agents_handoff_modal_subtitle"))
         .footer(
             view().flex_row().flex_wrap().gap(px(8.0)).children(
                 state
@@ -3731,6 +3767,8 @@ mod tests {
         assert!(room_tone("active") == Tone::Success);
         assert!(room_tone("paused") == Tone::Warning);
         assert!(member_tone("error") == Tone::Danger);
+        assert!(member_tone("running") == Tone::Success);
+        assert!(member_tone("disabled") == Tone::Danger);
         assert!(merge_tone("rolled_back") == Tone::Danger);
         assert!(merge_tone("merged") == Tone::Success);
         assert!(role_tone("user") == Tone::Info);
@@ -3752,24 +3790,31 @@ mod tests {
 
     #[test]
     fn adapter_capabilities_and_health_summary() {
-        assert!(adapter_capability_tags("omp").contains(&"会话续跑"));
-        assert!(!adapter_capability_tags("agy").contains(&"会话续跑"));
+        assert!(adapter_capability_tags("omp").contains(&"platform6_agent_cap_resume"));
+        assert!(!adapter_capability_tags("agy").contains(&"platform6_agent_cap_resume"));
         assert!(adapter_capability_tags("unknown").is_empty());
 
-        let probes = vec![
-            AdapterProbe {
-                id: "omp".into(),
-                available: true,
-                ..Default::default()
-            },
-            AdapterProbe {
-                id: "agy".into(),
-                available: false,
-                ..Default::default()
-            },
-        ];
-        assert_eq!(adapter_health_summary(&probes), "可用 1 / 共 2 个适配器");
-        assert_eq!(adapter_health_summary(&[]), "尚未探测到供应商");
+        fn probes_for_summary() -> [AdapterProbe; 2] {
+            [
+                AdapterProbe {
+                    id: "omp".into(),
+                    available: true,
+                    ..Default::default()
+                },
+                AdapterProbe {
+                    id: "agy".into(),
+                    available: false,
+                    ..Default::default()
+                },
+            ]
+        }
+        crate::hub_ui::test_locale::run(|| {
+            assert_eq!(
+                adapter_health_summary(&probes_for_summary()),
+                "可用 1 / 共 2 个适配器"
+            );
+            assert_eq!(adapter_health_summary(&[]), "尚未探测到供应商");
+        });
     }
 
     #[test]
@@ -3805,17 +3850,19 @@ mod tests {
 
     #[test]
     fn runtime_params_cover_collaboration_limits() {
-        let params = runtime_params();
-        let get = |key: &str| {
-            params
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| v.as_str())
-        };
-        assert_eq!(get("最大接力跳数"), Some("4"));
-        assert_eq!(get("单次 Agent 运行超时"), Some("600 秒"));
-        assert!(get("默认门禁命令").is_some_and(|v| v.contains("scripts/check.sh")));
-        assert!(get("默认成员 Token 预算").is_some_and(|v| v.contains('0')));
+        crate::hub_ui::test_locale::run(|| {
+            let params = runtime_params();
+            let get = |key: &str| {
+                params
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            assert_eq!(get("最大接力跳数"), Some("4"));
+            assert_eq!(get("单次 Agent 运行超时"), Some("600 秒"));
+            assert!(get("默认门禁命令").is_some_and(|v| v.contains("scripts/check.sh")));
+            assert!(get("默认成员 Token 预算").is_some_and(|v| v.contains('0')));
+        });
     }
 
     #[test]

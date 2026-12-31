@@ -1,38 +1,20 @@
-//! 阶段 6 前端：声明式模块管理中心与页面停用守卫。
-#![allow(dead_code)]
-//!
-//! 所有状态挂载在 App 级 [`ModulesState`]（Rc 包裹 Signal 集合），
-//! 侧边栏动态显隐与页面守卫订阅其模块列表；异步写 Signal 统一经 `spawn_root`。
+//! Shared module availability for navigation and the disabled-page guard.
 
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use nsh_base::{editor, theme};
+use nsh_base::theme;
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::hub_ui::{copyable_value, danger_confirmation, working_label};
 use crate::ui::{
-    ModalFrame, Tone, button_danger_outline, button_primary, button_primary_state,
-    button_secondary, button_secondary_state, card, filter_chip, inline_alert, kv_row, modal,
-    modal_frame, status_badge, text_field,
+    ModalFrame, Tone, button_primary, button_primary_state, button_secondary,
+    button_secondary_state, card, inline_alert, modal_frame, status_badge,
 };
-use crate::ui_layout::{empty_state, loading_state, td_muted};
 
 // ---------------------------------------------------------------------------
 // 后端 API 数据类型
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct ModuleHealth {
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub message: String,
-    #[serde(default)]
-    pub checked_at: i64,
-}
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct ModuleView {
@@ -41,31 +23,11 @@ pub struct ModuleView {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub category: String,
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
     pub core: bool,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
-    pub dependencies: Vec<String>,
-    #[serde(default)]
-    pub supported_os: Vec<String>,
-    #[serde(default)]
-    pub permissions: Vec<String>,
-    #[serde(default)]
-    pub route_prefixes: Vec<String>,
-    #[serde(default)]
     pub page_slugs: Vec<String>,
-    #[serde(default)]
-    pub config: Value,
-    #[serde(default)]
-    pub health: ModuleHealth,
-    #[serde(default)]
-    pub updated_at: i64,
 }
 
 #[derive(Deserialize)]
@@ -82,15 +44,7 @@ struct ModulesInner {
     owner: Owner,
     items: Signal<Vec<ModuleView>>,
     loaded: Signal<bool>,
-    loading: Signal<bool>,
-    busy_ids: Signal<BTreeSet<String>>,
     error: Signal<Option<String>>,
-    notice: Signal<Option<String>>,
-    search: Signal<String>,
-    category: Signal<&'static str>,
-    detail_id: Signal<Option<String>>,
-    disable_id: Signal<Option<String>>,
-    disable_error: Signal<Option<String>>,
     seq: Signal<u64>,
 }
 
@@ -106,15 +60,7 @@ impl ModulesState {
                 owner: Owner::current(),
                 items: signal(Vec::new()),
                 loaded: signal(false),
-                loading: signal(false),
-                busy_ids: signal(BTreeSet::new()),
                 error: signal(None),
-                notice: signal(None),
-                search: signal(String::new()),
-                category: signal(""),
-                detail_id: signal(None),
-                disable_id: signal(None),
-                disable_error: signal(None),
                 seq: signal(0),
             }),
         }
@@ -126,27 +72,17 @@ impl ModulesState {
         i.seq.set(next_seq);
         i.items.set(Vec::new());
         i.loaded.set(false);
-        i.loading.set(false);
-        i.busy_ids.set(BTreeSet::new());
         i.error.set(None);
-        i.notice.set(None);
-        i.search.set(String::new());
-        i.category.set("");
-        i.detail_id.set(None);
-        i.disable_id.set(None);
-        i.disable_error.set(None);
     }
 
     pub fn load(&self) {
         let i = &self.inner;
         let seq = i.seq.get_untracked().wrapping_add(1);
         i.seq.set(seq);
-        i.loading.set(true);
         i.error.set(None);
 
         let items = i.items;
         let loaded = i.loaded;
-        let loading = i.loading;
         let error = i.error;
         let seq_sig = i.seq;
         let token = crate::session_token();
@@ -164,7 +100,6 @@ impl ModulesState {
             if seq_sig.get_untracked() != seq {
                 return;
             }
-            loading.set(false);
             match result {
                 Ok((status, body)) => match crate::decode_api::<ModulesListData>(status, &body) {
                     Ok(data) => {
@@ -309,20 +244,6 @@ impl ModulesState {
         })
     }
 
-    fn is_busy(&self, id: &str) -> bool {
-        self.inner.busy_ids.with(|set| set.contains(id))
-    }
-
-    fn set_busy(&self, id: &str, active: bool) {
-        self.inner.busy_ids.update(|set| {
-            if active {
-                set.insert(id.to_owned());
-            } else {
-                set.remove(id);
-            }
-        });
-    }
-
     fn upsert_module(&self, updated: ModuleView) {
         self.inner.items.update(|list| {
             if let Some(pos) = list.iter().position(|m| m.id == updated.id) {
@@ -332,98 +253,6 @@ impl ModulesState {
             }
         });
         self.inner.loaded.set(true);
-    }
-
-    fn update_health(&self, id: &str, health: ModuleHealth) {
-        self.inner.items.update(|list| {
-            if let Some(m) = list.iter_mut().find(|m| m.id == id) {
-                m.health = health;
-            }
-        });
-    }
-
-    fn toggle_module(&self, id: String, enable: bool) {
-        if self.is_busy(&id) {
-            return;
-        }
-        self.set_busy(&id, true);
-        self.inner.error.set(None);
-        self.inner.notice.set(None);
-        self.inner.disable_error.set(None);
-
-        let state = self.clone();
-        let error = if enable {
-            self.inner.error
-        } else {
-            self.inner.disable_error
-        };
-        let op = if enable { "enable" } else { "disable" };
-        let path = format!("/api/v1/modules/{}/{op}", encode_segment(&id));
-        let token = crate::session_token();
-        let csrf = crate::session_csrf();
-
-        crate::spawn_root(self.inner.owner, async move {
-            let result =
-                crate::api_send("POST", &path, None, token.as_deref(), csrf.as_deref()).await;
-            state.set_busy(&id, false);
-            match result {
-                Ok((status, body)) => match crate::decode_api::<ModuleView>(status, &body) {
-                    Ok(updated) => {
-                        let name = updated.name.clone();
-                        let enabled = updated.enabled;
-                        state.upsert_module(updated);
-                        let msg = if enabled {
-                            t!("modules_ui.notice_enabled", name = name)
-                        } else {
-                            t!("modules_ui.notice_disabled", name = name)
-                        };
-                        state.inner.notice.set(Some(msg));
-                        if !enable {
-                            state.inner.disable_id.set(None);
-                        }
-                    }
-                    Err(_) => error.set(Some(decode_mapped_error(status, &body))),
-                },
-                Err(e) => error.set(Some(e)),
-            }
-        });
-    }
-
-    fn check_module(&self, id: String) {
-        if self.is_busy(&id) {
-            return;
-        }
-        self.set_busy(&id, true);
-        self.inner.error.set(None);
-        self.inner.notice.set(None);
-
-        let state = self.clone();
-        let path = format!("/api/v1/modules/{}/check", encode_segment(&id));
-        let token = crate::session_token();
-        let csrf = crate::session_csrf();
-
-        crate::spawn_root(self.inner.owner, async move {
-            let result =
-                crate::api_send("POST", &path, None, token.as_deref(), csrf.as_deref()).await;
-            state.set_busy(&id, false);
-            match result {
-                Ok((status, body)) => match crate::decode_api::<ModuleHealth>(status, &body) {
-                    Ok(health) => {
-                        let label = health_label(&health.status);
-                        state.update_health(&id, health);
-                        state
-                            .inner
-                            .notice
-                            .set(Some(t!("modules_ui.notice_checked", status = label)));
-                    }
-                    Err(_) => state
-                        .inner
-                        .error
-                        .set(Some(decode_mapped_error(status, &body))),
-                },
-                Err(e) => state.inner.error.set(Some(e)),
-            }
-        });
     }
 }
 
@@ -447,27 +276,6 @@ fn encode_segment(raw: &str) -> String {
         }
     }
     out
-}
-
-fn format_ts(ts: i64) -> String {
-    if ts <= 0 {
-        return t!("common.unknown");
-    }
-    let raw = ts as u64;
-    let ms = if raw < 100_000_000_000 {
-        raw.saturating_mul(1000)
-    } else {
-        raw
-    };
-    crate::pages::format_datetime_utc8(ms)
-}
-
-fn join_or_unknown(values: &[String]) -> String {
-    if values.is_empty() {
-        t!("common.unknown")
-    } else {
-        values.join(", ")
-    }
 }
 
 fn map_error_code(code: &str, message: &str) -> Option<String> {
@@ -499,739 +307,6 @@ fn decode_mapped_error(status: u16, body: &str) -> String {
     }
     crate::decode_api_error(status, body)
 }
-
-fn health_tone(status: &str) -> Tone {
-    match status {
-        "healthy" => Tone::Success,
-        "degraded" => Tone::Warning,
-        "unavailable" | "disabled" => Tone::Danger,
-        _ => Tone::Muted,
-    }
-}
-
-fn health_label(status: &str) -> String {
-    match status {
-        "healthy" => t!("modules_ui.health_healthy"),
-        "degraded" => t!("modules_ui.health_degraded"),
-        "unavailable" => t!("modules_ui.health_unavailable"),
-        _ => t!("modules_ui.health_disabled"),
-    }
-}
-
-fn category_label(category: &str) -> String {
-    match category {
-        "core" => t!("modules_ui.cat_core"),
-        "ops" => t!("modules_ui.cat_ops"),
-        "storage" => t!("modules_ui.cat_storage"),
-        "container" => t!("modules_ui.cat_container"),
-        "data" => t!("nav.section_data"),
-        "example" => t!("modules_ui.cat_example"),
-        "" => t!("common.unknown"),
-        other => other.to_owned(),
-    }
-}
-
-fn pretty_config(value: &Value) -> SharedString {
-    let target = if value.is_null() {
-        json!({})
-    } else {
-        value.clone()
-    };
-    SharedString::from(serde_json::to_string_pretty(&target).unwrap_or_else(|_| "{}".to_owned()))
-}
-
-// ---------------------------------------------------------------------------
-// 详情与配置弹窗
-// ---------------------------------------------------------------------------
-
-fn detail_modal(state: ModulesState, mod_id: String) -> impl IntoElement {
-    let initial = state
-        .inner
-        .items
-        .with_untracked(|list| list.iter().find(|m| m.id == mod_id).cloned())
-        .unwrap_or_else(|| ModuleView {
-            id: mod_id.clone(),
-            ..ModuleView::default()
-        });
-
-    let current: Signal<ModuleView> = signal(initial.clone());
-    let draft: Signal<SharedString> = signal(pretty_config(&initial.config));
-    let dirty: Signal<bool> = signal(false);
-    let busy: Signal<bool> = signal(false);
-    let loading = signal(true);
-    let disabled = move || loading.get() || busy.get();
-    let modal_error: Signal<Option<String>> = signal(None);
-    let modal_notice: Signal<Option<String>> = signal(None);
-
-    let owner = state.inner.owner;
-    let detail_id = state.inner.detail_id;
-
-    // 打开弹窗时后台拉取最新模块详情
-    {
-        let state_fetch = state.clone();
-        let fetch_id = mod_id.clone();
-        let token = crate::session_token();
-        let csrf = crate::session_csrf();
-        crate::spawn_root(owner, async move {
-            let path = format!("/api/v1/modules/{}", encode_segment(&fetch_id));
-            let result =
-                crate::api_send("GET", &path, None, token.as_deref(), csrf.as_deref()).await;
-            if detail_id.get_untracked().as_deref() != Some(fetch_id.as_str()) {
-                return;
-            }
-            loading.set(false);
-            match result {
-                Ok((status, body)) => match crate::decode_api::<ModuleView>(status, &body) {
-                    Ok(updated) => {
-                        if !dirty.get_untracked() {
-                            draft.set(pretty_config(&updated.config));
-                        }
-                        current.set(updated.clone());
-                        state_fetch.upsert_module(updated);
-                    }
-                    Err(_) => modal_error.set(Some(decode_mapped_error(status, &body))),
-                },
-                Err(message) => modal_error.set(Some(message)),
-            }
-        });
-    }
-
-    let close = move || {
-        if !busy.get_untracked() {
-            detail_id.set(None);
-        }
-    };
-
-    let save = {
-        let state_save = state.clone();
-        let save_id = mod_id.clone();
-        move || {
-            if busy.get_untracked() {
-                return;
-            }
-            let raw = draft.get_untracked();
-            let parsed: Value = match serde_json::from_str(raw.as_ref()) {
-                Ok(v @ Value::Object(_)) => v,
-                Ok(_) => {
-                    modal_notice.set(None);
-                    modal_error.set(Some(t!("modules_ui.err_config_not_object")));
-                    return;
-                }
-                Err(e) => {
-                    modal_notice.set(None);
-                    modal_error.set(Some(t!(
-                        "modules_ui.err_config_invalid_json",
-                        detail = e.to_string()
-                    )));
-                    return;
-                }
-            };
-
-            busy.set(true);
-            modal_error.set(None);
-            modal_notice.set(None);
-            let path = format!("/api/v1/modules/{}/config", encode_segment(&save_id));
-            let body = json!({ "config": parsed });
-            let token = crate::session_token();
-            let csrf = crate::session_csrf();
-            let state_async = state_save.clone();
-
-            crate::spawn_root(owner, async move {
-                let result =
-                    crate::api_send("PUT", &path, Some(&body), token.as_deref(), csrf.as_deref())
-                        .await;
-                busy.set(false);
-                match result {
-                    Ok((status, text)) => match crate::decode_api::<ModuleView>(status, &text) {
-                        Ok(updated) => {
-                            draft.set(pretty_config(&updated.config));
-                            dirty.set(false);
-                            current.set(updated.clone());
-                            state_async.upsert_module(updated);
-                            modal_notice.set(Some(t!("modules_ui.config_saved")));
-                        }
-                        Err(_) => modal_error.set(Some(decode_mapped_error(status, &text))),
-                    },
-                    Err(e) => modal_error.set(Some(e)),
-                }
-            });
-        }
-    };
-
-    let check = {
-        let state_check = state.clone();
-        let check_id = mod_id.clone();
-        move || {
-            if busy.get_untracked() {
-                return;
-            }
-            busy.set(true);
-            modal_error.set(None);
-            modal_notice.set(None);
-            let path = format!("/api/v1/modules/{}/check", encode_segment(&check_id));
-            let token = crate::session_token();
-            let csrf = crate::session_csrf();
-            let state_async = state_check.clone();
-            let check_id_inner = check_id.clone();
-
-            crate::spawn_root(owner, async move {
-                let result =
-                    crate::api_send("POST", &path, None, token.as_deref(), csrf.as_deref()).await;
-                busy.set(false);
-                match result {
-                    Ok((status, text)) => match crate::decode_api::<ModuleHealth>(status, &text) {
-                        Ok(health) => {
-                            let label = health_label(&health.status);
-                            current.update(|m| m.health = health.clone());
-                            state_async.update_health(&check_id_inner, health);
-                            modal_notice.set(Some(t!("modules_ui.notice_checked", status = label)));
-                        }
-                        Err(_) => modal_error.set(Some(decode_mapped_error(status, &text))),
-                    },
-                    Err(e) => modal_error.set(Some(e)),
-                }
-            });
-        }
-    };
-
-    let content = view()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .bg(move || theme().card)
-        .rounded(move || theme().radius)
-        .border_1()
-        .border_color(move || theme().border)
-        .overflow_hidden()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .flex_wrap()
-                .gap(px(12.0))
-                .px(px(20.0))
-                .py(px(14.0))
-                .border_b_1()
-                .border_color(move || theme().border)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(
-                            text(move || {
-                                let m = current.get();
-                                if m.name.is_empty() { m.id } else { m.name }
-                            })
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().card_foreground),
-                        )
-                        .child(
-                            text(move || {
-                                let m = current.get();
-                                format!("{} · v{}", m.id, m.version)
-                            })
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                        )
-                        .child(status_badge(
-                            move || {
-                                if current.get().enabled {
-                                    t!("modules_ui.state_enabled")
-                                } else {
-                                    t!("modules_ui.badge_disabled")
-                                }
-                            },
-                            move || {
-                                if current.get().enabled {
-                                    Tone::Success
-                                } else {
-                                    Tone::Muted
-                                }
-                            },
-                        ))
-                        .child(status_badge(
-                            move || health_label(&current.get().health.status),
-                            move || health_tone(&current.get().health.status),
-                        ))
-                        .child(status_badge(
-                            move || category_label(&current.get().category),
-                            || Tone::Info,
-                        ))
-                        .child(when(
-                            move || current.get().core,
-                            || status_badge(t!("modules_ui.badge_core"), || Tone::Info),
-                        )),
-                )
-                .child(button_secondary_state(
-                    t!("modules_ui.close"),
-                    move || busy.get(),
-                    close,
-                )),
-        )
-        .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .min_w(px(0.0))
-                .child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(12.0))
-                        .p(px(20.0))
-                        .child(when(
-                            move || loading.get(),
-                            || loading_state(t!("common.loading")),
-                        ))
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    text(t!("modules_ui.section_meta"))
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().card_foreground),
-                                )
-                                .child(kv_row(t!("modules_ui.field_category"), move || {
-                                    category_label(&current.get().category)
-                                }))
-                                .child(kv_row(t!("modules_ui.field_supported_os"), move || {
-                                    join_or_unknown(&current.get().supported_os)
-                                }))
-                                .child(kv_row(t!("modules_ui.field_permissions"), move || {
-                                    join_or_unknown(&current.get().permissions)
-                                }))
-                                .child(kv_row(t!("modules_ui.field_route_prefixes"), move || {
-                                    join_or_unknown(&current.get().route_prefixes)
-                                }))
-                                .child(kv_row(t!("modules_ui.field_page_slugs"), move || {
-                                    join_or_unknown(&current.get().page_slugs)
-                                }))
-                                .child(kv_row(t!("modules_ui.field_updated_at"), move || {
-                                    format_ts(current.get().updated_at)
-                                })),
-                        )
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    text(t!("modules_ui.section_health"))
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().card_foreground),
-                                )
-                                .child(kv_row(t!("modules_ui.field_health_status"), move || {
-                                    health_label(&current.get().health.status)
-                                }))
-                                .child(kv_row(t!("modules_ui.field_health_message"), move || {
-                                    let msg = current.get().health.message;
-                                    if msg.trim().is_empty() {
-                                        t!("common.unknown")
-                                    } else {
-                                        msg
-                                    }
-                                }))
-                                .child(kv_row(
-                                    t!("modules_ui.field_health_checked_at"),
-                                    move || format_ts(current.get().health.checked_at),
-                                )),
-                        )
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .w_full()
-                                        .flex_wrap()
-                                        .gap(px(6.0))
-                                        .child(
-                                            text(t!("modules_ui.section_config"))
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || theme().card_foreground),
-                                        )
-                                        .child(
-                                            text(t!("modules_ui.config_hint"))
-                                                .text_size(px(11.0))
-                                                .text_color(move || theme().muted_foreground),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .h(px(220.0))
-                                        .overflow_hidden()
-                                        .rounded(px(8.0))
-                                        .border_1()
-                                        .border_color(move || theme().border)
-                                        .child(
-                                            editor()
-                                                .w_full()
-                                                .h_full()
-                                                .language("json")
-                                                .auto_focus(false)
-                                                .line_numbers(true)
-                                                .soft_wrap(false)
-                                                .read_only(disabled)
-                                                .value(move || draft.get())
-                                                .on_change(move |v: &SharedString| {
-                                                    draft.set(v.clone());
-                                                    dirty.set(true);
-                                                }),
-                                        ),
-                                )
-                                .child(when(
-                                    move || modal_error.with(Option::is_some),
-                                    move || {
-                                        inline_alert(
-                                            move || modal_error.get().unwrap_or_default(),
-                                            || Tone::Danger,
-                                        )
-                                    },
-                                ))
-                                .child(when(
-                                    move || modal_notice.with(Option::is_some),
-                                    move || {
-                                        inline_alert(
-                                            move || modal_notice.get().unwrap_or_default(),
-                                            || Tone::Success,
-                                        )
-                                    },
-                                )),
-                        ),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .w_full()
-                .flex_wrap()
-                .gap(px(8.0))
-                .px(px(20.0))
-                .py(px(12.0))
-                .border_t_1()
-                .border_color(move || theme().border)
-                .child(button_secondary_state(
-                    t!("modules_ui.btn_check"),
-                    disabled,
-                    check,
-                ))
-                .child(button_secondary_state(
-                    t!("modules_ui.close"),
-                    move || busy.get(),
-                    close,
-                ))
-                .child(button_primary_state(
-                    move || {
-                        if busy.get() {
-                            t!("infra4_processing")
-                        } else {
-                            t!("modules_ui.btn_save_config")
-                        }
-                    },
-                    disabled,
-                    save,
-                )),
-        );
-
-    modal(720.0, content, close)
-}
-
-// ---------------------------------------------------------------------------
-// 模块卡片
-// ---------------------------------------------------------------------------
-
-fn module_card(state: ModulesState, item: ReadSignal<ModuleView>) -> impl IntoElement {
-    let mod_id = item.get_untracked().id;
-    let busy_ids = state.inner.busy_ids;
-    let detail_id_sig = state.inner.detail_id;
-
-    let state_enable = state.clone();
-    let disable_id = state.inner.disable_id;
-    let disable_error = state.inner.disable_error;
-    let state_check = state.clone();
-
-    let id_enable = mod_id.clone();
-    let id_disable = mod_id.clone();
-    let id_check = mod_id.clone();
-    let id_detail = mod_id.clone();
-
-    let is_busy = move || item.with(|m| busy_ids.with(|set| set.contains(&m.id)));
-
-    card()
-        .w_full()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .min_w(px(0.0))
-                        .gap(px(8.0))
-                        .child(
-                            text(move || {
-                                let m = item.get();
-                                if m.name.is_empty() { m.id } else { m.name }
-                            })
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().card_foreground),
-                        )
-                        .child(copyable_value(mod_id, &t!("platform5_id")))
-                        .child(status_badge(
-                            move || format!("v{}", item.get().version),
-                            || Tone::Muted,
-                        ))
-                        .child(status_badge(
-                            move || category_label(&item.get().category),
-                            || Tone::Info,
-                        ))
-                        .child(when(
-                            move || item.get().core,
-                            || status_badge(t!("modules_ui.badge_core"), || Tone::Info),
-                        )),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(status_badge(
-                            move || {
-                                if item.get().enabled {
-                                    t!("modules_ui.state_enabled")
-                                } else {
-                                    t!("modules_ui.badge_disabled")
-                                }
-                            },
-                            move || {
-                                if item.get().enabled {
-                                    Tone::Success
-                                } else {
-                                    Tone::Danger
-                                }
-                            },
-                        ))
-                        .child(status_badge(
-                            move || health_label(&item.get().health.status),
-                            move || health_tone(&item.get().health.status),
-                        )),
-                ),
-        )
-        .child(
-            text(move || item.get().description)
-                .w_full()
-                .min_w(px(0.0))
-                .text_size(px(13.0))
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(when(
-            move || item.with(|m| !m.dependencies.is_empty()),
-            move || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(4.0))
-                    .child(
-                        text(t!("modules_ui.field_deps"))
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                    )
-                    .child(
-                        text(move || item.with(|m| m.dependencies.join(", ")))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || theme().foreground),
-                    )
-            },
-        ))
-        .child(when(
-            move || item.with(|m| !m.health.message.trim().is_empty() || m.health.checked_at > 0),
-            move || {
-                text(move || {
-                    let h = item.get().health;
-                    let checked = if h.checked_at > 0 {
-                        format!(" · {}", format_ts(h.checked_at))
-                    } else {
-                        String::new()
-                    };
-                    if h.message.trim().is_empty() {
-                        t!("modules_ui.checked_at_only", time = format_ts(h.checked_at))
-                    } else {
-                        format!("{}{checked}", h.message)
-                    }
-                })
-                .w_full()
-                .min_w(px(0.0))
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground)
-            },
-        ))
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(when(
-                    move || item.get().core,
-                    move || {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(8.0))
-                            .child(button_danger_outline(
-                                t!("modules_ui.btn_disable"),
-                                || true,
-                                || {},
-                            ))
-                            .child(
-                                text(t!("modules_ui.hint_core_locked"))
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                    },
-                ))
-                .child(when(
-                    move || {
-                        let m = item.get();
-                        !m.core && m.enabled
-                    },
-                    move || {
-                        let id = id_disable.clone();
-                        button_danger_outline(t!("modules_ui.btn_disable"), is_busy, move || {
-                            disable_error.set(None);
-                            disable_id.set(Some(id.clone()));
-                        })
-                    },
-                ))
-                .child(when(
-                    move || {
-                        let m = item.get();
-                        !m.core && !m.enabled
-                    },
-                    move || {
-                        let s = state_enable.clone();
-                        let id = id_enable.clone();
-                        button_primary_state(t!("modules_ui.btn_enable"), is_busy, move || {
-                            s.toggle_module(id.clone(), true)
-                        })
-                        .h(px(30.0))
-                        .px(px(12.0))
-                    },
-                ))
-                .child({
-                    let s = state_check.clone();
-                    let id = id_check.clone();
-                    button_secondary_state(t!("modules_ui.btn_check"), is_busy, move || {
-                        s.check_module(id.clone())
-                    })
-                    .h(px(30.0))
-                    .px(px(10.0))
-                })
-                .child({
-                    let id = id_detail.clone();
-                    button_secondary_state(
-                        t!("modules_ui.btn_detail"),
-                        || false,
-                        move || detail_id_sig.set(Some(id.clone())),
-                    )
-                    .h(px(30.0))
-                    .px(px(10.0))
-                })
-                .child(when(is_busy, || {
-                    status_badge(t!("infra4_processing"), || Tone::Info)
-                })),
-        )
-}
-
-fn disable_modal(state: ModulesState, id: String) -> impl IntoElement {
-    let target = state.inner.disable_id;
-    let busy_ids = state.inner.busy_ids;
-    let error = state.inner.disable_error;
-    let name = state.inner.items.with_untracked(|items| {
-        items
-            .iter()
-            .find(|item| item.id == id)
-            .map_or_else(|| id.clone(), |item| item.name.clone())
-    });
-    let busy = move || {
-        target.with(|target| {
-            target
-                .as_ref()
-                .is_some_and(|id| busy_ids.with(|ids| ids.contains(id)))
-        })
-    };
-    let close = move || {
-        if !busy() {
-            target.set(None);
-        }
-    };
-    let body = view()
-        .w_full()
-        .flex_col()
-        .gap(px(8.0))
-        .child(inline_alert(
-            t!("platform5_module_disable_scope", name = name),
-            || Tone::Danger,
-        ))
-        .child(dynamic(move || {
-            error.get().map(crate::ui_layout::error_state)
-        }));
-    let footer = crate::ui_layout::action_group()
-        .child(button_secondary_state(t!("common.cancel"), busy, close))
-        .child(danger_confirmation(
-            t!("modules_ui.btn_disable"),
-            busy,
-            move || state.toggle_module(id.clone(), false),
-        ));
-    modal_frame(
-        ModalFrame::new(
-            t!("platform5_module_disable_title"),
-            440.0,
-            Rc::new(close),
-            body,
-        )
-        .footer(footer),
-    )
-}
-
-// ---------------------------------------------------------------------------
-// 公共组件：已停用模块守卫卡片
-// ---------------------------------------------------------------------------
 
 fn install_app_id(slug: &str) -> Option<&'static str> {
     match slug {
@@ -1291,8 +366,8 @@ pub fn module_disabled_card(
                 .items_center()
                 .p(px(28.0))
                 .gap(px(14.0))
-                .child(status_badge(t!("modules_ui.badge_disabled"), || {
-                    Tone::Muted
+                .child(when(has_module, || {
+                    status_badge(t!("modules_ui.badge_disabled"), || Tone::Danger)
                 }))
                 .child(
                     text(move || {
@@ -1418,7 +493,11 @@ pub fn module_disabled_card(
                     .flex_row()
                     .gap(px(8.0))
                     .justify_end()
-                    .child(button_secondary(t!("modules_ui.close"), move || cancel()))
+                    .child(button_secondary_state(
+                        t!("modules_ui.close"),
+                        move || install_busy.get(),
+                        move || cancel(),
+                    ))
                     .child(button_primary_state(
                         move || {
                             if install_busy.get() {
@@ -1476,239 +555,6 @@ pub fn module_disabled_card(
                 .into_element()
             },
         ))
-}
-
-// ---------------------------------------------------------------------------
-// 模块管理中心页面
-// ---------------------------------------------------------------------------
-
-const CATEGORIES: [(&str, &str); 7] = [
-    ("", "modules_ui.cat_all"),
-    ("core", "modules_ui.cat_core"),
-    ("ops", "modules_ui.cat_ops"),
-    ("storage", "modules_ui.cat_storage"),
-    ("container", "modules_ui.cat_container"),
-    ("data", "nav.section_data"),
-    ("example", "modules_ui.cat_example"),
-];
-
-pub fn modules_page(state: ModulesState) -> impl IntoElement {
-    let items = state.inner.items;
-    let loading = state.inner.loading;
-    let error = state.inner.error;
-    let notice = state.inner.notice;
-    let search = state.inner.search;
-    let category = state.inner.category;
-    let detail_id = state.inner.detail_id;
-
-    if !state.inner.loaded.get_untracked() && !state.inner.loading.get_untracked() {
-        state.load();
-    }
-
-    let refresh_state = state.clone();
-    let empty_refresh = state.clone();
-    let list_state = state.clone();
-    let modal_state = state.clone();
-    let disable_id = state.inner.disable_id;
-
-    let filtered_items = move || {
-        let q = search.get().trim().to_ascii_lowercase();
-        let cat = category.get();
-        items
-            .get()
-            .into_iter()
-            .filter(|m| {
-                let cat_match = match cat {
-                    "" => true,
-                    "core" => m.core || m.category == "core",
-                    other => m.category == other,
-                };
-                let q_match = q.is_empty()
-                    || m.name.to_ascii_lowercase().contains(&q)
-                    || m.id.to_ascii_lowercase().contains(&q)
-                    || m.description.to_ascii_lowercase().contains(&q);
-                cat_match && q_match
-            })
-            .collect::<Vec<_>>()
-    };
-
-    let summary = dynamic(move || {
-        let list = items.get();
-        if list.is_empty() {
-            return if loading.get() {
-                view().child(td_muted(t!("platform3_modules_loading_summary")))
-            } else {
-                view()
-            };
-        }
-        let total = list.len();
-        let enabled = list.iter().filter(|m| m.enabled).count();
-        let disabled = total.saturating_sub(enabled);
-        let degraded = list
-            .iter()
-            .filter(|m| m.health.status == "degraded")
-            .count();
-        let unavailable = list
-            .iter()
-            .filter(|m| m.health.status == "unavailable")
-            .count();
-        let mut row = view()
-            .w_full()
-            .min_w(px(0.0))
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .child(status_badge(
-                format!("{} {}", t!("nav.modules"), total),
-                || Tone::Info,
-            ))
-            .child(status_badge(
-                format!("{} {}", t!("modules_ui.state_enabled"), enabled),
-                || Tone::Success,
-            ))
-            .child(status_badge(
-                format!("{} {}", t!("modules_ui.badge_disabled"), disabled),
-                || Tone::Danger,
-            ));
-        if degraded > 0 {
-            row = row.child(status_badge(
-                format!("{} {}", t!("modules_ui.health_degraded"), degraded),
-                || Tone::Warning,
-            ));
-        }
-        if unavailable > 0 {
-            row = row.child(status_badge(
-                format!("{} {}", t!("modules_ui.health_unavailable"), unavailable),
-                || Tone::Danger,
-            ));
-        }
-        row
-    });
-
-    view()
-        .flex_1()
-        .flex_col()
-        .w_full()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .child(crate::ui_layout::page_shell(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(12.0))
-                .child(crate::ui_layout::toolbar(
-                    summary,
-                    crate::ui_layout::action_group().child(button_secondary_state(
-                        working_label(t!("common.refresh"), move || loading.get()),
-                        move || loading.get(),
-                        move || refresh_state.load(),
-                    )),
-                ))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(10.0))
-                        .child(
-                            view()
-                                .w(move || px(280.0_f32.min((window().width.0 - 64.0).max(160.0))))
-                                .max_w_full()
-                                .child(text_field(
-                                    t!("modules_ui.search_placeholder"),
-                                    search,
-                                    move |v| search.set(v),
-                                )),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .children(CATEGORIES.iter().map(|&(val, label_key)| {
-                                    filter_chip(
-                                        t!(label_key),
-                                        move || category.get() == val,
-                                        move || category.set(val),
-                                    )
-                                })),
-                        ),
-                )
-                .child(when(
-                    move || error.with(Option::is_some),
-                    move || inline_alert(move || error.get().unwrap_or_default(), || Tone::Danger),
-                ))
-                .child(when(
-                    move || notice.with(Option::is_some),
-                    move || {
-                        inline_alert(move || notice.get().unwrap_or_default(), || Tone::Success)
-                    },
-                ))
-                .child(dynamic(move || {
-                    if loading.get() && items.with(Vec::is_empty) {
-                        return Some(loading_state(t!("platform3_modules_loading")).into_element());
-                    }
-                    if error.with(Option::is_some) || !filtered_items().is_empty() {
-                        return None;
-                    }
-                    if items.with(|list| !list.is_empty()) {
-                        return Some(
-                            empty_state(
-                                t!("modules_ui.empty"),
-                                Some(t!("platform3_modules_empty_desc")),
-                                Some(
-                                    button_secondary_state(
-                                        t!("platform3_modules_clear_filters"),
-                                        move || {
-                                            search.with(|v| !v.is_empty())
-                                                || category.with(|v| !v.is_empty())
-                                        },
-                                        move || {
-                                            search.set(String::new());
-                                            category.set("");
-                                        },
-                                    )
-                                    .into_element(),
-                                ),
-                            )
-                            .into_element(),
-                        );
-                    }
-                    let reload = empty_refresh.clone();
-                    Some(
-                        empty_state(
-                            t!("modules_ui.empty"),
-                            Some(t!("platform3_modules_no_modules_desc")),
-                            Some(
-                                button_secondary_state(
-                                    t!("platform3_modules_refresh"),
-                                    move || loading.get(),
-                                    move || reload.load(),
-                                )
-                                .into_element(),
-                            ),
-                        )
-                        .into_element(),
-                    )
-                }))
-                .child(view().w_full().flex_col().gap(px(12.0)).child(each(
-                    filtered_items,
-                    |m: &ModuleView| m.id.clone(),
-                    move |item: ReadSignal<ModuleView>, _| module_card(list_state.clone(), item),
-                ))),
-        ))
-        .child(dynamic(move || {
-            detail_id
-                .get()
-                .map(|id| detail_modal(modal_state.clone(), id))
-        }))
-        .child(dynamic(move || {
-            disable_id.get().map(|id| disable_modal(state.clone(), id))
-        }))
 }
 
 #[cfg(test)]
@@ -1794,65 +640,6 @@ mod tests {
                 format!("{}（存在依赖）", t!("modules_ui.err_has_dependents"))
             );
         });
-    }
-
-    #[component]
-    fn ModulesSurface() -> impl IntoElement {
-        let state = ModulesState::new();
-        state.inner.loaded.set(true);
-        state.inner.items.set(vec![
-            ModuleView {
-                id: "auth".into(),
-                name: "核心认证".into(),
-                core: true,
-                enabled: true,
-                version: "1.0".into(),
-                ..Default::default()
-            },
-            ModuleView {
-                id: "ops".into(),
-                name: "运维模块".into(),
-                category: "ops".into(),
-                enabled: false,
-                version: "1.0".into(),
-                ..Default::default()
-            },
-        ]);
-        view().flex_1().child(modules_page(state))
-    }
-
-    #[test]
-    fn modules_page_renders_actions_and_filters() {
-        let size = Size::new(Points(1280.), Points(800.));
-        let mut core = Core::new(ApproxTextEngine, size);
-        core.set_environment(Environment {
-            os: Os::Web,
-            window: size,
-            ..Default::default()
-        });
-        core.mount_root(&Root::new::<ModulesSurface>(|| ()));
-        let init = core.commit().unwrap().items;
-        for label in [
-            "核心认证",
-            "运维模块",
-            "modules_ui.btn_enable",
-            "modules_ui.btn_disable",
-            "modules_ui.hint_core_locked",
-            "modules_ui.btn_check",
-            "modules_ui.btn_detail",
-        ] {
-            assert!(has_text(&init, label), "missing {label}");
-        }
-        let core_item = text_node(&init, "核心认证");
-        let ops_item = text_node(&init, "运维模块");
-        let mut mounted = init;
-        let changed = press(&mut core, &mounted, "modules_ui.cat_ops");
-        mounted.extend(changed);
-        assert!(core.measure(core_item).is_none());
-        assert!(core.measure(ops_item).is_some());
-        let changed = press(&mut core, &mounted, "modules_ui.cat_all");
-        assert!(has_text(&changed, "核心认证"));
-        assert!(core.measure(ops_item).is_some());
     }
 
     #[component]

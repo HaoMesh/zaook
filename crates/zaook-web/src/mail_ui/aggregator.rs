@@ -21,11 +21,6 @@ use crate::ui_layout::{
 };
 
 const API: &str = "/api/v1/mail";
-const DRAFT_DELETED_LABEL: &str = "草稿已删除";
-const NEVER_SYNCED_LABEL: &str = "尚未同步";
-const SYNC_STATUS_LABEL: &str = "同步状态";
-const NO_SUBJECT_LABEL: &str = "(无主题)";
-const DRAFTS_EMPTY_DESC: &str = "点击「写邮件」创建新草稿。";
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -821,7 +816,7 @@ impl AggState {
                 MailAction::DeleteDraft(id, _) => (
                     format!("{API}/drafts/{id}"),
                     true,
-                    DRAFT_DELETED_LABEL.into(),
+                    nsh_core::t!("platform6_mail_draft_deleted"),
                 ),
                 MailAction::CancelOutbox(id, _) => (
                     format!("{API}/outbox/{id}/cancel"),
@@ -1481,7 +1476,7 @@ fn summary_badges(state: AggState, scope: AggScope) -> AnyElement {
                 if pending > 0 {
                     row = row.child(status_badge(
                         format!("{} {}", t("mailagg_ui.status_queued"), pending),
-                        || Tone::Info,
+                        || Tone::Warning,
                     ));
                 }
                 if failed > 0 {
@@ -1701,7 +1696,7 @@ fn message_list(state: AggState, compact: bool) -> View {
                             let active = selected_id == Some(id);
                             let raw_subject = m.subject.trim();
                             let subject = if raw_subject.is_empty() {
-                                "(无主题)".to_string()
+                                nsh_core::t!("platform6_mail_no_subject")
                             } else {
                                 raw_subject.to_string()
                             };
@@ -1715,7 +1710,7 @@ fn message_list(state: AggState, compact: bool) -> View {
                                 marks.push('★');
                             }
                             if m.has_attachments {
-                                marks.push_str("附件");
+                                marks.push_str(&nsh_core::t!("platform6_mail_attachment"));
                             }
                             if compact {
                                 if !marks.is_empty() {
@@ -2045,7 +2040,7 @@ fn drafts_body(state: AggState) -> View {
                     if items.is_empty() {
                         return empty_state(
                             t("mailagg_ui.drafts_empty"),
-                            Some(DRAFTS_EMPTY_DESC.to_string()),
+                            Some(nsh_core::t!("platform6_mail_drafts_empty_desc")),
                             Some(compose_button(state).into_element()),
                         );
                     }
@@ -2060,7 +2055,7 @@ fn drafts_body(state: AggState) -> View {
 fn draft_row(state: AggState, d: Draft) -> View {
     let id = d.id;
     let subject = if d.subject.trim().is_empty() {
-        NO_SUBJECT_LABEL.to_string()
+        nsh_core::t!("platform6_mail_no_subject")
     } else {
         d.subject.clone()
     };
@@ -2098,7 +2093,7 @@ fn draft_row(state: AggState, d: Draft) -> View {
                 .justify_end()
                 .child(button_secondary_state(
                     t("mailagg_ui.open_draft"),
-                    move || !can_compose(),
+                    move || state.busy.get() || !can_compose(),
                     move || {
                         let ed = ComposeEditor::new(d.account_id, Some(&d), None);
                         state.dialog.set(Some(AggDialog::Compose(ed)));
@@ -2172,15 +2167,16 @@ fn outbox_row(state: AggState, item: OutboxItem) -> View {
     let is_failed = item.status == "failed";
     let can_cancel = item.can_cancel;
     let (status, tone) = match item.status.as_str() {
-        "queued" => (t("mailagg_ui.status_queued"), Tone::Info),
+        "queued" => (t("mailagg_ui.status_queued"), Tone::Warning),
         "sending" => (t("mailagg_ui.status_sending"), Tone::Info),
         "accepted" => (t("mailagg_ui.status_accepted"), Tone::Success),
         "failed" => (t("mailagg_ui.status_failed"), Tone::Danger),
         "unknown" => (t("mailagg_ui.status_unknown"), Tone::Warning),
-        _ => (t("mailagg_ui.status_canceled"), Tone::Muted),
+        "canceled" => (t("mailagg_ui.status_canceled"), Tone::Muted),
+        _ => (nsh_core::t!("platform6_unknown"), Tone::Muted),
     };
     let subject = if item.subject.trim().is_empty() {
-        NO_SUBJECT_LABEL.to_string()
+        nsh_core::t!("platform6_mail_no_subject")
     } else {
         item.subject.clone()
     };
@@ -2278,7 +2274,7 @@ fn accounts_body(state: AggState) -> View {
                             view()
                                 .min_w(px(0.0))
                                 .max_w(px(260.0))
-                                .child(th(SYNC_STATUS_LABEL)),
+                                .child(th(nsh_core::t!("platform6_mail_sync_status"))),
                         )
                         .child(
                             view()
@@ -2330,7 +2326,10 @@ fn account_row(state: AggState, acc: Account) -> View {
     } else if synced {
         sync_cell = sync_cell.child(status_badge(t("mailagg_ui.sync_ok"), || Tone::Success));
     } else {
-        sync_cell = sync_cell.child(status_badge(NEVER_SYNCED_LABEL, || Tone::Muted));
+        sync_cell = sync_cell.child(status_badge(
+            nsh_core::t!("platform6_mail_never_synced"),
+            || Tone::Muted,
+        ));
     }
     let provider_empty = provider.is_empty();
     table_row()
@@ -2366,7 +2365,7 @@ fn account_row(state: AggState, acc: Account) -> View {
         .child(sync_cell.child(view().child(if enabled {
             status_badge(t("mailagg_ui.enabled"), || Tone::Success)
         } else {
-            status_badge(t("mailagg_ui.disabled"), || Tone::Muted)
+            status_badge(t("mailagg_ui.disabled"), || Tone::Danger)
         })))
         .child(
             action_group()

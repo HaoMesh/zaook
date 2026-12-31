@@ -16,9 +16,9 @@ use crate::approvals_ui::{
     pending_expiry, preview_block, render_approval_params, reviewable_write,
 };
 use crate::hub_ui::{
-    ConnectionChoice, Connector, Skill, Tool, classification_label, classification_tone,
-    copyable_value, danger_confirmation, is_write, muted_text, paragraph, pre_text, run_status,
-    stamp, working_label,
+    ConnectionChoice, Connector, Skill, Tool, classification_view, copyable_value,
+    danger_confirmation, is_write, muted_text, paragraph, pre_text, run_status, stamp,
+    working_label,
 };
 use crate::icons::{Icon, ui_icon};
 use crate::ui::{
@@ -150,7 +150,7 @@ impl Catalog {
                 .unwrap_or_else(|| "local".into())
         };
         Config {
-            name: "日常巡检".into(),
+            name: t!("platform6_bot_preset"),
             description: String::new(),
             enabled: true,
             runtime,
@@ -404,6 +404,7 @@ struct TriggerRun {
 enum Dialog {
     BotEditor(Option<Bot>),
     BotDelete(i64, String),
+    BotDisable(i64, Config),
     SessionCreate(i64),
     SessionRename(Session),
     SessionDelete(Session),
@@ -633,7 +634,7 @@ impl Console {
                 .iter()
                 .all(|r| r.belongs_to(bot, Some(&history.session)))
         {
-            return Err("会话已变化，请重新载入。".into());
+            return Err(t!("platform6_bot_validate_history"));
         }
         Ok(())
     }
@@ -899,7 +900,11 @@ impl Console {
                 };
                 if value.is_empty() {
                     if param.required {
-                        return Err(format!("请填写「{}」的必填参数：{label}", tool.title));
+                        return Err(t!(
+                            "platform6_bot_collect_tool_params",
+                            title = tool.title,
+                            label = label
+                        ));
                     }
                     continue;
                 }
@@ -907,7 +912,7 @@ impl Console {
                     && !param.options.is_empty()
                     && !param.options.iter().any(|o| o == value)
                 {
-                    return Err(format!("参数「{label}」的取值无效"));
+                    return Err(t!("platform6_bot_collect_tool_params_2", label = label));
                 }
                 values.insert(
                     param.name.clone(),
@@ -936,7 +941,7 @@ impl Console {
         }
         let task = self.task.get_untracked();
         let content = if task.trim().is_empty() {
-            "巡检所选项目".to_string()
+            t!("platform6_bot_inspect")
         } else {
             task.trim().to_string()
         };
@@ -979,7 +984,10 @@ impl Console {
         self.request(async move {
             let id = match self.current.with_untracked(|s| s.as_ref().map(|s| s.id)) {
                 Some(id) => id,
-                None => self.create_session(bot, "日常巡检").await?,
+                None => {
+                    let title = t!("platform6_bot_preset");
+                    self.create_session(bot, &title).await?
+                }
             };
             let run: Run =
                 crate::api_post_authed(&format!("{SESSIONS}/{id}/messages"), &body).await?;
@@ -1000,7 +1008,7 @@ impl Console {
                 .find(|bot| Some(bot.id) == self.bot.get())?;
             let fixed = self.runbook.get();
             if !fixed.is_empty() && !bot.config.skills.contains(&fixed) {
-                return Some("请在「编辑 Bot」启用此技能，并授权全部步骤。".into());
+                return Some(t!("platform6_bot_selection_error"));
             }
             self.tools.with(|tools| {
                 let missing: Vec<_> = tools
@@ -1015,9 +1023,9 @@ impl Console {
                     })
                     .collect();
                 (!missing.is_empty()).then(|| {
-                    format!(
-                        "缺少工具授权：{}。请编辑 Bot 后再运行。",
-                        missing.join("、")
+                    t!(
+                        "platform6_bot_selection_error_2",
+                        values = missing.join("、")
                     )
                 })
             })
@@ -1112,8 +1120,7 @@ impl Console {
                 self.confirm_approval.set(None);
                 self.error.set(Some(
                     availability_message(availability)
-                        .unwrap_or("审批已过期或失效，请刷新后重新申请。")
-                        .into(),
+                        .unwrap_or_else(|| t!("platform6_bot_decide_approval")),
                 ));
                 return;
             }
@@ -1222,11 +1229,11 @@ impl Console {
     fn add_memory(self) {
         let content = self.mem_content.get_untracked().trim().to_string();
         if content.is_empty() {
-            self.error.set(Some("请填写记忆内容。".into()));
+            self.error.set(Some(t!("platform6_bot_add_memory_error")));
             return;
         }
         if content.chars().count() > 2000 {
-            self.error.set(Some("记忆内容不能超过 2000 字。".into()));
+            self.error.set(Some(t!("platform6_bot_add_memory_error_2")));
             return;
         }
         let Some(bot) = self.bot.get_untracked() else {
@@ -1296,12 +1303,9 @@ impl Console {
             let result: TriggerRun =
                 crate::api_post_authed(&format!("{TRIGGERS}/{id}/run"), &json!({})).await?;
             let (message, ok) = match (result.run_id, result.skipped) {
-                (Some(run_id), _) => (
-                    format!("已发起运行 #{run_id}，可在工作台对应会话查看。"),
-                    true,
-                ),
-                (None, Some(reason)) => (format!("未发起运行：{reason}"), false),
-                (None, None) => ("未发起运行".into(), false),
+                (Some(run_id), _) => (t!("platform6_bot_run_trigger", run_id = run_id), true),
+                (None, Some(reason)) => (t!("platform6_bot_run_trigger_2", reason = reason), false),
+                (None, None) => (t!("platform6_bot_run_trigger_3"), false),
             };
             self.trigger_note.set(Some((id, message, ok)));
             if let Some(bot) = self.bot.get_untracked() {
@@ -1357,19 +1361,19 @@ fn param_default(tool: &str, name: &str) -> &'static str {
 
 fn runtime_label(runtime: &str) -> String {
     match runtime {
-        "local" => "本地巡检".into(),
-        "llm" => "AI 摘要 · 模型连接".into(),
-        other => format!("隔离 CLI · {other}"),
+        "local" => t!("platform6_bot_runtime_label_local"),
+        "llm" => t!("platform6_bot_runtime_label_llm"),
+        other => t!("platform6_bot_runtime_label", other = other),
     }
 }
 
-fn memory_kind_label(kind: &str) -> &'static str {
+fn memory_kind_label(kind: &str) -> String {
     match kind {
-        "fact" => "事实",
-        "preference" => "偏好",
-        "summary" => "摘要",
-        "instruction" => "指令",
-        _ => "记忆",
+        "fact" => t!("platform6_bot_memory_kind_label_fact"),
+        "preference" => t!("platform6_bot_memory_kind_label_preference"),
+        "summary" => t!("platform6_bot_memory_kind_label_summary"),
+        "instruction" => t!("platform6_bot_memory_kind_label_instruction"),
+        _ => t!("platform6_bot_memory_kind_label"),
     }
 }
 
@@ -1380,77 +1384,80 @@ fn memory_kind_tone(kind: &str) -> Tone {
     }
 }
 
-fn trigger_kind_label(kind: &str) -> &'static str {
+fn trigger_kind_label(kind: &str) -> String {
     match kind {
-        "interval" => "定时",
-        "health" => "健康检查",
-        _ => "未知",
+        "interval" => t!("platform6_bot_trigger_kind_label_interval"),
+        "health" => t!("platform6_bot_trigger_kind_label_health"),
+        _ => t!("platform6_unknown"),
     }
 }
 
-fn condition_label(condition: &str) -> &'static str {
+fn condition_label(condition: &str) -> String {
     match condition {
-        "any_critical" => "仅严重",
-        _ => "任意警告或严重",
+        "any_critical" => t!("platform6_bot_condition_label_any_critical"),
+        _ => t!("platform6_bot_condition_label"),
     }
 }
 
 fn duration_label(secs: i64) -> String {
     if secs >= 3600 && secs % 3600 == 0 {
-        format!("{} 小时", secs / 3600)
+        t!("platform6_bot_duration_label", value = secs / 3600)
     } else if secs >= 60 && secs % 60 == 0 {
-        format!("{} 分钟", secs / 60)
+        t!("platform6_bot_duration_label_2", value = secs / 60)
     } else {
-        format!("{secs} 秒")
+        t!("platform6_bot_duration_label_3", secs = secs)
     }
 }
 
-fn call_status(status: &str) -> (&'static str, Tone) {
+fn call_status(status: &str) -> (String, Tone) {
     match status {
-        "succeeded" => ("成功", Tone::Success),
-        "failed" => ("失败", Tone::Danger),
-        "unknown" => ("未知", Tone::Muted),
-        "needs_approval" => ("待审批", Tone::Warning),
-        "denied" => ("已拒绝", Tone::Danger),
-        "cancelled" => ("已取消", Tone::Muted),
-        "running" => ("运行中", Tone::Info),
-        _ => ("未知", Tone::Muted),
+        "succeeded" => (t!("rbac.login_result_success"), Tone::Success),
+        "failed" => (t!("platform6_status_failed"), Tone::Danger),
+        "unknown" => (t!("platform6_unknown"), Tone::Muted),
+        "needs_approval" => (
+            t!("platform6_agents_merge_status_label_awaiting_approval"),
+            Tone::Warning,
+        ),
+        "denied" => (t!("platform6_status_denied"), Tone::Danger),
+        "cancelled" => (t!("platform6_status_canceled"), Tone::Muted),
+        "running" => (t!("platform6_status_running"), Tone::Success),
+        _ => (t!("platform6_unknown"), Tone::Muted),
     }
 }
 
 fn event_label(kind: &str) -> String {
     match kind {
-        "step" => "步骤".into(),
-        "tool_result" => "步骤结果".into(),
-        "runbook" => "固定 Runbook".into(),
-        "share_history" => "历史授权范围".into(),
-        "summary" => "模型摘要".into(),
+        "step" => t!("platform6_bot_event_label_step"),
+        "tool_result" => t!("platform6_bot_event_label_tool_result"),
+        "runbook" => t!("platform6_bot_event_label_runbook"),
+        "share_history" => t!("platform6_bot_event_label_share_history"),
+        "summary" => t!("platform6_bot_event_label_summary"),
         "webhook" => "Webhook".into(),
-        "cancelled" => "取消".into(),
-        "approval_invalid" => "审批失效".into(),
-        "denied" => "拒绝".into(),
-        "approval" => "审批".into(),
-        "approval_decision" => "审批决定".into(),
-        "tool" => "工具".into(),
-        "memory" => "记忆".into(),
-        "error" => "错误".into(),
-        "info" => "信息".into(),
-        "" => "事件".into(),
+        "cancelled" => t!("common.cancel"),
+        "approval_invalid" => t!("platform6_bot_event_label_approval_invalid"),
+        "denied" => t!("intercept.deny"),
+        "approval" => t!("platform6_bot_event_label_approval"),
+        "approval_decision" => t!("platform6_bot_event_label_approval_decision"),
+        "tool" => t!("platform6_approval_pending_card_8"),
+        "memory" => t!("platform6_bot_memory_kind_label"),
+        "error" => t!("platform6_bot_event_label_error"),
+        "info" => t!("platform6_bot_event_label_info"),
+        "" => t!("platform6_bot_event_label"),
         other => other.to_string(),
     }
 }
 
 fn trigger_label(run: &Run) -> String {
     if run.webhook() {
-        return "Webhook 触发".into();
+        return t!("platform6_bot_trigger_label");
     }
     if let Some(old) = run.retry_of {
-        return format!("重试 #{old}");
+        return t!("platform6_bot_trigger_label_2", old = old);
     }
     match run.trigger.as_str() {
-        "schedule" => "定时触发".into(),
-        "health" => "健康触发".into(),
-        "manual" | "" => "手动".into(),
+        "schedule" => t!("platform6_bot_trigger_label_schedule"),
+        "health" => t!("platform6_bot_trigger_label_health"),
+        "manual" | "" => t!("platform6_bot_trigger_label_3"),
         other => other.to_string(),
     }
 }
@@ -1480,9 +1487,9 @@ fn trigger_payload(
 
 fn trigger_summary(trigger: &Trigger, catalog: &Catalog) -> String {
     match trigger.kind.as_str() {
-        "interval" => format!(
-            "每 {} 运行一次",
-            duration_label(trigger.interval_secs.unwrap_or(0))
+        "interval" => t!(
+            "platform6_bot_trigger_summary_interval",
+            value = duration_label(trigger.interval_secs.unwrap_or(0))
         ),
         "health" => {
             let names: Vec<String> = trigger
@@ -1497,11 +1504,11 @@ fn trigger_summary(trigger: &Trigger, catalog: &Catalog) -> String {
                         .unwrap_or_else(|| id.clone())
                 })
                 .collect();
-            format!(
-                "检查 {} 项（{}）· {}时触发",
-                trigger.check_ids.len(),
-                names.join("、"),
-                condition_label(&trigger.condition)
+            t!(
+                "platform6_bot_trigger_summary",
+                count = trigger.check_ids.len(),
+                values = names.join("、"),
+                value = condition_label(&trigger.condition)
             )
         }
         _ => String::new(),
@@ -1517,7 +1524,7 @@ fn grouped_tools(catalog: &Catalog) -> Vec<(String, String, Vec<&Tool>)> {
     for tool in &catalog.tools {
         if !order.iter().any(|(id, _)| id == &tool.connector) {
             let name = if tool.connector.is_empty() {
-                "其他".to_string()
+                t!("platform6_bot_grouped_tools")
             } else {
                 tool.connector.clone()
             };
@@ -1655,11 +1662,15 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                     .items_center()
                     .gap(px(6.0))
                     .child(status_badge(format!("Bot {count}"), || Tone::Info))
-                    .child(status_badge(format!("已启用 {enabled}"), || {
-                        Tone::Success
-                    }))
                     .child(status_badge(
-                        format!("已停用 {}", count.saturating_sub(enabled)),
+                        t!("platform6_bot_page", enabled = enabled),
+                        || Tone::Success,
+                    ))
+                    .child(status_badge(
+                        t!(
+                            "platform6_bot_page_2",
+                            count = count.saturating_sub(enabled)
+                        ),
                         || Tone::Danger,
                     ))
                     .into_element(),
@@ -1667,23 +1678,23 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         })),
         action_group()
             .child(button_secondary_state(
-                "连接中心",
+                t!("platform6_bot_page_3"),
                 move || st.busy.get(),
                 move || crate::navigate("connections"),
             ))
             .child(
                 icon_button(
                     Icon::Refresh,
-                    "刷新 Bot 和会话".into(),
+                    t!("platform6_bot_page_4"),
                     || false,
                     move || st.busy.get(),
                     move || st.refresh(),
                 )
                 .disabled(move || st.busy.get())
-                .tooltip(text_tooltip("刷新 Bot 和会话")),
+                .tooltip(text_tooltip(t!("platform6_bot_page_4"))),
             )
             .child(button_primary_state(
-                "新建 Bot",
+                t!("platform6_bot_page_5"),
                 move || st.busy.get(),
                 move || st.show(Dialog::BotEditor(None)),
             )),
@@ -1709,7 +1720,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                     .gap(px(6.0))
                     .child(error_state(message))
                     .child(action_group().child(button_secondary_state(
-                        "重新加载状态",
+                        t!("platform6_bot_page_6"),
                         move || st.busy.get(),
                         move || {
                             if st.loaded.get_untracked() && st.bot.get_untracked().is_some() {
@@ -1728,18 +1739,21 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         }))
         .child(dynamic(move || {
             if !st.loaded.get() {
-                return when(move || st.busy.get(), || loading_state("正在加载 Bot…"))
-                    .into_element();
+                return when(
+                    move || st.busy.get(),
+                    || loading_state(t!("platform6_bot_page_7")),
+                )
+                .into_element();
             }
             st.catalog.with(|catalog| {
                 let selected = st.bot.get();
                 let Some(bot) = catalog.items.iter().find(|b| Some(b.id) == selected) else {
                     return empty_state(
-                        "创建第一个巡检 Bot",
-                        Some("选好工具即可开始。默认在本机生成报告，无需模型账号。".into()),
+                        t!("platform6_bot_page_8"),
+                        Some(t!("platform6_bot_page_9")),
                         Some(
                             button_primary_state(
-                                "创建巡检 Bot",
+                                t!("platform6_bot_page_10"),
                                 move || st.busy.get(),
                                 move || st.show(Dialog::BotEditor(None)),
                             )
@@ -1755,6 +1769,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         st.dialog.get().map(|dialog| match dialog {
             Dialog::BotEditor(bot) => bot_editor(st, bot).into_element(),
             Dialog::BotDelete(id, name) => bot_delete_dialog(st, id, name).into_element(),
+            Dialog::BotDisable(id, config) => bot_disable_dialog(st, id, config).into_element(),
             Dialog::SessionCreate(bot) => session_create_dialog(st, bot).into_element(),
             Dialog::SessionRename(session) => session_rename_dialog(st, session).into_element(),
             Dialog::SessionDelete(session) => session_delete_dialog(st, session).into_element(),
@@ -1778,24 +1793,33 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
     let name = bot.config.name.clone();
     let mut toggled = bot.config.clone();
     toggled.enabled = !enabled;
+    let toggle = if enabled {
+        button_danger_outline(t!("mail.disabled"), busy, move || {
+            st.show(Dialog::BotDisable(id, toggled.clone()))
+        })
+    } else {
+        button_secondary_state(t!("mail.enabled"), busy, move || {
+            st.save(Some(id), toggled.clone())
+        })
+    };
     let actions = action_group()
         .max_w_full()
+        .child(toggle)
         .child(button_secondary_state(
-            if enabled { "停用" } else { "启用" },
+            t!("platform6_bot_workspace"),
             busy,
-            move || st.save(Some(id), toggled.clone()),
+            move || st.show(Dialog::BotEditor(Some(edit_bot.clone()))),
         ))
-        .child(button_secondary_state("编辑 Bot", busy, move || {
-            st.show(Dialog::BotEditor(Some(edit_bot.clone())))
-        }))
-        .child(button_danger_outline("删除 Bot", busy, move || {
-            st.show(Dialog::BotDelete(id, name.clone()))
-        }));
+        .child(button_danger_outline(
+            t!("platform6_bot_workspace_2"),
+            busy,
+            move || st.show(Dialog::BotDelete(id, name.clone())),
+        ));
     let tone = if enabled { Tone::Success } else { Tone::Danger };
     let mut body = column().gap(px(SECTION_GAP));
     body = body.child(
         form_grid().child(form_cell(choice_field(
-            "当前 Bot".into(),
+            t!("platform6_bot_workspace_3"),
             signal(id.to_string()),
             catalog
                 .items
@@ -1824,7 +1848,11 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
                 action_group()
                     .max_w_full()
                     .child(status_badge(
-                        if enabled { "已启用" } else { "已停用" },
+                        if enabled {
+                            t!("intercept.enabled")
+                        } else {
+                            t!("intercept.disabled")
+                        },
                         move || tone,
                     ))
                     .child(status_badge(runtime_label(&bot.config.runtime), || {
@@ -1843,23 +1871,21 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
     if !bot.config.memory_enabled {
         body = body.child(
             action_group()
-                .child(status_badge("记忆已关闭", || Tone::Muted))
-                .child(td_muted("可在编辑 Bot 中开启")),
+                .child(status_badge(t!("platform6_bot_workspace_4"), || {
+                    Tone::Danger
+                }))
+                .child(td_muted(t!("platform6_bot_workspace_5"))),
         );
     }
     let tabs = chip_group().children(
         [
-            ("work", "工作台"),
-            ("memory", "记忆"),
-            ("triggers", "触发器"),
+            ("work", t!("platform6_bot_workspace_6")),
+            ("memory", t!("platform6_bot_memory_kind_label")),
+            ("triggers", t!("platform6_bot_workspace_7")),
         ]
         .into_iter()
         .map(|(key, label)| {
-            filter_chip(
-                label.into(),
-                move || st.tab.get() == key,
-                move || st.set_tab(key),
-            )
+            filter_chip(label, move || st.tab.get() == key, move || st.set_tab(key))
         }),
     );
     let work_catalog = catalog.clone();
@@ -1877,15 +1903,11 @@ fn work_view(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
     let valid = catalog.available(&bot.config);
     let mut body = column().gap(px(SECTION_GAP)).child(session_bar(st, bot));
     if !enabled {
-        body = body.child(inline_alert(
-            "启用 Bot 后即可发起运行，历史记录仍可查看。",
-            || Tone::Muted,
-        ));
+        body = body.child(inline_alert(t!("platform6_bot_work_view"), || Tone::Muted));
     } else if !valid {
-        body = body.child(inline_alert(
-            "部分工具、连接或运行方式不可用，请编辑 Bot 更新配置。",
-            || Tone::Warning,
-        ));
+        body = body.child(inline_alert(t!("platform6_bot_work_view_2"), || {
+            Tone::Warning
+        }));
     } else {
         let work_catalog = catalog.clone();
         let work_bot = bot.clone();
@@ -1902,7 +1924,7 @@ fn work_view(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
     body = body
         .child(when(
             move || !st.ready.get() && st.busy.get(),
-            || loading_state("正在读取会话…"),
+            || loading_state(t!("platform6_bot_work_view_3")),
         ))
         .child(when(move || st.ready.get(), move || history(st, wide)));
     body
@@ -1919,12 +1941,12 @@ fn session_bar(st: Console, bot: &Bot) -> View {
                 view()
                     .w_full()
                     .min_w(px(0.0))
-                    .child(td_muted("当前 Bot 尚无会话，点击右侧「新建会话」开始。")),
+                    .child(td_muted(t!("platform6_bot_session_bar"))),
             );
         }
         let selected = st.session_target.get().unwrap_or(sessions[0].id);
         Some(form_cell(choice_field(
-            "当前会话".into(),
+            t!("platform6_bot_session_bar_2"),
             signal(selected.to_string()),
             sessions
                 .iter()
@@ -1946,12 +1968,12 @@ fn session_bar(st: Console, bot: &Bot) -> View {
     let actions = action_group()
         .max_w_full()
         .child(button_secondary_state(
-            "新建会话",
+            t!("platform6_bot_session_bar_3"),
             move || busy() || !enabled,
             move || st.show(Dialog::SessionCreate(bot_id)),
         ))
         .child(button_secondary_state(
-            "重命名",
+            t!("platform6_bot_session_bar_4"),
             move || busy() || st.current.with(Option::is_none),
             move || {
                 if let Some(session) = st.current.get_untracked() {
@@ -1960,7 +1982,7 @@ fn session_bar(st: Console, bot: &Bot) -> View {
             },
         ))
         .child(button_danger_outline(
-            "删除会话",
+            t!("platform6_bot_session_bar_5"),
             move || busy() || st.current.with(Option::is_none),
             move || {
                 if let Some(session) = st.current.get_untracked() {
@@ -1970,7 +1992,7 @@ fn session_bar(st: Console, bot: &Bot) -> View {
         ))
         .child(icon_button(
             Icon::Refresh,
-            "刷新会话和运行".into(),
+            t!("platform6_bot_session_bar_6"),
             || false,
             busy,
             move || st.refresh_session(),
@@ -1985,12 +2007,15 @@ fn session_bar(st: Console, bot: &Bot) -> View {
             .max_w_full()
             .child(status_badge(format!("#{}", session.id), || Tone::Muted))
             .child(status_badge(
-                format!("{} 次运行", session.run_count),
+                t!("platform6_bot_session_bar_7", run_count = session.run_count),
                 || Tone::Info,
             ));
         if let Some(status) = &session.last_run_status {
             let (label, tone) = run_status(status);
-            info = info.child(status_badge(format!("最近：{label}"), move || tone));
+            info = info.child(status_badge(
+                t!("platform6_bot_session_bar_8", label = label),
+                move || tone,
+            ));
         }
         Some(row.child(info).into_element())
     });
@@ -2022,7 +2047,7 @@ fn tool_picker(st: Console, bot_id: i64) -> View {
                     format!(
                         "{} · {}",
                         tool.title,
-                        classification_label(&tool.classification)
+                        classification_view(&tool.classification).0
                     )
                 } else {
                     tool.title.clone()
@@ -2045,19 +2070,19 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
     let id = bot.id;
     let local = bot.config.runtime == "local";
     let mut body = column().gap(px(8.0));
-    let mut books = vec![SelectItem::new("", "自选工具 / 技能")];
+    let mut books = vec![SelectItem::new("", t!("platform6_bot_composer"))];
     books.extend(catalog.runbooks.iter().map(|book| {
         SelectItem::new(
             book.id.clone(),
             if book.id == "full_inspection" {
-                "日常巡检 · 全面巡检".to_string()
+                t!("platform6_bot_composer_2")
             } else {
                 book.title.clone()
             },
         )
     }));
     let mut presets = form_grid().child(form_cell(choice_field(
-        "固定 Runbook（可选）".into(),
+        t!("platform6_bot_composer_3"),
         st.runbook,
         books,
         move || st.busy.get(),
@@ -2078,10 +2103,10 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
         })
         .collect();
     if !skill_items.is_empty() {
-        let mut items = vec![SelectItem::new("", "不使用技能")];
+        let mut items = vec![SelectItem::new("", t!("platform6_bot_composer_4"))];
         items.extend(skill_items);
         presets = presets.child(form_cell(choice_field(
-            "技能（可调整工具）".into(),
+            t!("platform6_bot_composer_5"),
             st.skill,
             items,
             move || st.busy.get() || st.runbook.with(|v| !v.is_empty()),
@@ -2090,18 +2115,12 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
     }
     body = body.child(presets).child(when(
         move || st.runbook.with(|v| !v.is_empty()),
-        || paragraph("固定顺序，仅做只读检查。全部步骤授权后才能开始；执行失败、状态未知或严重告警即停止。"),
+        || paragraph(t!("platform6_bot_composer_6")),
     ));
     body = body
         .child(when(
             move || st.runbook.with(String::is_empty),
-            move || {
-                field_group(
-                    "自选工具（按选择顺序执行）".into(),
-                    tool_picker(st, id),
-                    None,
-                )
-            },
+            move || field_group(t!("platform6_bot_composer_7"), tool_picker(st, id), None),
         ))
         .child(dynamic(move || {
             let mut plan = column().gap(px(4.0));
@@ -2145,8 +2164,7 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
             let mut any = false;
             for tool in param_tools.iter().filter(|t| selected.contains(&t.id)) {
                 any = true;
-                let class_label = classification_label(&tool.classification);
-                let class_tone = classification_tone(&tool.classification);
+                let (class_label, class_tone) = classification_view(&tool.classification);
                 let mut grid = form_grid();
                 for param in &tool.parameters {
                     let sig = st.param_signal(&tool.id, &param.name);
@@ -2218,9 +2236,9 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
                                 )
                                 .child(status_badge(class_label, move || class_tone))
                                 .child(td_muted(if is_write(tool) {
-                                    "执行参数 · 批准后按此执行"
+                                    t!("platform6_bot_composer_8")
                                 } else {
-                                    "执行参数 · 只读工具按此执行"
+                                    t!("platform6_bot_composer_9")
                                 })),
                         )
                         .child(grid),
@@ -2231,13 +2249,13 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
     }
     body = body
         .child(form_grid().child(form_cell(choice_field(
-            "同会话上下文（任务和结果摘录）".into(),
+            t!("platform6_bot_composer_10"),
             st.history_count,
             vec![
-                SelectItem::new("0", "仅本轮"),
-                SelectItem::new("1", "最近 1 轮"),
-                SelectItem::new("2", "最近 2 轮"),
-                SelectItem::new("3", "最近 3 轮"),
+                SelectItem::new("0", t!("platform6_bot_composer_11")),
+                SelectItem::new("1", t!("platform6_bot_composer_12")),
+                SelectItem::new("2", t!("platform6_bot_composer_13")),
+                SelectItem::new("3", t!("platform6_bot_composer_14")),
             ],
             move || st.busy.get(),
             move |_| st.share_history.set(false),
@@ -2245,12 +2263,12 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
         .child(when(
             move || st.history_count.with(|v| v != "0"),
             move || {
-                let mut info = column().gap(px(4.0)).child(muted_text(
-                    "参考本会话已完成或需处理的历史，单独列在本轮证据下方，不改变执行步骤。",
-                ));
+                let mut info = column()
+                    .gap(px(4.0))
+                    .child(muted_text(t!("platform6_bot_composer_15")));
                 if !local {
                     info = info.child(check_row(
-                        "仅本轮将以上历史摘录列入模型 / CLI 分享预览（默认不发送，仍需审批）",
+                        t!("platform6_bot_composer_16"),
                         move || st.share_history.get(),
                         move || st.busy.get(),
                         move |on| st.share_history.set(on),
@@ -2259,12 +2277,12 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
                 info
             },
         ));
-    let input = text_field("任务说明（可选）".into(), st.task, move |s| {
+    let input = text_field(t!("platform6_bot_composer_17"), st.task, move |s| {
         st.task.set(s)
     })
     .on_submit(move |_: &str| st.inspect(id));
     let launch = button_primary_state(
-        "开始运行",
+        t!("platform6_bot_composer_18"),
         move || {
             st.busy.get()
                 || !st.ready.get()
@@ -2283,22 +2301,25 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
         )
         .child(when(
             move || st.ready.get() && st.current.with(Option::is_none),
-            || paragraph("首次运行会自动新建“日常巡检”会话。"),
+            || paragraph(t!("platform6_bot_composer_19")),
         ));
     let desc = if local {
         if wide.get() {
-            "按所选工具生成本地报告。写操作需逐次审批；任务说明仅作记录，不执行命令。"
+            t!("platform6_bot_composer_20")
         } else {
-            "按所选工具生成报告，写操作需审批。"
+            t!("platform6_bot_composer_21")
         }
     } else if wide.get() {
-        "先在本机执行工具；你审核并同意分享后，才会交给模型或隔离 CLI 处理。"
+        t!("platform6_bot_composer_22")
     } else {
-        "先执行工具，批准分享后才会发送给模型或 CLI。"
+        t!("platform6_bot_composer_23")
     };
     section(
-        move || st.tools.with(|v| format!("本次运行 · 已选 {} 项", v.len())),
-        Some(desc.into()),
+        move || {
+            st.tools
+                .with(|v| t!("platform6_bot_composer_24", count = v.len()))
+        },
+        Some(desc),
         body,
     )
 }
@@ -2309,8 +2330,8 @@ fn history(st: Console, wide: Memo<bool>) -> View {
             move || st.current.with(Option::is_none),
             || {
                 empty_state(
-                    "开始第一次运行",
-                    Some("选择工具并点击“开始运行”，会自动创建会话。".into()),
+                    t!("platform6_bot_history"),
+                    Some(t!("platform6_bot_history_2")),
                     None,
                 )
             },
@@ -2319,8 +2340,8 @@ fn history(st: Console, wide: Memo<bool>) -> View {
             move || st.current.with(Option::is_some) && st.runs.with(Vec::is_empty),
             || {
                 empty_state(
-                    "会话中还没有运行记录",
-                    Some("完成运行后，可在这里查看报告、事件和工具证据。".into()),
+                    t!("platform6_bot_history_3"),
+                    Some(t!("platform6_bot_history_4")),
                     None,
                 )
             },
@@ -2328,7 +2349,7 @@ fn history(st: Console, wide: Memo<bool>) -> View {
         .child(dynamic(move || {
             let latest = st.runs.with(|runs| runs.first().cloned())?;
             Some(section(
-                "最新一轮",
+                t!("platform6_bot_history_5"),
                 None,
                 table_panel().child(run_row(st, wide, &latest)),
             ))
@@ -2344,9 +2365,9 @@ fn history(st: Console, wide: Memo<bool>) -> View {
                 return None;
             }
             let label = if st.show_history.get() {
-                "收起历史"
+                t!("platform6_bot_history_6")
             } else {
-                "展开历史"
+                t!("platform6_bot_history_7")
             };
             Some(
                 action_group()
@@ -2355,8 +2376,10 @@ fn history(st: Console, wide: Memo<bool>) -> View {
                         || false,
                         move || st.show_history.update(|show| *show = !*show),
                     ))
-                    .child(td_muted(format!(
-                        "已载入 {older} 轮历史 · {active} 轮仍在运行或待审批"
+                    .child(td_muted(t!(
+                        "platform6_bot_history_8",
+                        older = older,
+                        active = active
                     ))),
             )
         }))
@@ -2368,8 +2391,8 @@ fn history(st: Console, wide: Memo<bool>) -> View {
                         .with(|runs| runs.iter().skip(1).cloned().collect::<Vec<_>>())
                 };
                 section(
-                    "历史运行",
-                    Some("以下均为旧轮次，不是最新结果。".into()),
+                    t!("platform6_bot_history_9"),
+                    Some(t!("platform6_bot_history_10")),
                     table_panel().child(each(
                         previous,
                         |run: &Rc<Run>| run.id,
@@ -2391,7 +2414,7 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
     let mut actions = action_group().child(
         icon_button(
             Icon::Refresh,
-            "刷新本次运行".into(),
+            t!("platform6_bot_run_row"),
             || false,
             busy,
             move || {
@@ -2405,18 +2428,22 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
             },
         )
         .disabled(busy)
-        .tooltip(text_tooltip("刷新本次运行")),
+        .tooltip(text_tooltip(t!("platform6_bot_run_row"))),
     );
     if run.active() {
-        actions = actions.child(button_danger_outline("取消运行", busy, move || {
-            st.show(Dialog::RunCancel(id));
-        }));
+        actions = actions.child(button_danger_outline(
+            t!("platform6_bot_run_row_2"),
+            busy,
+            move || {
+                st.show(Dialog::RunCancel(id));
+            },
+        ));
     }
     if run.retryable() {
         let label = if run.status == "succeeded" {
-            "再运行一次"
+            t!("platform6_bot_run_row_3")
         } else {
-            "重试"
+            t!("common.retry")
         };
         actions = actions.child(button_secondary_state(
             label,
@@ -2440,9 +2467,9 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
                 .iter()
                 .find(|s| s.id == run.skill_id)
                 .map_or(run.skill_id.as_str(), |s| s.title.as_str());
-            format!("技能 · {title}")
+            t!("platform6_bot_run_row_4", title = title)
         });
-        badges = badges.child(td_muted(label));
+        badges = badges.child(status_badge(label, || Tone::Info));
     }
     badges = badges
         .child(copyable_value(id.to_string(), &t!("platform5_run_id")))
@@ -2479,12 +2506,14 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
                                 && call.finished_at.is_none()
                                 && run.pending() =>
                         {
-                            "执行中"
+                            t!("platform6_bot_run_row_5")
                         }
                         Some(call) => tool_call_display_status(run, call).0,
-                        None if !run.active() => "未执行",
-                        None if run.pending() && index == run.tool_calls.len() => "执行中",
-                        None => "待执行",
+                        None if !run.active() => t!("platform6_bot_run_row_6"),
+                        None if run.pending() && index == run.tool_calls.len() => {
+                            t!("platform6_bot_run_row_5")
+                        }
+                        None => t!("platform6_bot_run_row_7"),
                     };
                     format!("{}. {name}（{state}）", index + 1)
                 })
@@ -2494,9 +2523,7 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
         content = content.child(muted_text(steps));
     }
     if run.retryable() {
-        content = content.child(muted_text(
-            "再次运行将从第一步开始，不引用历史，写入均需重新审批；请先核实已执行的操作。",
-        ));
+        content = content.child(muted_text(t!("platform6_bot_run_row_8")));
     }
     if matches!(run.status.as_str(), "failed" | "needs_attention") {
         let reason = run
@@ -2504,11 +2531,11 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
             .iter()
             .rev()
             .find(|e| matches!(e.kind.as_str(), "error" | "approval_invalid"))
-            .map_or(
-                "请查看本轮工具证据，确认异常已处理后再运行。",
-                |e| e.detail.as_str(),
+            .map_or_else(
+                || t!("platform6_bot_review_run_evidence"),
+                |e| e.detail.clone(),
             );
-        content = content.child(inline_alert(reason.to_string(), || Tone::Warning));
+        content = content.child(inline_alert(reason, move || tone));
     }
     if !run.output.is_empty() {
         content = content.child(
@@ -2523,7 +2550,7 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
                 .child(pre_text(run.output.clone())),
         );
     } else if !run.active() {
-        content = content.child(td_muted("本次运行未生成报告"));
+        content = content.child(td_muted(t!("platform6_bot_run_row_9")));
     }
     if run.status == "waiting_approval" {
         content = content.child(approval(st, run));
@@ -2538,13 +2565,13 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
         .peekable();
     if context.peek().is_some() {
         let label = if run.events.iter().any(|e| e.kind == "share_history") {
-            "已选入分享范围 · 以本轮审批为准"
+            t!("platform6_bot_run_row_10")
         } else {
-            "仅本机对照"
+            t!("platform6_bot_run_row_11")
         };
         let mut references = column()
             .gap(px(6.0))
-            .child(td_muted(format!("同会话历史摘录 · 非本轮证据 · {label}")));
+            .child(td_muted(t!("platform6_bot_run_row_12", label = label)));
         for event in context {
             references = references.child(pre_text(event.detail.clone()));
         }
@@ -2557,14 +2584,13 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
 }
 
 fn tool_calls_view(run: &Run) -> View {
-    let mut list = column().gap(px(6.0)).child(td_muted(format!(
-        "本轮工具证据 · {} 项",
-        run.tool_calls.len()
+    let mut list = column().gap(px(6.0)).child(td_muted(t!(
+        "platform6_bot_tool_calls_view",
+        count = run.tool_calls.len()
     )));
     for (index, call) in run.tool_calls.iter().enumerate() {
         let (label, tone) = tool_call_display_status(run, call);
-        let class_label = classification_label(&call.classification);
-        let class_tone = classification_tone(&call.classification);
+        let (class_label, class_tone) = classification_view(&call.classification);
         let mut header = view()
             .w_full()
             .min_w(px(0.0))
@@ -2573,21 +2599,31 @@ fn tool_calls_view(run: &Run) -> View {
             .items_center()
             .gap(px(6.0))
             .child(
-                text(format!("第 {} 步 · {}", index + 1, call.tool_id))
-                    .max_w_full()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().foreground)
-                    .tooltip(text(call.tool_id.clone())),
+                text(t!(
+                    "platform6_bot_tool_calls_view_2",
+                    value = index + 1,
+                    tool_id = call.tool_id
+                ))
+                .max_w_full()
+                .truncate()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground)
+                .tooltip(text(call.tool_id.clone())),
             )
             .child(status_badge(class_label, move || class_tone))
             .child(status_badge(label, move || tone));
         if matches!(call.alert.as_str(), "warning" | "critical" | "unknown") {
             let (alert, tone) = match call.alert.as_str() {
-                "critical" => ("严重", Tone::Danger),
-                "warning" => ("警告", Tone::Warning),
-                _ => ("未知", Tone::Muted),
+                "critical" => (
+                    t!("platform6_connections_health_badge_critical"),
+                    Tone::Danger,
+                ),
+                "warning" => (
+                    t!("platform6_connections_health_badge_warning"),
+                    Tone::Warning,
+                ),
+                _ => (t!("platform6_unknown"), Tone::Muted),
             };
             header = header.child(status_badge(alert, move || tone));
         }
@@ -2624,7 +2660,9 @@ fn tool_calls_view(run: &Run) -> View {
 }
 
 fn events_view(run: &Run) -> View {
-    let mut list = column().gap(px(3.0)).child(td_muted("本轮时间线"));
+    let mut list = column()
+        .gap(px(3.0))
+        .child(td_muted(t!("platform6_bot_events_view")));
     for event in run.events.iter().filter(|e| e.kind != "session_context") {
         let mut line = String::new();
         if event.at > 0 {
@@ -2728,30 +2766,30 @@ fn check_bot_decision_gate(
     BotDecisionGate::Allowed
 }
 
-fn tool_call_display_status(run: &Run, call: &ToolCall) -> (&'static str, Tone) {
+fn tool_call_display_status(run: &Run, call: &ToolCall) -> (String, Tone) {
     if call.status == "unknown" && call.finished_at.is_none() && run.pending() {
-        return ("已批准 · 执行中", Tone::Success);
+        return (t!("platform6_bot_tool_call_display_status"), Tone::Success);
     }
     if call.status == "succeeded" && call.tool_id == "mail.send" {
-        return ("已入队 · 未确认送达", Tone::Warning);
+        return (t!("platform6_bot_call_mail_queued"), Tone::Warning);
     }
     if call.status == "unknown" {
-        return ("未核实", Tone::Warning);
+        return (t!("platform6_bot_call_unverified"), Tone::Warning);
     }
     call_status(&call.status)
 }
 
-fn run_display_status(run: &Run) -> (&'static str, Tone) {
+fn run_display_status(run: &Run) -> (String, Tone) {
     if run.status == "needs_attention" {
         if run.tool_calls.iter().any(|call| call.status == "unknown") {
-            return ("未核实 · 需关注", Tone::Warning);
+            return (t!("platform6_bot_run_unverified"), Tone::Warning);
         }
         if run
             .events
             .iter()
             .any(|event| event.kind == "approval_invalid")
         {
-            return ("审批失效 · 需关注", Tone::Warning);
+            return (t!("platform6_bot_run_approval_invalid"), Tone::Warning);
         }
     }
     run_status(&run.status)
@@ -2761,49 +2799,58 @@ fn approval(st: Console, run: &Run) -> View {
     let run_id = run.id;
     let mut panel = column().gap(px(8.0));
     let Some(approval_id) = run.approval_id else {
-        return panel.child(error_state("缺少授权信息，请刷新本次运行。"));
+        return panel.child(error_state(t!("platform6_bot_approval")));
     };
     let Some(disclosure) = &run.approval else {
-        return panel.child(error_state(
-            "无法读取完整审批内容，未开放批准。请刷新本次运行。",
-        ));
+        return panel.child(error_state(t!("platform6_bot_approval_2")));
     };
     let write = disclosure.kind == "tool_call";
     let now = st.tick.get();
     let availability = run_approval_availability(run, now);
     if availability == ApprovalAvailability::Invalid {
-        return panel.child(error_state(
-            "审批内容或目标不完整，无法授权。请刷新本次运行。",
-        ));
+        return panel.child(error_state(t!("platform6_bot_approval_3")));
     }
     let blocked = availability != ApprovalAvailability::Active;
     let sensitive = is_sensitive_approval(run, approval_id);
     let (message, approve) = if write {
         (
-            format!(
-                "仅批准执行 {} · 目标 {}。请核对完整参数；下一项写入需另行审批，拒绝即停止后续步骤。",
-                disclosure.tool_id, run.destination
+            t!(
+                "platform6_bot_approval_4",
+                tool_id = disclosure.tool_id,
+                destination = run.destination
             ),
-            "批准本次执行",
+            t!("platform6_bot_approval_5"),
         )
     } else {
-        (model_share_consent(&run.destination), "同意本次分享")
+        (
+            model_share_consent(&run.destination),
+            t!("platform6_bot_approval_6"),
+        )
     };
     if let Some(id) = disclosure.connection_id {
-        panel = panel.child(td_muted(format!("模型连接 #{id}")));
+        panel = panel.child(td_muted(t!("platform6_bot_approval_7", id = id)));
     }
     panel = panel.child(inline_alert(message, || Tone::Warning));
     if write {
         panel = panel
-            .child(detail_line("作用目标", run.destination.clone()))
-            .child(detail_line("工具", disclosure.tool_id.clone()))
+            .child(detail_line(
+                t!("platform6_approval_action_target"),
+                run.destination.clone(),
+            ))
+            .child(detail_line(
+                t!("platform6_approval_pending_card_8"),
+                disclosure.tool_id.clone(),
+            ))
             .child(render_approval_params(
                 &disclosure.tool_id,
                 parse_approval_params(&disclosure.params).as_ref(),
             ));
     } else {
         panel = panel
-            .child(detail_line("分享目标", run.destination.clone()))
+            .child(detail_line(
+                t!("platform6_approval_share_target"),
+                run.destination.clone(),
+            ))
             .child(
                 view()
                     .w_full()
@@ -2811,7 +2858,7 @@ fn approval(st: Console, run: &Run) -> View {
                     .flex_col()
                     .gap(px(4.0))
                     .child(
-                        text("完整分享内容")
+                        text(t!("platform6_bot_approval_8"))
                             .text_size(px(11.0))
                             .text_color(move || theme().muted_foreground),
                     )
@@ -2821,38 +2868,45 @@ fn approval(st: Console, run: &Run) -> View {
     let expiry = if disclosure.expires_at > 0 {
         pending_expiry(disclosure.expires_at, now)
     } else {
-        "到期时间 未知".into()
+        t!("platform6_bot_approval_9")
     };
-    panel = panel.child(td_muted(format!("审批 #{approval_id} · {expiry}")));
+    panel = panel.child(td_muted(t!(
+        "platform6_bot_approval_10",
+        approval_id = approval_id,
+        expiry = expiry
+    )));
     if blocked {
         panel = panel.child(inline_alert(
-            availability_message(availability).unwrap_or("审批已过期或失效，操作已禁用。"),
-            || Tone::Warning,
+            availability_message(availability)
+                .unwrap_or_else(|| t!("platform6_approval_unavailable")),
+            || Tone::Danger,
         ));
         return panel.child(
             action_group()
                 .max_w_full()
-                .child(status_badge("已过期或失效", || Tone::Danger))
-                .child(td_muted("操作已禁用")),
+                .child(status_badge(
+                    t!("platform6_approval_expired_or_invalid"),
+                    || Tone::Danger,
+                ))
+                .child(td_muted(t!("platform6_approval_actions_disabled"))),
         );
     }
     if sensitive {
         if st.confirm_approval.get() == Some(approval_id) {
-            panel = panel.child(inline_alert(
-                "敏感写入会直接影响系统服务、数据或外部系统，确认后将立即执行。",
-                || Tone::Danger,
-            ));
+            panel = panel.child(inline_alert(t!("platform6_bot_approval_11"), || {
+                Tone::Danger
+            }));
             panel = panel.child(
                 action_group()
                     .max_w_full()
                     .child(
-                        text("确认执行敏感写入？")
+                        text(t!("platform6_approval_sensitive_prompt"))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(move || theme().destructive),
                     )
                     .child(button_secondary_state(
-                        "取消",
+                        t!("common.cancel"),
                         move || st.busy.get(),
                         move || {
                             if !st.busy.get() {
@@ -2861,7 +2915,7 @@ fn approval(st: Console, run: &Run) -> View {
                         },
                     ))
                     .child(danger_confirmation(
-                        "确认批准敏感操作",
+                        t!("platform6_approval_confirm_sensitive"),
                         move || st.busy.get(),
                         move || st.decide_approval(run_id, approval_id, true),
                     )),
@@ -2871,12 +2925,12 @@ fn approval(st: Console, run: &Run) -> View {
                 action_group()
                     .max_w_full()
                     .child(button_danger_outline(
-                        "批准敏感操作",
+                        t!("platform6_approval_review_sensitive"),
                         move || st.busy.get(),
                         move || st.request_approval_confirm(run_id, approval_id),
                     ))
                     .child(button_secondary_state(
-                        "拒绝",
+                        t!("intercept.deny"),
                         move || st.busy.get(),
                         move || st.decide_approval(run_id, approval_id, false),
                     )),
@@ -2887,7 +2941,7 @@ fn approval(st: Console, run: &Run) -> View {
             action_group()
                 .max_w_full()
                 .child(button_secondary_state(
-                    "拒绝",
+                    t!("intercept.deny"),
                     move || st.busy.get(),
                     move || st.decide_approval(run_id, approval_id, false),
                 ))
@@ -2902,8 +2956,9 @@ fn approval(st: Console, run: &Run) -> View {
 }
 
 fn model_share_consent(destination: &str) -> String {
-    format!(
-        "将以下完整内容发送给 {destination} 生成摘要？请核对会话标题、任务说明、巡检报告、角色与指令、最多 8 条手动记忆及本轮明确选择的历史摘录。若包含敏感信息请拒绝。审批有效期 15 分钟。"
+    t!(
+        "platform6_bot_model_share_consent",
+        destination = destination
     )
 }
 
@@ -2921,14 +2976,18 @@ fn memory_view(st: Console) -> View {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .child(status_badge(format!("记忆 {}", list.len()), || {
-                    Tone::Info
-                }))
-                .child(status_badge(format!("已固定 {pinned}"), || Tone::Info))
+                .child(status_badge(
+                    t!("platform6_bot_memory_view", count = list.len()),
+                    || Tone::Info,
+                ))
+                .child(status_badge(
+                    t!("platform6_bot_memory_view_2", pinned = pinned),
+                    || Tone::Info,
+                ))
         })),
         action_group().child(icon_button(
             Icon::Refresh,
-            "刷新记忆".into(),
+            t!("platform6_bot_memory_view_3"),
             || false,
             busy,
             move || st.refresh_memory(),
@@ -2938,10 +2997,8 @@ fn memory_view(st: Console) -> View {
         move || st.memories.with(Vec::is_empty),
         || {
             empty_state(
-                "尚无记忆",
-                Some(
-                    "完成运行且启用记忆时，会自动保存摘要；也可以手动添加事实、偏好或指令。".into(),
-                ),
+                t!("platform6_bot_memory_view_4"),
+                Some(t!("platform6_bot_memory_view_5")),
                 None,
             )
         },
@@ -2957,8 +3014,8 @@ fn memory_view(st: Console) -> View {
         },
     ));
     body = body.child(section(
-        "添加记忆",
-        Some("手动记录后，运行时会按需参考固定与相关记忆。".into()),
+        t!("platform6_bot_memory_view_6"),
+        Some(t!("platform6_bot_memory_view_7")),
         memory_form(st),
     ));
     body
@@ -2974,13 +3031,16 @@ fn memory_row(st: Console, memory: &Memory) -> View {
     let remove = memory.clone();
     let mut meta = format!("#{id}");
     if let Some(run) = memory.source_run_id {
-        meta.push_str(&format!(" · 来源运行 #{run}"));
+        meta.push_str(&t!("platform6_bot_memory_row", run = run));
     }
     if let Some(session) = memory.session_id {
-        meta.push_str(&format!(" · 会话 #{session}"));
+        meta.push_str(&t!("platform6_bot_memory_row_2", session = session));
     }
     if memory.updated_at > 0 {
-        meta.push_str(&format!(" · 更新 {}", stamp(memory.updated_at)));
+        meta.push_str(&t!(
+            "platform6_bot_memory_row_3",
+            time = stamp(memory.updated_at)
+        ));
     }
     let header = toolbar(
         action_group()
@@ -2988,7 +3048,7 @@ fn memory_row(st: Console, memory: &Memory) -> View {
             .child(status_badge(kind_label, move || kind_tone))
             .child(when(
                 move || pinned,
-                || status_badge("已固定", || Tone::Info),
+                || status_badge(t!("platform6_bot_memory_row_4"), || Tone::Info),
             ))
             .child(td_muted(format!("#{id}"))),
         action_group()
@@ -2996,9 +3056,9 @@ fn memory_row(st: Console, memory: &Memory) -> View {
                 icon_button(
                     Icon::Bookmark,
                     if pinned {
-                        "取消固定".to_string()
+                        t!("platform6_bot_memory_row_5")
                     } else {
-                        "固定".to_string()
+                        t!("platform6_bot_memory_row_6")
                     },
                     move || pinned,
                     busy,
@@ -3006,28 +3066,31 @@ fn memory_row(st: Console, memory: &Memory) -> View {
                 )
                 .disabled(busy)
                 .tooltip(text_tooltip(if pinned {
-                    "取消固定"
+                    t!("platform6_bot_memory_row_5")
                 } else {
-                    "固定"
+                    t!("platform6_bot_memory_row_6")
                 })),
             )
             .child(
                 icon_button(
                     Icon::Pencil,
-                    "编辑记忆".into(),
+                    t!("platform6_bot_memory_row_7"),
                     || false,
                     busy,
                     move || st.show(Dialog::MemoryEdit(edit.clone())),
                 )
                 .disabled(busy)
-                .tooltip(text_tooltip("编辑记忆")),
+                .tooltip(text_tooltip(t!("platform6_bot_memory_row_7"))),
             )
             .child(
-                icon_button_danger(Icon::Trash2, "删除记忆".into(), busy, move || {
-                    st.show(Dialog::MemoryDelete(remove.clone()))
-                })
+                icon_button_danger(
+                    Icon::Trash2,
+                    t!("platform6_bot_memory_row_8"),
+                    busy,
+                    move || st.show(Dialog::MemoryDelete(remove.clone())),
+                )
                 .disabled(busy)
-                .tooltip(text_tooltip("删除记忆")),
+                .tooltip(text_tooltip(t!("platform6_bot_memory_row_8"))),
             ),
     );
     table_row().child(
@@ -3041,10 +3104,16 @@ fn memory_row(st: Console, memory: &Memory) -> View {
 
 fn memory_form(st: Console) -> View {
     let kinds: Vec<SelectItem> = [
-        ("fact", "事实"),
-        ("preference", "偏好"),
-        ("summary", "摘要"),
-        ("instruction", "指令"),
+        ("fact", t!("platform6_bot_memory_kind_label_fact")),
+        (
+            "preference",
+            t!("platform6_bot_memory_kind_label_preference"),
+        ),
+        ("summary", t!("platform6_bot_memory_kind_label_summary")),
+        (
+            "instruction",
+            t!("platform6_bot_memory_kind_label_instruction"),
+        ),
     ]
     .into_iter()
     .map(|(k, v)| SelectItem::new(k, v))
@@ -3052,33 +3121,33 @@ fn memory_form(st: Console) -> View {
     column()
         .gap(px(8.0))
         .child(field_group(
-            "记忆内容".into(),
+            t!("platform6_bot_memory_form"),
             text_field(
-                "例如：服务器只允许在周日凌晨重启".into(),
+                t!("platform6_bot_memory_form_2"),
                 st.mem_content,
                 move |value| st.mem_content.set(value),
             )
             .multiline(true)
             .h(px(72.0)),
-            Some("最多 2000 字。".into()),
+            Some(t!("platform6_bot_memory_form_3")),
         ))
         .child(
             form_grid()
                 .child(form_cell(choice_field(
-                    "记忆类型".into(),
+                    t!("platform6_bot_memory_form_4"),
                     st.mem_kind,
                     kinds,
                     move || st.busy.get(),
                     |_| {},
                 )))
                 .child(form_cell(check_row(
-                    "添加后固定",
+                    t!("platform6_bot_memory_form_5"),
                     move || st.mem_pinned.get(),
                     move || st.busy.get(),
                     move |on| st.mem_pinned.set(on),
                 )))
                 .child(form_cell(button_primary_state(
-                    "添加记忆",
+                    t!("platform6_bot_memory_view_6"),
                     move || st.busy.get() || st.mem_content.with(|v| v.trim().is_empty()),
                     move || st.add_memory(),
                 ))),
@@ -3102,23 +3171,24 @@ fn triggers_view(st: Console, wide: Memo<bool>, catalog: &Catalog) -> View {
                 .items_center()
                 .gap(px(6.0))
                 .child(status_badge(
-                    format!("触发器 {} / 10", list.len()),
+                    t!("platform6_bot_triggers_view", count = list.len()),
                     || Tone::Info,
                 ))
-                .child(status_badge(format!("已启用 {enabled}"), || {
-                    Tone::Success
-                }))
+                .child(status_badge(
+                    t!("platform6_bot_page", enabled = enabled),
+                    || Tone::Success,
+                ))
         })),
         action_group()
             .child(icon_button(
                 Icon::Refresh,
-                "刷新触发器".into(),
+                t!("platform6_bot_triggers_view_2"),
                 || false,
                 busy,
                 move || st.refresh_triggers(),
             ))
             .child(button_primary_state(
-                "新建触发器",
+                t!("platform6_bot_triggers_view_3"),
                 move || st.busy.get() || st.triggers.with(|list| list.len() >= 10),
                 move || st.show(Dialog::TriggerEdit(None)),
             )),
@@ -3127,11 +3197,11 @@ fn triggers_view(st: Console, wide: Memo<bool>, catalog: &Catalog) -> View {
         move || st.triggers.with(Vec::is_empty),
         move || {
             empty_state(
-                "尚无触发器",
-                Some("创建定时巡检或健康检查触发，Bot 会按条件自动运行。".into()),
+                t!("platform6_bot_triggers_view_4"),
+                Some(t!("platform6_bot_triggers_view_5")),
                 Some(
                     button_primary_state(
-                        "新建触发器",
+                        t!("platform6_bot_triggers_view_3"),
                         move || st.busy.get() || st.triggers.with(|list| list.len() >= 10),
                         move || st.show(Dialog::TriggerEdit(None)),
                     )
@@ -3168,41 +3238,50 @@ fn trigger_row(st: Console, wide: Memo<bool>, trigger: &Trigger, catalog: &Catal
     let last = trigger
         .last_fired_at
         .map(stamp)
-        .unwrap_or_else(|| "尚未触发".into());
+        .unwrap_or_else(|| t!("platform6_bot_trigger_row"));
     let next = trigger
         .next_run_at
         .map(stamp)
-        .unwrap_or_else(|| "未计划".into());
+        .unwrap_or_else(|| t!("platform6_bot_trigger_row_2"));
     let toggle_source = trigger.clone();
     let edit_source = trigger.clone();
     let delete_source = trigger.clone();
     let actions = action_group()
         .max_w_full()
-        .child(button_secondary_state("立即运行", busy, move || {
-            st.run_trigger(id)
-        }))
         .child(button_secondary_state(
-            if enabled { "停用" } else { "启用" },
+            t!("platform6_bot_trigger_row_3"),
+            busy,
+            move || st.run_trigger(id),
+        ))
+        .child(button_secondary_state(
+            if enabled {
+                t!("mail.disabled")
+            } else {
+                t!("mail.enabled")
+            },
             busy,
             move || st.toggle_trigger(toggle_source.clone()),
         ))
         .child(
             icon_button(
                 Icon::Pencil,
-                "编辑触发器".into(),
+                t!("platform6_bot_trigger_row_4"),
                 || false,
                 busy,
                 move || st.show(Dialog::TriggerEdit(Some(edit_source.clone()))),
             )
             .disabled(busy)
-            .tooltip(text_tooltip("编辑触发器")),
+            .tooltip(text_tooltip(t!("platform6_bot_trigger_row_4"))),
         )
         .child(
-            icon_button_danger(Icon::Trash2, "删除触发器".into(), busy, move || {
-                st.show(Dialog::TriggerDelete(delete_source.clone()))
-            })
+            icon_button_danger(
+                Icon::Trash2,
+                t!("platform6_bot_trigger_row_5"),
+                busy,
+                move || st.show(Dialog::TriggerDelete(delete_source.clone())),
+            )
             .disabled(busy)
-            .tooltip(text_tooltip("删除触发器")),
+            .tooltip(text_tooltip(t!("platform6_bot_trigger_row_5"))),
         );
     let note = st.trigger_note;
     let mut info = column()
@@ -3221,17 +3300,26 @@ fn trigger_row(st: Console, wide: Memo<bool>, trigger: &Trigger, catalog: &Catal
                 )
                 .child(status_badge(kind_label, move || kind_tone))
                 .child(status_badge(
-                    if enabled { "已启用" } else { "已停用" },
+                    if enabled {
+                        t!("intercept.enabled")
+                    } else {
+                        t!("intercept.disabled")
+                    },
                     move || if enabled { Tone::Success } else { Tone::Danger },
                 )),
         )
         .child(paragraph(summary))
-        .child(td_muted(format!(
-            "冷却 {} · 上次触发 {last} · 下次运行 {next}",
-            duration_label(trigger.cooldown_secs)
+        .child(td_muted(t!(
+            "platform6_bot_trigger_row_6",
+            value = duration_label(trigger.cooldown_secs),
+            last = last,
+            next = next
         )));
     if !trigger.task.trim().is_empty() {
-        info = info.child(td_muted(format!("任务：{}", trigger.task)));
+        info = info.child(td_muted(t!(
+            "platform6_bot_trigger_row_7",
+            task = trigger.task
+        )));
     }
     info = info.child(dynamic(move || {
         let (tid, message, ok) = note.get()?;
@@ -3260,8 +3348,8 @@ fn trigger_row(st: Console, wide: Memo<bool>, trigger: &Trigger, catalog: &Catal
 
 fn dialog_frame(
     st: Console,
-    title: &str,
-    subtitle: Option<&'static str>,
+    title: impl Into<SharedString>,
+    subtitle: Option<String>,
     width: f32,
     body: View,
     submit: impl IntoElement,
@@ -3270,7 +3358,7 @@ fn dialog_frame(
         .w_full()
         .justify_end()
         .child(button_secondary_state(
-            "取消",
+            t!("common.cancel"),
             move || st.busy.get(),
             move || st.close(),
         ))
@@ -3279,13 +3367,8 @@ fn dialog_frame(
         .gap(px(SECTION_GAP))
         .child(dynamic(move || st.error.get().map(error_state)))
         .child(body);
-    let mut modal = ModalFrame::new(
-        title.to_owned(),
-        width,
-        Rc::new(move || st.close()),
-        content,
-    )
-    .footer(footer);
+    let mut modal =
+        ModalFrame::new(title, width, Rc::new(move || st.close()), content).footer(footer);
     if let Some(subtitle) = subtitle {
         modal = modal.subtitle(subtitle);
     }
@@ -3295,16 +3378,37 @@ fn dialog_frame(
 fn bot_delete_dialog(st: Console, id: i64, name: String) -> impl IntoElement {
     dialog_frame(
         st,
-        "删除 Bot",
-        Some("删除后会话、运行记录、记忆与触发器将一并移除，无法恢复。"),
+        t!("platform6_bot_workspace_2"),
+        Some(t!("platform6_bot_bot_delete_dialog")),
         420.0,
-        column().child(paragraph(format!(
-            "删除“{name}”及其所有会话、运行记录、记忆和触发器？此操作无法撤销。"
+        column().child(paragraph(t!(
+            "platform6_bot_bot_delete_dialog_2",
+            name = name
         ))),
         danger_confirmation(
-            "确认删除 Bot",
+            t!("platform6_bot_bot_delete_dialog_3"),
             move || st.busy.get(),
             move || st.delete_bot(id),
+        ),
+    )
+}
+
+fn bot_disable_dialog(st: Console, id: i64, config: Config) -> impl IntoElement {
+    let title = t!("platform6_bot_disable_title");
+    let body = column().child(inline_alert(
+        t!("platform6_bot_disable_scope", name = config.name),
+        || Tone::Danger,
+    ));
+    dialog_frame(
+        st,
+        title.clone(),
+        None,
+        440.0,
+        body,
+        danger_confirmation(
+            title,
+            move || st.busy.get(),
+            move || st.save(Some(id), config.clone()),
         ),
     )
 }
@@ -3312,7 +3416,7 @@ fn bot_delete_dialog(st: Console, id: i64, name: String) -> impl IntoElement {
 fn run_cancel_dialog(st: Console, id: i64) -> impl IntoElement {
     dialog_frame(
         st,
-        "确认取消运行",
+        t!("platform6_bot_run_cancel_dialog"),
         None,
         440.0,
         column().child(inline_alert(
@@ -3332,11 +3436,13 @@ fn session_create_dialog(st: Console, bot: i64) -> impl IntoElement {
     let save = move || {
         let value = title.get_untracked().trim().to_string();
         if value.is_empty() {
-            st.error.set(Some("请填写会话名称。".into()));
+            st.error
+                .set(Some(t!("platform6_bot_session_create_dialog_error")));
             return;
         }
         if value.chars().count() > 120 {
-            st.error.set(Some("会话名称不能超过 120 字。".into()));
+            st.error
+                .set(Some(t!("platform6_bot_session_create_dialog_error_2")));
             return;
         }
         st.request(async move {
@@ -3349,17 +3455,23 @@ fn session_create_dialog(st: Console, bot: i64) -> impl IntoElement {
     };
     dialog_frame(
         st,
-        "新建会话",
-        Some("新会话会保存该 Bot 的后续运行记录。"),
+        t!("platform6_bot_session_bar_3"),
+        Some(t!("platform6_bot_session_create_dialog")),
         420.0,
         column().child(field_group(
-            "会话名称".into(),
-            text_field("例如，周末维护".into(), title, move |s| title.set(s))
-                .on_submit(move |_: &str| save()),
+            t!("platform6_bot_session_create_dialog_2"),
+            text_field(
+                t!("platform6_bot_session_create_dialog_3"),
+                title,
+                move |s| title.set(s),
+            )
+            .on_submit(move |_: &str| save()),
             None,
         )),
         button_primary_state(
-            working_label("创建会话", move || st.busy.get()),
+            working_label(t!("platform6_bot_session_create_dialog_4"), move || {
+                st.busy.get()
+            }),
             move || st.busy.get() || title.with(|v| v.trim().is_empty()),
             save,
         ),
@@ -3372,11 +3484,13 @@ fn session_rename_dialog(st: Console, session: Session) -> impl IntoElement {
     let save = move || {
         let value = title.get_untracked().trim().to_string();
         if value.is_empty() {
-            st.error.set(Some("请填写会话名称。".into()));
+            st.error
+                .set(Some(t!("platform6_bot_session_create_dialog_error")));
             return;
         }
         if value.chars().count() > 120 {
-            st.error.set(Some("会话名称不能超过 120 字。".into()));
+            st.error
+                .set(Some(t!("platform6_bot_session_create_dialog_error_2")));
             return;
         }
         st.request(async move {
@@ -3399,17 +3513,23 @@ fn session_rename_dialog(st: Console, session: Session) -> impl IntoElement {
     };
     dialog_frame(
         st,
-        "重命名会话",
-        Some("仅修改显示名称，不影响历史运行记录。"),
+        t!("platform6_bot_session_rename_dialog"),
+        Some(t!("platform6_bot_session_rename_dialog_2")),
         420.0,
         column().child(field_group(
-            "会话名称".into(),
-            text_field("会话名称".into(), title, move |s| title.set(s))
-                .on_submit(move |_: &str| save()),
+            t!("platform6_bot_session_create_dialog_2"),
+            text_field(
+                t!("platform6_bot_session_create_dialog_2"),
+                title,
+                move |s| title.set(s),
+            )
+            .on_submit(move |_: &str| save()),
             None,
         )),
         button_primary_state(
-            working_label("保存名称", move || st.busy.get()),
+            working_label(t!("platform6_bot_session_rename_dialog_3"), move || {
+                st.busy.get()
+            }),
             move || st.busy.get() || title.with(|v| v.trim().is_empty()),
             save,
         ),
@@ -3421,14 +3541,15 @@ fn session_delete_dialog(st: Console, session: Session) -> impl IntoElement {
     let title = session.title;
     dialog_frame(
         st,
-        "删除会话",
-        Some("删除后该会话的运行记录将无法恢复。"),
+        t!("platform6_bot_session_bar_5"),
+        Some(t!("platform6_bot_session_delete_dialog")),
         420.0,
-        column().child(paragraph(format!(
-            "删除会话“{title}”及其全部运行记录？此操作无法撤销。"
+        column().child(paragraph(t!(
+            "platform6_bot_session_delete_dialog_2",
+            title = title
         ))),
         danger_confirmation(
-            "确认删除会话",
+            t!("platform6_bot_session_delete_dialog_3"),
             move || st.busy.get(),
             move || {
                 st.request(async move {
@@ -3473,11 +3594,11 @@ fn memory_editor(st: Console, memory: Memory) -> impl IntoElement {
     let save = move || {
         let content = form.content.get_untracked().trim().to_string();
         if content.is_empty() {
-            st.error.set(Some("请填写记忆内容。".into()));
+            st.error.set(Some(t!("platform6_bot_add_memory_error")));
             return;
         }
         if content.chars().count() > 2000 {
-            st.error.set(Some("记忆内容不能超过 2000 字。".into()));
+            st.error.set(Some(t!("platform6_bot_add_memory_error_2")));
             return;
         }
         let pinned = form.pinned.get_untracked();
@@ -3496,28 +3617,30 @@ fn memory_editor(st: Console, memory: Memory) -> impl IntoElement {
     };
     dialog_frame(
         st,
-        "编辑记忆",
-        Some("修改后的记忆会在后续运行中生效。"),
+        t!("platform6_bot_memory_row_7"),
+        Some(t!("platform6_bot_memory_editor")),
         520.0,
         column()
             .gap(px(8.0))
             .child(field_group(
-                "记忆内容".into(),
-                text_field("记忆内容".into(), form.content, move |value| {
-                    form.content.set(value)
-                })
+                t!("platform6_bot_memory_form"),
+                text_field(
+                    t!("platform6_bot_memory_form"),
+                    form.content,
+                    move |value| form.content.set(value),
+                )
                 .multiline(true)
                 .h(px(110.0)),
-                Some("最多 2000 字。".into()),
+                Some(t!("platform6_bot_memory_form_3")),
             ))
             .child(check_row(
-                "固定此记忆",
+                t!("platform6_bot_memory_editor_2"),
                 move || form.pinned.get(),
                 move || st.busy.get(),
                 move |on| form.pinned.set(on),
             )),
         button_primary_state(
-            working_label("保存修改", move || st.busy.get()),
+            working_label(t!("platform6_bot_memory_editor_3"), move || st.busy.get()),
             move || st.busy.get(),
             save,
         ),
@@ -3529,14 +3652,14 @@ fn memory_delete_dialog(st: Console, memory: Memory) -> impl IntoElement {
     let content = memory.content;
     dialog_frame(
         st,
-        "删除记忆",
-        Some("删除后该记忆无法恢复。"),
+        t!("platform6_bot_memory_row_8"),
+        Some(t!("platform6_bot_memory_delete_dialog")),
         420.0,
         column()
-            .child(paragraph("删除这条记忆？此操作无法撤销。"))
+            .child(paragraph(t!("platform6_bot_memory_delete_dialog_2")))
             .child(muted_text(content)),
         danger_confirmation(
-            "确认删除",
+            t!("intercept.delete_confirm"),
             move || st.busy.get(),
             move || {
                 st.request(async move {
@@ -3606,29 +3729,29 @@ impl Editor {
             max_tool_calls,
         };
         let error = if config.name.is_empty() {
-            "请填写 Bot 名称。"
+            t!("platform6_bot_submit")
         } else if config.name.chars().count() > 64 {
-            "Bot 名称不能超过 64 字。"
+            t!("platform6_bot_submit_2")
         } else if config.description.chars().count() > 300 {
-            "描述不能超过 300 字。"
+            t!("platform6_bot_submit_3")
         } else if config.instructions.chars().count() > 4000 {
-            "角色与指令不能超过 4000 字。"
+            t!("platform6_bot_submit_4")
         } else if config.tools.is_empty() {
-            "请至少授权一个工具。"
+            t!("platform6_bot_submit_5")
         } else if has_connections(&config.tools) && config.connection_ids.is_empty() {
-            "请选择允许检查的连接，或取消连接检查。"
+            t!("platform6_bot_submit_6")
         } else if config.runtime == "llm" && config.connection_id.is_none() {
-            "请选择模型连接，或改用其他运行方式。"
+            t!("platform6_bot_submit_7")
         } else if !st
             .catalog
             .with_untracked(|catalog| catalog.available(&config))
         {
-            "部分运行方式、工具、技能或连接已不可用，请重新选择。"
+            t!("platform6_bot_submit_8")
         } else {
             st.save(self.id, config);
             return;
         };
-        st.error.set(Some(error.into()));
+        st.error.set(Some(error));
     }
 }
 
@@ -3639,13 +3762,12 @@ fn tool_grants(catalog: &Catalog, selected: Signal<Vec<String>>, busy: Signal<bo
         for tool in tools {
             let key = signal(tool.id.clone());
             let id = tool.id.clone();
-            let class_label = classification_label(&tool.classification);
-            let class_tone = classification_tone(&tool.classification);
+            let (class_label, class_tone) = classification_view(&tool.classification);
             let write = is_write(tool);
             let permission = if tool.permission.trim().is_empty() {
                 String::new()
             } else {
-                format!(" · 权限 {}", tool.permission)
+                t!("platform6_bot_tool_grants", permission = tool.permission)
             };
             let label = view()
                 .w_full()
@@ -3668,7 +3790,7 @@ fn tool_grants(catalog: &Catalog, selected: Signal<Vec<String>>, busy: Signal<bo
                         .child(status_badge(class_label, move || class_tone))
                         .child(when(
                             move || write,
-                            || status_badge("需逐次审批", || Tone::Warning),
+                            || status_badge(t!("platform6_bot_tool_grants_2"), || Tone::Warning),
                         )),
                 )
                 .child(td_muted(format!("{id}{permission}")));
@@ -3695,9 +3817,9 @@ fn tool_grants(catalog: &Catalog, selected: Signal<Vec<String>>, busy: Signal<bo
 fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
     let id = bot.as_ref().map(|b| b.id);
     let title = if id.is_some() {
-        "编辑 Bot"
+        t!("platform6_bot_workspace")
     } else {
-        "新建 Bot"
+        t!("platform6_bot_page_5")
     };
     let busy = move || st.busy.get();
     let (ed, body) = st.catalog.with_untracked(|catalog| {
@@ -3744,15 +3866,15 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
             .child(
                 form_grid()
                     .child(form_cell(field_group(
-                        "Bot 名称".into(),
-                        text_field("例如，日常巡检".into(), ed.name, move |s| {
+                        t!("platform6_bot_bot_editor"),
+                        text_field(t!("platform6_bot_bot_editor_2"), ed.name, move |s| {
                             ed.name.set(s)
                         })
                         .on_submit(move |_: &str| ed.submit(st)),
-                        Some("最多 64 字。".into()),
+                        Some(t!("platform6_bot_bot_editor_3")),
                     )))
                     .child(form_cell(choice_field(
-                        "运行方式".into(),
+                        t!("platform6_bot_bot_editor_4"),
                         ed.runtime,
                         catalog
                             .runtimes
@@ -3764,32 +3886,29 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
                     ))),
             )
             .child(field_group(
-                "描述".into(),
-                text_field(
-                    "这个 Bot 负责什么（可选）".into(),
-                    ed.description,
-                    move |s| ed.description.set(s),
-                )
+                t!("platform6_bot_bot_editor_5"),
+                text_field(t!("platform6_bot_bot_editor_6"), ed.description, move |s| {
+                    ed.description.set(s)
+                })
                 .multiline(true)
                 .h(px(60.0)),
-                Some("最多 300 字。".into()),
+                Some(t!("platform6_bot_bot_editor_7")),
             ))
             .child(field_group(
-                "角色与指令".into(),
+                t!("platform6_bot_bot_editor_8"),
                 text_field(
-                    "描述角色、边界和输出偏好（可选）".into(),
+                    t!("platform6_bot_bot_editor_9"),
                     ed.instructions,
                     move |s| ed.instructions.set(s),
                 )
                 .multiline(true)
                 .h(px(110.0)),
-                Some("最多 4000 字；仅用于生成摘要与判断，不直接执行命令。".into()),
+                Some(t!("platform6_bot_bot_editor_10")),
             ));
         if outdated {
-            body = body.child(inline_alert(
-                "原配置有不可用的选项。保存前请核对运行方式、工具、技能和连接。",
-                || Tone::Warning,
-            ));
+            body = body.child(inline_alert(t!("platform6_bot_bot_editor_11"), || {
+                Tone::Warning
+            }));
         }
         let model_items: Vec<_> = models
             .into_iter()
@@ -3800,13 +3919,10 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
                 move || ed.runtime.with(|v| v == "llm"),
                 move || {
                     if model_items.is_empty() {
-                        return inline_alert(
-                            "请先在连接中心启用模型连接，或改用其他运行方式。",
-                            || Tone::Warning,
-                        );
+                        return inline_alert(t!("platform6_bot_bot_editor_12"), || Tone::Warning);
                     }
                     choice_field(
-                        "选择模型连接".into(),
+                        t!("platform6_bot_bot_editor_13"),
                         ed.model,
                         model_items.clone(),
                         busy,
@@ -3816,11 +3932,11 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
             ))
             .child(dynamic(move || {
                 let text = if ed.runtime.with(|v| v == "local") {
-                    "在本机执行工具并生成报告，无需模型账号。"
+                    t!("platform6_bot_bot_editor_14")
                 } else if ed.runtime.with(|v| v == "llm") {
-                    "每次单独同意后，才会向模型发送会话标题、任务说明、巡检报告、角色与指令、最多 8 条手动记忆及本轮主动选择的历史摘录。"
+                    t!("platform6_bot_bot_editor_15")
                 } else {
-                    "在本机执行工具；批准后将会话标题、任务说明、巡检报告、角色与指令、最多 8 条手动记忆及本轮主动选择的历史摘录交给隔离 CLI 处理。"
+                    t!("platform6_bot_bot_editor_16")
                 };
                 Some(paragraph(text).into_element())
             }));
@@ -3841,9 +3957,13 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
                     })
                     .collect();
                 let detail = if skill.description.trim().is_empty() {
-                    format!("默认工具：{}", defaults.join("、"))
+                    t!("platform6_bot_bot_editor_17", values = defaults.join("、"))
                 } else {
-                    format!("{} · 默认工具：{}", skill.description, defaults.join("、"))
+                    t!(
+                        "platform6_bot_bot_editor_18",
+                        description = skill.description,
+                        values = defaults.join("、")
+                    )
                 };
                 let label = view()
                     .w_full()
@@ -3864,23 +3984,27 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
                 )));
             }
             body = body.child(field_group(
-                "技能".into(),
+                t!("platform6_bot_bot_editor_19"),
                 grid,
-                Some("技能可作自选工具的起点。全面巡检（日常巡检）、服务诊断、备份检查还可作为固定 Runbook；请同时授权列出的全部工具。".into()),
+                Some(t!("platform6_bot_bot_editor_20")),
             ));
         }
         body = body
             .child(field_group(
                 nsh_core::t!("pages.bots.max_tool_calls"),
-                text_field(default_max_tool_calls().to_string(), ed.max_tool_calls, move |v| {
-                    ed.max_tool_calls.set(v);
-                    st.error.set(None);
-                })
+                text_field(
+                    default_max_tool_calls().to_string(),
+                    ed.max_tool_calls,
+                    move |v| {
+                        ed.max_tool_calls.set(v);
+                        st.error.set(None);
+                    },
+                )
                 .on_submit(move |_: &str| ed.submit(st)),
                 Some(nsh_core::t!("pages.bots.budget_hint")),
             ))
             .child(field_group(
-                "工具授权".into(),
+                t!("platform6_bot_bot_editor_21"),
                 tool_grants(catalog, ed.tools, st.busy),
                 Some(nsh_core::t!("pages.bots.grants_hint")),
             ));
@@ -3894,44 +4018,39 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
             move || ed.tools.with(|v| has_connections(v)),
             move || {
                 if accounts.is_empty() {
-                    return inline_alert(
-                        "暂无可检查的连接，请在连接中心启用账号或取消连接检查。",
-                        || Tone::Warning,
-                    );
+                    return inline_alert(t!("platform6_bot_bot_editor_22"), || Tone::Warning);
                 }
                 field_group(
-                    "账号范围".into(),
+                    t!("platform6_bot_bot_editor_23"),
                     form_grid().children(accounts.iter().map(|(id, title)| {
                         account_choice(*id, title.clone(), ed.accounts, st.busy)
                     })),
-                    Some("仅查看已选连接的状态，不读取账号名称或备注。".into()),
+                    Some(t!("platform6_bot_bot_editor_24")),
                 )
             },
         ));
         body = body
             .child(check_row(
-                "启用记忆",
+                t!("platform6_bot_bot_editor_25"),
                 move || ed.memory.get(),
                 move || st.busy.get(),
                 move |on| ed.memory.set(on),
             ))
-            .child(td_muted(
-                "开启后自动保存本地摘要；仅手动记忆会进入分享预览，历史运行需另行选择。",
-            ));
+            .child(td_muted(t!("platform6_bot_bot_editor_26")));
         (ed, body)
     });
     dialog_frame(
         st,
         title,
-        Some("配置运行方式、工具授权与上下文边界；写操作仍需逐次审批。"),
+        Some(t!("platform6_bot_bot_editor_27")),
         620.0,
         body,
         button_primary_state(
             working_label(
                 if id.is_some() {
-                    "保存修改"
+                    t!("platform6_bot_memory_editor_3")
                 } else {
-                    "创建 Bot"
+                    t!("platform6_bot_bot_editor_28")
                 },
                 busy,
             ),
@@ -3992,8 +4111,7 @@ impl TriggerForm {
     fn submit(self, st: Console, bot: i64) {
         let name = self.name.get_untracked().trim().to_string();
         if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-            st.error
-                .set(Some("触发器名称不能为空且不超过 64 字。".into()));
+            st.error.set(Some(t!("bot_ui.hook_name_invalid")));
             return;
         }
         let kind = self.kind.get_untracked();
@@ -4001,36 +4119,35 @@ impl TriggerForm {
         let cooldown_min: i64 = match self.cooldown.get_untracked().trim().parse() {
             Ok(value) if (1..=1440).contains(&value) => value,
             _ => {
-                st.error.set(Some("冷却时间请输入 1–1440 分钟。".into()));
+                st.error.set(Some(t!("platform6_bot_submit_error")));
                 return;
             }
         };
         let cooldown_secs = cooldown_min * 60;
         let task = self.task.get_untracked().trim().to_string();
         if task.chars().count() > 500 {
-            st.error.set(Some("任务说明不能超过 500 字。".into()));
+            st.error.set(Some(t!("bot_ui.hook_task_invalid")));
             return;
         }
         let (interval_secs, check_ids) = if kind == "interval" {
             let count: i64 = match self.interval.get_untracked().trim().parse() {
                 Ok(value) if value > 0 => value,
                 _ => {
-                    st.error.set(Some("触发间隔请输入正整数。".into()));
+                    st.error.set(Some(t!("platform6_bot_submit_error_2")));
                     return;
                 }
             };
             let unit: i64 = self.unit.get_untracked().parse().unwrap_or(60);
             let secs = count.saturating_mul(unit);
             if !(300..=2_592_000).contains(&secs) {
-                st.error
-                    .set(Some("触发间隔需在 5 分钟到 30 天之间。".into()));
+                st.error.set(Some(t!("platform6_bot_submit_9")));
                 return;
             }
             (Some(secs), Vec::new())
         } else {
             let checks = self.checks.get_untracked();
             if checks.is_empty() {
-                st.error.set(Some("请至少选择一项健康检查。".into()));
+                st.error.set(Some(t!("platform6_bot_submit_error_3")));
                 return;
             }
             (None, checks)
@@ -4087,18 +4204,20 @@ fn trigger_editor(
             Some(
                 form_grid()
                     .child(form_cell(field_group(
-                        "触发间隔".into(),
-                        text_field("例如，60".into(), form.interval, move |v| {
-                            form.interval.set(v)
-                        }),
-                        Some("5 分钟 – 30 天。".into()),
+                        t!("platform6_bot_trigger_editor"),
+                        text_field(
+                            t!("platform6_bot_trigger_editor_2"),
+                            form.interval,
+                            move |v| form.interval.set(v),
+                        ),
+                        Some(t!("platform6_bot_trigger_editor_3")),
                     )))
                     .child(form_cell(choice_field(
-                        "间隔单位".into(),
+                        t!("platform6_bot_trigger_editor_4"),
                         form.unit,
                         vec![
-                            SelectItem::new("60", "分钟"),
-                            SelectItem::new("3600", "小时"),
+                            SelectItem::new("60", t!("platform6_unit_minutes")),
+                            SelectItem::new("3600", t!("platform6_bot_trigger_editor_5")),
                         ],
                         busy,
                         |_| {},
@@ -4123,19 +4242,22 @@ fn trigger_editor(
                 column()
                     .gap(px(8.0))
                     .child(choice_field(
-                        "触发条件".into(),
+                        t!("platform6_bot_trigger_editor_6"),
                         form.condition,
                         vec![
-                            SelectItem::new("any_alert", "任意警告或严重"),
-                            SelectItem::new("any_critical", "仅严重"),
+                            SelectItem::new("any_alert", t!("platform6_bot_condition_label")),
+                            SelectItem::new(
+                                "any_critical",
+                                t!("platform6_bot_condition_label_any_critical"),
+                            ),
                         ],
                         busy,
                         |_| {},
                     ))
                     .child(field_group(
-                        "健康检查项".into(),
+                        t!("platform6_bot_trigger_editor_7"),
                         form_grid().children(rows),
-                        Some("至少选择一项；需要当前账号具有对应检查权限。".into()),
+                        Some(t!("platform6_bot_trigger_editor_8")),
                     ))
                     .into_element(),
             )
@@ -4146,18 +4268,21 @@ fn trigger_editor(
         .child(
             form_grid()
                 .child(form_cell(field_group(
-                    "触发器名称".into(),
-                    text_field("例如，每日磁盘巡检".into(), form.name, move |v| {
+                    t!("platform6_bot_trigger_editor_9"),
+                    text_field(t!("platform6_bot_trigger_editor_10"), form.name, move |v| {
                         form.name.set(v)
                     }),
-                    Some("最多 64 字。".into()),
+                    Some(t!("platform6_bot_bot_editor_3")),
                 )))
                 .child(form_cell(choice_field(
-                    "触发类型".into(),
+                    t!("platform6_bot_trigger_editor_11"),
                     form.kind,
                     vec![
-                        SelectItem::new("interval", "定时"),
-                        SelectItem::new("health", "健康检查"),
+                        SelectItem::new(
+                            "interval",
+                            t!("platform6_bot_trigger_kind_label_interval"),
+                        ),
+                        SelectItem::new("health", t!("platform6_bot_trigger_kind_label_health")),
                     ],
                     busy,
                     move |_| st.error.set(None),
@@ -4165,25 +4290,25 @@ fn trigger_editor(
         )
         .child(kind_fields)
         .child(field_group(
-            "冷却时间（分钟）".into(),
-            text_field("例如，30".into(), form.cooldown, move |v| {
-                form.cooldown.set(v)
-            }),
-            Some("两次自动触发之间的最短间隔，1–1440 分钟。".into()),
+            t!("platform6_bot_trigger_editor_12"),
+            text_field(
+                t!("platform6_bot_trigger_editor_13"),
+                form.cooldown,
+                move |v| form.cooldown.set(v),
+            ),
+            Some(t!("platform6_bot_trigger_editor_14")),
         ))
         .child(field_group(
-            "任务说明（可选）".into(),
-            text_field(
-                "留空使用默认任务：自动巡检：触发器名称".into(),
-                form.task,
-                move |v| form.task.set(v),
-            )
+            t!("platform6_bot_composer_17"),
+            text_field(t!("platform6_bot_trigger_editor_15"), form.task, move |v| {
+                form.task.set(v)
+            })
             .multiline(true)
             .h(px(72.0)),
-            Some("最多 500 字。".into()),
+            Some(t!("platform6_bot_trigger_editor_16")),
         ))
         .child(check_row(
-            "启用此触发器",
+            t!("platform6_bot_trigger_editor_17"),
             move || form.enabled.get(),
             move || st.busy.get(),
             move |on| form.enabled.set(on),
@@ -4191,19 +4316,19 @@ fn trigger_editor(
     dialog_frame(
         st,
         if editing {
-            "编辑触发器"
+            t!("platform6_bot_trigger_row_4")
         } else {
-            "新建触发器"
+            t!("platform6_bot_triggers_view_3")
         },
-        Some("按固定间隔或健康检查结果自动发起巡检运行。"),
+        Some(t!("platform6_bot_trigger_editor_18")),
         620.0,
         body,
         button_primary_state(
             working_label(
                 if editing {
-                    "保存修改"
+                    t!("platform6_bot_memory_editor_3")
                 } else {
-                    "创建触发器"
+                    t!("platform6_bot_trigger_editor_19")
                 },
                 busy,
             ),
@@ -4218,14 +4343,15 @@ fn trigger_delete_dialog(st: Console, trigger: Trigger) -> impl IntoElement {
     let name = trigger.name;
     dialog_frame(
         st,
-        "删除触发器",
-        Some("删除后该触发器不再自动运行，已发起的运行不受影响。"),
+        t!("platform6_bot_trigger_row_5"),
+        Some(t!("platform6_bot_trigger_delete_dialog")),
         420.0,
-        column().child(paragraph(format!(
-            "删除触发器“{name}”？此操作无法撤销，已发起的运行不受影响。"
+        column().child(paragraph(t!(
+            "platform6_bot_trigger_delete_dialog_2",
+            name = name
         ))),
         danger_confirmation(
-            "确认删除",
+            t!("intercept.delete_confirm"),
             move || st.busy.get(),
             move || {
                 st.request(async move {
@@ -4268,7 +4394,9 @@ mod tests {
     fn bot_updates_preserve_custom_limits_and_old_configs_use_the_creation_budget() {
         let old: Bot = serde_json::from_value(json!({"id": 4, "name": "巡检"})).unwrap();
         assert_eq!(old.config.max_tool_calls, 20);
-        assert_eq!(json!(Catalog::default().preset())["max_tool_calls"], 20);
+        crate::hub_ui::test_locale::run(|| {
+            assert_eq!(json!(Catalog::default().preset())["max_tool_calls"], 20);
+        });
         let mut bot: Bot = serde_json::from_value(json!({"id": 4, "max_tool_calls": 7})).unwrap();
         bot.config.enabled = false;
         assert_eq!(json!(bot.config)["max_tool_calls"], 7);
@@ -4466,40 +4594,44 @@ mod tests {
             Some(long_handoff.as_str())
         );
         assert!(parsed_room.get("_binding").is_some());
-        assert!(pending_expiry(1_000, 500).contains("剩余约 9 分钟"));
-        assert!(pending_expiry(1_000, 1_000).contains("已到到期时间"));
+        crate::hub_ui::test_locale::run(|| {
+            assert!(pending_expiry(1_000, 500).contains("剩余约 9 分钟"));
+            assert!(pending_expiry(1_000, 1_000).contains("已到到期时间"));
+        });
     }
 
     #[test]
     fn bot_queued_and_unverified_statuses_do_not_claim_completed() {
-        let mut run = sample_sensitive_run();
-        run.status = "running".into();
-        run.tool_calls[0].status = "succeeded".into();
-        run.tool_calls[0].finished_at = Some(900);
-        let (queued_label, queued_tone) = tool_call_display_status(&run, &run.tool_calls[0]);
-        assert_eq!(queued_label, "已入队 · 未确认送达");
-        assert!(queued_tone == Tone::Warning);
+        crate::hub_ui::test_locale::run(|| {
+            let mut run = sample_sensitive_run();
+            run.status = "running".into();
+            run.tool_calls[0].status = "succeeded".into();
+            run.tool_calls[0].finished_at = Some(900);
+            let (queued_label, queued_tone) = tool_call_display_status(&run, &run.tool_calls[0]);
+            assert_eq!(queued_label, "已入队 · 未确认送达");
+            assert!(queued_tone == Tone::Warning);
 
-        let mut unverified = sample_sensitive_run();
-        unverified.status = "needs_attention".into();
-        unverified.tool_calls[0].status = "unknown".into();
-        unverified.tool_calls[0].finished_at = Some(900);
-        let (unknown_label, unknown_tone) =
-            tool_call_display_status(&unverified, &unverified.tool_calls[0]);
-        assert_eq!(unknown_label, "未核实");
-        assert!(unknown_tone == Tone::Warning);
-        let (run_label, run_tone) = run_display_status(&unverified);
-        assert_eq!(run_label, "未核实 · 需关注");
-        assert!(run_tone == Tone::Warning);
+            let mut unverified = sample_sensitive_run();
+            unverified.status = "needs_attention".into();
+            unverified.tool_calls[0].status = "unknown".into();
+            unverified.tool_calls[0].finished_at = Some(900);
+            let (unknown_label, unknown_tone) =
+                tool_call_display_status(&unverified, &unverified.tool_calls[0]);
+            assert_eq!(unknown_label, "未核实");
+            assert!(unknown_tone == Tone::Warning);
+            let (run_label, run_tone) = run_display_status(&unverified);
+            assert_eq!(run_label, "未核实 · 需关注");
+            assert!(run_tone == Tone::Warning);
 
-        let mut invalid = sample_run();
-        invalid.status = "needs_attention".into();
-        invalid
-            .events
-            .push(serde_json::from_value(json!({"kind":"approval_invalid"})).unwrap());
-        let (invalid_label, invalid_tone) = run_display_status(&invalid);
-        assert_eq!(invalid_label, "审批失效 · 需关注");
-        assert!(invalid_tone == Tone::Warning);
+            let mut invalid = sample_run();
+            invalid.status = "needs_attention".into();
+            invalid
+                .events
+                .push(serde_json::from_value(json!({"kind":"approval_invalid"})).unwrap());
+            let (invalid_label, invalid_tone) = run_display_status(&invalid);
+            assert_eq!(invalid_label, "审批失效 · 需关注");
+            assert!(invalid_tone == Tone::Warning);
+        });
     }
 
     #[test]
@@ -4511,15 +4643,17 @@ mod tests {
 
     #[test]
     fn model_share_consent_discloses_server_payload() {
-        let text = model_share_consent("模型 A");
-        assert!(text.contains("会话标题"));
-        assert!(text.contains("任务说明"));
-        assert!(text.contains("巡检报告"));
-        assert!(text.contains("角色与指令"));
-        assert!(text.contains("手动记忆"));
-        assert!(text.contains("明确选择的历史摘录"));
-        assert!(text.contains("模型 A"));
-        assert!(text.contains("15 分钟"));
+        crate::hub_ui::test_locale::run(|| {
+            let text = model_share_consent("模型 A");
+            assert!(text.contains("会话标题"));
+            assert!(text.contains("任务说明"));
+            assert!(text.contains("巡检报告"));
+            assert!(text.contains("角色与指令"));
+            assert!(text.contains("手动记忆"));
+            assert!(text.contains("明确选择的历史摘录"));
+            assert!(text.contains("模型 A"));
+            assert!(text.contains("15 分钟"));
+        });
     }
 
     #[test]
@@ -4539,7 +4673,11 @@ mod tests {
         run.status = "failed".into();
         run.events
             .push(serde_json::from_value(json!({"kind":"webhook"})).unwrap());
-        assert_eq!(trigger_label(&run), "Webhook 触发");
+        crate::hub_ui::test_locale::run(|| {
+            let mut run = sample_run();
+            run.trigger = "webhook".into();
+            assert_eq!(trigger_label(&run), "Webhook 触发");
+        });
         assert!(!run.retryable());
     }
     #[test]
@@ -4615,18 +4753,9 @@ mod tests {
 
     #[test]
     fn sensitive_approval_requires_explicit_confirmation_in_rendered_ui() {
-        use nsh_core::{
-            ApproxTextEngine, Core, MountItem, Points, Size,
-            element::{Environment, Root},
-            platform::Os,
-        };
+        use nsh_core::{MountItem, Points, Size, element::Root};
         let size = Size::new(Points(720.), Points(560.));
-        let mut core = Core::new(ApproxTextEngine, size);
-        core.set_environment(Environment {
-            os: Os::Web,
-            window: size,
-            ..Default::default()
-        });
+        let mut core = crate::hub_ui::test_locale::core(size);
         core.mount_root(&Root::new::<SensitiveApprovalSurface>(|| ()));
         let initial = core.commit().unwrap().items;
         assert!(initial.iter().any(|item| matches!(

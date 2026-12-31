@@ -184,15 +184,25 @@ fn source_tabs(inner: &AppsInner) -> View {
 }
 
 fn environment(summary: &CapabilitySummary) -> View {
-    let details = format!(
-        "{} · {} · {}",
-        summary.os,
-        summary.arch,
-        t!(
-            "apps_ui.memory_summary",
-            free = summary.mem_available_mb,
-            total = summary.mem_total_mb
-        )
+    let environment =
+        action_group()
+            .max_w_full()
+            .children([&summary.os, &summary.arch].into_iter().map(|value| {
+                let unknown = value.trim().is_empty();
+                let label = if unknown {
+                    t!("platform6_unknown")
+                } else {
+                    value.clone()
+                };
+                status_badge(
+                    label,
+                    move || if unknown { Tone::Muted } else { Tone::Info },
+                )
+            }));
+    let details = t!(
+        "apps_ui.memory_summary",
+        free = summary.mem_available_mb,
+        total = summary.mem_total_mb
     );
     view()
         .w_full()
@@ -203,6 +213,7 @@ fn environment(summary: &CapabilitySummary) -> View {
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().card)
+        .child(environment)
         .child(
             text(details)
                 .text_size(px(12.0))
@@ -396,13 +407,8 @@ fn summary_badges(inner: &Rc<AppsInner>) -> AnyElement {
     let loading = inner.loading;
     dynamic(move || {
         let list = items.get();
-        if list.is_empty() {
-            let tone = if loading.get() {
-                Tone::Info
-            } else {
-                Tone::Muted
-            };
-            return view().child(status_badge(t!("platform3_apps_loading"), move || tone));
+        if list.is_empty() && loading.get() {
+            return view().child(status_badge(t!("platform3_apps_loading"), || Tone::Info));
         }
         let total = list.len();
         let active = list.iter().filter(|app| app_active(app)).count();
@@ -597,11 +603,13 @@ fn app_heading(state: &AppsState, app: &AppSummary, size: f32) -> impl IntoEleme
     let open = state.clone();
     let id = app.id.clone();
     let busy = state.inner.busy;
-    let subtitle = format!(
-        "{}  ·  {}",
-        category_label(&app.category),
-        delivery_names(app)
-    );
+    let category = category_label(&app.category);
+    let category_tone = if app.category.is_empty() {
+        Tone::Muted
+    } else {
+        Tone::Info
+    };
+    let delivery = delivery_names(app);
     button()
         .flex_1()
         .min_w(px(0.))
@@ -627,10 +635,10 @@ fn app_heading(state: &AppsState, app: &AppSummary, size: f32) -> impl IntoEleme
                         .tooltip(text_tooltip(app.name.clone())),
                 )
                 .child(
-                    text(subtitle)
-                        .text_size(px(11.5))
-                        .text_color(move || theme().muted_foreground)
-                        .truncate(),
+                    action_group()
+                        .max_w_full()
+                        .child(status_badge(category, move || category_tone))
+                        .child(status_badge(delivery, || Tone::Info)),
                 ),
         )
 }

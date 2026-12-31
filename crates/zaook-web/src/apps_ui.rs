@@ -894,7 +894,12 @@ fn plan_button(
             .map_or(Value::Null, VersionPicker::parameters);
         s.request_plan(target.clone(), action, variant, parameters);
     };
-    if primary {
+    if matches!(
+        action,
+        "uninstall" | "remove" | "disable" | "stop" | "restart"
+    ) {
+        crate::ui::button_danger_outline(label, move || busy.get(), press)
+    } else if primary {
         button_primary_state(label, move || busy.get(), press)
     } else {
         button_secondary_state(label, move || busy.get(), press)
@@ -2966,7 +2971,11 @@ mod tests {
             ("apps_ui.pagination_next", "sample-20"),
             ("shrink", "sample-00"),
         ] {
-            let changed = press(&mut core, &mounted, button);
+            let changed = if button.starts_with("apps_ui.cat_") {
+                press_chip(&mut core, &mounted, button)
+            } else {
+                press(&mut core, &mounted, button)
+            };
             node_for(&changed, first);
             mounted.extend(changed);
         }
@@ -3059,6 +3068,42 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing text: {label}"))
+    }
+
+    /// 卡片分类徽章与筛选芯片共用同一文案，按文档顺序定位先出现的芯片。
+    fn press_chip(
+        core: &mut Core<ApproxTextEngine>,
+        items: &[MountItem],
+        label: &str,
+    ) -> Vec<MountItem> {
+        let matches =
+            |text: &str| text == label || text.split_once('.').is_some_and(|(_, key)| key == label);
+        let mut target = None;
+        for item in items {
+            let MountItem::Text { id, text, .. } = item else {
+                continue;
+            };
+            if !matches(&text.text) {
+                continue;
+            }
+            let mut node = *id;
+            while !core.listens(node, EventKind::Press) {
+                let Some(parent) = items.iter().rev().find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                    _ => None,
+                }) else {
+                    break;
+                };
+                node = parent;
+            }
+            if core.listens(node, EventKind::Press) && core.measure(node).is_some() {
+                target = Some(node);
+                break;
+            }
+        }
+        let target = target.unwrap_or_else(|| panic!("missing chip press target: {label}"));
+        core.component_event(target, EventKind::Press, &EventPayload::None);
+        core.commit().map(|b| b.items).unwrap_or_default()
     }
 
     fn press(
