@@ -221,59 +221,60 @@ enum ServerDialog {
 
 fn target(kind: &str) -> (&'static str, &'static str, Icon) {
     match kind {
-        "website" => ("网站", "website", Icon::Website),
-        "app" => ("应用", "apps", Icon::Modules),
-        "database" => ("数据库", "database", Icon::Database),
-        "certificate" => ("证书", "certificate", Icon::Shield),
-        "container" => ("容器", "docker", Icon::Docker),
-        "mail" => ("邮箱", "mail/accounts", Icon::Mail),
-        "bot" => ("运维 Bot", "bots", Icon::Processes),
-        "backup" => ("备份", "backups", Icon::HardDrive),
-        "connection" => ("服务账号", "connections", Icon::Link),
-        "alerts" => ("告警", "monitor", Icon::Bell),
-        "metrics" => ("资源用量", "monitor", Icon::Monitor),
-        _ => ("本机", "overview", Icon::System),
+        "website" => ("core2_scope_type_website", "website", Icon::Website),
+        "app" => ("core6_kind_app", "apps", Icon::Modules),
+        "database" => ("core2_scope_type_database", "database", Icon::Database),
+        "certificate" => ("core6_kind_certificate", "certificate", Icon::Shield),
+        "container" => ("core2_scope_type_docker", "docker", Icon::Docker),
+        "mail" => ("core6_kind_mail", "mail/accounts", Icon::Mail),
+        "bot" => ("nav.bots", "bots", Icon::Processes),
+        "backup" => ("core6_kind_backup", "backups", Icon::HardDrive),
+        "connection" => ("nav.connections", "connections", Icon::Link),
+        "alerts" => ("core6_kind_alerts", "monitor", Icon::Bell),
+        "metrics" => ("core6_kind_metrics", "monitor", Icon::Monitor),
+        _ => ("core6_kind_local", "overview", Icon::System),
     }
 }
 
 fn state_label(status: &str) -> (&'static str, Tone) {
     match status {
-        "online" => ("在线", Tone::Success),
-        "enabled" => ("已启用", Tone::Success),
-        "disabled" => ("已停用", Tone::Danger),
-        "registered" => ("已登记", Tone::Info),
-        "valid" => ("有效期内", Tone::Success),
-        "synced" => ("已同步", Tone::Success),
-        "ok" => ("正常", Tone::Success),
-        "running" => ("运行中", Tone::Success),
-        "created" => ("已创建", Tone::Info),
-        "exited" => ("已停止", Tone::Danger),
-        "paused" => ("已暂停", Tone::Warning),
-        "completed" => ("已完成", Tone::Success),
-        "critical" | "failed" | "dead" | "error" => ("异常", Tone::Danger),
-        "warning" | "restarting" => ("需关注", Tone::Warning),
-        "unknown" => ("未知", Tone::Muted),
-        _ => ("未核实", Tone::Muted),
+        "online" => ("core4_net_state_up", Tone::Success),
+        "enabled" => ("core2_status_enabled", Tone::Success),
+        "disabled" => ("servers_ui.status_disabled", Tone::Danger),
+        "registered" => ("core6_resource_registered", Tone::Info),
+        "valid" => ("core6_resource_valid", Tone::Success),
+        "synced" => ("core6_resource_synced", Tone::Success),
+        "ok" => ("servers_ui.status_ok", Tone::Success),
+        "running" => ("docker_ui.state_running", Tone::Success),
+        "created" => ("docker_ui.state_created", Tone::Info),
+        "exited" => ("docker_ui.state_exited", Tone::Danger),
+        "paused" => ("docker_ui.state_paused", Tone::Warning),
+        "restarting" => ("docker_ui.state_restarting", Tone::Warning),
+        "completed" => ("task_ui.status_done", Tone::Success),
+        "failed" => ("task_ui.status_failed", Tone::Danger),
+        "critical" | "dead" | "error" => ("servers_ui.status_error", Tone::Danger),
+        "warning" => ("core6_status_attention", Tone::Warning),
+        "unknown" => ("servers_ui.status_unknown", Tone::Muted),
+        _ => ("core6_resource_unverified", Tone::Muted),
     }
 }
 
 fn server_status_tone(status: &str) -> (&'static str, Tone) {
     match status {
-        "ok" => ("正常", Tone::Success),
-        "error" => ("异常", Tone::Danger),
-        _ => ("未知", Tone::Muted),
+        "ok" | "error" => state_label(status),
+        _ => state_label("unknown"),
     }
 }
 
 fn humanize_interval(secs: i64) -> String {
     if secs == 0 {
-        "关闭".into()
+        t!("common.close")
     } else if secs % 3600 == 0 {
-        format!("{} 小时", secs / 3600)
+        t!("core6_duration_hours", n = secs / 3600)
     } else if secs % 60 == 0 {
-        format!("{} 分钟", secs / 60)
+        t!("core6_duration_minutes", n = secs / 60)
     } else {
-        format!("{secs} 秒")
+        t!("common.duration_seconds", n = secs)
     }
 }
 
@@ -469,15 +470,18 @@ fn format_used_total(total: Option<u64>, avail: Option<u64>) -> String {
     match (total, avail) {
         (Some(t), Some(a)) => {
             let used = t.saturating_sub(a);
-            format!(
-                "{} / {}（可用 {}）",
-                fmt_bytes(used),
-                fmt_bytes(t),
-                fmt_bytes(a)
+            t!(
+                "core6_resource_used_total",
+                used = fmt_bytes(used),
+                total = fmt_bytes(t),
+                available = fmt_bytes(a)
             )
         }
-        (Some(t), None) => format!("总计 {}", fmt_bytes(t)),
-        (None, Some(a)) => format!("可用 {}", fmt_bytes(a)),
+        (Some(t), None) => t!("core6_resource_capacity_total", total = fmt_bytes(t)),
+        (None, Some(a)) => t!(
+            "core6_resource_capacity_available",
+            available = fmt_bytes(a)
+        ),
         (None, None) => "—".into(),
     }
 }
@@ -572,82 +576,63 @@ fn trend_panel(points: &[MetricPoint], wide: bool) -> View {
 // ---------------------------------------------------------------------------
 
 fn row_with_target(
-    target_info: (&'static str, &'static str, Icon),
-    title: String,
-    detail: String,
-    kind_badge: Option<(&'static str, Tone)>,
-    status: Option<(&'static str, Tone)>,
+    (kind, slug, icon): (&'static str, &'static str, Icon),
+    title: Option<SharedString>,
+    detail: SharedString,
+    (status, tone): (&'static str, Tone),
     resource_id: Option<SharedString>,
 ) -> View {
-    let (label, slug, icon) = target_info;
-    let mut actions = action_group();
-    if let Some((text, tone)) = status {
-        actions = actions.child(status_badge(text, move || tone));
-    }
+    let label = t!(kind);
+    let mut actions = action_group().child(status_badge(t!(status), move || tone));
     if let Some(id) = resource_id {
         actions = actions.child(copy_button(t!("settings.scope_resource_id"), move || {
             id.clone()
         }));
     }
-    let title = SharedString::from(title);
-    let detail = SharedString::from(detail);
-    let mut body = view()
-        .flex_1()
-        .min_w(px(122.0))
-        .flex_col()
-        .gap(px(3.0))
-        .child(with_text_tooltip(td(title.clone()), title));
-    if let Some((badge_label, tone)) = kind_badge {
-        body = body.child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(status_badge(badge_label, move || tone))
-                .child(with_text_tooltip(td_muted(detail.clone()), detail).flex_1()),
-        );
-    } else {
-        body = body.child(with_text_tooltip(td_muted(detail.clone()), detail));
+    let mut body = view().flex_1().min_w(px(122.0)).flex_col().gap(px(3.0));
+    if let Some(title) = title {
+        body = body.child(with_text_tooltip(td(title.clone()), title));
     }
+    let body = body.child(
+        action_group()
+            .w_full()
+            .min_w(px(0.0))
+            .child(status_badge(label.clone(), || Tone::Info))
+            .child(with_text_tooltip(td_muted(detail.clone()), detail).flex_1()),
+    );
     table_row()
         .flex_wrap()
         .child(ui_icon(icon, 17.0).text_color(move || theme().muted_foreground))
         .child(body)
         .child(actions.child(icon_button(
             Icon::ChevronRight,
-            format!("打开{label}"),
+            t!("core6_resource_open", name = label),
             || false,
             || false,
             move || crate::navigate(slug),
         )))
 }
 
-fn row(kind: &str, title: String, detail: String, status: Option<(&'static str, Tone)>) -> View {
-    row_with_target(target(kind), title, detail, None, status, None)
-}
-
 fn resource_row(item: &Resource) -> View {
     let target_info = if item.kind == "server" && item.id != "local" {
-        ("服务器", "resources", Icon::Services)
+        ("servers_ui.tab_servers", "resources", Icon::Services)
     } else {
         target(&item.kind)
     };
-    let kind = target_info.0;
     let detail = if item.detail.trim().is_empty() {
-        item.id.clone()
+        SharedString::from(item.id.clone())
     } else {
-        format!("{} · {}", item.id, item.detail)
+        SharedString::from(format!("{} · {}", item.id, item.detail))
     };
-    let status = state_label(&item.status);
+    let status = match (item.kind.as_str(), item.status.as_str()) {
+        ("certificate", "critical") => ("certificate.expired", Tone::Danger),
+        (_, status) => state_label(status),
+    };
     row_with_target(
         target_info,
-        item.name.clone(),
+        Some(SharedString::from(item.name.clone())),
         detail,
-        Some((kind, Tone::Info)),
-        Some(status),
+        status,
         (!item.id.is_empty()).then(|| SharedString::from(item.id.clone())),
     )
 }
@@ -704,7 +689,7 @@ impl ServerForm {
         self.private_key.set(String::new());
     }
 
-    fn interval_choices(self) -> View {
+    fn interval_choices(self, busy: impl Fn() -> bool + Copy + 'static) -> View {
         let current = self.inspect_interval_secs.get_untracked();
         let custom = (!INSPECT_INTERVALS.contains(&current)).then_some(current);
         chip_group().children(
@@ -715,7 +700,11 @@ impl ServerForm {
                     filter_chip(
                         humanize_interval(secs),
                         move || self.inspect_interval_secs.get() == secs,
-                        move || self.inspect_interval_secs.set(secs),
+                        move || {
+                            if !busy() {
+                                self.inspect_interval_secs.set(secs);
+                            }
+                        },
                     )
                 }),
         )
@@ -1130,11 +1119,11 @@ impl State {
         let filter = self.filter.get();
         let mut groups = std::collections::BTreeMap::new();
         for item in &data.items {
-            *groups.entry(item.kind.clone()).or_insert(0usize) += 1;
+            *groups.entry(item.kind.as_str()).or_insert(0usize) += 1;
         }
         let mut chips = chip_group();
         let total = data.items.len();
-        let filtered = groups.get(&filter).copied().unwrap_or(total);
+        let filtered = groups.get(filter.as_str()).copied().unwrap_or(total);
         let (mut ok_count, mut warn_count, mut danger_count) = (0usize, 0usize, 0usize);
         for item in &data.items {
             match state_label(&item.status).1 {
@@ -1146,7 +1135,7 @@ impl State {
         }
         if total > 0 {
             chips = chips.child(filter_chip(
-                format!("全部 {total}"),
+                t!("core6_resource_all", count = total),
                 move || self.filter.with(String::is_empty),
                 move || {
                     self.page.set(0);
@@ -1156,8 +1145,14 @@ impl State {
         }
         for (kind, count) in groups {
             let active = filter == kind;
+            let key = if kind == "server" {
+                "servers_ui.tab_servers"
+            } else {
+                target(kind).0
+            };
+            let kind = kind.to_owned();
             chips = chips.child(filter_chip(
-                format!("{} {count}", target(&kind).0),
+                format!("{} {count}", t!(key)),
                 move || active,
                 move || {
                     self.page.set(0);
@@ -1197,18 +1192,25 @@ impl State {
             )
             .child(chips);
         if data.docker_unavailable {
-            panel = panel.child(muted_text("未能读取 Docker，其他资源仍可查看。"));
+            panel = panel.child(inline_alert(
+                t!("core6_resource_docker_unavailable"),
+                || Tone::Warning,
+            ));
         }
         if !data.limited.is_empty() {
             let names = data
                 .limited
                 .iter()
-                .map(|s| target(s).0)
+                .map(|kind| {
+                    t!(if kind == "server" {
+                        "servers_ui.tab_servers"
+                    } else {
+                        target(kind).0
+                    })
+                })
                 .collect::<Vec<_>>()
-                .join("、");
-            panel = panel.child(muted_text(format!(
-                "{names}各显示前 200 条，请输入关键词缩小范围。"
-            )));
+                .join(&t!("core6_list_separator"));
+            panel = panel.child(muted_text(t!("core6_resource_limited", names = names)));
         }
         if filtered == 0 {
             let reset_label = if !self.query.get().trim().is_empty() || !filter.is_empty() {
@@ -1226,7 +1228,7 @@ impl State {
                 },
             );
             return panel.child(empty_state(
-                "没有匹配的资源",
+                t!("core6_resource_empty"),
                 Some(t!("core3_resources_empty_desc")),
                 Some(empty_action.into_element()),
             ));
@@ -1246,12 +1248,12 @@ impl State {
                 format!("{}–{end} / {filtered}", start + 1),
                 action_group()
                     .child(button_secondary_state(
-                        "上一页",
+                        t!("audit.prev"),
                         move || page == 0,
                         move || self.page.set(page.saturating_sub(1)),
                     ))
                     .child(button_secondary_state(
-                        "下一页",
+                        t!("audit.next"),
                         move || end == filtered,
                         move || self.page.set(page + 1),
                     )),
@@ -1263,20 +1265,28 @@ impl State {
     fn report_panel(self, digest: &Digest) -> View {
         let mut controls = action_group();
         if let Some(on) = digest.subscribed {
-            controls = controls.child(button_secondary_state(
-                busy_label(
-                    if on {
-                        "取消站内订阅"
+            controls = controls
+                .child(status_badge(
+                    t!(if on {
+                        "core6_report_subscribed"
                     } else {
-                        "订阅站内日报"
-                    }
-                    .into(),
-                    t!("infra4_processing"),
+                        "core6_report_unsubscribed"
+                    }),
+                    move || if on { Tone::Success } else { Tone::Muted },
+                ))
+                .child(button_secondary_state(
+                    busy_label(
+                        t!(if on {
+                            "core6_report_unsubscribe"
+                        } else {
+                            "core6_report_subscribe"
+                        }),
+                        t!("infra4_processing"),
+                        move || self.pending.get(),
+                    ),
                     move || self.pending.get(),
-                ),
-                move || self.pending.get(),
-                move || self.subscribe(!on),
-            ));
+                    move || self.subscribe(!on),
+                ));
         }
         let attention = digest.lines.iter().filter(|line| line.attention).count();
         let healthy = digest.lines.len().saturating_sub(attention);
@@ -1313,7 +1323,7 @@ impl State {
             );
         }
         if digest.subscribed == Some(true) {
-            panel = panel.child(muted_text("每日零点汇总前一天的记录，发送到个人站内通知。"));
+            panel = panel.child(muted_text(t!("core6_report_schedule")));
         }
         if digest.lines.is_empty() {
             let empty_action = button_secondary_state(
@@ -1322,27 +1332,26 @@ impl State {
                 move || self.load_inventory_or_report(Tab::Report, self.days_ago.get_untracked()),
             );
             return panel.child(empty_state(
-                "暂无可查看的日报项目",
+                t!("core6_report_empty"),
                 Some(t!("core3_resources_report_empty_desc")),
                 Some(empty_action.into_element()),
             ));
         }
         panel
             .child(table_panel().children(digest.lines.iter().map(|line| {
-                row(
-                    &line.kind,
-                    target(&line.kind).0.to_string(),
-                    line.detail.clone(),
-                    Some(if line.attention {
-                        ("需关注", Tone::Warning)
+                row_with_target(
+                    target(&line.kind),
+                    None,
+                    SharedString::from(line.detail.clone()),
+                    if line.attention {
+                        ("core6_status_attention", Tone::Warning)
                     } else {
-                        ("正常", Tone::Success)
-                    }),
+                        ("servers_ui.status_ok", Tone::Success)
+                    },
+                    None,
                 )
             })))
-            .child(muted_text(
-                "按已留存记录统计；删除或过期的数据不计入，归档完成不代表已验证恢复。",
-            ))
+            .child(muted_text(t!("core6_report_retained_scope")))
     }
 
     fn servers_panel(self, items: &[ServerItem], wide: bool) -> View {
@@ -1505,8 +1514,15 @@ impl State {
                 .last_inspect_at
                 .map(stamp)
                 .unwrap_or_else(|| t!("servers_ui.never_checked"));
-            let interval = humanize_interval(item.inspect_interval_secs);
-            let schedule = t!("servers_ui.schedule", interval = interval.as_str());
+            let schedule_tone = if item.inspect_interval_secs > 0 {
+                Tone::Info
+            } else {
+                Tone::Muted
+            };
+            let schedule = t!(
+                "servers_ui.schedule",
+                interval = humanize_interval(item.inspect_interval_secs)
+            );
             let host_port = SharedString::from(format!("{}:{}", item.host, item.port));
             let host = SharedString::from(item.host.clone());
             let copy_host = copy_button(t!("servers_ui.col_host"), move || host.clone());
@@ -1603,7 +1619,7 @@ impl State {
                     .child(
                         view()
                             .w(px(76.0))
-                            .child(status_badge(status_text, move || status_tone)),
+                            .child(status_badge(t!(status_text), move || status_tone)),
                     )
                     .child(
                         view()
@@ -1611,7 +1627,7 @@ impl State {
                             .flex_col()
                             .gap(px(3.0))
                             .child(td_muted(last_check))
-                            .child(td_muted(schedule)),
+                            .child(status_badge(schedule, move || schedule_tone)),
                     )
                     .child(view().w(px(164.0)).child(actions))
             } else {
@@ -1623,7 +1639,7 @@ impl State {
                         .gap(px(5.0))
                         .child(toolbar(
                             name_col,
-                            status_badge(status_text, move || status_tone),
+                            status_badge(t!(status_text), move || status_tone),
                         ))
                         .child(toolbar(
                             {
@@ -1635,10 +1651,11 @@ impl State {
                             },
                             copy_host,
                         ))
-                        .child(muted_text(format!(
-                            "{}：{last_check} · {schedule}",
-                            t!("servers_ui.col_last_check")
-                        )))
+                        .child(
+                            action_group()
+                                .child(muted_text(t!("servers_ui.summary_last", time = last_check)))
+                                .child(status_badge(schedule, move || schedule_tone)),
+                        )
                         .child(actions),
                 )
             };
@@ -1713,11 +1730,10 @@ impl State {
                     .items_center()
                     .gap(px(8.0))
                     .flex_wrap()
-                    .child(status_badge(st_text, move || st_tone))
-                    .child(td_muted(format!(
-                        "{}：{}",
-                        t!("servers_ui.inspect_time"),
-                        stamp(ins.created_at)
+                    .child(status_badge(t!(st_text), move || st_tone))
+                    .child(td_muted(t!(
+                        "servers_ui.summary_last",
+                        time = stamp(ins.created_at)
                     ))),
             );
             if !ins.error.trim().is_empty() {
@@ -1765,10 +1781,22 @@ impl State {
                         t!("servers_ui.inspect_disk"),
                         format_used_total(data.disk_total_bytes, data.disk_free_bytes),
                     )))
-                    .child(form_cell(kv_row(
-                        t!("servers_ui.inspect_systemd"),
-                        data.systemd_state.clone().unwrap_or_else(|| "—".into()),
-                    )));
+                    .child(form_cell({
+                        let state = data.systemd_state.as_deref().unwrap_or_default();
+                        let (label, tone) = match state {
+                            "running" => (t!("ops.filter_running"), Tone::Success),
+                            "degraded" => (t!("core6_status_degraded"), Tone::Warning),
+                            "initializing" | "starting" | "stopping" | "maintenance" => {
+                                (state.to_owned(), Tone::Warning)
+                            }
+                            "offline" => (t!("core4_net_state_down"), Tone::Danger),
+                            "" | "unknown" => (t!("servers_ui.status_unknown"), Tone::Muted),
+                            other => (other.to_owned(), Tone::Muted),
+                        };
+                        action_group()
+                            .child(td_muted(t!("servers_ui.inspect_systemd")))
+                            .child(status_badge(label, move || tone))
+                    }));
                 body = body.child(grid);
             }
         }
@@ -1780,16 +1808,16 @@ impl State {
                     parse_inspection_data(item)
                         .and_then(|d| {
                             d.load1
-                                .map(|l| format!("负载 {l:.2}"))
+                                .map(|load| t!("core6_resource_load", load = format!("{load:.2}")))
                                 .or_else(|| d.hostname.clone())
                         })
-                        .unwrap_or_else(|| "巡检完成".into())
+                        .unwrap_or_else(|| t!("core6_resource_check_complete"))
                 } else {
                     item.error.clone()
                 };
                 table_row()
                     .flex_wrap()
-                    .child(status_badge(st_text, move || st_tone))
+                    .child(status_badge(t!(st_text), move || st_tone))
                     .child(td_muted(stamp(item.created_at)))
                     .child(
                         with_text_tooltip(td(summary.clone()), summary)
@@ -1842,7 +1870,8 @@ impl State {
                                 t!("servers_ui.field_name"),
                                 text_field(t!("servers_ui.field_name_ph"), form.name, move |v| {
                                     form.name.set(v)
-                                }),
+                                })
+                                .readonly(busy),
                                 None,
                             )))
                             .child(form_cell(field_group(
@@ -1851,7 +1880,8 @@ impl State {
                                     t!("servers_ui.field_group_ph"),
                                     form.group_name,
                                     move |v| form.group_name.set(v),
-                                ),
+                                )
+                                .readonly(busy),
                                 None,
                             ))),
                     )
@@ -1861,14 +1891,16 @@ impl State {
                                 t!("servers_ui.field_host"),
                                 text_field(t!("servers_ui.field_host_ph"), form.host, move |v| {
                                     form.host.set(v)
-                                }),
+                                })
+                                .readonly(busy),
                                 None,
                             )))
                             .child(form_cell(field_group(
                                 t!("servers_ui.field_port"),
                                 text_field(t!("servers_ui.field_port_ph"), form.port, move |v| {
                                     form.port.set(v)
-                                }),
+                                })
+                                .readonly(busy),
                                 None,
                             ))),
                     )
@@ -1894,6 +1926,7 @@ impl State {
                             .child(
                                 checkbox()
                                     .checked(move || form.enabled.get())
+                                    .disabled(busy)
                                     .on_change(move |checked: &bool| form.enabled.set(*checked))
                                     .flex_row()
                                     .items_center()
@@ -1916,19 +1949,20 @@ impl State {
                                     if form.enabled.get() {
                                         Tone::Success
                                     } else {
-                                        Tone::Warning
+                                        Tone::Danger
                                     }
                                 },
                             )),
                     )
                     .child(field_group(
                         t!("servers_ui.field_interval"),
-                        form.interval_choices(),
+                        form.interval_choices(busy),
                         None,
                     ))
                     .child(field_group(
                         t!("servers_ui.field_key"),
                         text_field(key_ph, form.private_key, move |v| form.private_key.set(v))
+                            .readonly(busy)
                             .multiline(true)
                             .h(px(120.0)),
                         Some(t!("servers_ui.field_key_hint")),
@@ -1977,7 +2011,7 @@ impl State {
                 if let Some(item) = &target_item {
                     let (status_text, status_tone) = server_status_tone(&item.last_status);
                     let mut badges =
-                        action_group().child(status_badge(status_text, move || status_tone));
+                        action_group().child(status_badge(t!(status_text), move || status_tone));
                     if !item.enabled {
                         badges = badges
                             .child(status_badge(t!("servers_ui.status_disabled"), || {
@@ -2064,17 +2098,17 @@ pub(crate) fn page(wide: Memo<bool>) -> View {
     let actions = dynamic(move || match st.tab.get() {
         Tab::Report => action_group()
             .child(button_secondary_state(
-                "前一天",
+                t!("core6_report_previous_day"),
                 move || busy() || st.days_ago.get() >= 30,
                 move || st.load_inventory_or_report(Tab::Report, st.days_ago.get_untracked() + 1),
             ))
             .child(button_secondary_state(
-                "今天",
+                t!("core6_report_today"),
                 move || busy() || st.days_ago.get() == 0,
                 move || st.load_inventory_or_report(Tab::Report, 0),
             ))
             .child(button_secondary_state(
-                "后一天",
+                t!("core6_report_next_day"),
                 move || busy() || st.days_ago.get() == 0,
                 move || {
                     st.load_inventory_or_report(
@@ -2085,7 +2119,7 @@ pub(crate) fn page(wide: Memo<bool>) -> View {
             ))
             .child(icon_button(
                 Icon::Refresh,
-                "刷新日报".into(),
+                t!("core6_report_refresh"),
                 || false,
                 busy,
                 move || st.load_inventory_or_report(Tab::Report, st.days_ago.get_untracked()),
@@ -2094,23 +2128,25 @@ pub(crate) fn page(wide: Memo<bool>) -> View {
             .child(
                 view()
                     .w(move || px(if wide.get() { 280.0 } else { 180.0 }))
+                    .max_w_full()
                     .child(
-                        text_field("搜索名称或域名".into(), st.query, move |s| {
+                        text_field(t!("core6_resource_search_hint"), st.query, move |s| {
                             st.query.set(s)
                         })
+                        .readonly(busy)
                         .on_submit(move |_: &str| st.load_inventory_or_report(Tab::Inventory, 0)),
                     ),
             )
             .child(icon_button(
                 Icon::Search,
-                "搜索资源".into(),
+                t!("core6_resource_search"),
                 || false,
                 busy,
                 move || st.load_inventory_or_report(Tab::Inventory, 0),
             ))
             .child(icon_button(
                 Icon::Refresh,
-                "清空搜索并刷新".into(),
+                t!("core3_resources_reset_filters"),
                 || false,
                 busy,
                 move || {
@@ -2222,12 +2258,24 @@ mod tests {
 
     #[test]
     fn humanizes_intervals_without_rounding_custom_values() {
-        assert_eq!(humanize_interval(0), "关闭");
-        assert_eq!(humanize_interval(300), "5 分钟");
-        assert_eq!(humanize_interval(21_600), "6 小时");
-        assert_eq!(humanize_interval(90), "90 秒");
-        assert_eq!(humanize_interval(5400), "90 分钟");
-        assert_eq!(humanize_interval(86_400), "24 小时");
+        crate::with_page_owner(|| {
+            let messages = [
+                ("common.close", "Off"),
+                ("core6_duration_hours", "%{n} h"),
+                ("core6_duration_minutes", "%{n} min"),
+                ("common.duration_seconds", "%{n} s"),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
+            nsh_core::i18n::add_translations([("en".into(), messages)].into());
+            assert_eq!(humanize_interval(0), "Off");
+            assert_eq!(humanize_interval(300), "5 min");
+            assert_eq!(humanize_interval(21_600), "6 h");
+            assert_eq!(humanize_interval(90), "90 s");
+            assert_eq!(humanize_interval(5400), "90 min");
+            assert_eq!(humanize_interval(86_400), "24 h");
+        });
     }
 
     fn sample_inspection(id: i64, created_at: i64, status: &str) -> InspectionItem {
@@ -2312,10 +2360,10 @@ mod tests {
         assert!(Tab::Report.is_report() && !Tab::Report.is_inventory());
         assert!(Tab::Servers.is_servers() && !Tab::Servers.is_report());
 
-        assert!(server_status_tone("ok") == ("正常", Tone::Success));
-        assert!(server_status_tone("error") == ("异常", Tone::Danger));
-        assert!(server_status_tone("unknown") == ("未知", Tone::Muted));
-        assert!(state_label("error") == ("异常", Tone::Danger));
+        assert_eq!(server_status_tone("ok").1, Tone::Success);
+        assert_eq!(server_status_tone("error").1, Tone::Danger);
+        assert_eq!(server_status_tone("unknown").1, Tone::Muted);
+        assert_eq!(state_label("error").1, Tone::Danger);
 
         let mut list = vec![
             sample_server(1, "a", "prod"),

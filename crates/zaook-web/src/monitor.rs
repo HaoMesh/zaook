@@ -137,7 +137,6 @@ pub struct TopProc {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[allow(dead_code)]
 pub struct HistoryPoint {
     #[serde(default)]
     pub ts: i64,
@@ -147,16 +146,6 @@ pub struct HistoryPoint {
     pub mem_used_bytes: u64,
     #[serde(default)]
     pub mem_total_bytes: u64,
-    #[serde(default)]
-    pub load1: f64,
-    #[serde(default)]
-    pub net_rx_bytes: u64,
-    #[serde(default)]
-    pub net_tx_bytes: u64,
-    #[serde(default)]
-    pub disk_used_bytes: u64,
-    #[serde(default)]
-    pub disk_total_bytes: u64,
     #[serde(default)]
     pub top_procs: Vec<TopProc>,
 }
@@ -190,7 +179,6 @@ impl Default for AlertConfig {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[allow(dead_code)]
 pub struct ActiveAlert {
     #[serde(default)]
     pub kind: String,
@@ -203,7 +191,6 @@ pub struct ActiveAlert {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[allow(dead_code)]
 pub struct RecentAlert {
     #[serde(default)]
     pub ts: i64,
@@ -2245,49 +2232,34 @@ fn header_row(
     status: Signal<SharedString>,
     connected: Signal<bool>,
 ) -> View {
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            text(move || match system.get() {
-                Some(s) => format!(
-                    "{} · {} {} · {} ({} 核)",
-                    s.hostname, s.os_name, s.kernel_version, s.cpu_model, s.logical_cores
-                ),
-                None => nsh_core::t!("monitor.connecting_first"),
-            })
+    let system_label = move || {
+        system.with(|current| match current {
+            Some(s) => t!(
+                "core6_monitor_system",
+                host = s.hostname,
+                os = s.os_name,
+                kernel = s.kernel_version,
+                cpu = s.cpu_model,
+                cores = s.logical_cores
+            ),
+            None => t!("monitor.connecting_first"),
+        })
+    };
+    ui_layout::toolbar(
+        with_text_tooltip(ui_layout::td_muted(system_label), system_label)
             .flex_1()
-            .min_w(px(200.0))
-            .max_w_full()
-            .text_size(px(12.0))
-            .text_color(move || theme().muted_foreground),
-        )
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(status_badge(
-                    move || status.get().to_string(),
-                    move || ws_status_tone(connected.get(), status.get().as_ref()),
-                ))
-                .child(
-                    text(move || match latest.get() {
-                        Some(s) => {
-                            nsh_core::t!("monitor.updated_at", time = fmt_clock(s.timestamp_ms))
-                        }
-                        None => nsh_core::t!("monitor.updated_pending"),
-                    })
-                    .text_size(px(11.0))
-                    .text_color(move || theme().muted_foreground),
-                ),
-        )
+            .min_w(px(160.0)),
+        ui_layout::action_group()
+            .child(status_badge(status, move || {
+                status.with(|value| ws_status_tone(connected.get(), value.as_ref()))
+            }))
+            .child(ui_layout::td_muted(move || {
+                latest.with(|sample| match sample {
+                    Some(s) => t!("monitor.updated_at", time = fmt_clock(s.timestamp_ms)),
+                    None => t!("monitor.updated_pending"),
+                })
+            })),
+    )
 }
 
 fn cpu_card(latest: Signal<Option<Sample>>) -> View {
@@ -3248,25 +3220,29 @@ fn history_frames(hist: Signal<Vec<HistoryPoint>>, pick: Signal<Option<usize>>) 
                 let Some(index) = pick.get() else {
                     return nsh_core::t!("monitor.history_pick_hint").to_string();
                 };
-                let Some(point) = hist.get().get(index).cloned() else {
-                    return nsh_core::t!("monitor.history_pick_hint").to_string();
-                };
-                let time = crate::pages::format_datetime_utc8(point.ts.max(0) as u64 * 1000);
-                if point.top_procs.is_empty() {
-                    return nsh_core::t!("monitor.history_frame_empty", time = time).to_string();
-                }
-                let procs = point
-                    .top_procs
-                    .iter()
-                    .map(|proc_info| {
-                        format!(
-                            "{}（{}）{:.1}%",
-                            proc_info.name, proc_info.pid, proc_info.cpu_pct
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" / ");
-                nsh_core::t!("monitor.history_frame_top", time = time, procs = procs).to_string()
+                hist.with(|points| {
+                    let Some(point) = points.get(index) else {
+                        return t!("monitor.history_pick_hint");
+                    };
+                    let time = crate::pages::format_datetime_utc8(point.ts.max(0) as u64 * 1000);
+                    if point.top_procs.is_empty() {
+                        return t!("monitor.history_frame_empty", time = time);
+                    }
+                    let procs = point
+                        .top_procs
+                        .iter()
+                        .map(|proc_info| {
+                            t!(
+                                "core6_monitor_history_process",
+                                name = proc_info.name,
+                                pid = proc_info.pid,
+                                cpu = format!("{:.1}", proc_info.cpu_pct)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    t!("monitor.history_frame_top", time = time, procs = procs)
+                })
             })
             .text_size(px(12.0))
             .line_height(px(18.0))
@@ -3445,7 +3421,10 @@ fn alert_banner(alerts: Signal<Option<AlertsData>>) -> impl IntoElement {
                             .to_string()
                         })
                         .collect();
-                    t!("monitor.alerts_active_banner", detail = lines.join("；")).to_string()
+                    t!(
+                        "monitor.alerts_active_banner",
+                        detail = lines.join(&t!("core6_monitor_alert_separator"))
+                    )
                 },
                 || Tone::Warning,
             )
@@ -3925,18 +3904,18 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                                 .child(when(
                                     move || editing.get() >= 0,
                                     move || {
-                                        status_badge(
-                                            t!("monitor.notify_editing").to_string(),
-                                            || Tone::Info,
-                                        )
+                                        status_badge(t!("monitor.notify_editing"), || Tone::Warning)
                                     },
                                 )),
                         )
                         .child(field_group(
                             t!("monitor.notify_channel_name").to_string(),
-                            text_field("Telegram 运维群".to_string(), form_name, move |value| {
-                                form_name.set(value)
-                            }),
+                            text_field(
+                                t!("core6_monitor_notify_name_hint"),
+                                form_name,
+                                move |value| form_name.set(value),
+                            )
+                            .readonly(blocked),
                             None,
                         ))
                         .child(field_group(
@@ -4029,7 +4008,7 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
         .child(dynamic(move || {
             draft_notice
                 .get()
-                .map(|msg| inline_alert(msg, || Tone::Info))
+                .map(|msg| inline_alert(msg, || Tone::Warning))
         }))
         .child(when(
             move || loading.get(),
@@ -4243,12 +4222,12 @@ fn channel_row(state: MonitorState, index: usize) -> View {
                 .gap(px(6.0))
                 .child(button_secondary_state(
                     t!("monitor.notify_toggle"),
-                    move || saving.get(),
+                    move || saving.get() || testing.get(),
                     move || toggle_state.notify_toggle_channel(index),
                 ))
                 .child(button_secondary_state(
                     t!("monitor.notify_edit"),
-                    move || saving.get(),
+                    move || saving.get() || testing.get(),
                     move || edit_state.notify_edit_channel(index),
                 ))
                 .child(button_secondary_state(
@@ -4279,15 +4258,12 @@ fn event_row(event: NotifyEvent) -> impl IntoElement {
         Tone::Danger
     };
     let line = t!(
-        "core2_monitor_notify_event_line",
+        "core6_monitor_notify_event_line",
         time = crate::pages::format_datetime_utc8(event.ts.max(0) as u64 * 1000),
         kind = alert_kind_label(&event.kind),
         value = format!("{:.1}", event.value),
         threshold = format!("{:.1}", event.threshold),
-        sent = event.sent,
-        failed = event.failed
-    )
-    .to_string();
+    );
     view()
         .w_full()
         .min_w(px(0.0))
@@ -4304,6 +4280,27 @@ fn event_row(event: NotifyEvent) -> impl IntoElement {
                 .line_height(px(16.0))
                 .text_color(move || theme().muted_foreground),
         )
+        .child(delivery_badges(event.sent, event.failed))
+}
+
+fn delivery_badges(sent: i64, failed: i64) -> View {
+    ui_layout::action_group()
+        .child(status_badge(
+            t!("core6_monitor_delivered", count = sent),
+            move || {
+                if sent > 0 { Tone::Success } else { Tone::Muted }
+            },
+        ))
+        .child(status_badge(
+            t!("core6_monitor_delivery_failed", count = failed),
+            move || {
+                if failed > 0 {
+                    Tone::Danger
+                } else {
+                    Tone::Muted
+                }
+            },
+        ))
 }
 
 const MONITOR_TABS: [(&str, &str); 4] = [
@@ -4917,19 +4914,7 @@ fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
     let value_text = format!("{:.1}{}", event.value, metric_unit(&metric));
     let threshold_text = format!("{:.1}{}", event.threshold, metric_unit(&metric));
     let message = event.message.clone();
-    let delivery = t!(
-        "monitor.events_delivery",
-        sent = event.sent,
-        failed = event.failed
-    )
-    .to_string();
-    let delivery_tone = if event.failed > 0 {
-        Tone::Warning
-    } else if event.sent > 0 {
-        Tone::Success
-    } else {
-        Tone::Muted
-    };
+    let delivery = delivery_badges(event.sent, event.failed);
     let ack_state = state.clone();
     let delete_state = state.clone();
     let acknowledging = state.event_acknowledging;
@@ -4989,7 +4974,7 @@ fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
                 ),
         )
         .child(with_text_tooltip(ui_layout::td(message.clone()), message))
-        .child(status_badge(delivery, move || delivery_tone))
+        .child(delivery)
         .child(
             view()
                 .w_full()
@@ -5129,7 +5114,11 @@ fn events_tab(state: MonitorState, _wide: Memo<bool>) -> View {
                 .gap(px(8.0))
                 .child(section_title("monitor.events_title"))
                 .child(button_secondary_state(
-                    t!("monitor.events_refresh").to_string(),
+                    busy_label(
+                        t!("monitor.events_refresh"),
+                        t!("core5_refreshing"),
+                        move || loading.get(),
+                    ),
                     move || loading.get(),
                     move || refresh_state.refresh_events(),
                 )),
@@ -5188,7 +5177,7 @@ fn events_tab(state: MonitorState, _wide: Memo<bool>) -> View {
             move || loading_state(t!("monitor.events_loading")),
         ))
         .child(when(
-            move || !loading.get() && events.get().is_empty(),
+            move || !loading.get() && events.with(Vec::is_empty) && error.with(Option::is_none),
             move || {
                 let refresh = empty_refresh_state.clone();
                 card().child(empty_state(
@@ -5237,7 +5226,11 @@ fn snapshots_card(state: MonitorState) -> View {
                 .gap(px(8.0))
                 .child(section_title("monitor.snapshots_title"))
                 .child(button_secondary_state(
-                    t!("monitor.snapshots_refresh").to_string(),
+                    busy_label(
+                        t!("monitor.snapshots_refresh"),
+                        t!("core5_refreshing"),
+                        move || loading.get(),
+                    ),
                     move || loading.get(),
                     move || refresh_state.refresh_snapshots(),
                 )),
@@ -5261,7 +5254,7 @@ fn snapshots_card(state: MonitorState) -> View {
             move || loading_state(t!("core3_monitor_snapshots_loading")),
         ))
         .child(when(
-            move || !loading.get() && snapshots.get().is_empty(),
+            move || !loading.get() && snapshots.with(Vec::is_empty) && error.with(Option::is_none),
             move || {
                 let refresh = empty_refresh_state.clone();
                 empty_state(
@@ -5285,24 +5278,27 @@ fn snapshots_card(state: MonitorState) -> View {
                 let time = crate::pages::format_datetime_utc8(group.ts.max(0) as u64 * 1000);
                 let mut procs = view().w_full().min_w(px(0.0)).flex_col().gap(px(2.0));
                 for proc_info in &group.procs {
-                    let line = format!(
-                        "{}（PID {}） CPU {:.1}% · 内存 {:.1}% · {}",
-                        proc_info.name,
-                        proc_info.pid,
-                        proc_info.cpu,
-                        proc_info.mem,
-                        if proc_info.cmd.is_empty() {
+                    let line = SharedString::from(t!(
+                        "core6_monitor_snapshot_process",
+                        name = proc_info.name,
+                        pid = proc_info.pid,
+                        cpu = format!("{:.1}", proc_info.cpu),
+                        memory = format!("{:.1}", proc_info.mem),
+                        command = if proc_info.cmd.is_empty() {
                             "-"
                         } else {
                             proc_info.cmd.as_str()
-                        }
-                    );
-                    procs = procs.child(
-                        text(line)
+                        },
+                    ));
+                    procs = procs.child(with_text_tooltip(
+                        text(line.clone())
+                            .max_w_full()
+                            .truncate()
                             .text_size(px(11.0))
                             .line_height(px(16.0))
                             .text_color(move || theme().muted_foreground),
-                    );
+                        line,
+                    ));
                 }
                 col = col.child(
                     view()
@@ -5546,7 +5542,7 @@ fn rule_modal(state: MonitorState) -> impl IntoElement {
         .gap(px(8.0))
         .child(when(
             move || editing.get() > 0,
-            move || status_badge(t!("monitor.notify_editing").to_string(), || Tone::Info),
+            move || status_badge(t!("monitor.notify_editing"), || Tone::Warning),
         ))
         .child(button_secondary_state(
             t!("monitor.alerts_cancel").to_string(),
@@ -5767,7 +5763,7 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
         .gap(px(8.0))
         .child(when(
             move || editing.get() > 0,
-            move || status_badge(t!("monitor.notify_editing").to_string(), || Tone::Info),
+            move || status_badge(t!("monitor.notify_editing"), || Tone::Warning),
         ))
         .child(button_secondary_state(
             t!("monitor.alerts_cancel").to_string(),

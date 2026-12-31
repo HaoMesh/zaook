@@ -97,14 +97,14 @@ impl Status {
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Ok => "正常",
-            Self::Warning => "需关注",
-            Self::Critical => "异常",
-            Self::Disabled => "已停用",
-            Self::Unknown => "未知",
-        }
+    fn label(self) -> String {
+        t!(match self {
+            Self::Ok => "servers_ui.status_ok",
+            Self::Warning => "core6_status_attention",
+            Self::Critical => "servers_ui.status_error",
+            Self::Disabled => "servers_ui.status_disabled",
+            Self::Unknown => "servers_ui.status_unknown",
+        })
     }
 }
 
@@ -136,10 +136,10 @@ fn check_row(item: HealthCheck) -> View {
         module_link(&item.id)
     };
     let hint = match item.id.as_str() {
-        "ports.list" => "打开进程管理，查看监听端口",
-        "service.logs.read" => "打开服务列表，查看服务日志",
-        "services.dependencies.read" => "打开服务列表，核对失败单元",
-        _ => "打开对应模块",
+        "ports.list" => "core6_health_open_ports",
+        "service.logs.read" => "core6_health_open_service_logs",
+        "services.dependencies.read" => "core6_health_open_dependencies",
+        _ => "core6_health_open_module",
     };
     let title = SharedString::from(item.title);
     let detail = SharedString::from(item.detail);
@@ -166,7 +166,7 @@ fn check_row(item: HealthCheck) -> View {
             detail,
         ))
         .child(
-            text(format!("检查于 {}", stamp(item.checked_at)))
+            text(t!("core6_health_checked_at", time = stamp(item.checked_at)))
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         );
@@ -193,12 +193,11 @@ fn check_row(item: HealthCheck) -> View {
     if let Some(target) = jump {
         row = row.child(labeled_icon_button(
             Icon::ChevronRight,
-            if target == "apps" {
-                "打开应用中心"
+            t!(if target == "apps" {
+                "core6_health_open_apps"
             } else {
                 hint
-            }
-            .into(),
+            }),
             || false,
             || false,
             move || crate::navigate(target),
@@ -218,9 +217,11 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         .flex_col()
         .gap(px(12.0))
         .child(toolbar(
-            text("仅检查已授权的本机资源。为减少负载，部分结果会复用最多 60 秒，请留意检查时间。")
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
+            view().min_w(px(0.0)).max_w_full().child(
+                text(t!("core6_health_cache_hint"))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+            ),
             action_group().child(button_secondary_state(
                 busy_label(
                     nsh_core::t!("common.refresh"),
@@ -238,7 +239,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         ))
         .child(dynamic(move || {
             if state.loading.get() && state.items.with(|items| items.is_empty()) {
-                return loading_state(SharedString::from("正在采集健康状态…")).into_element();
+                return loading_state(t!("core6_health_loading")).into_element();
             }
             let items = state.items.get();
             if items.is_empty() {
@@ -246,8 +247,8 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                     return view().into_element();
                 }
                 return empty_state(
-                    SharedString::from("暂无可执行的检查"),
-                    Some("请为当前角色授予读取权限后刷新。".into()),
+                    t!("core6_health_empty"),
+                    Some(t!("core6_health_empty_desc")),
                     Some(
                         button_secondary_state(nsh_core::t!("common.refresh"), busy, move || {
                             state.load(true)
@@ -333,11 +334,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn status_labels_and_module_links_cover_known_checks() {
-        assert_eq!(Status::parse("ok").label(), "正常");
-        assert_eq!(Status::parse("critical").label(), "异常");
-        assert_eq!(Status::parse("unknown").label(), "未知");
-        assert_eq!(Status::parse("disabled").label(), "已停用");
+    fn status_tones_and_module_links_cover_known_checks() {
+        assert_eq!(Status::parse("ok").tone(), Tone::Success);
+        assert_eq!(Status::parse("warning").tone(), Tone::Warning);
+        assert_eq!(Status::parse("critical").tone(), Tone::Danger);
+        assert_eq!(Status::parse("unknown").tone(), Tone::Muted);
+        assert_eq!(Status::parse("disabled").tone(), Tone::Danger);
         assert_eq!(module_link("disk.inodes.read"), Some("monitor"));
         assert_eq!(module_link("backup.status.read"), Some("backups"));
         assert_eq!(module_link("connections.status.read"), Some("connections"));

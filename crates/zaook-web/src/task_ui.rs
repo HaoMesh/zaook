@@ -1,8 +1,4 @@
-//! 后台任务中心组件：支持轮询、任务状态展示、任务取消、清空已完成及完整的单元测试。
-//!
-//! 本文件由主控在合并时通过 `mod task_ui;` 接入导航，接入前允许整体 dead_code。
-
-#![allow(dead_code)]
+//! 后台任务中心：轮询进度，支持取消任务和清空已结束的记录。
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -16,7 +12,7 @@ use crate::icons::{Icon, icon, ui_icon};
 use crate::pages::feedback::{busy_label, copy_button, danger_confirm_button, with_text_tooltip};
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_secondary_state, card, inline_alert,
-    modal_frame, status_badge,
+    modal_frame, status_badge, tone_fg,
 };
 use crate::ui_layout::{action_group, empty_state, loading_state, text_tooltip};
 
@@ -100,11 +96,11 @@ pub fn fmt_elapsed(ms: u64) -> String {
 /// 状态元数据映射：返回 `(i18n key, Tone)`
 pub fn status_meta(status: &str) -> (&'static str, Tone) {
     match status {
-        "running" => ("task_ui.status_running", Tone::Info),
+        "running" => ("task_ui.status_running", Tone::Success),
         "done" => ("task_ui.status_done", Tone::Success),
         "failed" => ("task_ui.status_failed", Tone::Danger),
         "cancelled" => ("task_ui.status_cancelled", Tone::Muted),
-        _ => ("task_ui.status_cancelled", Tone::Muted),
+        _ => ("servers_ui.status_unknown", Tone::Muted),
     }
 }
 
@@ -350,8 +346,8 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
                 .border_color(move || theme().border)
                 .bg(move || theme().background)
                 .hover(move |s| s.bg(move || theme().accent))
-                .accessibility_label("后台任务")
-                .tooltip(text_tooltip("后台任务"))
+                .accessibility_label(t!("core6_task_title"))
+                .tooltip(text_tooltip(t!("core6_task_title")))
                 .on_press(move || {
                     st_btn.open.set(true);
                     st_btn.fetch_tasks(false);
@@ -365,7 +361,7 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
                         .child(when(
                             move || !compact_text(),
                             move || {
-                                text("后台任务")
+                                text(t!("core6_task_title"))
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(move || theme().foreground)
@@ -379,10 +375,10 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
                                     .px(px(6.0))
                                     .py(px(1.0))
                                     .rounded(px(999.0))
-                                    .bg(move || theme().primary)
+                                    .bg(move || tone_fg(Tone::Success).opacity(0.14))
                                     .child(
-                                        text(move || format!("{}", running.get()))
-                                            .text_color(move || theme().primary_foreground)
+                                        text(move || running.get().to_string())
+                                            .text_color(move || tone_fg(Tone::Success))
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::SEMIBOLD),
                                     )
@@ -408,7 +404,7 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
                     ));
                     modal_frame(
                         ModalFrame::new(
-                            "后台任务",
+                            t!("core6_task_title"),
                             460.0,
                             close,
                             render_task_panel_content(st_panel),
@@ -485,7 +481,7 @@ fn render_task_panel_content(st: TaskCenterState) -> View {
                     },
                     move || {
                         if st_summary.running_count.get() > 0 {
-                            Tone::Info
+                            Tone::Success
                         } else {
                             Tone::Muted
                         }
@@ -569,20 +565,21 @@ fn render_task_panel_content(st: TaskCenterState) -> View {
         ))
 }
 
-fn task_kind_label(kind: &str) -> &'static str {
-    match kind {
-        "backup" | "file_archive" | "file_extract" | "archive" | "compress" | "extract" => {
-            "备份归档"
-        }
-        "file_upload" | "upload" => "上传",
-        "download" => "下载",
-        "docker_pull" | "docker" | "app_docker" => "Docker",
-        "app_action" | "app_system" | "app_plugin" => "应用操作",
-        "disk_scan" => "磁盘扫描",
-        "copy" => "复制",
-        "delete" | "remove" => "删除",
-        _ => "后台任务",
-    }
+fn task_kind_meta(kind: &str) -> (&'static str, Tone) {
+    let key = match kind {
+        "backup" => "core6_kind_backup",
+        "file_archive" | "archive" | "compress" => "core6_task_kind_archive",
+        "file_extract" | "extract" => "core6_task_kind_extract",
+        "file_upload" | "upload" => "files_ui.upload",
+        "download" => "files_ui.download",
+        "docker_pull" | "docker" | "app_docker" => "nav.docker",
+        "app_action" | "app_system" | "app_plugin" => "core6_task_kind_app_action",
+        "disk_scan" => "core6_task_kind_disk_scan",
+        "copy" => "files_ui.copy",
+        "delete" | "remove" => "common.delete",
+        _ => return ("servers_ui.status_unknown", Tone::Muted),
+    };
+    (key, Tone::Info)
 }
 
 /// 渲染单条任务卡片（接收 ReadSignal<TaskItem> 确保响应式）
@@ -615,9 +612,8 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                             .items_center()
                             .gap(px(8.0))
                             .child(dynamic(move || {
-                                let kind = item.with(|t| t.kind.clone());
-                                ui_icon(task_kind_icon(&kind), 16.0)
-                                    .text_color(move || theme().muted_foreground)
+                                let icon = item.with(|t| task_kind_icon(&t.kind));
+                                ui_icon(icon, 16.0).text_color(move || theme().muted_foreground)
                             }))
                             .child(
                                 with_text_tooltip(
@@ -641,21 +637,14 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                             .gap(px(8.0))
                             .child(
                                 text(move || {
-                                    let t = item.get();
-                                    fmt_elapsed(effective_elapsed_ms(&t))
+                                    item.with(|task| fmt_elapsed(effective_elapsed_ms(task)))
                                 })
                                 .text_size(px(11.0))
                                 .text_color(move || theme().muted_foreground),
                             )
                             .child(status_badge(
-                                move || {
-                                    let st_str = item.with(|t| t.status.clone());
-                                    nsh_core::t!(status_meta(&st_str).0)
-                                },
-                                move || {
-                                    let st_str = item.with(|t| t.status.clone());
-                                    status_meta(&st_str).1
-                                },
+                                move || t!(item.with(|task| status_meta(&task.status).0)),
+                                move || item.with(|task| status_meta(&task.status).1),
                             )),
                     ),
             )
@@ -668,8 +657,8 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                     .items_center()
                     .gap(px(6.0))
                     .child(status_badge(
-                        move || task_kind_label(&item.with(|t| t.kind.clone())).to_string(),
-                        || Tone::Info,
+                        move || t!(item.with(|task| task_kind_meta(&task.kind).0)),
+                        move || item.with(|task| task_kind_meta(&task.kind).1),
                     ))
                     .child(when(
                         move || !item.with(|t| t.target.is_empty()),
@@ -782,7 +771,7 @@ mod tests {
     fn test_status_meta() {
         let (lbl_r, tone_r) = status_meta("running");
         assert_eq!(lbl_r, "task_ui.status_running");
-        assert!(tone_r == Tone::Info);
+        assert_eq!(tone_r, Tone::Success);
 
         let (lbl_d, tone_d) = status_meta("done");
         assert_eq!(lbl_d, "task_ui.status_done");
@@ -797,7 +786,7 @@ mod tests {
         assert!(tone_c == Tone::Muted);
 
         let (lbl_u, tone_u) = status_meta("unknown_val");
-        assert_eq!(lbl_u, "task_ui.status_cancelled");
+        assert_eq!(lbl_u, "servers_ui.status_unknown");
         assert!(tone_u == Tone::Muted);
     }
 
