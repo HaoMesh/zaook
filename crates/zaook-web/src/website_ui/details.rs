@@ -1355,11 +1355,85 @@ fn waf_test_card(draft: Draft) -> View {
 }
 
 #[derive(Default, Deserialize, PartialEq)]
+struct BlockedIp {
+    #[serde(default)]
+    ip: String,
+    #[serde(default)]
+    hits: u64,
+    #[serde(default)]
+    last_status: u16,
+}
+
+#[derive(Default, Deserialize, PartialEq)]
 #[serde(default)]
 struct Logs {
     access: Vec<String>,
     error: Vec<String>,
     traffic: BTreeMap<u16, Traffic>,
+    blocked_ips: Vec<BlockedIp>,
+}
+
+fn read_only() -> bool {
+    crate::auth_signals()
+        .is_some_and(|auth| auth.role.with(|role| role.as_deref() == Some("viewer")))
+}
+
+fn blocked_ips_view(
+    ips: &[BlockedIp],
+    on_ban: impl Fn(String) + Copy + 'static,
+    busy: bool,
+    read_only: bool,
+) -> View {
+    if ips.is_empty() {
+        return view();
+    }
+    let mut table = table_panel().child(
+        table_head()
+            .child(view().flex_1().child(th(t!("website.blocked_ip_col"))))
+            .child(
+                view()
+                    .flex_none()
+                    .w(px(80.0))
+                    .child(th(t!("website.blocked_hits_col"))),
+            )
+            .child(
+                view()
+                    .flex_none()
+                    .w(px(80.0))
+                    .child(th(t!("website.blocked_status_col"))),
+            )
+            .child(view().flex_none().w(px(96.0)).child(td(""))),
+    );
+    for item in ips {
+        let ip = item.ip.clone();
+        table = table.child(
+            table_row()
+                .child(view().flex_1().child(td(item.ip.clone())))
+                .child(
+                    view()
+                        .flex_none()
+                        .w(px(80.0))
+                        .child(td(item.hits.to_string())),
+                )
+                .child(
+                    view()
+                        .flex_none()
+                        .w(px(80.0))
+                        .child(td(item.last_status.to_string())),
+                )
+                .child(view().flex_none().w(px(96.0)).child(button_secondary_state(
+                    t!("website.blocked_ban"),
+                    move || read_only || busy,
+                    {
+                        let ip = ip.clone();
+                        move || on_ban(ip.clone())
+                    },
+                ))),
+        );
+    }
+    stack()
+        .child(hint(t!("website.blocked_ips_title")))
+        .child(table)
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -1446,6 +1520,49 @@ fn logs_tab(ed: WebsiteEditor) -> View {
     let failure = signal(None::<String>);
     let errors = signal(false);
     let query = signal(String::new());
+    let ban_busy = signal(false);
+    let ban_error = signal(None::<String>);
+    let ban_notice = signal(None::<SharedString>);
+    let ban_preview = signal(None::<(String, String)>);
+    let request_ban = move |ip: String, confirm: bool| {
+        if ban_busy.get_untracked() {
+            return;
+        }
+        ban_busy.set(true);
+        ban_error.set(None);
+        ban_notice.set(None);
+        crate::spawn_root(owner, async move {
+            let payload = json!({
+                "ip": ip,
+                "reason": "WAF 命中封禁",
+                "source": "firewall",
+                "confirm": confirm,
+            });
+            let result: Result<Value, String> =
+                crate::api_post_authed("/api/v1/firewall/ip-bans", &payload).await;
+            ban_busy.set(false);
+            match result {
+                Ok(reply) if !confirm => {
+                    let plan = reply["plan"].as_str().unwrap_or_default().to_string();
+                    ban_preview.set(Some((ip, plan)));
+                }
+                Ok(reply) => {
+                    ban_preview.set(None);
+                    let applied = reply["applied"].as_bool().unwrap_or(false);
+                    let message = if applied {
+                        t!("website.blocked_ban_ok").to_string()
+                    } else {
+                        t!("website.blocked_ban_pending").to_string()
+                    };
+                    ban_notice.set(Some(SharedString::from(message)));
+                }
+                Err(err) => {
+                    ban_preview.set(None);
+                    ban_error.set(Some(err));
+                }
+            }
+        });
+    };
     let fetch = move || {
         if loading.get_untracked() {
             return;
@@ -1478,6 +1595,78 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                 })
             })
         }))
+        .child(dynamic(move || ban_error.get().map(error_state)))
+        .child(when(
+            move || ban_notice.get().is_some(),
+            move || {
+                inline_alert(
+                    move || ban_notice.get().map(|n| n.to_string()).unwrap_or_default(),
+                    || Tone::Success,
+                )
+            },
+        ))
+        .child(dynamic(move || {
+            logs.with(|data| {
+                blocked_ips_view(
+                    &data.blocked_ips,
+                    move |ip: String| request_ban(ip, false),
+                    ban_busy.get(),
+                    read_only(),
+                )
+            })
+        }))
+        .child(when(
+            move || ban_preview.get().is_some(),
+            move || {
+                let st_confirm = request_ban;
+                let on_close: Rc<dyn Fn()> = Rc::new(move || ban_preview.set(None));
+                let cancel = on_close.clone();
+                let body = stack().child(dynamic(move || {
+                    let (ip, plan) = ban_preview.get().unwrap_or_default();
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(text(nsh_core::t!(
+                            "website.blocked_ban_confirm_desc",
+                            ip = ip
+                        )))
+                        .child(
+                            text(nsh_core::t!("website.blocked_ban_plan", plan = plan))
+                                .text_size(px(12.0))
+                                .text_color(|| theme().muted_foreground),
+                        )
+                }));
+                let footer = view()
+                    .w_full()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(button_secondary_state(
+                        t!("common.cancel"),
+                        move || ban_busy.get(),
+                        move || cancel(),
+                    ))
+                    .child(button_primary_state(
+                        t!("website.blocked_ban_confirm_btn"),
+                        move || ban_busy.get(),
+                        move || {
+                            if let Some((ip, _)) = ban_preview.get_untracked() {
+                                st_confirm(ip, true);
+                            }
+                        },
+                    ));
+                modal_frame(
+                    ModalFrame::new(
+                        t!("website.blocked_ban_confirm_title"),
+                        460.0,
+                        on_close,
+                        body,
+                    )
+                    .footer(footer),
+                )
+            },
+        ))
         .child(dynamic(move || logs.with(traffic_table)))
         .child(toolbar(
             chip_group()
@@ -1538,6 +1727,19 @@ mod tests {
             assert_eq!(payload["app"]["port"], 3000);
             assert_eq!(payload["app"]["auto_restart"], true);
         });
+    }
+
+    #[test]
+    fn blocked_ips_are_parsed_from_site_logs() {
+        let logs: Logs = serde_json::from_value(json!({
+            "access":[],"error":[],"traffic":{},
+            "blocked_ips":[{"ip":"203.0.113.10","hits":3,"last_status":403}]
+        }))
+        .unwrap();
+        assert_eq!(logs.blocked_ips.len(), 1);
+        assert_eq!(logs.blocked_ips[0].ip, "203.0.113.10");
+        assert_eq!(logs.blocked_ips[0].hits, 3);
+        assert_eq!(logs.blocked_ips[0].last_status, 403);
     }
 
     #[test]

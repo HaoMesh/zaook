@@ -164,6 +164,7 @@ limit_req_zone $binary_remote_addr zone=zaook_rl_api:1m rate=30r/s;
 
 - **规则自测**：网页端「配置」标签的 WAF 区块下新增「规则自测」卡片，默认方法 `GET`、URI `/`，可填写查询串与 User-Agent；点击「测试规则」时以当前草稿的 `waf` 配置快照调用 `POST /api/v1/website/waf/test`，展示放行（`Tone::Success`）或拦截（`Tone::Danger` + 状态码 + 规则 key 文案，如 `website.waf_rule_injection`）。后端 `rules::evaluate_waf` 是纯函数，仅按与 `render_protection` 一致的固定规则本地计算首个命中项，**不发起真实 HTTP 请求**，也不编译用户提供的正则。
 - **命中统计**：「日志与流量」标签顶部新增 WAF 拦截概要徽章（如「WAF 拦截 12 次（403/405 样本）」），从已读取的 `Logs.traffic` 汇总状态码 `403`（路径穿越、注入、扫描器）与 `405`（strict 方法限制）请求数，无命中时显示 0；**不新增网络请求**。访问日志采样自 `GET /website/{id}/logs` 的末尾 256 KiB、最多 200 行（跳过两端不完整记录，按 Nginx combined 日志解析状态码与响应字节数），因此该数字是样本统计而非全量计数；414（查询串过长）不纳入该徽章。
+- **拦截来源 IP 与封禁联动**：`GET /website/{id}/logs` 另返回 `blocked_ips`（403/405/429 样本按命中次数排序，最多 10 个合法 IPv4/IPv6）；日志页展示来源 IP、命中次数与最近状态码，行内「封禁」按钮先以 `confirm: false` 调用 `POST /firewall/ip-bans` 预览防火墙计划并执行防误锁校验，二次确认后以 `confirm: true` 应用。源码 IP 仅来自 Nginx combined 日志首字段，反向代理后需由前置代理正确传递客户端 IP。
 
 `POST /website/waf/test` 契约：
 

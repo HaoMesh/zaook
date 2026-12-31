@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     fs::OpenOptions,
     io::{ErrorKind, Read, Seek, SeekFrom},
+    net::IpAddr,
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
@@ -11,6 +12,7 @@ use serde::Serialize;
 
 const MAX_BYTES: u64 = 256 * 1024;
 const MAX_LINES: usize = 200;
+const MAX_BLOCKED_IPS: usize = 10;
 
 #[derive(Default, Serialize)]
 pub(super) struct Traffic {
@@ -18,11 +20,19 @@ pub(super) struct Traffic {
     pub bytes: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct BlockedIp {
+    pub ip: String,
+    pub hits: u64,
+    pub last_status: u16,
+}
+
 #[derive(Serialize)]
 pub(super) struct Logs {
     pub access: Vec<String>,
     pub error: Vec<String>,
     pub traffic: BTreeMap<u16, Traffic>,
+    pub blocked_ips: Vec<BlockedIp>,
 }
 
 fn tail(path: &Path) -> Result<Vec<String>, AppError> {
@@ -79,19 +89,46 @@ fn combined(line: &str) -> Option<(u16, u64)> {
     (100..600).contains(&code).then_some((code, bytes))
 }
 
+fn client_ip(line: &str) -> Option<String> {
+    let token = line.split_ascii_whitespace().next()?;
+    token.parse::<IpAddr>().ok().map(|ip| ip.to_string())
+}
+
 pub(super) fn read(dir: &Path, id: i64) -> Result<Logs, AppError> {
     let access = tail(&dir.join(format!("zaook-{id}-access.log")))?;
     let error = tail(&dir.join(format!("zaook-{id}-error.log")))?;
     let mut traffic = BTreeMap::<u16, Traffic>::new();
-    for (status, bytes) in access.iter().filter_map(|line| combined(line)) {
+    let mut offenders = BTreeMap::<String, (u64, u16)>::new();
+    for line in &access {
+        let Some((status, bytes)) = combined(line) else {
+            continue;
+        };
         let bucket = traffic.entry(status).or_default();
         bucket.requests += 1;
         bucket.bytes = bucket.bytes.saturating_add(bytes);
+        if matches!(status, 403 | 405 | 429)
+            && let Some(ip) = client_ip(line)
+        {
+            let entry = offenders.entry(ip).or_insert((0, status));
+            entry.0 += 1;
+            entry.1 = status;
+        }
     }
+    let mut blocked_ips: Vec<BlockedIp> = offenders
+        .into_iter()
+        .map(|(ip, (hits, last_status))| BlockedIp {
+            ip,
+            hits,
+            last_status,
+        })
+        .collect();
+    blocked_ips.sort_by(|a, b| b.hits.cmp(&a.hits).then_with(|| a.ip.cmp(&b.ip)));
+    blocked_ips.truncate(MAX_BLOCKED_IPS);
     Ok(Logs {
         access,
         error,
         traffic,
+        blocked_ips,
     })
 }
 
@@ -128,6 +165,38 @@ mod tests {
         fs::remove_file(&error).unwrap();
         symlink(&access, &error).unwrap();
         assert!(read(&dir, 7).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn aggregates_top_blocked_ips_for_waf_and_rate_limit_statuses() {
+        let dir = super::super::tests::temp_dir("blocked-ips");
+        let access = dir.join("zaook-9-access.log");
+        let content = concat!(
+            "203.0.113.10 - - [t] \"GET /?q=union+select HTTP/1.1\" 403 146 \"-\" \"curl\"\n",
+            "203.0.113.10 - - [t] \"TRACE / HTTP/1.1\" 405 150 \"-\" \"curl\"\n",
+            "203.0.113.10 - - [t] \"GET / HTTP/1.1\" 429 162 \"-\" \"curl\"\n",
+            "198.51.100.5 - - [t] \"GET /.env HTTP/1.1\" 403 146 \"-\" \"bot\"\n",
+            "198.51.100.5 - - [t] \"GET /ok HTTP/1.1\" 200 64 \"-\" \"bot\"\n",
+            "not-an-ip - - [t] \"GET /.env HTTP/1.1\" 403 146 \"-\" \"bot\"\n"
+        );
+        fs::write(&access, content).unwrap();
+        let data = read(&dir, 9).unwrap();
+        assert_eq!(
+            data.blocked_ips,
+            vec![
+                BlockedIp {
+                    ip: "203.0.113.10".into(),
+                    hits: 3,
+                    last_status: 429,
+                },
+                BlockedIp {
+                    ip: "198.51.100.5".into(),
+                    hits: 1,
+                    last_status: 403,
+                },
+            ]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }
