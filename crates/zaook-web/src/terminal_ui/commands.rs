@@ -297,13 +297,15 @@ fn reader(state: State) -> View {
                 |item: &(usize, String)| item.clone(),
                 move |item, _| {
                     let (line, body) = item.get_untracked();
-                    text(format!("L{line} · {body}"))
+                    let label = format!("L{line} · {body}");
+                    text(label.clone())
                         .w_full()
                         .max_w_full()
                         .truncate()
                         .text_size(px(11.0))
                         .line_height(px(16.0))
                         .text_color(move || theme().muted_foreground)
+                        .tooltip(text_tooltip(label))
                 },
             )),
         ))
@@ -333,7 +335,8 @@ fn reader(state: State) -> View {
                                 .min_w(px(0.0))
                                 .truncate()
                                 .text_size(px(11.0))
-                                .text_color(move || theme().foreground),
+                                .text_color(move || theme().foreground)
+                                .tooltip(text_tooltip(link.text.clone())),
                         )
                         .child(action(t!("terminal_ui.copy"), move || {
                             if browser::copy(&copy_value) {
@@ -352,6 +355,7 @@ fn reader(state: State) -> View {
 
 fn command_row(state: State, line: String) -> View {
     let command: Rc<str> = line.into();
+    let label = command.to_string();
     let fill = command.clone();
     let insert = state.clone();
     row()
@@ -360,11 +364,12 @@ fn command_row(state: State, line: String) -> View {
         .gap(px(4.0))
         .h(px(32.0))
         .child(
-            text(command.to_string())
+            text(label.clone())
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(px(12.0)),
+                .text_size(px(12.0))
+                .tooltip(text_tooltip(label)),
         )
         .child(action(t!("terminal_ui.fill"), move || {
             insert.command(&fill, false)
@@ -543,7 +548,8 @@ fn snippets(state: State) -> View {
                                         .min_w(px(0.0))
                                         .flex_1()
                                         .truncate()
-                                        .text_size(px(12.0)),
+                                        .text_size(px(12.0))
+                                        .tooltip(text_tooltip(item.name.clone())),
                                 )
                                 .child(action(t!("terminal_ui.delete"), move || {
                                     custom.update(|list| {

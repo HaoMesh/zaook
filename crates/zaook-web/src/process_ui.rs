@@ -25,6 +25,7 @@ use crate::ui::{
     ModalFrame, Tone, button_secondary, button_secondary_state, card, inline_alert, modal_frame,
     status_badge, text_field,
 };
+use crate::ui_layout::text_tooltip;
 
 /// 自动轮询间隔。
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -1131,6 +1132,7 @@ fn cell_text(
         })
         .overflow_hidden()
         .truncate()
+        .tooltip(text_tooltip(move || SharedString::from(value())))
 }
 
 fn th(label: &'static str, width: f32) -> impl IntoElement {
@@ -1634,7 +1636,10 @@ fn process_row(state: ProcessState, item: ReadSignal<ProcessRow>) -> impl IntoEl
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().foreground)
                         .overflow_hidden()
-                        .truncate(),
+                        .truncate()
+                        .tooltip(text_tooltip(move || {
+                            SharedString::from(item.get().info.name.clone())
+                        })),
                 ),
         )
         .child(cell_text(
@@ -1674,7 +1679,10 @@ fn process_row(state: ProcessState, item: ReadSignal<ProcessRow>) -> impl IntoEl
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground)
                 .overflow_hidden()
-                .truncate(),
+                .truncate()
+                .tooltip(text_tooltip(move || {
+                    SharedString::from(item.get().info.cmdline.clone())
+                })),
         )
         .child(
             view()

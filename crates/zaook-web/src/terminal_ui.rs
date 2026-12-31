@@ -16,7 +16,6 @@ use std::{
     time::Duration,
 };
 
-use crate::ui::modal;
 use nsh_base::{
     Terminal, TerminalApi, TerminalEmulator, TerminalEvent, TerminalSize, VtEmulator, button,
     terminal, theme,
@@ -26,9 +25,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ui::{
-    Tone, button_danger, button_danger_outline, button_primary, button_secondary_state, card,
-    filter_chip, inline_alert, status_badge, text_field, tone_fg,
+    ModalFrame, Tone, button_danger, button_danger_outline, button_primary, button_secondary_state,
+    card, filter_chip, inline_alert, modal_frame, status_badge, text_field, tone_fg,
 };
+use crate::ui_layout::text_tooltip;
 
 use input::Confirm;
 pub(super) use page::terminal_page;
@@ -134,7 +134,13 @@ fn status_tone(status: &Status) -> Tone {
         Status::Connecting => Tone::Warning,
         Status::Ready => Tone::Success,
         #[cfg(target_arch = "wasm32")]
-        Status::Exited(_) => Tone::Danger,
+        Status::Exited(code) => {
+            if *code == 0 {
+                Tone::Muted
+            } else {
+                Tone::Danger
+            }
+        }
         Status::Error(_) => Tone::Danger,
     }
 }

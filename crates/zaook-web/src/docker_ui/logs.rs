@@ -9,7 +9,7 @@ use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 
 use super::*;
-use crate::ui::{Tone, button_secondary, card, filter_chip, inline_alert, status_badge};
+use crate::ui::{Tone, button_secondary, filter_chip, inline_alert, status_badge};
 
 const MAX_LOG_LINES: usize = 2000;
 const MAX_RETRIES: u8 = 5;
@@ -530,74 +530,45 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
                 ));
             }
 
-            let content = card()
+            let body = view()
                 .w_full()
                 .min_w(px(0.0))
-                .max_w_full()
-                .max_h(move || px((window().height.0 - 32.0).max(280.0)))
-                .overflow_hidden()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex_col()
                 .gap(px(10.0))
-                // 标题栏
                 .child(
                     view()
                         .w_full()
                         .flex_row()
-                        .items_center()
-                        .justify_between()
                         .flex_wrap()
+                        .items_center()
                         .gap(px(8.0))
+                        .child(status_badge(
+                            move || match status_sig.get() {
+                                ConnStatus::Connecting => t!("docker_ui.logs_connecting"),
+                                ConnStatus::Connected => t!("docker_ui.logs_connected"),
+                                ConnStatus::Disconnected => t!("docker_ui.logs_disconnected"),
+                                ConnStatus::Reconnecting(n) => {
+                                    t!("docker_ui.logs_reconnecting", n = n)
+                                }
+                                ConnStatus::Exhausted => t!("docker_ui.logs_retry_exhausted"),
+                            },
+                            move || match status_sig.get() {
+                                ConnStatus::Connected => Tone::Success,
+                                ConnStatus::Connecting | ConnStatus::Reconnecting(_) => {
+                                    Tone::Warning
+                                }
+                                ConnStatus::Disconnected | ConnStatus::Exhausted => Tone::Danger,
+                            },
+                        ))
                         .child(
-                            view()
-                                .min_w(px(0.0))
-                                .max_w_full()
-                                .flex_row()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(8.0))
-                                .child(
-                                    text(move || t!("docker_ui.logs_title", name = name_sig.get()))
-                                        .max_w_full()
-                                        .truncate()
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().card_foreground),
-                                )
-                                .child(
-                                    text(move || short_sig.get())
-                                        .text_size(px(12.0))
-                                        .font_family(mono_font)
-                                        .text_color(move || theme().muted_foreground),
-                                )
-                                .child(status_badge(
-                                    move || match status_sig.get() {
-                                        ConnStatus::Connecting => t!("docker_ui.logs_connecting"),
-                                        ConnStatus::Connected => t!("docker_ui.logs_connected"),
-                                        ConnStatus::Disconnected => {
-                                            t!("docker_ui.logs_disconnected")
-                                        }
-                                        ConnStatus::Reconnecting(n) => {
-                                            t!("docker_ui.logs_reconnecting", n = n)
-                                        }
-                                        ConnStatus::Exhausted => {
-                                            t!("docker_ui.logs_retry_exhausted")
-                                        }
-                                    },
-                                    move || match status_sig.get() {
-                                        ConnStatus::Connected => Tone::Success,
-                                        ConnStatus::Connecting | ConnStatus::Reconnecting(_) => {
-                                            Tone::Warning
-                                        }
-                                        ConnStatus::Disconnected | ConnStatus::Exhausted => {
-                                            Tone::Danger
-                                        }
-                                    },
-                                )),
-                        )
-                        .child(button_secondary(t!("docker_ui.close"), move || {
-                            logs_close_btn.close();
-                        })),
+                            text(move || short_sig.get())
+                                .text_size(px(12.0))
+                                .font_family(mono_font)
+                                .text_color(move || theme().muted_foreground),
+                        ),
                 )
-                // 控制栏
                 .child(
                     view()
                         .w_full()
@@ -656,7 +627,6 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
                                 )),
                         ),
                 )
-                // 错误条
                 .child(when(
                     move || error_sig.with(Option::is_some),
                     move || {
@@ -666,7 +636,6 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
                         )
                     },
                 ))
-                // 暂停滚动提示
                 .child(when(
                     move || paused_sig.get() && paused_new.get() > 0,
                     move || {
@@ -676,11 +645,11 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
                         )
                     },
                 ))
-                // 黑底等宽日志滚动区
                 .child(
                     view()
                         .w_full()
-                        .h(move || px((window().height.0 - 240.0).clamp(220.0, 440.0)))
+                        .flex_1()
+                        .min_h(px(220.0))
                         .rounded(px(8.0))
                         .border_1()
                         .border_color(move || theme().border)
@@ -732,8 +701,25 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
                                 ),
                         ),
                 );
-
-            modal(900.0, content, move || logs_close_esc.close())
+            let title = t!("docker_ui.logs_title", name = name_sig.get_untracked());
+            let subtitle = short_sig.get_untracked();
+            let on_close: Rc<dyn Fn()> = Rc::new(move || logs_close_esc.close());
+            let footer = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(button_secondary(t!("docker_ui.close"), move || {
+                    logs_close_btn.close();
+                }));
+            modal_frame(
+                ModalFrame::new(title, 900.0, on_close, body)
+                    .height(700.0)
+                    .subtitle(subtitle)
+                    .footer(footer),
+            )
         },
     )
     .into_element()

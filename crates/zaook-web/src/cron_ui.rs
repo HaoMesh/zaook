@@ -16,8 +16,8 @@ use crate::ui::{
     inline_alert, modal_frame, status_badge, text_field, tone_fg,
 };
 use crate::ui_layout::{
-    SECTION_GAP, chip_group, empty_state, form_cell, form_grid, page_header, page_shell,
-    table_head, td, td_mono, td_muted, th,
+    SECTION_GAP, chip_group, empty_state, form_cell, form_grid, page_shell, table_head, table_row,
+    td, td_mono, td_muted, text_tooltip, th,
 };
 
 const API: &str = "/api/v1/cron";
@@ -794,15 +794,8 @@ fn cron_row(st: CronState, job: ManagedJob) -> View {
     let toggle_job_data = job.clone();
     let edit_job = job.clone();
     let delete_job_data = job.clone();
-    view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .gap(px(10.0))
-        .px(px(10.0))
-        .py(px(8.0))
-        .border_b_1()
-        .border_color(move || theme().border)
+    table_row()
+        .flex_none()
         .child(view().w(px(62.0)).flex_none().child(status_badge(
             move || {
                 if enabled {
@@ -819,8 +812,22 @@ fn cron_row(st: CronState, job: ManagedJob) -> View {
                 .flex_none()
                 .flex_col()
                 .gap(px(2.0))
-                .child(td(name.clone()))
-                .child(td_muted(summary)),
+                .child(
+                    text(name.clone())
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(move || theme().card_foreground)
+                        .tooltip(text_tooltip(name.clone())),
+                )
+                .child(
+                    text(summary.clone())
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground)
+                        .tooltip(text_tooltip(summary)),
+                ),
         )
         .child(
             view()
@@ -1149,22 +1156,6 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
             .min_w(px(0.0))
             .flex_col()
             .gap(px(12.0))
-            .child(page_header(
-                nsh_core::t!("cron.title"),
-                nsh_core::t!("cron.subtitle"),
-                actions()
-                    .child(button_primary(
-                        nsh_core::t!("cron.button_new").to_string(),
-                        move || st_new.clone().open_form(None),
-                    ))
-                    .child(button_secondary(
-                        nsh_core::t!("cron.button_refresh").to_string(),
-                        move || {
-                            let s = st_refresh.clone();
-                            spawn(load_cron(s));
-                        },
-                    )),
-            ))
             .child(when(
                 move || error.get().is_some(),
                 move || {
@@ -1218,10 +1209,29 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
                                         },
                                     )),
                             )
-                            .child(when(
-                                move || busy.get(),
-                                move || td_muted(nsh_core::t!("cron.loading_action")),
-                            )),
+                            .child(
+                                actions()
+                                    .child(when(
+                                        move || busy.get(),
+                                        || {
+                                            status_badge(
+                                                nsh_core::t!("cron.loading_action"),
+                                                || Tone::Warning,
+                                            )
+                                        },
+                                    ))
+                                    .child(button_primary(
+                                        nsh_core::t!("cron.button_new").to_string(),
+                                        move || st_new.clone().open_form(None),
+                                    ))
+                                    .child(button_secondary(
+                                        nsh_core::t!("cron.button_refresh").to_string(),
+                                        move || {
+                                            let s = st_refresh.clone();
+                                            spawn(load_cron(s));
+                                        },
+                                    )),
+                            ),
                     )
                     .child(
                         scroll().horizontal().w_full().min_w(px(0.0)).child(
@@ -1748,14 +1758,13 @@ fn delete_dialog(state: CronState, job: ManagedJob) -> impl IntoElement {
     let on_close = Rc::new(move || st_closer.dialog.set(None));
     let cancel = on_close.clone();
     let st_del = state.clone();
-    let body = view()
-        .w_full()
-        .flex_col()
-        .gap(px(SECTION_GAP))
-        .child(td(nsh_core::t!(
-            "cron.delete_detail",
-            name = job.name.clone()
-        )));
+    let body = view().w_full().flex_col().gap(px(SECTION_GAP)).child(
+        text(nsh_core::t!("cron.delete_detail", name = job.name.clone()))
+            .max_w_full()
+            .text_size(px(13.0))
+            .line_height(px(20.0))
+            .text_color(move || theme().foreground),
+    );
     let footer = actions()
         .child(button_secondary(
             nsh_core::t!("cron.form_cancel").to_string(),

@@ -6,15 +6,18 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::time::Duration;
 
-use nsh_base::theme;
+use nsh_base::{button, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_primary_state, button_secondary_state, card,
+    ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state, card,
     filter_chip, inline_alert, modal_frame, status_badge, text_field, tone_fg,
+};
+use crate::ui_layout::{
+    table_head, table_panel, table_row, td, td_mono, td_muted, text_tooltip, th,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -785,6 +788,36 @@ async fn call_api<T: DeserializeOwned>(
 // 展示辅助
 // ---------------------------------------------------------------------------
 
+fn danger_state_button(
+    label: impl IntoReactive<SharedString> + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    button()
+        .h(px(30.0))
+        .px(px(12.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .bg(move || theme().destructive)
+        .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.8))
+        .disabled(disabled)
+        .disabled_style(|s| s.opacity(0.5))
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    theme()
+                        .color("destructive-foreground")
+                        .unwrap_or_else(|| theme().background)
+                }),
+        )
+}
+
 fn mono_font() -> SharedString {
     theme()
         .font_mono
@@ -1011,15 +1044,79 @@ fn overview_view(state: NetState) -> View {
                             .unwrap_or_else(|| "—".to_string())
                     }),
                 ))
-                .child(kv_row(
-                    t!("network_ui.firewall"),
-                    fw.with(|f| {
-                        f.as_ref()
-                            .map(|f| format!("{} · {}", f.backend, f.message))
-                            .unwrap_or_else(|| "—".to_string())
-                    }),
-                )),
+                .child(overview_firewall(fw)),
         )
+}
+
+fn overview_firewall(fw: Signal<Option<FirewallStatus>>) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(2.0))
+        .py(px(4.0))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(t!("network_ui.firewall"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(dynamic(move || {
+                    let Some(firewall) = fw.get() else {
+                        return status_badge(t!("common.unknown"), || Tone::Muted);
+                    };
+                    let backend = firewall.backend.clone();
+                    let backend_tone = if firewall.backend == "none" {
+                        Tone::Muted
+                    } else {
+                        Tone::Info
+                    };
+                    let active_label = if firewall.active {
+                        t!("network_ui.fw_active")
+                    } else if firewall.backend == "none" {
+                        t!("network_ui.fw_none")
+                    } else {
+                        t!("network_ui.fw_inactive")
+                    };
+                    let active_tone = if firewall.active {
+                        Tone::Success
+                    } else if firewall.backend == "none" {
+                        Tone::Muted
+                    } else {
+                        Tone::Warning
+                    };
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(status_badge(backend_label(&backend), move || backend_tone))
+                        .child(status_badge(active_label, move || active_tone))
+                })),
+        )
+        .child(when(
+            move || fw.with(|f| f.as_ref().is_some_and(|f| !f.message.trim().is_empty())),
+            move || {
+                let message =
+                    fw.with(|f| f.as_ref().map(|f| f.message.clone()).unwrap_or_default());
+                view().w_full().min_w(px(0.0)).overflow_hidden().child(
+                    text(message.clone())
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(move || theme().muted_foreground)
+                        .tooltip(text_tooltip(message)),
+                )
+            },
+        ))
 }
 
 fn kv_row(label: String, value: String) -> View {
@@ -1126,7 +1223,7 @@ fn interfaces_view(state: NetState) -> View {
                                     .child(status_badge(state_text, move || state_tone))
                                     .child(when(
                                         move || loopback,
-                                        || status_badge("loopback", || Tone::Info),
+                                        || status_badge(t!("system4_net_loopback"), || Tone::Info),
                                     ))
                                     .child(
                                         text(format!("MTU {mtu}"))
@@ -1212,131 +1309,153 @@ fn routes_view(state: NetState) -> View {
         .flex_col()
         .gap(px(10.0))
         .child(
-            card()
-                .w_full()
-                .gap(px(0.0))
-                .px(px(0.0))
-                .py(px(0.0))
-                .overflow_hidden()
-                .child(
-                    view().w_full().min_w(px(0.0)).overflow_hidden().child(
-                        scroll().horizontal().w_full().child(
-                            view()
-                                .min_w(px(760.0))
-                                .flex_col()
+            table_panel().w_full().overflow_hidden().child(
+                scroll().horizontal().w_full().min_w(px(0.0)).child(
+                    view()
+                        .w_full()
+                        .min_w(px(860.0))
+                        .flex_col()
+                        .child(
+                            table_head()
                                 .child(
                                     view()
-                                        .flex_row()
-                                        .px(px(14.0))
-                                        .py(px(8.0))
-                                        .border_b_1()
-                                        .border_color(move || theme().border)
-                                        .children(
-                                            [
-                                                ("network_ui.col_destination", 170.0),
-                                                ("network_ui.col_gateway", 160.0),
-                                                ("network_ui.col_netmask", 150.0),
-                                                ("network_ui.col_interface", 100.0),
-                                                ("network_ui.col_flags", 80.0),
-                                                ("network_ui.col_metric", 70.0),
-                                            ]
-                                            .into_iter()
-                                            .map(
-                                                |(key, w)| {
-                                                    text(t!(key))
-                                                        .w(px(w))
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        })
-                                                },
-                                            ),
-                                        ),
+                                        .w(px(190.0))
+                                        .flex_none()
+                                        .child(th(t!("network_ui.col_destination"))),
                                 )
-                                .child(each(
-                                    routes,
-                                    |r: &RouteView| {
-                                        format!(
-                                            "{}|{}|{}|{}",
-                                            r.destination, r.gateway, r.interface, r.metric
-                                        )
-                                    },
-                                    |item, _| {
-                                        let r = item.get();
-                                        let def = r.is_default;
+                                .child(
+                                    view()
+                                        .w(px(160.0))
+                                        .flex_none()
+                                        .child(th(t!("network_ui.col_gateway"))),
+                                )
+                                .child(
+                                    view()
+                                        .w(px(150.0))
+                                        .flex_none()
+                                        .child(th(t!("network_ui.col_netmask"))),
+                                )
+                                .child(
+                                    view()
+                                        .w(px(100.0))
+                                        .flex_none()
+                                        .child(th(t!("network_ui.col_interface"))),
+                                )
+                                .child(
+                                    view()
+                                        .w(px(80.0))
+                                        .flex_none()
+                                        .child(th(t!("network_ui.col_flags"))),
+                                )
+                                .child(
+                                    view()
+                                        .w(px(90.0))
+                                        .flex_none()
+                                        .child(th(t!("network_ui.col_metric"))),
+                                ),
+                        )
+                        .child(each(
+                            routes,
+                            |r: &RouteView| {
+                                format!(
+                                    "{}|{}|{}|{}",
+                                    r.destination, r.gateway, r.interface, r.metric
+                                )
+                            },
+                            |item, _| {
+                                let r = item.get();
+                                let def = r.is_default;
+                                let destination = r.destination.clone();
+                                let gateway = r.gateway.clone();
+                                let netmask = r.netmask.clone();
+                                let interface = r.interface.clone();
+                                let flags = r.flags.clone();
+                                let metric = r.metric;
+                                table_row()
+                                    .bg(move || {
+                                        if def {
+                                            theme().primary.opacity(0.08)
+                                        } else {
+                                            theme().card
+                                        }
+                                    })
+                                    .child(
                                         view()
-                                            .w_full()
+                                            .w(px(190.0))
+                                            .min_w(px(0.0))
+                                            .flex_none()
                                             .flex_row()
                                             .items_center()
-                                            .px(px(14.0))
-                                            .py(px(7.0))
-                                            .bg(move || {
-                                                if def {
-                                                    theme().primary.opacity(0.08)
-                                                } else {
-                                                    theme().card
-                                                }
-                                            })
-                                            .border_b_1()
-                                            .border_color(move || theme().border.opacity(0.5))
+                                            .gap(px(6.0))
                                             .child(
                                                 view()
-                                                    .w(px(170.0))
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        text(r.destination.clone())
-                                                            .text_size(px(12.5))
-                                                            .text_color(move || theme().foreground),
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .overflow_hidden()
+                                                    .tooltip(text_tooltip(destination.clone()))
+                                                    .child(td(destination)),
+                                            )
+                                            .child(when(
+                                                move || def,
+                                                || {
+                                                    status_badge(
+                                                        t!("network_ui.default_badge"),
+                                                        || Tone::Info,
                                                     )
-                                                    .child(when(
-                                                        move || def,
-                                                        || {
-                                                            status_badge(
-                                                                t!("network_ui.default_badge"),
-                                                                || Tone::Info,
-                                                            )
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                text(r.gateway.clone())
-                                                    .w(px(160.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground),
-                                            )
-                                            .child(
-                                                text(r.netmask.clone())
-                                                    .w(px(150.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground),
-                                            )
-                                            .child(
-                                                text(r.interface.clone())
-                                                    .w(px(100.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().foreground),
-                                            )
-                                            .child(
-                                                text(r.flags.clone())
-                                                    .w(px(80.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground),
-                                            )
-                                            .child(
-                                                text(r.metric.to_string())
-                                                    .w(px(70.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground),
-                                            )
-                                            .into_element()
-                                    },
-                                )),
-                        ),
-                    ),
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        view()
+                                            .w(px(160.0))
+                                            .min_w(px(0.0))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .tooltip(text_tooltip(gateway.clone()))
+                                            .child(td_muted(gateway)),
+                                    )
+                                    .child(
+                                        view()
+                                            .w(px(150.0))
+                                            .min_w(px(0.0))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .tooltip(text_tooltip(netmask.clone()))
+                                            .child(td_mono(netmask)),
+                                    )
+                                    .child(
+                                        view()
+                                            .w(px(100.0))
+                                            .min_w(px(0.0))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .tooltip(text_tooltip(interface.clone()))
+                                            .child(td(interface)),
+                                    )
+                                    .child(
+                                        view()
+                                            .w(px(80.0))
+                                            .min_w(px(0.0))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .tooltip(text_tooltip(flags.clone()))
+                                            .child(td_muted(flags)),
+                                    )
+                                    .child(
+                                        view()
+                                            .w(px(90.0))
+                                            .flex_none()
+                                            .flex_row()
+                                            .items_center()
+                                            .child(status_badge(metric.to_string(), move || {
+                                                if metric == 0 { Tone::Info } else { Tone::Muted }
+                                            })),
+                                    )
+                                    .into_element()
+                            },
+                        )),
                 ),
+            ),
         )
         .child(when(
             move || routes.with(Vec::is_empty) && !loading.get(),
@@ -1572,122 +1691,129 @@ fn connections_view(state: NetState) -> View {
             ),
         )
         .child(
-            card()
-                .w_full()
-                .gap(px(0.0))
-                .px(px(0.0))
-                .py(px(0.0))
-                .overflow_hidden()
-                .child(
-                    view().w_full().min_w(px(0.0)).overflow_hidden().child(
-                        scroll().horizontal().w_full().child(
-                            view()
-                                .min_w(px(780.0))
-                                .flex_col()
+            table_panel().w_full().overflow_hidden().child(
+                scroll().horizontal().w_full().min_w(px(0.0)).child(
+                    view()
+                        .w_full()
+                        .min_w(px(800.0))
+                        .flex_col()
+                        .child(
+                            table_head()
                                 .child(
                                     view()
-                                        .flex_row()
-                                        .px(px(14.0))
-                                        .py(px(8.0))
-                                        .border_b_1()
-                                        .border_color(move || theme().border)
-                                        .children(
-                                            [
-                                                ("network_ui.col_proto", 70.0),
-                                                ("network_ui.col_local", 210.0),
-                                                ("network_ui.col_remote", 210.0),
-                                                ("network_ui.col_state", 120.0),
-                                                ("network_ui.col_process", 190.0),
-                                            ]
-                                            .into_iter()
-                                            .map(
-                                                |(key, w)| {
-                                                    text(t!(key))
-                                                        .w(px(w))
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        })
-                                                },
-                                            ),
-                                        ),
+                                        .w(px(70.0))
+                                        .flex_none()
+                                        .child(th(t!("network_ui.col_proto"))),
                                 )
-                                .child(each(
-                                    filtered_connections,
-                                    |c: &ConnectionView| {
-                                        format!(
-                                            "{}|{}|{}|{}|{}",
-                                            c.protocol,
-                                            c.local_address,
-                                            c.local_port,
-                                            c.remote_port,
-                                            c.inode
-                                        )
-                                    },
-                                    |item, _| {
-                                        let c = item.get();
-                                        let local = format!("{}:{}", c.local_address, c.local_port);
-                                        let remote =
-                                            format!("{}:{}", c.remote_address, c.remote_port);
-                                        let state_label = c.state.clone();
-                                        let state_tone = conn_state_tone(&state_label);
-                                        let proc_label = match (c.process.clone(), c.pid) {
-                                            (Some(name), Some(pid)) => format!("{name} ({pid})"),
-                                            (Some(name), None) => name,
-                                            _ => "—".to_string(),
-                                        };
+                                .child(
+                                    view()
+                                        .w(px(210.0))
+                                        .flex_none()
+                                        .child(th(t!("network_ui.col_local"))),
+                                )
+                                .child(
+                                    view()
+                                        .w(px(210.0))
+                                        .flex_none()
+                                        .child(th(t!("network_ui.col_remote"))),
+                                )
+                                .child(
+                                    view()
+                                        .w(px(120.0))
+                                        .flex_none()
+                                        .child(th(t!("network_ui.col_state"))),
+                                )
+                                .child(
+                                    view()
+                                        .w(px(190.0))
+                                        .flex_none()
+                                        .child(th(t!("network_ui.col_process"))),
+                                ),
+                        )
+                        .child(each(
+                            filtered_connections,
+                            |c: &ConnectionView| {
+                                format!(
+                                    "{}|{}|{}|{}|{}",
+                                    c.protocol,
+                                    c.local_address,
+                                    c.local_port,
+                                    c.remote_port,
+                                    c.inode
+                                )
+                            },
+                            |item, _| {
+                                let c = item.get();
+                                let local = format!("{}:{}", c.local_address, c.local_port);
+                                let remote = format!("{}:{}", c.remote_address, c.remote_port);
+                                let state_label = c.state.clone();
+                                let state_tone = conn_state_tone(&state_label);
+                                let proc_label = match (c.process.clone(), c.pid) {
+                                    (Some(name), Some(pid)) => format!("{name} ({pid})"),
+                                    (Some(name), None) => name,
+                                    _ => "—".to_string(),
+                                };
+                                table_row()
+                                    .child(
                                         view()
-                                            .w_full()
+                                            .w(px(70.0))
+                                            .flex_none()
                                             .flex_row()
                                             .items_center()
-                                            .px(px(14.0))
-                                            .py(px(6.0))
-                                            .border_b_1()
-                                            .border_color(move || theme().border.opacity(0.5))
-                                            .child(
-                                                view().w(px(70.0)).flex_row().items_center().child(
-                                                    status_badge(c.protocol.clone(), || Tone::Info),
-                                                ),
-                                            )
-                                            .child(
-                                                text(local)
-                                                    .w(px(210.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().foreground),
-                                            )
-                                            .child(
-                                                text(remote)
-                                                    .w(px(210.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().foreground),
-                                            )
-                                            .child(
-                                                view()
-                                                    .w(px(120.0))
-                                                    .child(status_badge(state_label, move || {
-                                                        state_tone
-                                                    })),
-                                            )
-                                            .child(
-                                                text(proc_label)
-                                                    .w(px(190.0))
-                                                    .truncate()
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground),
-                                            )
-                                            .into_element()
-                                    },
-                                )),
-                        ),
-                    ),
+                                            .child(status_badge(c.protocol.clone(), || Tone::Info)),
+                                    )
+                                    .child(
+                                        view()
+                                            .w(px(210.0))
+                                            .min_w(px(0.0))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .tooltip(text_tooltip(local.clone()))
+                                            .child(td_mono(local)),
+                                    )
+                                    .child(
+                                        view()
+                                            .w(px(210.0))
+                                            .min_w(px(0.0))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .tooltip(text_tooltip(remote.clone()))
+                                            .child(td_mono(remote)),
+                                    )
+                                    .child(
+                                        view()
+                                            .w(px(120.0))
+                                            .flex_none()
+                                            .child(status_badge(state_label, move || state_tone)),
+                                    )
+                                    .child(
+                                        view()
+                                            .w(px(190.0))
+                                            .min_w(px(0.0))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .tooltip(text_tooltip(proc_label.clone()))
+                                            .child(td_muted(proc_label)),
+                                    )
+                                    .into_element()
+                            },
+                        )),
                 ),
+            ),
         )
         .child(when(
             move || !loading.get() && filtered_connections().is_empty(),
             move || {
-                let filtered = conn_query.with(|q| !q.trim().is_empty());
+                let query_filtered = conn_query.with(|q| !q.trim().is_empty());
+                let chip_filtered = conn_state.with(|s| s.as_ref() != "all")
+                    || conn_proto.with(|s| s.as_ref() != "all");
+                let filtered = query_filtered || chip_filtered;
                 let st = st_empty.clone();
+                let reset_label = if query_filtered && !chip_filtered {
+                    t!("network_ui.conn_filter_clear")
+                } else {
+                    t!("system4_net_conn_reset_filters")
+                };
                 crate::ui_layout::empty_state(
                     if filtered {
                         t!("network_ui.conn_filter_empty")
@@ -1701,15 +1827,23 @@ fn connections_view(state: NetState) -> View {
                     }),
                     Some(
                         button_secondary_state(
-                            if filtered {
-                                t!("network_ui.conn_filter_clear")
-                            } else {
-                                t!("network_ui.refresh")
-                            },
+                            reset_label,
                             || false,
                             move || {
                                 if filtered {
+                                    let mut reload = false;
                                     st.conn_query.set(String::new());
+                                    if !st.conn_state.with(|s| s.as_ref() == "all") {
+                                        st.conn_state.set(SharedString::from("all"));
+                                        reload = true;
+                                    }
+                                    if !st.conn_protocol.with(|s| s.as_ref() == "all") {
+                                        st.conn_protocol.set(SharedString::from("all"));
+                                        reload = true;
+                                    }
+                                    if reload {
+                                        st.reload_connections();
+                                    }
                                 } else {
                                     st.load_tab(NetTab::Connections, false);
                                 }
@@ -1965,30 +2099,35 @@ fn firewall_view(state: NetState) -> View {
                             let st_dis = st_disable.clone();
                             let st_add = st_rule.clone();
                             let st_rf = st_oc.clone();
+                            let toggle = if active {
+                                let st = st_dis.clone();
+                                button_danger_outline(
+                                    t!("network_ui.fw_disable"),
+                                    switching,
+                                    move || {
+                                        st.modal_error.set(None);
+                                        st.modal_kind.set(SharedString::from("disable"));
+                                    },
+                                )
+                                .into_element()
+                            } else {
+                                let st = st_en.clone();
+                                button_primary_state(
+                                    t!("network_ui.fw_enable"),
+                                    switching,
+                                    move || {
+                                        st.modal_error.set(None);
+                                        st.modal_kind.set(SharedString::from("enable"));
+                                    },
+                                )
+                                .into_element()
+                            };
                             let mut actions = view()
                                 .w_full()
                                 .flex_row()
                                 .flex_wrap()
                                 .gap(px(8.0))
-                                .child(button_primary_state(
-                                    move || {
-                                        if active {
-                                            t!("network_ui.fw_disable").to_string()
-                                        } else {
-                                            t!("network_ui.fw_enable").to_string()
-                                        }
-                                    },
-                                    switching,
-                                    move || {
-                                        if active {
-                                            st_dis.modal_error.set(None);
-                                            st_dis.modal_kind.set(SharedString::from("disable"));
-                                        } else {
-                                            st_en.modal_error.set(None);
-                                            st_en.modal_kind.set(SharedString::from("enable"));
-                                        }
-                                    },
-                                ))
+                                .child(toggle)
                                 .child(button_secondary_state(
                                     t!("network_ui.fw_add_rule"),
                                     switching,
@@ -2202,33 +2341,41 @@ fn firewall_view(state: NetState) -> View {
                             .border_color(move || theme().border.opacity(0.5))
                             .child(status_badge(action_label, move || tone))
                             .child(
-                                text(summary)
+                                text(summary.clone())
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .truncate()
                                     .text_size(px(12.0))
-                                    .text_color(move || theme().foreground),
+                                    .text_color(move || theme().foreground)
+                                    .tooltip(text_tooltip(summary)),
                             );
                         if !detail.is_empty() {
                             row = row.child(
-                                text(detail)
+                                text(detail.clone())
+                                    .max_w(px(360.0))
+                                    .truncate()
                                     .text_size(px(11.0))
-                                    .text_color(move || theme().muted_foreground),
+                                    .text_color(move || theme().muted_foreground)
+                                    .tooltip(text_tooltip(detail)),
                             );
                         }
                         if can_manage && !r.id.is_empty() {
                             let st_one = st_rm.clone();
                             let rid = r.id.clone();
-                            row = row.child(button_secondary_state(
-                                t!("network_ui.fw_delete").to_string(),
-                                switching,
-                                move || {
-                                    st_one.modal_error.set(None);
-                                    st_one
-                                        .modal_kind
-                                        .set(SharedString::from(format!("delete:{rid}")));
-                                },
-                            ));
+                            row = row.child(
+                                button_danger_outline(
+                                    t!("network_ui.fw_delete"),
+                                    switching,
+                                    move || {
+                                        st_one.modal_error.set(None);
+                                        st_one
+                                            .modal_kind
+                                            .set(SharedString::from(format!("delete:{rid}")));
+                                    },
+                                )
+                                .h(px(26.0))
+                                .px(px(8.0)),
+                            );
                         }
                         rows.push(row.into_element());
                     }
@@ -2484,7 +2631,13 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                                 },
                             ))
                             .child(button_primary_state(
-                                t!("network_ui.rule_submit"),
+                                move || {
+                                    if busy.get() {
+                                        t!("system4_processing")
+                                    } else {
+                                        t!("network_ui.rule_submit")
+                                    }
+                                },
                                 move || busy.get(),
                                 {
                                     let st = st_form_ok.clone();
@@ -2559,19 +2712,29 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                                 .w_full()
                                 .flex_col()
                                 .gap(px(6.0))
-                                .child(text_field(
-                                    t!("network_ui.fw_service_ph"),
-                                    service_name,
-                                    move |value| {
-                                        service_name.set(value);
-                                        modal_error.set(None);
+                                .child(crate::ui::field_group(
+                                    t!("system4_net_fw_service_label").to_string(),
+                                    text_field(
+                                        t!("network_ui.fw_service_ph"),
+                                        service_name,
+                                        move |value| {
+                                            service_name.set(value);
+                                            modal_error.set(None);
+                                        },
+                                    ),
+                                    None,
+                                ))
+                                .child(when(
+                                    move || {
+                                        invalid_service()
+                                            && !service_name.with(|v| v.trim().is_empty())
+                                    },
+                                    || {
+                                        inline_alert(t!("network_ui.fw_service_invalid"), || {
+                                            Tone::Danger
+                                        })
                                     },
                                 ))
-                                .child(when(invalid_service, || {
-                                    inline_alert(t!("network_ui.fw_service_invalid"), || {
-                                        Tone::Danger
-                                    })
-                                }))
                         },
                     ))
                     .child(when(
@@ -2617,10 +2780,27 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                                     }
                                 };
                                 if danger {
-                                    button_danger(t!("network_ui.confirm"), submit).into_element()
+                                    danger_state_button(
+                                        move || {
+                                            if busy.get() {
+                                                t!("system4_processing")
+                                            } else {
+                                                t!("network_ui.confirm")
+                                            }
+                                        },
+                                        move || busy.get(),
+                                        submit,
+                                    )
+                                    .into_element()
                                 } else {
                                     button_primary_state(
-                                        t!("network_ui.confirm"),
+                                        move || {
+                                            if busy.get() {
+                                                t!("system4_processing")
+                                            } else {
+                                                t!("network_ui.confirm")
+                                            }
+                                        },
                                         move || busy.get() || (is_service && invalid_service()),
                                         submit,
                                     )

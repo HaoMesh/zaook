@@ -21,10 +21,11 @@ use serde_json::{Value, json};
 
 use crate::monitor::fmt_bytes;
 use crate::ui::{
-    Tone, button_danger, button_danger_outline, button_primary_state, button_secondary,
+    ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state, button_secondary,
     button_secondary_state, card, filter_chip, icon_button, icon_button_danger, inline_alert,
-    label_button, modal, status_badge, text_field,
+    label_button, modal, modal_frame, status_badge, text_field,
 };
+use crate::ui_layout::text_tooltip;
 
 use actions::Action;
 use panes::Pane;

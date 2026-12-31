@@ -59,6 +59,7 @@ fn container_row(state: DockerState, c: ContainerView) -> View {
     let tone = state_tone(&st_lower);
     let badge = state_label(&st_lower);
 
+    let image_label = t!("docker_ui.container_image", image = c.image.clone());
     let mut meta = view()
         .w_full()
         .flex_row()
@@ -66,20 +67,23 @@ fn container_row(state: DockerState, c: ContainerView) -> View {
         .flex_wrap()
         .gap(px(12.0))
         .child(
-            text(t!("docker_ui.container_image", image = c.image.clone()))
+            text(image_label.clone())
                 .max_w_full()
                 .truncate()
                 .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
+                .text_color(move || theme().muted_foreground)
+                .tooltip(text_tooltip(image_label)),
         );
     if !c.ports.trim().is_empty() {
+        let ports_label = t!("docker_ui.container_ports", ports = c.ports.clone());
         meta = meta.child(
-            text(t!("docker_ui.container_ports", ports = c.ports.clone()))
+            text(ports_label.clone())
                 .max_w_full()
                 .truncate()
                 .text_size(px(12.0))
                 .font_family(mono_font)
-                .text_color(move || theme().muted_foreground),
+                .text_color(move || theme().muted_foreground)
+                .tooltip(text_tooltip(ports_label)),
         );
     }
     if !c.status.trim().is_empty() {
@@ -88,7 +92,8 @@ fn container_row(state: DockerState, c: ContainerView) -> View {
                 .max_w_full()
                 .truncate()
                 .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
+                .text_color(move || theme().muted_foreground)
+                .tooltip(text_tooltip(c.status.clone())),
         );
     }
 
@@ -231,7 +236,8 @@ fn container_row(state: DockerState, c: ContainerView) -> View {
                                 .font_weight(FontWeight::BOLD)
                                 .max_w_full()
                                 .truncate()
-                                .text_color(move || theme().foreground),
+                                .text_color(move || theme().foreground)
+                                .tooltip(text_tooltip(c.name.clone())),
                         )
                         .child(
                             text(c.short_id.clone())
@@ -318,12 +324,13 @@ fn group_card(
                     .text_color(move || theme().muted_foreground),
                 )
                 .child(
-                    text(title)
+                    text(title.clone())
                         .max_w_full()
                         .truncate()
                         .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
+                        .text_color(move || theme().card_foreground)
+                        .tooltip(text_tooltip(title)),
                 )
                 .child(status_badge(badge, move || tone))
                 .child(
@@ -393,13 +400,15 @@ fn group_card(
         .gap(px(6.0))
         .child(header_row);
     if let Some(files) = cfg_line {
+        let files_label = t!("docker_ui.group_config_files", files = files);
         body = body.child(
-            text(t!("docker_ui.group_config_files", files = files))
+            text(files_label.clone())
                 .text_size(px(11.0))
                 .font_family(mono_font)
                 .max_w_full()
                 .truncate()
-                .text_color(move || theme().muted_foreground),
+                .text_color(move || theme().muted_foreground)
+                .tooltip(text_tooltip(files_label)),
         );
     }
 

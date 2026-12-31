@@ -15,7 +15,7 @@ use crate::ui::{
 };
 use crate::ui_layout::{
     SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
-    loading_state, page_shell, table_head, table_panel, table_row, td, td_mono, td_muted, th,
+    loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, text_tooltip, th,
 };
 
 const API: &str = "/api/v1/toolbox";
@@ -2669,9 +2669,33 @@ fn hosts_entries_view(entries: &[HostsEntry]) -> View {
             let names = entry.hosts.join(" ");
             let comment = entry.comment.clone();
             table_row()
-                .child(fixed_cell(td_mono(ip), 140.0))
-                .child(grow_cell(td(names)))
-                .child(fixed_cell(td_muted(comment), 160.0))
+                .child(fixed_cell(
+                    text(ip.clone())
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .font_family(crate::ui::mono_font)
+                        .text_color(move || theme().foreground)
+                        .tooltip(text_tooltip(ip.clone())),
+                    140.0,
+                ))
+                .child(grow_cell(
+                    text(names.clone())
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground)
+                        .tooltip(text_tooltip(names.clone())),
+                ))
+                .child(fixed_cell(
+                    text(comment.clone())
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground)
+                        .tooltip(text_tooltip(comment.clone())),
+                    160.0,
+                ))
         }))
 }
 
@@ -2846,7 +2870,15 @@ fn swap_devices_view(devices: &[SwapDevice]) -> View {
             let used = fmt_bytes(device.used_bytes);
             let priority = device.priority.to_string();
             table_row()
-                .child(grow_cell(td_mono(path)))
+                .child(grow_cell(
+                    text(path.clone())
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .font_family(crate::ui::mono_font)
+                        .text_color(move || theme().foreground)
+                        .tooltip(text_tooltip(path.clone())),
+                ))
                 .child(fixed_cell(status_badge(kind, || Tone::Info), 90.0))
                 .child(fixed_cell(td(size), 100.0))
                 .child(fixed_cell(td(used), 100.0))

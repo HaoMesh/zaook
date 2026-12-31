@@ -343,20 +343,22 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
                                                 .flex_col()
                                                 .gap(px(1.0))
                                                 .child(
-                                                    text(name)
+                                                    text(name.clone())
                                                         .w_full()
                                                         .truncate()
                                                         .text_size(px(12.5))
-                                                        .text_color(move || theme().foreground),
+                                                        .text_color(move || theme().foreground)
+                                                        .tooltip(text_tooltip(name)),
                                                 )
                                                 .child(
-                                                    text(path)
+                                                    text(path.clone())
                                                         .w_full()
                                                         .truncate()
                                                         .text_size(px(11.0))
                                                         .text_color(move || {
                                                             theme().muted_foreground
-                                                        }),
+                                                        })
+                                                        .tooltip(text_tooltip(path)),
                                                 ),
                                         )
                                         .child(
