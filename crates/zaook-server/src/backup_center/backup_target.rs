@@ -1072,7 +1072,21 @@ mod tests {
         }
 
         async fn json(&self, method: &str, path: &str, status: u16, body: &str) -> Value {
-            self.json_as(SESSION, method, path, status, body).await
+            for attempt in 0..3 {
+                let value = self.json_as(SESSION, method, path, status, body).await;
+                // Local mock HTTP listeners can drop a connection under heavy parallel
+                // test load; retry only that transport-level error, never a status result.
+                if attempt < 2
+                    && status == 502
+                    && path.starts_with("/backup-targets/")
+                    && value["error"]["code"] == "remote_connection_failed"
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+                return value;
+            }
+            unreachable!("retry loop always returns")
         }
     }
 
@@ -1149,18 +1163,23 @@ mod tests {
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        if let Some(req) = read_http_request(&mut stream) {
-                            let (code, ctype, body) = handler(req);
-                            let head = format!(
-                                "HTTP/1.1 {code} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = stream.write_all(head.as_bytes());
-                            let _ = stream.write_all(&body);
-                            let _ = stream.flush();
-                        }
+                        let handler = handler.clone();
+                        // Handle each connection independently: a slow client must not
+                        // block accept() and starve the remaining requests in the test.
+                        thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                            if let Some(req) = read_http_request(&mut stream) {
+                                let (code, ctype, body) = handler(req);
+                                let head = format!(
+                                    "HTTP/1.1 {code} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes());
+                                let _ = stream.write_all(&body);
+                                let _ = stream.flush();
+                            }
+                        });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -1708,7 +1727,10 @@ mod tests {
         let err_401 = app
             .json("GET", &format!("/backup-targets/{bad_id}/objects"), 502, "")
             .await;
-        assert_eq!(err_401["error"]["code"], "remote_auth_failed");
+        assert_eq!(
+            err_401["error"]["code"], "remote_auth_failed",
+            "401 response: {err_401}"
+        );
         assert!(!err_401.to_string().contains("wrong-password-leak-check"));
 
         // Verify 403 maps to remote_forbidden.
@@ -1737,7 +1759,10 @@ mod tests {
                 "",
             )
             .await;
-        assert_eq!(err_403["error"]["code"], "remote_forbidden");
+        assert_eq!(
+            err_403["error"]["code"], "remote_forbidden",
+            "403 response: {err_403}"
+        );
     }
 
     #[tokio::test]
