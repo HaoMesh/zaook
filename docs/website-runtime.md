@@ -119,6 +119,20 @@ Nginx 渲染顺序与规则（位于 `auth_basic` / `allow` / `deny` 之后、�
 - 启用 WAF 会输出 `server_tokens off;`，请勿在 `settings.extra` 中再写 `server_tokens`，避免 Nginx 报重复指令错误。
 - 内置规则是站点级基线防护，不替代应用自身鉴权、输入校验与补丁管理。
 
+### 规则自测与 403/405 命中统计
+
+- **规则自测**：网页端「配置」标签的 WAF 区块下新增「规则自测」卡片，默认方法 `GET`、URI `/`，可填写查询串与 User-Agent；点击「测试规则」时以当前草稿的 `waf` 配置快照调用 `POST /api/v1/website/waf/test`，展示放行（`Tone::Success`）或拦截（`Tone::Danger` + 状态码 + 规则 key 文案，如 `website.waf_rule_injection`）。后端 `rules::evaluate_waf` 是纯函数，仅按与 `render_protection` 一致的固定规则本地计算首个命中项，**不发起真实 HTTP 请求**，也不编译用户提供的正则。
+- **命中统计**：「日志与流量」标签顶部新增 WAF 拦截概要徽章（如「WAF 拦截 12 次（403/405 样本）」），从已读取的 `Logs.traffic` 汇总状态码 `403`（路径穿越、注入、扫描器）与 `405`（strict 方法限制）请求数，无命中时显示 0；**不新增网络请求**。访问日志采样自 `GET /website/{id}/logs` 的末尾 256 KiB、最多 200 行（跳过两端不完整记录，按 Nginx combined 日志解析状态码与响应字节数），因此该数字是样本统计而非全量计数；414（查询串过长）不纳入该徽章。
+
+`POST /website/waf/test` 契约：
+
+| 项目 | 说明 |
+| --- | --- |
+| 权限 | 沿用 `/website/*` 规则：`POST` 需要 `website.manage`；审计动作 `website.waf.test` |
+| 请求体 | `{"waf": Waf, "method": "GET", "uri": "/", "query": "", "user_agent": ""}`；`method`/`uri`/`query`/`user_agent` 均 ≤4096 字节、无控制字符，`method` 仅 `[A-Za-z]{3,16}`；`waf` 需通过 `Waf::validate` 级别与上限校验，非法返回 400 `website_waf_test_invalid`（`waf` 本身非法返回对应 `website_waf_*` 错误码） |
+| 响应体 | `ApiResponse<WafTestResult>`：`{"blocked": bool, "status": u16, "rule": String}`；放行时 `blocked=false, status=200, rule=""`；拦截时 `blocked=true`，`status` 为 `403`/`405`/`414`，`rule` 为 `path_traversal`、`injection`、`method_not_allowed`、`scanner`、`query_too_long` 之一 |
+| 规则顺序 | 与 Nginx `if` 渲染顺序一致：`path_traversal` → `injection` → `method_not_allowed`（strict）→ `scanner`（block_scanners）→ `query_too_long`（max_query_len）；`waf.enabled == false` 时恒放行；`max_header_kb` 是缓冲区设置，不产生拦截命中 |
+
 外部 WAF / 反爬生态参考（可作为独立服务或 Nginx 模块与本站点配置配合）：
 
 - [CrowdSec](https://github.com/crowdsecurity/crowdsec)：Coraza/OWASP CRS AppSec 组件与众包 IP 情报
@@ -170,6 +184,7 @@ export KEY='VALUE'
 | GET | `/website/runtimes` | `website.read` | 返回 `RuntimeInventory`：`php_fpm`、`node`、`python`、`go` 四组可用运行时 |
 | POST | `/websites/{id}/app/{action}` | `websites.manage` | `start` / `stop` / `restart`，返回 `AppStateItem { id, state }` |
 | GET | `/website/{id}/app/logs` | `website.read` | 可选 `?lines=`（默认 200，夹在 1..=500），返回 `AppLogs { unit, lines }` |
+| POST | `/website/waf/test` | `website.manage` | 本地预览固定 WAF 规则命中，返回 `WafTestResult { blocked, status, rule }`，不发起真实请求 |
 
 `GET /websites` 的 `WebsiteList` 新增 `apps: Vec<AppStateItem>`，仅包含运行时站点，顺序与 `items` 一致。`systemctl is-active -- <unit...>` 批量查询，状态为 `active|inactive|failed|activating|deactivating|reloading|unknown|unavailable`；二进制缺失或执行失败时全部为 `unavailable`。`journalctl -u <unit> -n <lines> --no-pager -o short-iso` 输出截断 256 KiB、最多保留最后 500 行。
 
@@ -206,6 +221,7 @@ export KEY='VALUE'
 | `website_waf_level` | WAF 级别不是 `normal` 或 `strict` |
 | `website_waf_query_len` | 查询串长度上限不是 `0` 且不在 `64..=8192` |
 | `website_waf_header_kb` | 请求头缓冲区不是 `0` 且不在 `4..=64` |
+| `website_waf_test_invalid` | WAF 自测请求字段超长、含控制字符或 `method` 不匹配 `[A-Za-z]{3,16}` |
 | `app_invalid_action` | 应用操作不是 start/stop/restart |
 | `website_not_runtime` | 对非托管应用站点执行应用操作或读取应用日志 |
 | `website_disabled` | 站点已禁用时执行应用启停 |

@@ -1128,6 +1128,7 @@ fn config_tab(ed: WebsiteEditor) -> View {
         .child(perf)
         .child(access)
         .child(waf)
+        .child(waf_test_card(draft))
         .child(field_group(
             t!("website.extra"),
             text_field("client_max_body_size 64m;".into(), extra, move |v| {
@@ -1144,7 +1145,128 @@ fn config_tab(ed: WebsiteEditor) -> View {
         .child(code_block(move || preview.get()))
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct WafTestResult {
+    blocked: bool,
+    status: u16,
+    rule: String,
+}
+
+fn waf_rule_label(rule: &str) -> String {
+    match rule {
+        "path_traversal" => t!("website.waf_rule_path_traversal").to_string(),
+        "injection" => t!("website.waf_rule_injection").to_string(),
+        "method_not_allowed" => t!("website.waf_rule_method_not_allowed").to_string(),
+        "scanner" => t!("website.waf_rule_scanner").to_string(),
+        "query_too_long" => t!("website.waf_rule_query_too_long").to_string(),
+        _ => t!("website.waf_rule_unknown").to_string(),
+    }
+}
+
+fn waf_test_summary(result: &WafTestResult) -> String {
+    if result.blocked {
+        t!(
+            "website.waf_test_blocked",
+            status = result.status,
+            rule = waf_rule_label(&result.rule)
+        )
+        .to_string()
+    } else {
+        t!("website.waf_test_pass").to_string()
+    }
+}
+
+/// Local preview card below the WAF configuration; posts a snapshot of the
+/// current draft's `waf` object plus the sample request fields.
+fn waf_test_card(draft: Draft) -> View {
+    let method = signal("GET".to_string());
+    let uri = signal("/".to_string());
+    let query = signal(String::new());
+    let user_agent = signal(String::new());
+    let busy = signal(false);
+    let result = signal(None::<WafTestResult>);
+    let failure = signal(None::<String>);
+    let owner = Owner::current();
+    let run = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let body = json!({
+            "waf": draft.payload()["waf"],
+            "method": method.get_untracked(),
+            "uri": uri.get_untracked(),
+            "query": query.get_untracked(),
+            "user_agent": user_agent.get_untracked(),
+        });
+        busy.set(true);
+        crate::spawn_root(owner, async move {
+            match crate::api_post_authed::<WafTestResult>("/api/v1/website/waf/test", &body).await {
+                Ok(data) => {
+                    result.set(Some(data));
+                    failure.set(None);
+                }
+                Err(e) => failure.set(Some(e)),
+            }
+            busy.set(false);
+        });
+    };
+    stack()
+        .child(
+            text(nsh_core::t!("website.waf_test_title"))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .child(hint(t!("website.waf_test_hint")))
+        .child(
+            form_grid()
+                .child(form_cell(choice_field(
+                    t!("website.waf_test_method"),
+                    method,
+                    [
+                        "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "PROPFIND",
+                    ]
+                    .into_iter()
+                    .map(|m| SelectItem::new(m.to_string(), m.to_string()))
+                    .collect(),
+                    || false,
+                    move |value| method.set(value),
+                )))
+                .child(form_cell(field_group(
+                    t!("website.waf_test_uri"),
+                    text_field("/".into(), uri, move |v| uri.set(v)),
+                    None,
+                )))
+                .child(form_cell(field_group(
+                    t!("website.waf_test_query"),
+                    text_field(String::new(), query, move |v| query.set(v)),
+                    None,
+                )))
+                .child(form_cell(field_group(
+                    t!("website.waf_test_ua"),
+                    text_field(String::new(), user_agent, move |v| user_agent.set(v)),
+                    None,
+                ))),
+        )
+        .child(action_group().child(button_primary_state(
+            t!("website.waf_test_btn"),
+            move || busy.get(),
+            run,
+        )))
+        .child(dynamic(move || failure.get().map(error_state)))
+        .child(dynamic(move || {
+            result.get().map(|data| {
+                let tone = if data.blocked {
+                    Tone::Danger
+                } else {
+                    Tone::Success
+                };
+                inline_alert(waf_test_summary(&data), move || tone)
+            })
+        }))
+}
+
 #[derive(Default, Deserialize, PartialEq)]
+#[serde(default)]
 struct Logs {
     access: Vec<String>,
     error: Vec<String>,
@@ -1158,6 +1280,14 @@ struct Traffic {
 }
 
 impl Logs {
+    /// WAF fixed rules return 403 (signatures/scanners) and 405 (strict method).
+    fn blocked_hits(&self) -> u64 {
+        self.traffic
+            .get(&403)
+            .map_or(0, |t| t.requests)
+            .saturating_add(self.traffic.get(&405).map_or(0, |t| t.requests))
+    }
+
     fn filtered(&self, errors: bool, keyword: &str) -> String {
         let lines = if errors { &self.error } else { &self.access };
         let key = keyword.trim().to_lowercase();
@@ -1251,6 +1381,14 @@ fn logs_tab(ed: WebsiteEditor) -> View {
     });
     controls
         .child(hint(t!("website.log_hint")))
+        .child(dynamic(move || {
+            logs.with(|data| {
+                let hits = data.blocked_hits();
+                status_badge(t!("website.waf_blocked_hits", n = hits), move || {
+                    if hits > 0 { Tone::Danger } else { Tone::Muted }
+                })
+            })
+        }))
         .child(dynamic(move || logs.with(traffic_table)))
         .child(toolbar(
             chip_group()
@@ -1323,6 +1461,58 @@ mod tests {
         assert_eq!(logs.filtered(false, "get"), "GET /docs\nGET /blog");
         assert_eq!(logs.filtered(true, "TIME"), "timeout");
         assert_eq!(logs.traffic[&200].bytes, 170);
+        assert_eq!(logs.blocked_hits(), 0);
+        let blocked: Logs = serde_json::from_value(json!({
+            "traffic":{"200":{"requests":98,"bytes":900},"403":{"requests":9,"bytes":10},"405":{"requests":3,"bytes":5}}
+        }))
+        .unwrap();
+        assert_eq!(blocked.blocked_hits(), 12);
+    }
+
+    #[test]
+    fn waf_test_summary_covers_allow_and_all_rule_keys() {
+        crate::with_page_owner(|| {
+            assert_eq!(
+                waf_test_summary(&WafTestResult {
+                    blocked: false,
+                    status: 200,
+                    rule: String::new(),
+                }),
+                t!("website.waf_test_pass").to_string()
+            );
+            for rule in [
+                "path_traversal",
+                "injection",
+                "method_not_allowed",
+                "scanner",
+                "query_too_long",
+                "unknown",
+            ] {
+                let summary = waf_test_summary(&WafTestResult {
+                    blocked: true,
+                    status: 403,
+                    rule: rule.into(),
+                });
+                let label = waf_rule_label(rule);
+                assert_eq!(
+                    summary,
+                    t!("website.waf_test_blocked", status = 403, rule = label).to_string()
+                );
+            }
+            assert_eq!(
+                waf_test_summary(&WafTestResult {
+                    blocked: true,
+                    status: 405,
+                    rule: "method_not_allowed".into(),
+                }),
+                t!(
+                    "website.waf_test_blocked",
+                    status = 405,
+                    rule = waf_rule_label("method_not_allowed")
+                )
+                .to_string()
+            );
+        });
     }
 
     #[test]

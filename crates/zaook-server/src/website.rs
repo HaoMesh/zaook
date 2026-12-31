@@ -39,7 +39,7 @@ mod logs;
 mod rules;
 mod runtimes;
 pub use app::{AppLogs, AppStateItem};
-pub use rules::{Access, App, Auth, Hotlink, Proxy, Redirect, Settings};
+pub use rules::{Access, App, Auth, Hotlink, Proxy, Redirect, Settings, Waf};
 pub use runtimes::{RuntimeInventory, RuntimeTool};
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -57,6 +57,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/website/{id}/app/logs", get(app_logs))
         .route("/website/nginx/test", post(nginx_test_handler))
         .route("/website/nginx/reload", post(nginx_reload_handler))
+        .route("/website/waf/test", post(waf_test))
 }
 
 type Reply<T = Value> = Result<Json<ApiResponse<T>>, AppError>;
@@ -1540,6 +1541,81 @@ async fn nginx_test_handler(access: FileAccess) -> Reply<NginxActionResult> {
 
 async fn nginx_reload_handler(access: FileAccess) -> Reply<NginxActionResult> {
     nginx_action(access, "website.nginx.reload").await
+}
+
+#[derive(Deserialize)]
+struct WafTestInput {
+    waf: Waf,
+    #[serde(default)]
+    method: String,
+    #[serde(default)]
+    uri: String,
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    user_agent: String,
+}
+
+/// Local preview of the fixed Nginx WAF rules; never issues a real HTTP request.
+#[derive(Serialize)]
+struct WafTestResult {
+    blocked: bool,
+    status: u16,
+    rule: String,
+}
+
+async fn waf_test(
+    access: FileAccess,
+    payload: Result<Json<WafTestInput>, JsonRejection>,
+) -> Reply<WafTestResult> {
+    let started = Instant::now();
+    let Json(mut input) = payload.map_err(|_| {
+        invalid(
+            "website_waf_test_invalid",
+            "WAF 自测请求格式错误：请检查 waf 配置与请求字段",
+        )
+    })?;
+    let result = async {
+        for field in [&input.method, &input.uri, &input.query, &input.user_agent] {
+            if field.len() > 4096 || field.chars().any(char::is_control) {
+                return Err(invalid(
+                    "website_waf_test_invalid",
+                    "method、uri、query、user_agent 均须不超过 4096 字节且不含控制字符",
+                ));
+            }
+        }
+        let method = input.method.as_bytes();
+        if !(3..=16).contains(&method.len()) || !method.iter().all(|b| b.is_ascii_alphabetic()) {
+            return Err(invalid(
+                "website_waf_test_invalid",
+                "请求方法须匹配 [A-Za-z]{3,16}",
+            ));
+        }
+        input.waf.validate()?;
+        let hit = rules::evaluate_waf(
+            &input.waf,
+            &input.method,
+            &input.uri,
+            &input.query,
+            &input.user_agent,
+        );
+        Ok(WafTestResult {
+            blocked: hit.is_some(),
+            status: hit.map_or(200, |h| h.status),
+            rule: hit.map_or(String::new(), |h| h.rule.into()),
+        })
+    }
+    .await;
+    let data = access
+        .audited(
+            "website.waf.test",
+            "waf-preview",
+            json!({"method": input.method}),
+            started,
+            result,
+        )
+        .await?;
+    Ok(Json(ApiResponse { data }))
 }
 
 #[cfg(test)]
@@ -3222,5 +3298,176 @@ server {
         });
         assert!(!disabled.contains("add_header X-Content-Type-Options"));
         assert!(!disabled.contains("Content-Security-Policy"));
+    }
+
+    async fn waf_test_state() -> AppState {
+        use crate::{config::Config, metrics::MetricsHub};
+
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let now = crate::auth::now_unix();
+        let uid = db
+            .create_user("admin".into(), "!".into(), now)
+            .await
+            .unwrap();
+        db.create_session(
+            uid,
+            crate::auth::sha256_hex("session"),
+            "csrf".into(),
+            "127.0.0.1".into(),
+            "test".into(),
+            now,
+            now + 3600,
+        )
+        .await
+        .unwrap();
+        let dir = temp_dir("waf-test");
+        let mut cfg = Config::default();
+        cfg.storage.db_path = dir.join("state.db");
+        AppState::new(cfg, dir.join("zaook.toml"), db, MetricsHub::new())
+            .await
+            .unwrap()
+    }
+
+    async fn waf_test_call(state: &AppState, body: Value) -> (StatusCode, Value) {
+        use axum::{
+            body::{Body, to_bytes},
+            handler::Handler,
+            http::{Request, header},
+        };
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/website/waf/test")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "Bearer session")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = Handler::call(waf_test, req, state.clone()).await;
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn active_waf_json() -> Value {
+        json!({
+            "enabled": true,
+            "level": "strict",
+            "block_scanners": true,
+            "max_query_len": 64,
+            "max_header_kb": 0
+        })
+    }
+
+    #[tokio::test]
+    async fn waf_test_allows_benign_and_blocks_each_fixed_rule() {
+        let state = waf_test_state().await;
+        let waf = active_waf_json();
+
+        let (status, resp) = waf_test_call(
+            &state,
+            json!({
+                "waf": waf, "method": "GET", "uri": "/blog",
+                "query": "q=hello", "user_agent": "Mozilla/5.0"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            resp["data"],
+            json!({"blocked": false, "status": 200, "rule": ""})
+        );
+
+        for (method, uri, query, ua, expected_status, expected_rule) in [
+            (
+                "GET",
+                "/etc/passwd",
+                "",
+                "Mozilla/5.0",
+                403,
+                "path_traversal",
+            ),
+            (
+                "GET",
+                "/",
+                "q=UNION+SELECT+1",
+                "Mozilla/5.0",
+                403,
+                "injection",
+            ),
+            (
+                "PROPFIND",
+                "/",
+                "",
+                "Mozilla/5.0",
+                405,
+                "method_not_allowed",
+            ),
+            ("GET", "/", "", "sqlmap/1.7", 403, "scanner"),
+            (
+                "GET",
+                "/",
+                &"a".repeat(65),
+                "Mozilla/5.0",
+                414,
+                "query_too_long",
+            ),
+        ] {
+            let (status, resp) = waf_test_call(
+                &state,
+                json!({
+                    "waf": waf.clone(), "method": method, "uri": uri,
+                    "query": query, "user_agent": ua
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                resp["data"],
+                json!({"blocked": true, "status": expected_status, "rule": expected_rule})
+            );
+        }
+
+        let (status, resp) = waf_test_call(
+            &state,
+            json!({
+                "waf": {"enabled": false}, "method": "PROPFIND",
+                "uri": "/../etc/passwd", "query": "union select", "user_agent": "sqlmap"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            resp["data"],
+            json!({"blocked": false, "status": 200, "rule": ""})
+        );
+    }
+
+    #[tokio::test]
+    async fn waf_test_rejects_invalid_input_and_uses_manage_permission() {
+        use axum::http::Method;
+        assert_eq!(
+            crate::auth::route_access("/website/waf/test", &Method::POST),
+            crate::auth::RouteAccess::Permission("website.manage")
+        );
+        let state = waf_test_state().await;
+        let waf = active_waf_json();
+
+        for bad in [
+            json!({"waf": waf.clone(), "method": "G3T"}),
+            json!({"waf": waf.clone(), "method": "AB"}),
+            json!({"waf": waf.clone(), "method": "ABCDEFGHIJKLMNOPQ"}),
+            json!({"waf": waf.clone(), "method": "GET", "uri": "/\n"}),
+            json!({"waf": waf.clone(), "method": "GET", "query": "x".repeat(4097)}),
+            json!({"waf": waf, "method": "GET", "user_agent": "a\0b"}),
+            json!({"waf": {"enabled": true, "level": "paranoid"}, "method": "GET"}),
+        ] {
+            let (status, resp) = waf_test_call(&state, bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(
+                resp["error"]["code"] == "website_waf_test_invalid"
+                    || resp["error"]["code"] == "website_waf_level",
+                "unexpected error: {resp}"
+            );
+        }
     }
 }
