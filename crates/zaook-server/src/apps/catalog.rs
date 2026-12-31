@@ -18,9 +18,10 @@ use crate::{
 };
 use serde_json::json;
 
-/// 新装 VPS 下默认停用的 6 个可选内置面板应用。
+/// 可在应用中心与预设 Profile 中启停的可选内置面板应用。
+/// 文件管理、系统运维与实时指标已属核心，不再出现在可选列表。
 pub const OPTIONAL_BUILTIN_MODULES: &[&str] =
-    &["monitor", "ops", "files", "terminal", "network", "docker"];
+    &["monitor", "terminal", "network", "docker", "agents"];
 
 pub fn app_id_for_module(module_id: &str) -> String {
     format!("panel.{module_id}")
@@ -32,7 +33,7 @@ pub fn module_id_from_app_id(app_id: &str) -> Option<&str> {
 
 pub fn risk_for_module(module_id: &str) -> RiskLevel {
     match module_id {
-        "terminal" | "network" | "firewall" | "docker" | "ssh" => RiskLevel::Critical,
+        "terminal" | "network" | "firewall" | "docker" | "ssh" | "agents" => RiskLevel::Critical,
         "ops" | "files" | "website" | "certificate" | "database" | "syslog" | "mail" => {
             RiskLevel::High
         }
@@ -121,6 +122,17 @@ fn builtin_aliases(module_id: &str) -> &'static [&'static str] {
         ],
         "ftp" => &["ftp", "sftp", "文件传输", "vsftpd", "目录权限"],
         "backups" => &["备份还原", "系统备份", "网站备份", "数据库备份", "restore"],
+        "agents" => &[
+            "agent",
+            "多 agent",
+            "协作",
+            "房间",
+            "合并队列",
+            "worktree",
+            "room",
+            "rooms",
+            "harness",
+        ],
         _ => &[],
     }
 }
@@ -297,8 +309,9 @@ pub fn profiles() -> Vec<ProfileDescriptor> {
         ProfileDescriptor {
             id: "minimal".to_string(),
             name: "极简模式".to_string(),
-            description: "仅保留核心底座，所有可选面板应用按需启用，最适合 1C1G 低配 VPS。"
-                .to_string(),
+            description:
+                "仅保留核心底座（实时指标、文件管理、系统运维与审计），所有可选面板应用按需启用，最适合 1C1G 低配 VPS。"
+                    .to_string(),
             modules: Vec::new(),
             recommended_apps: Vec::new(),
             is_default: true,
@@ -306,29 +319,29 @@ pub fn profiles() -> Vec<ProfileDescriptor> {
         ProfileDescriptor {
             id: "basic_ops".to_string(),
             name: "基础运维".to_string(),
-            description: "启用系统监控与系统运维（服务、进程、计划任务），适合常规 Linux 服务器。"
-                .to_string(),
-            modules: vec!["monitor".to_string(), "ops".to_string()],
+            description:
+                "启用系统监控历史采样与告警（实时指标、进程、端口、服务与计划任务已由核心提供），适合常规 Linux 服务器。"
+                    .to_string(),
+            modules: vec!["monitor".to_string()],
             recommended_apps: Vec::new(),
             is_default: false,
         },
         ProfileDescriptor {
             id: "web_server".to_string(),
             name: "网站服务器".to_string(),
-            description: "启用系统监控、系统运维与文件管理，适合网站与反向代理节点。".to_string(),
-            modules: vec![
-                "monitor".to_string(),
-                "ops".to_string(),
-                "files".to_string(),
-            ],
+            description:
+                "核心已内置文件管理与系统运维，启用系统监控历史与告警，适合网站与反向代理节点。"
+                    .to_string(),
+            modules: vec!["monitor".to_string()],
             recommended_apps: vec!["nginx".to_string(), "caddy".to_string()],
             is_default: false,
         },
         ProfileDescriptor {
             id: "docker_host".to_string(),
             name: "容器主机".to_string(),
-            description: "启用容器管理与系统监控（若未安装 Docker Engine，可后续在应用中心安装）。"
-                .to_string(),
+            description:
+                "启用容器管理与系统监控历史告警（若未安装 Docker Engine，可后续在应用中心安装）。"
+                    .to_string(),
             modules: vec!["docker".to_string(), "monitor".to_string()],
             recommended_apps: vec!["docker-engine".to_string(), "uptime-kuma".to_string()],
             is_default: false,
@@ -337,7 +350,7 @@ pub fn profiles() -> Vec<ProfileDescriptor> {
             id: "custom".to_string(),
             name: "自定义".to_string(),
             description:
-                "自由勾选需要启用的内置面板应用；高风险模块（网页终端、防火墙）默认不勾选。"
+                "自由勾选需要启用的内置面板应用；高风险模块（网页终端、防火墙、多 Agent 协作）默认不勾选。"
                     .to_string(),
             modules: Vec::new(),
             recommended_apps: Vec::new(),
@@ -477,15 +490,25 @@ mod tests {
         assert_eq!(defaults.len(), 1);
         assert_eq!(defaults[0].id, "minimal");
         assert!(defaults[0].modules.is_empty());
-        // 高风险模块不进入任何默认非自定义预设
+        // 高风险模块与可选多 Agent 不进入任何预设；Docker 仅出现在容器主机预设
         for profile in &list {
             assert!(
                 !profile
                     .modules
                     .iter()
-                    .any(|m| m == "terminal" || m == "network")
+                    .any(|m| matches!(m.as_str(), "terminal" | "network" | "agents"))
             );
+            if profile.id != "docker_host" {
+                assert!(!profile.modules.iter().any(|m| m == "docker"));
+            }
+            // 核心模块不再出现在预设列表中
+            assert!(!profile.modules.iter().any(|m| m == "ops" || m == "files"));
         }
+        let basic = list.iter().find(|p| p.id == "basic_ops").unwrap();
+        assert_eq!(basic.modules, ["monitor"]);
+        assert!(OPTIONAL_BUILTIN_MODULES.contains(&"agents"));
+        assert!(!OPTIONAL_BUILTIN_MODULES.contains(&"ops"));
+        assert!(!OPTIONAL_BUILTIN_MODULES.contains(&"files"));
     }
 
     #[test]

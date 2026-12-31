@@ -6,6 +6,7 @@ use crate::api::AppState;
 
 pub mod adapter;
 pub mod harness_agy;
+pub mod harness_codex;
 pub mod harness_omp;
 pub mod merge_queue;
 pub mod model;
@@ -16,10 +17,10 @@ pub mod worktree;
 
 /// 工作台开关设置键；默认关闭，需显式开启后才允许执行 Agent。
 pub const ENABLED_SETTING_KEY: &str = "agents.enabled";
-/// 默认仓库 root（zaook 项目本身）。
-pub const DEFAULT_REPO_ROOT: &str = "/root/zaook";
-/// 默认 worktree 根目录（位于仓库之外，避免污染 git status）。
-pub const DEFAULT_WORKTREE_ROOT: &str = "/root/zaook-worktrees";
+/// 默认将工作树放在注册仓库的同级目录，和面板安装路径无关。
+pub(crate) fn default_worktree_root(repo: &str) -> String {
+    format!("{}-worktrees", repo.trim_end_matches('/'))
+}
 /// 默认门禁命令（固定 argv，禁止任意 shell）。
 pub const DEFAULT_GATE_COMMAND: &str = "bash scripts/check.sh";
 /// `<handoff_context>` UTF-8 硬上限 16 KB。

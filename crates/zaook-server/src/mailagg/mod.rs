@@ -70,20 +70,24 @@ impl MailService {
     pub fn for_state(state: &AppState) -> Result<Self, AppError> {
         let data_dir = data_dir_for(state);
         let secrets = SecretStore::open(&data_dir)?;
+        Ok(Self::new(state.db.clone(), data_dir, secrets))
+    }
+
+    pub(crate) fn new(db: Db, data_dir: PathBuf, secrets: SecretStore) -> Self {
         let fixtures = fixtures_enabled();
         let backend: Arc<dyn backend::MailBackend> = if fixtures {
             Arc::new(FIXTURE_BACKEND.clone())
         } else {
             Arc::new(smtp_client::RealBackend::new(secrets.clone()))
         };
-        Ok(Self {
-            db: state.db.clone(),
-            store: store::MailStore::new(state.db.clone(), data_dir.clone()),
+        Self {
+            store: store::MailStore::new(db.clone(), data_dir.clone()),
+            db,
             secrets,
             backend,
             data_dir,
             fixtures,
-        })
+        }
     }
 }
 
@@ -101,7 +105,7 @@ pub fn routes() -> Router<AppState> {
     crate::api::mailagg::routes()
 }
 
-/// 启动或唤醒后台同步 / 发件队列任务（由 API 层按需触发，不修改 AppState 结构）。
+/// 在路由初始化时启动后台同步 / 发件队列；同一 AppState 只启动一次。
 pub fn ensure_worker(state: &AppState) {
     sync::ensure_worker(state);
 }

@@ -75,21 +75,19 @@ impl ToastState {
 /// 构建命令列表：所有已启用页面 + 常用全局动作。
 pub(super) fn build_items(enabled: impl Fn(&str) -> bool, theme_label: String) -> Vec<CommandItem> {
     let mut items = Vec::new();
-    for (_, pages) in crate::NAV_GROUPS.iter() {
-        for page in pages.iter() {
-            let slug = page.slug();
-            if !enabled(slug) {
-                continue;
-            }
-            items.push(
-                CommandItem::new(
-                    SharedString::from(format!("page:{slug}")),
-                    SharedString::from(page.title()),
-                )
-                .keywords([slug.to_string(), nsh_core::t!(page.nav_key()).to_string()])
-                .group(nsh_core::t!("command_palette.group_pages")),
-            );
+    for page in crate::nav_all_pages() {
+        let slug = page.slug();
+        if !enabled(slug) {
+            continue;
         }
+        items.push(
+            CommandItem::new(
+                SharedString::from(format!("page:{slug}")),
+                SharedString::from(page.title()),
+            )
+            .keywords([slug.to_string(), nsh_core::t!(page.nav_key()).to_string()])
+            .group(nsh_core::t!("command_palette.group_pages")),
+        );
     }
     items.push(
         CommandItem::new("action:theme", SharedString::from(theme_label))
@@ -316,9 +314,9 @@ mod tests {
             assert!(!ids.iter().any(|id| id == "page:ssh"));
             let ops = build_items(|slug| slug == "ssh", "深色".to_string());
             assert!(ops.iter().any(|item| item.id.as_ref() == "page:ssh"));
-            assert!(!ids.iter().any(|id| id == "page:syslogs"));
-            let logs = build_items(|slug| slug == "syslogs", "深色".to_string());
-            assert!(logs.iter().any(|item| item.id.as_ref() == "page:syslogs"));
+            assert!(!ids.iter().any(|id| id == "page:logs"));
+            let logs = build_items(|slug| slug == "logs", "深色".to_string());
+            assert!(logs.iter().any(|item| item.id.as_ref() == "page:logs"));
         });
     }
 

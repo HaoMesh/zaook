@@ -1,8 +1,8 @@
-//! OMP CLI 适配器：通过 `/mnt/c/Users/AAWU/AppData/Local/Tern/omp/bin/omp.exe` 执行
-//! `-p --model <M> --cwd <WindowsPath>`，使用 `wslpath -w` 转换 worktree 路径；
+//! OMP CLI 适配器：固定 argv、无 shell 地调用可配置的 omp 可执行文件。
+//! Windows `omp.exe` 使用 `wslpath -w` 转换 worktree 路径；Linux omp 使用 Linux cwd。
 //! 解析 `--mode=json` NDJSON 与纯文本输出，支持会话 ID、超时与 kill 中断。
 
-use std::{path::Path, time::Duration};
+use std::{env, ffi::OsStr, path::Path, time::Duration};
 
 use serde_json::Value;
 
@@ -10,26 +10,90 @@ use crate::agents::{
     AgentError,
     adapter::{
         AdapterCapabilities, AgentAdapter, AgentEvent, AgentHandle, AgentLaunchSpec, AgentTurn,
-        HarnessProbe, Usage, extract_text, kill_child, parse_json_line, run_cli,
+        HarnessProbe, Usage, extract_text, find_executable, kill_child, parse_json_line,
+        probe_command, run_cli,
     },
-    worktree::{canonical_no_symlink, run_argv},
+    worktree::{run_argv, validate_repo_root},
 };
 
-pub const OMP_BIN: &str = "/mnt/c/Users/AAWU/AppData/Local/Tern/omp/bin/omp.exe";
-pub const DEFAULT_MODEL: &str = "codex-aeon/gpt-6.2-sol";
+const OMP_ENV: &str = "ZAOOK_OMP_BIN";
 
-#[derive(Debug, Clone, Default)]
-pub struct OmpAdapter;
+pub const OMP_BIN: &str = "omp";
+
+fn configured_binary(configured: Option<&OsStr>, path: &OsStr) -> String {
+    if let Some(value) = configured {
+        // 显式配置错误不能回退到 PATH 中的其他程序。
+        return value.to_str().unwrap_or_default().to_owned();
+    }
+    find_executable(path, OMP_BIN)
+        .or_else(|| find_executable(path, "omp.exe"))
+        .unwrap_or_else(|| OMP_BIN.into())
+}
+
+fn wslpath_binary() -> Result<String, AgentError> {
+    find_executable(&env::var_os("PATH").unwrap_or_default(), "wslpath")
+        .ok_or_else(|| AgentError::Unavailable("Windows omp requires wslpath in PATH".into()))
+}
+
+fn is_windows_binary(binary: &Path) -> bool {
+    binary
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+#[derive(Debug, Clone)]
+pub struct OmpAdapter {
+    binary: String,
+}
+
+impl Default for OmpAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl OmpAdapter {
     pub fn new() -> Self {
-        Self
+        Self {
+            binary: configured_binary(
+                env::var_os(OMP_ENV).as_deref(),
+                &env::var_os("PATH").unwrap_or_default(),
+            ),
+        }
+    }
+
+    fn executable(&self) -> Result<&str, AgentError> {
+        if !Path::new(&self.binary).is_absolute() {
+            return Err(AgentError::Unavailable(format!(
+                "omp not found in PATH or invalid {OMP_ENV}; set {OMP_ENV} to an absolute path"
+            )));
+        }
+        Ok(&self.binary)
+    }
+
+    async fn cwd(&self, path: &Path) -> Result<String, AgentError> {
+        if is_windows_binary(Path::new(self.executable()?)) {
+            windows_path(path).await
+        } else {
+            validated_cwd(path)
+        }
     }
 
     /// 构造固定 argv；prompt 作为最后一个位置参数，不经 shell。
     pub fn build_argv(
         model: &str,
-        cwd_win: &str,
+        cwd: &str,
+        native_session_id: Option<&str>,
+        prompt: &str,
+    ) -> Vec<String> {
+        Self::new().argv(model, cwd, native_session_id, prompt)
+    }
+
+    fn argv(
+        &self,
+        model: &str,
+        cwd: &str,
         native_session_id: Option<&str>,
         prompt: &str,
     ) -> Vec<String> {
@@ -40,15 +104,11 @@ impl OmpAdapter {
         } else {
             prompt.to_string()
         };
-        let mut argv = vec![
-            OMP_BIN.to_string(),
-            "-p".into(),
-            "--mode=json".into(),
-            "--model".into(),
-            model.to_string(),
-            "--cwd".into(),
-            cwd_win.to_string(),
-        ];
+        let mut argv = vec![self.binary.clone(), "-p".into(), "--mode=json".into()];
+        if !model.trim().is_empty() {
+            argv.extend(["--model".into(), model.trim().to_owned()]);
+        }
+        argv.extend(["--cwd".into(), cwd.to_string()]);
         if let Some(id) = native_session_id
             && !id.is_empty()
         {
@@ -64,14 +124,25 @@ impl OmpAdapter {
     }
 }
 
+fn validated_cwd(path: &Path) -> Result<String, AgentError> {
+    let invalid = || AgentError::Validation("invalid worktree cwd".into());
+    let text = path.to_str().ok_or_else(invalid)?;
+    if text.chars().any(char::is_control) || text.contains('\\') {
+        return Err(invalid());
+    }
+    validate_repo_root(text)?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| invalid())
+}
+
 /// 用 `wslpath -w` 将 WSL Linux 路径转换为 Windows 路径，并校验结果。
 pub async fn windows_path(linux_path: &Path) -> Result<String, AgentError> {
-    let canonical = canonical_no_symlink(linux_path)
-        .map_err(|e| AgentError::Validation(format!("invalid cwd: {e}")))?;
-    let text = canonical.to_string_lossy().to_string();
+    let text = validated_cwd(linux_path)?;
+    let converter = wslpath_binary()?;
     let out = run_argv(
         Path::new("/"),
-        &["wslpath", "-w", &text],
+        &[&converter, "-w", &text],
         None,
         Duration::from_secs(10),
     )
@@ -79,14 +150,36 @@ pub async fn windows_path(linux_path: &Path) -> Result<String, AgentError> {
     if !out.ok() {
         return Err(AgentError::Io(format!("wslpath -w: {}", out.combined())));
     }
-    let win = out.stdout.trim().to_string();
-    if !(win.len() > 3 && win.as_bytes()[0].is_ascii_alphabetic() && &win[1..3] == ":\\"
-        || win.starts_with("\\\\wsl.localhost\\")
-        || win.starts_with("\\\\wsl$\\"))
+    normalize_windows_path(&out.stdout)
+}
+
+fn normalize_windows_path(output: &str) -> Result<String, AgentError> {
+    let win = output
+        .strip_suffix("\r\n")
+        .or_else(|| output.strip_suffix('\n'))
+        .unwrap_or(output);
+    let invalid = || AgentError::Io(format!("unexpected Windows path from wslpath: `{win}`"));
+    let tail = if let Some(unc) = win
+        .strip_prefix(r"\\wsl.localhost\")
+        .or_else(|| win.strip_prefix(r"\\wsl$\"))
     {
-        return Err(AgentError::Io(format!(
-            "unexpected Windows path from wslpath: `{win}`"
-        )));
+        // UNC 至少包含发行版名与工作目录。
+        if !unc.contains('\\') {
+            return Err(invalid());
+        }
+        unc
+    } else if matches!(win.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..]) {
+        &win[3..]
+    } else {
+        return Err(invalid());
+    };
+    if tail.split('\\').any(|part| {
+        part.is_empty()
+            || part.ends_with(['.', ' '])
+            || part.contains(['/', ':', '*', '?', '"', '<', '>', '|'])
+            || part.chars().any(char::is_control)
+    }) {
+        return Err(invalid());
     }
     // WSL -> Win32 参数传递会吞掉 UNC 的前导反斜杠；统一转成正斜杠，
     // Windows/Node 的 chdir 同时接受 `//wsl.localhost/...` 与 `C:/...`。
@@ -184,18 +277,8 @@ fn append_text(turn: &mut AgentTurn, kind: &str, text: &str) {
     });
 }
 
-async fn probe_version() -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new(OMP_BIN);
-    cmd.arg("--version").stdin(std::process::Stdio::null());
-    crate::agents::sandbox::apply(&mut cmd, 15);
-    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
-        .await
-        .map_err(|_| "omp version probe timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+async fn probe_version(binary: &str) -> Result<String, String> {
+    probe_command(&[binary, "--version"]).await
 }
 
 impl AgentAdapter for OmpAdapter {
@@ -213,17 +296,19 @@ impl AgentAdapter for OmpAdapter {
     }
 
     async fn probe(&self) -> HarnessProbe {
-        let version = match probe_version().await {
-            Ok(v) => v,
-            Err(_) => {
-                return HarnessProbe {
-                    id: "omp".into(),
-                    available: false,
-                    version: String::new(),
-                    models: Vec::new(),
-                    binary: OMP_BIN.into(),
-                };
-            }
+        let version = match self.executable() {
+            Ok(binary) if is_windows_binary(Path::new(binary)) && wslpath_binary().is_err() => None,
+            Ok(binary) => probe_version(binary).await.ok(),
+            Err(_) => None,
+        };
+        let Some(version) = version else {
+            return HarnessProbe {
+                id: "omp".into(),
+                available: false,
+                version: String::new(),
+                models: Vec::new(),
+                binary: self.binary.clone(),
+            };
         };
         let mut models = Vec::new();
         if let Ok(env_model) = std::env::var("OMP_MODEL") {
@@ -232,27 +317,21 @@ impl AgentAdapter for OmpAdapter {
                 models.push(m);
             }
         }
-        if models.is_empty() {
-            models.push(DEFAULT_MODEL.into());
-        }
         HarnessProbe {
             id: "omp".into(),
             available: true,
             version,
             models,
-            binary: OMP_BIN.into(),
+            binary: self.binary.clone(),
         }
     }
 
     async fn start(&self, spec: &AgentLaunchSpec) -> Result<AgentHandle, AgentError> {
-        let probe = self.probe().await;
-        if !probe.available {
-            return Err(AgentError::Unavailable(format!(
-                "omp executable not available at {OMP_BIN}"
-            )));
-        }
-        // 启动即验证 wslpath 转换，避免首次 prompt 时才暴露路径错误。
-        windows_path(&spec.cwd).await?;
+        let binary = self.executable()?;
+        probe_version(binary).await.map_err(|e| {
+            AgentError::Unavailable(format!("omp executable not available at {binary}: {e}"))
+        })?;
+        self.cwd(&spec.cwd).await?;
         Ok(AgentHandle {
             member_id: spec.member_id,
             harness: "omp".into(),
@@ -263,12 +342,8 @@ impl AgentAdapter for OmpAdapter {
     }
 
     async fn prompt(&self, handle: &AgentHandle, text: &str) -> Result<AgentTurn, AgentError> {
-        let cwd_win = windows_path(&handle.spec.cwd).await?;
-        let model = if handle.spec.model.trim().is_empty() {
-            DEFAULT_MODEL
-        } else {
-            handle.spec.model.as_str()
-        };
+        let cwd = self.cwd(&handle.spec.cwd).await?;
+        let model = handle.spec.model.as_str();
         let session_id = handle
             .spec
             .native_session_id
@@ -281,7 +356,7 @@ impl AgentAdapter for OmpAdapter {
             full_prompt.push_str("\n[/ROLE]\n\n");
         }
         full_prompt.push_str(text);
-        let argv = Self::build_argv(model, &cwd_win, Some(&session_id), &full_prompt);
+        let argv = self.argv(model, &cwd, Some(&session_id), &full_prompt);
         let mut turn = run_cli(handle, &argv, None, consume_line).await?;
         turn.native_session_id = Some(session_id);
         Ok(turn)
@@ -299,22 +374,29 @@ impl AgentAdapter for OmpAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::worktree::TempRoot;
 
     #[test]
-    fn argv_uses_fixed_omp_path_and_windows_cwd() {
-        let argv = OmpAdapter::build_argv(
+    fn argv_uses_configured_omp_path_and_windows_cwd() {
+        let binary = "/mnt/c/Program Files/omp.EXE";
+        let adapter = OmpAdapter {
+            binary: configured_binary(Some(OsStr::new(binary)), OsStr::new("")),
+        };
+        assert!(is_windows_binary(Path::new(&adapter.binary)));
+        let argv = adapter.argv(
             "opus",
-            "\\\\wsl.localhost\\Ubuntu\\root\\zaook-worktrees\\room-1",
+            "//wsl.localhost/Ubuntu/tmp/room-1",
             Some("00000000-0000-4000-8000-000000000001"),
             "hello",
         );
-        assert_eq!(argv[0], OMP_BIN);
+        assert_eq!(argv[0], binary);
+        assert_eq!(argv[6], "//wsl.localhost/Ubuntu/tmp/room-1");
         assert_eq!(argv[1], "-p");
         assert!(argv.contains(&"--mode=json".to_string()));
         assert!(argv.contains(&"--cwd".to_string()));
         assert!(argv.contains(&"--session-id=00000000-0000-4000-8000-000000000001".to_string()));
         assert_eq!(argv.last().unwrap(), "hello");
-        let mention = OmpAdapter::build_argv("opus", "C:/repo", None, "@Alpha 汇报");
+        let mention = adapter.argv("opus", "C:/repo", None, "@Alpha 汇报");
         assert_eq!(mention.last().unwrap(), "请处理：@Alpha 汇报");
         assert_eq!(
             OmpAdapter::session_id(1),
@@ -339,13 +421,104 @@ mod tests {
         assert_eq!(strip_ansi("\u{1b}[32mok\u{1b}[0m"), "ok");
     }
 
+    #[test]
+    fn converts_wsl_path_to_windows() {
+        for (input, expected) in [
+            (
+                r"\\wsl.localhost\Ubuntu\tmp\room",
+                "//wsl.localhost/Ubuntu/tmp/room",
+            ),
+            (r"\\wsl$\Debian\repo", "//wsl$/Debian/repo"),
+            ("C:\\Work Trees\\room\r\n", "C:/Work Trees/room"),
+        ] {
+            assert_eq!(normalize_windows_path(input).unwrap(), expected);
+        }
+        for bad in [
+            "",
+            "relative",
+            "C:relative",
+            r"C:\",
+            r"D:\repo\..\outside",
+            r"D:\.\room",
+            r"C:\repo/../outside",
+            r"\\server\share",
+            r"\\wsl$\Ubuntu",
+            r"\\wsl$\\room",
+            r"\\wsl.localhost\..\room",
+            "C:\\room\nextra",
+            "C:\\room\0",
+            "a中repo",
+        ] {
+            assert!(normalize_windows_path(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn converts_wsl_path_to_windows() {
-        let win = windows_path(Path::new("/root/zaook")).await.unwrap();
-        assert!(win.starts_with("//wsl.localhost/") || win.contains(":/"));
-        assert!(
-            !win.contains('\\'),
-            "WSL->Win32 argv needs forward slashes: {win}"
+    async fn native_omp_uses_validated_linux_worktree() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempRoot::new();
+        let path = temp.0.as_os_str();
+        let exe = temp.0.join("omp.exe");
+        let native = temp.0.join("omp");
+        symlink(env::current_exe().unwrap(), &exe).unwrap();
+        assert_eq!(configured_binary(None, path), exe.to_str().unwrap());
+        symlink(env::current_exe().unwrap(), &native).unwrap();
+        let adapter = OmpAdapter {
+            binary: configured_binary(None, path),
+        };
+        assert_eq!(adapter.binary, native.to_str().unwrap());
+        assert_eq!(
+            configured_binary(Some(exe.as_os_str()), path),
+            exe.to_str().unwrap()
         );
+        assert!(adapter.cwd(Path::new(".")).await.is_err());
+        assert!(adapter.cwd(&temp.0).await.is_err());
+        std::fs::write(temp.0.join(".git"), "gitdir: example").unwrap();
+        let cwd = adapter.cwd(&temp.0).await.unwrap();
+        assert_eq!(cwd, temp.0.to_str().unwrap());
+        assert_eq!(adapter.argv("opus", &cwd, None, "hello")[6], cwd);
+        let link = temp.0.join("link");
+        symlink(&temp.0, &link).unwrap();
+        assert!(adapter.cwd(&link).await.is_err());
+        assert!(adapter.cwd(&temp.0.join("../outside")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_executable_is_unavailable() {
+        let temp = TempRoot::new();
+        let missing = temp.0.join("missing");
+        let adapter = OmpAdapter {
+            binary: configured_binary(Some(missing.as_os_str()), OsStr::new("")),
+        };
+        let probe = adapter.probe().await;
+        assert!(!probe.available);
+        assert_eq!(probe.binary, missing.to_str().unwrap());
+        let spec = AgentLaunchSpec {
+            member_id: 1,
+            model: String::new(),
+            cwd: temp.0.clone(),
+            role_prompt: String::new(),
+            native_session_id: None,
+            timeout: Duration::from_secs(1),
+        };
+        assert!(matches!(
+            adapter.start(&spec).await,
+            Err(AgentError::Unavailable(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wslpath_converts_real_worktree_when_installed_on_wsl() {
+        if env::var_os("WSL_DISTRO_NAME").is_none() || wslpath_binary().is_err() {
+            return;
+        }
+        let temp = TempRoot::new();
+        std::fs::create_dir(temp.0.join(".git")).unwrap();
+        let win = windows_path(&temp.0).await.unwrap();
+        assert!(!win.contains('\\'));
+        assert!(win.ends_with(temp.0.file_name().unwrap().to_str().unwrap()));
     }
 }

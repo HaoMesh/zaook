@@ -11,10 +11,10 @@
 ## 1. 设计原则
 
 1. **清晰简约**：信息密度优先，去掉无意义的装饰、阴影与嵌套边框；一屏能看完的内容不拆成多屏。
-2. **页面骨架唯一**：所有页面共用「顶栏标题 → 页内工具栏 → 内容区」的三段结构；内容区永远填满可用宽度，不设任意最大宽度。
+2. **页面骨架唯一**：页面标题、工具栏与内容由布局原语组织，内容填满可用宽度。
 3. **不该用卡片就不用**：列表、表格、设置项分组不逐行/逐项套卡片；卡片（`card()` / `section()`）只用于独立语义单元（概览指标、设置分区、详情区块）。
 4. **图标优先**：工具类操作（刷新、删除、复制、展开、关闭等）优先用 `icons.rs` 中的图标按钮，文字按钮只用于主要动作与需要明确语义的操作（安装、保存、取消、确认）。
-5. **标题不重复**：经典布局的顶栏（`lib.rs::topbar`）与桌面窗口标题栏已经展示页面标题与副标题，页内不再重复大标题；页内首行直接是工具栏。
+5. **标题不重复**：经典顶栏承载工作区标签与全局操作。`with_page_heading` 提供标题与副标题，`page_shell` 在内容区顶部显示；业务组件不再重复标题。
 6. **颜色只走 Token**：全部颜色来自 `theme()` 语义 Token 或 `Tone`，禁止颜色字面量；亮色/暗色主题必须同时成立。
 7. **宽度自适应**：宽屏铺满、窄屏换行堆叠；禁止 `max_w(px(980/1180/1280/1360))` 这类把内容钉死造成右侧大片留白的写法。
 
@@ -30,7 +30,7 @@
 | `PAGE_PAD_Y` | 14px | 页面内容区上下内边距 |
 | `PAGE_GAP` | 14px | 页面区块之间的垂直间距 |
 | `SECTION_GAP` | 12px | 同一区块内元素间距 |
-| `TITLE_SIZE` | 18px / Bold | 页头标题（仅在无顶栏标题的场景使用） |
+| `TITLE_SIZE` | 18px / Bold | 页头标题（仅在无自动标题的场景使用） |
 | `SUBTITLE_SIZE` | 12px / muted | 副标题、说明文字 |
 | `BODY_SIZE` | 12px | 表格数据、正文 |
 | `CAPTION_SIZE` | 11px | 表头、辅助说明、分页统计 |
@@ -66,7 +66,7 @@
 |---|---|---|
 | `page_shell(body)` | 返回 `View`，`flex_1 + w_full + min_h(0) + overflow_hidden + flex_col`，内部 `scroll()` 包裹 `page_body` | 普通滚动页面的根容器 |
 | `page_body(body)` | `w_full + flex_col + gap(14) + px(16) + py(14)` | 页面内容列，**不设 `max_w`** |
-| `page_header(title, subtitle, actions)` | 标题 18/Bold + 副标题 12/muted，右侧操作区 | 仅用于没有顶栏标题的场景（如嵌入视图） |
+| `page_header(title, subtitle, actions)` | 标题 18/Bold + 副标题 12/muted，右侧操作区 | 仅用于没有自动标题的场景（如嵌入视图） |
 | `toolbar(left, right)` | 横向、可换行、`justify_between`、gap 10 | 页内工具栏行 |
 | `action_group()` | 横向按钮组、gap 6、可换行 | 页头 / 工具栏右侧操作 |
 | `chip_group()` | 横向筛选芯片组、gap 6 | 分类 / 状态筛选 |
@@ -195,7 +195,7 @@ split_layout(
 
 - [ ] 页面根是 `page_shell(page_body(..))` 或 `split_layout(..)`，没有手写 `scroll().flex_1()...px(16).py(14)` 骨架
 - [ ] 没有 `max_w(px(980/1180/1280/1360))` 之类的内容限宽
-- [ ] 页内没有重复的大标题（标题由顶栏 / 桌面窗口标题栏承担）
+- [ ] 没有重复标题；标题来自页面布局或桌面窗口
 - [ ] 列表 / 表格没有逐行套 `card()`；表格使用 `table_panel/table_head/table_row/th/td`
 - [ ] 工具栏使用 `toolbar(...)` + `action_group()` / `chip_group()`
 - [ ] 空态 / 加载态 / 错误态使用 `empty_state` / `loading_state` / `error_state`
@@ -207,16 +207,9 @@ split_layout(
 
 ---
 
-## 8. 迁移对照表（0.1.0 基线）
+## 8. 经典导航与工作区
 
-| 页面 / 文件 | 改造前 | 改造后 |
-|---|---|---|
-| 审计日志 `pages.rs::audit_logs_page` | `max_w(1280)` 留白；每条记录 3 行堆叠卡片式；手写空态 / 分页 | `page_shell` 全宽表格（时间/动作/操作者/IP/目标/详情/结果/耗时 8 列），`table_panel + table_head + table_row`，`toolbar + chip_group + action_group`，`empty_state / loading_state / error_state / pagination_bar` |
-| 设置 `pages.rs::settings_page` | 单列 `max_w(980)` 堆叠 7 张卡片，右侧大片空白；密码表单 `max_w(420)`、TOTP `max_w(480)` | `split_layout(208)` 左侧 7 个分区导航 + 右侧 `split_content` 单分区全宽展示；主题卡片与密码字段用 `form_grid + form_cell` 自适应分列 |
-| 应用中心 `apps_ui.rs::apps_page` | 页内重复「应用中心」标题（16/Semibold） | 去掉重复标题，顶部 `toolbar` 右侧刷新；`page_shell` 骨架 |
-| 模块 `modules_ui.rs::modules_page` | `max_w(1180)` 留白；页内重复标题 18/Semibold | 去掉 `max_w` 与重复标题，`page_shell` + `toolbar` |
-| 系统运维 / 计划任务 `ops_ui.rs` | 自写 `page_header`（18/Bold）；`scroll().child(view()...)` | `page_shell` 骨架；页内工具栏行（标签 / 刷新 / 新增），标题交给顶栏 |
-| 进程 `process_ui.rs::process_page` | 自写 `page_header` 重复标题 | 同上，标签切换放入页内工具栏 |
-| Docker `docker_ui.rs` | `max_w(1360)` 留白 | 移除限宽，全宽铺满 |
-| 网络 `network_ui.rs` | `max_w(1360)` 留白 | 移除限宽，全宽铺满 |
-| 概览 `pages.rs::overview_page`、监控 `monitor.rs` | 已是全宽 16/14 内边距 | 保持，后续新增区块按本规范 |
+- 以 `NAV_LAYOUT` 为准。「工作区」的 Agent 与邮局使用互斥手风琴，直达子页时展开对应菜单；没有可见子页时隐藏该入口。
+- 「维护 → 日志」在系统日志与审计日志间切换；「安全 → 网络与防火墙」合并防火墙与网络概览。不要为合并页重复添加侧栏入口。
+- 工作区支持标签拖动排序和左右分屏。终端是「系统」下的独立页面，不在页面底部预留终端区域。
+- 顶栏账户菜单集中放置主题、实验性桌面和退出操作。窄屏使用导航抽屉。

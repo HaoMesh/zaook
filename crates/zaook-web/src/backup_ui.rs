@@ -50,6 +50,23 @@ struct BackupList {
 #[serde(default)]
 struct BackupDetail {
     sha256: String,
+    entries: Vec<ArchiveEntry>,
+    key_fingerprint: Option<String>,
+    key_compatible: Option<bool>,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct ArchiveEntry {
+    name: String,
+    size_bytes: u64,
+}
+
+impl BackupDetail {
+    fn can_restore(&self) -> bool {
+        self.key_compatible != Some(false)
+            && self.sha256.len() == 64
+            && self.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    }
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
@@ -137,7 +154,11 @@ impl CreateForm {
 enum Dialog {
     Create(CreateForm),
     Delete(BackupJob),
-    Restore { job: BackupJob, ack: Signal<bool> },
+    Inspect {
+        job: BackupJob,
+        detail: Rc<BackupDetail>,
+        restore: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -327,23 +348,36 @@ impl BackupState {
         });
     }
 
-    fn restore(self, job: BackupJob, ack: Signal<bool>) {
-        if !ack.get_untracked() {
-            return;
-        }
+    fn inspect(self, job: BackupJob, restore: bool) {
         if self.busy.get_untracked() {
             return;
         }
         self.busy.set(true);
+        self.error.set(None);
         spawn(async move {
-            let result = async {
-                let detail =
-                    crate::api_get_authed::<BackupDetail>(&format!("{API}/{}", job.id)).await?;
-                let body = json!({ "confirm": true, "digest": detail.sha256 });
-                crate::api_post_ok_authed(&format!("{API}/{}/restore", job.id), &body).await
+            match crate::api_get_authed::<BackupDetail>(&format!("{API}/{}", job.id)).await {
+                Ok(detail) => self.dialog.set(Some(Dialog::Inspect {
+                    job,
+                    detail: Rc::new(detail),
+                    restore,
+                })),
+                Err(err) => self.error.set(Some(err.into())),
             }
-            .await;
-            match result {
+            self.busy.set(false);
+        });
+    }
+
+    fn restore(self, job_id: i64, detail: &BackupDetail, ack: Signal<bool>) {
+        if !ack.get_untracked() || !detail.can_restore() || self.busy.get_untracked() || read_only()
+        {
+            return;
+        }
+        self.busy.set(true);
+        self.error.set(None);
+        // Send only the digest actually reviewed. Never refresh it after the user's confirmation.
+        let body = json!({ "confirm": true, "digest": detail.sha256 });
+        spawn(async move {
+            match crate::api_post_ok_authed(&format!("{API}/{job_id}/restore"), &body).await {
                 Ok(()) => {
                     self.dialog.set(None);
                     self.notice
@@ -377,7 +411,11 @@ fn page_view(state: BackupState) -> View {
             state.dialog.get().map(|dialog| match dialog {
                 Dialog::Create(form) => create_modal(state, form).into_element(),
                 Dialog::Delete(job) => delete_modal(state, job).into_element(),
-                Dialog::Restore { job, ack } => restore_modal(state, job, ack).into_element(),
+                Dialog::Inspect {
+                    job,
+                    detail,
+                    restore,
+                } => inspect_modal(state, job, detail, restore).into_element(),
             })
         }))
 }
@@ -397,7 +435,7 @@ fn col() -> View {
 }
 
 fn actions() -> View {
-    action_group().w(px(116.0)).flex_none().justify_end()
+    action_group().w(px(164.0)).flex_none().justify_end()
 }
 
 fn body_view(state: BackupState) -> View {
@@ -420,7 +458,7 @@ fn body_view(state: BackupState) -> View {
     }));
 
     let table = table_panel()
-        .min_w(px(820.0))
+        .min_w(px(920.0))
         .child(
             table_head()
                 .child(col().child(th(nsh_core::t!("backups.th_name"))))
@@ -505,10 +543,12 @@ fn body_view(state: BackupState) -> View {
         .child(
             card()
                 .child(
-                    text(SharedString::from(nsh_core::t!(
-                        "backups.summary",
-                        total = state.items.with(|v| v.len().to_string())
-                    )))
+                    text(move || {
+                        nsh_core::t!(
+                            "backups.summary",
+                            total = state.items.with(|v| v.len().to_string())
+                        )
+                    })
                     .text_size(px(12.0))
                     .text_color(move || theme().muted_foreground),
                 )
@@ -525,7 +565,7 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
     let id = job.id;
     let name = job.name.clone();
     let filename = job.filename.clone();
-    let download_url = format!("{}/api/v1/backups/{id}", crate::api_base());
+    let download_url = format!("{}{API}/{id}/download", crate::api_base());
     let kind = job.kind.clone();
     let target = if job.target_name.is_empty() {
         job.target_id.clone()
@@ -537,10 +577,8 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
     let status = job.status.clone();
     let tone = status_tone(&status);
     let note = job.note.clone();
-    let delete_state = state;
-    let restore_state = state;
+    let detail_job = job.clone();
     let restore_job = job.clone();
-    let delete_job = job.clone();
 
     table_row()
         .child(
@@ -571,6 +609,13 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
         .child(
             actions()
                 .child(icon_button(
+                    Icon::List,
+                    nsh_core::t!("backups.details"),
+                    || false,
+                    move || state.busy.get(),
+                    move || state.inspect(detail_job.clone(), false),
+                ))
+                .child(icon_button(
                     Icon::Download,
                     nsh_core::t!("backups.download"),
                     || false,
@@ -580,22 +625,13 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
                 .child(button_secondary_state(
                     nsh_core::t!("backups.restore"),
                     move || state.busy.get() || read_only(),
-                    move || {
-                        restore_state.dialog.set(Some(Dialog::Restore {
-                            job: restore_job.clone(),
-                            ack: signal(false),
-                        }));
-                    },
+                    move || state.inspect(restore_job.clone(), true),
                 ))
                 .child(icon_button_danger(
                     Icon::Trash2,
                     nsh_core::t!("backups.delete"),
                     move || state.busy.get() || read_only(),
-                    move || {
-                        delete_state
-                            .dialog
-                            .set(Some(Dialog::Delete(delete_job.clone())))
-                    },
+                    move || state.dialog.set(Some(Dialog::Delete(job.clone()))),
                 )),
         )
 }
@@ -698,12 +734,15 @@ fn create_modal(state: BackupState, form: CreateForm) -> impl IntoElement {
             ),
             None,
         ))))
-        .child(td_muted(move || {
-            nsh_core::t!(
-                "backups.create_hint",
-                kind = kind_label(kind_for_hint.get().as_str())
-            )
-        }));
+        .child(
+            text(move || match kind_for_hint.get().as_str() {
+                "website" => nsh_core::t!("backups.website_hint"),
+                "database" => nsh_core::t!("backups.database_hint"),
+                _ => nsh_core::t!("backups.system_hint"),
+            })
+            .text_size(px(12.0))
+            .text_color(move || theme().muted_foreground),
+        );
     let submit_state = state;
     let footer = action_group()
         .w_full()
@@ -761,64 +800,146 @@ fn delete_modal(state: BackupState, job: BackupJob) -> impl IntoElement {
     modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
 }
 
-fn restore_modal(state: BackupState, job: BackupJob, ack: Signal<bool>) -> impl IntoElement {
-    let title = nsh_core::t!("backups.restore_title");
-    let desc = nsh_core::t!(
-        "backups.restore_desc",
-        name = job.name.clone(),
-        kind = kind_label(&job.kind),
-        target = job.target_name.clone()
-    );
-    let on_close = close_handler(state);
-    let cancel = on_close.clone();
-    let body = view()
+fn inspect_modal(
+    state: BackupState,
+    job: BackupJob,
+    detail: Rc<BackupDetail>,
+    restore: bool,
+) -> impl IntoElement {
+    const PAGE_SIZE: usize = 10;
+    let title = if restore {
+        nsh_core::t!("backups.restore_title")
+    } else {
+        nsh_core::t!("backups.details")
+    };
+    let page = signal(0usize);
+    let ack = signal(false);
+    let count = detail.entries.len();
+    let pages = count.div_ceil(PAGE_SIZE).max(1);
+    let rows = detail.clone();
+    let mut body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
-        .child(inline_alert(
-            nsh_core::t!("backups.restore_warning"),
-            || Tone::Warning,
-        ))
+        .child(td(job.filename.clone()))
         .child(
-            text(SharedString::from(desc))
+            text(format!("SHA-256  {}", detail.sha256))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    if job.kind == "system" {
+        let (key, tone) = match detail.key_compatible {
+            Some(true) => ("backups.key_match", Tone::Success),
+            Some(false) => ("backups.key_mismatch", Tone::Danger),
+            None => ("backups.key_unknown", Tone::Warning),
+        };
+        body = body.child(inline_alert(nsh_core::t!(key), move || tone));
+        if let Some(fp) = &detail.key_fingerprint {
+            body = body.child(td_muted(nsh_core::t!(
+                "backups.key_id",
+                id = fp.chars().take(16).collect::<String>()
+            )));
+        }
+    }
+    body = body
+        .child(toolbar(
+            td(move || {
+                nsh_core::t!(
+                    "backups.entry_count",
+                    count = count,
+                    page = page.get() + 1,
+                    pages = pages
+                )
+            }),
+            action_group()
+                .child(icon_button(
+                    Icon::ArrowLeft,
+                    nsh_core::t!("backups.prev"),
+                    || false,
+                    move || page.get() == 0,
+                    move || page.update(|p| *p = p.saturating_sub(1)),
+                ))
+                .child(icon_button(
+                    Icon::ArrowRight,
+                    nsh_core::t!("backups.next"),
+                    || false,
+                    move || page.get() + 1 >= pages,
+                    move || page.update(|p| *p = (*p + 1).min(pages - 1)),
+                )),
+        ))
+        .child(dynamic(move || {
+            let start = page.get() * PAGE_SIZE;
+            table_panel().children(
+                rows.entries
+                    .iter()
+                    .skip(start)
+                    .take(PAGE_SIZE)
+                    .map(|entry| {
+                        table_row()
+                            .child(col().child(td(entry.name.clone())))
+                            .child(td_muted(format_size(entry.size_bytes)))
+                    }),
+            )
+        }));
+    let close = close_handler(state);
+    let can_restore = detail.can_restore();
+    if restore {
+        body = body
+            .child(inline_alert(
+                nsh_core::t!("backups.restore_warning"),
+                || Tone::Warning,
+            ))
+            .child(
+                text(nsh_core::t!(
+                    "backups.restore_desc",
+                    name = job.name,
+                    kind = kind_label(&job.kind),
+                    target = job.target_name
+                ))
                 .text_size(px(13.0))
                 .text_color(move || theme().foreground),
-        )
-        .child(
-            nsh_base::checkbox()
-                .checked(move || ack.get())
-                .on_change(move |checked: &bool| ack.set(*checked))
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    text(nsh_core::t!("backups.restore_ack"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground),
-                ),
+            )
+            .child(dynamic(move || state.error.get().map(error_state)))
+            .child(
+                nsh_base::checkbox()
+                    .checked(move || ack.get())
+                    .on_change(move |checked: &bool| ack.set(*checked))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        text(nsh_core::t!("backups.restore_ack"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().foreground),
+                    ),
+            );
+    }
+    let mut frame = ModalFrame::new(title, 580.0, close.clone(), body);
+    if restore {
+        frame = frame.footer(
+            action_group()
+                .w_full()
+                .justify_end()
+                .child(button_secondary_state(
+                    nsh_core::t!("common.cancel"),
+                    move || state.busy.get(),
+                    move || close(),
+                ))
+                .child(button_danger_outline(
+                    move || {
+                        if state.busy.get() {
+                            nsh_core::t!("backups.restoring")
+                        } else {
+                            nsh_core::t!("backups.restore_confirm")
+                        }
+                    },
+                    move || !can_restore || state.busy.get() || !ack.get() || read_only(),
+                    move || state.restore(job.id, &detail, ack),
+                )),
         );
-    let submit_state = state;
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || state.busy.get(),
-            move || cancel(),
-        ))
-        .child(button_danger_outline(
-            move || {
-                if state.busy.get() {
-                    nsh_core::t!("backups.restoring")
-                } else {
-                    nsh_core::t!("backups.restore_confirm")
-                }
-            },
-            move || state.busy.get() || !ack.get(),
-            move || submit_state.restore(job.clone(), ack),
-        ));
-    modal_frame(ModalFrame::new(title, 520.0, on_close, body).footer(footer))
+    }
+    modal_frame(frame)
 }
 
 #[cfg(test)]
@@ -867,6 +988,24 @@ mod tests {
             form.target_id.set("999".into());
             assert!(form.payload(&targets).is_err());
         });
+    }
+
+    #[test]
+    fn mismatched_master_key_or_incomplete_review_rejects_restore() {
+        let mut detail = BackupDetail {
+            sha256: "0a".repeat(32),
+            ..Default::default()
+        };
+        assert!(
+            detail.can_restore(),
+            "legacy archive goes through server preflight"
+        );
+        detail.key_compatible = Some(false);
+        assert!(!detail.can_restore());
+        detail.key_compatible = Some(true);
+        assert!(detail.can_restore());
+        detail.sha256.clear();
+        assert!(!detail.can_restore());
     }
 
     #[test]

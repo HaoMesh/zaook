@@ -1,16 +1,13 @@
 //! 每账号后台同步 worker：文件夹发现、UIDVALIDITY 校验、游标推进与错误退避。
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use tokio::sync::Notify;
 
-use crate::{api::AppState, auth::now_unix, error::AppError};
+use crate::{api::AppState, auth::now_unix, error::AppError, modules::ModuleRegistry};
 
 use super::{
     MailService, SYNC_BATCH_SIZE,
@@ -19,57 +16,87 @@ use super::{
     outbox,
 };
 
-static WORKER_NOTIFY: std::sync::OnceLock<Arc<Notify>> = std::sync::OnceLock::new();
-static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+/// AppState 的所有克隆共享一个任务；任务自身不持有 AppState。
+pub(crate) struct MailWorker {
+    pub(crate) service: Arc<MailService>,
+    notify: Arc<Notify>,
+    task: OnceLock<tokio::task::JoinHandle<()>>,
+}
+
+impl MailWorker {
+    pub(crate) fn new(service: MailService) -> Self {
+        Self {
+            service: Arc::new(service),
+            notify: Arc::new(Notify::new()),
+            task: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn kick(&self) {
+        self.notify.notify_one();
+    }
+}
+
+impl Drop for MailWorker {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.get() {
+            task.abort();
+        }
+    }
+}
 
 pub fn ensure_worker(state: &AppState) {
-    let notify = WORKER_NOTIFY
-        .get_or_init(|| Arc::new(Notify::new()))
-        .clone();
-    if WORKER_STARTED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-    {
-        match MailService::for_state(state) {
-            Ok(service) => {
-                tokio::spawn(async move {
-                    worker_loop(service, notify).await;
-                });
+    let worker = &state.mail_worker;
+    worker.task.get_or_init(|| {
+        tokio::spawn(worker_loop(
+            worker.service.clone(),
+            worker.notify.clone(),
+            state.modules.clone(),
+        ))
+    });
+}
+
+async fn worker_loop(service: Arc<MailService>, notify: Arc<Notify>, modules: Arc<ModuleRegistry>) {
+    let enabled = || modules.is_enabled("mail");
+    let mut recovered = false;
+    loop {
+        if enabled() {
+            if !recovered {
+                match service.store.recover_sending_outbox().await {
+                    Ok(_) => recovered = true,
+                    Err(e) => tracing::warn!(code = e.code(), "mail outbox recovery failed"),
+                }
             }
-            Err(_) => {
-                WORKER_STARTED.store(false, Ordering::SeqCst);
+            if recovered && enabled() {
+                let _ = outbox::drain_while_enabled(&service, enabled).await;
+                // 保留虚拟后端确定性同步失败样本，避免后台同步覆盖演示状态。
+                if !service.fixtures && enabled() {
+                    let _ = sync_while_enabled(&service, enabled).await;
+                }
             }
         }
-    } else {
-        notify.notify_one();
-    }
-}
-
-pub fn kick() {
-    if let Some(notify) = WORKER_NOTIFY.get() {
-        notify.notify_one();
-    }
-}
-
-async fn worker_loop(service: MailService, notify: Arc<Notify>) {
-    loop {
         tokio::select! {
             _ = notify.notified() => {}
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-        }
-        let _ = outbox::drain_due(&service).await;
-        // 虚拟后端保留确定性同步失败样本，避免后台任务覆盖 UI 演示状态。
-        if !service.fixtures {
-            let _ = sync_due_accounts(&service).await;
         }
     }
 }
 
 /// 同步所有到达间隔的启用账号。
 pub async fn sync_due_accounts(service: &MailService) -> Result<(), AppError> {
+    sync_while_enabled(service, || true).await
+}
+
+async fn sync_while_enabled(
+    service: &MailService,
+    enabled: impl Fn() -> bool,
+) -> Result<(), AppError> {
     let accounts = service.store.list_accounts().await?;
     let now = now_unix();
     for account in accounts {
+        if !enabled() {
+            break;
+        }
         if !account.enabled || account.imap_host.is_empty() {
             continue;
         }
@@ -385,4 +412,29 @@ pub async fn delete_message(service: &MailService, id: i64) -> Result<(), AppErr
         service.store.delete_message(id).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Config, db::Db, metrics::MetricsHub};
+
+    #[tokio::test]
+    async fn router_startup_shares_one_worker_across_state_clones() {
+        let dir =
+            std::env::temp_dir().join(format!("zaook-mail-worker-{}", crate::auth::random_hex(8)));
+        let resolved =
+            Config::load_or_init(Some(&dir.join("panel.toml")), Some(&dir.join("data"))).unwrap();
+        let db = Db::open(&resolved.config.storage.db_path).unwrap();
+        let state = AppState::new(resolved.config, resolved.config_path, db, MetricsHub::new())
+            .await
+            .unwrap();
+        let _router = crate::api_router(state.clone());
+        let task = state.mail_worker.task.get().unwrap();
+        assert!(!task.is_finished());
+        let cloned = state.clone();
+        ensure_worker(&cloned);
+        assert_eq!(task.id(), cloned.mail_worker.task.get().unwrap().id());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

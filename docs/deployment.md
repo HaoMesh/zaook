@@ -1,6 +1,6 @@
 # zaook 部署与运维指南
 
-适用版本：`0.1.3`（`0.1.x` 开发阶段）
+适用版本：`0.1.3`。当前开发分支已改为单一 SQLite schema 快照（`SCHEMA_EPOCH = 1`），不维护旧版本迁移链；旧库启动会返回 `schema_reset_required`，不会自动修改或删除数据。下文的计划保留、扩展业务备份、主密钥预检和 Agent CLI 配置指当前源码，不代表旧发布包已包含这些变更。
 仓库地址：<https://github.com/HaoMesh/zaook>
 
 > 说明：`zaook` 当前处于 `0.1.x` 开发阶段；`v0.1.3` 已提供 GitHub Release 双架构资产，可通过 `install.sh --version v0.1.3` 在线安装，或使用 `--package` 离线安装本地构建包，详见[第 3 章](#3-安装)。
@@ -44,8 +44,8 @@
 这意味着：
 
 - 不存在“前端部署目录”，也不需要配置 Nginx 去 `root` 指向某个 `dist/` 目录；
-- 升级只需要替换一个二进制文件；
-- 备份只需要数据库、配置和日志，不需要额外归档静态资源。
+- 不必另行备份面板前端资源；升级仍需考虑数据库迁移和服务配置。
+- 面板备份不等于整机备份。原主密钥、业务数据和日志的保管要求见[第 7 章](#7-备份恢复与自检)。
 
 ### 1.3 为什么必须以 root 运行
 
@@ -71,7 +71,7 @@ zaook-<ver>-linux-<arch>.tar.gz
 zaook-<ver>-linux-<arch>.tar.gz.sha256
 ```
 
-其中 `<ver>` 形如 `0.1.1`、`0.1.3`，`<arch>` 为 `x86_64` 或 `aarch64`。每个压缩包在同一目录下都会提供对应的 `.sha256` 校验文件。
+其中 `<ver>` 形如 `0.1.3`，`<arch>` 为 `x86_64` 或 `aarch64`。每个压缩包在同一目录下都会提供对应的 `.sha256` 校验文件。
 
 解包后的目录结构为：
 
@@ -89,7 +89,7 @@ zaook-<ver>-linux-<arch>/
 
 ### 2.2 FHS 目录布局
 
-安装后，全部持久化产物分布在以下 6 个核心路径：
+默认安装的主要路径如下：
 
 | # | 路径 | 用途 | 权限 |
 | --- | --- | --- | --- |
@@ -99,6 +99,7 @@ zaook-<ver>-linux-<arch>/
 | 4 | `/var/lib/zaook/backups/` | 升级前自动备份目录 | `0700` |
 | 5 | `/var/log/zaook/` | 按天切分的日志文件 `zaook.log.YYYY-MM-DD` | 目录 `0750` |
 | 6 | `/etc/systemd/system/zaook.service` | systemd 单元文件 | `0644` |
+| 7 | `/var/lib/zaook/master.key` | 未设置 `ZAOOK_MASTER_KEY` 时的主密钥，另行保管 | `0600` |
 
 补充说明：
 
@@ -114,7 +115,7 @@ zaook-<ver>-linux-<arch>/
 
   其余字段（如 `Description`、`[Install]` 段）以包内 `zaook.service` 实际内容为准。
 
-> 巡检时，用 `ls -ld` 与 `ls -l` 核对上述权限。`zaook-server check` 也会对目录权限逐项检查并给出 `[ok]` / `[warn]` / `[fail]`。
+> 用 `ls -ld` 与 `ls -l` 人工核对权限。`check` 不代替权限审计。
 
 ---
 
@@ -214,16 +215,7 @@ sudo /usr/local/bin/zaook-server --config /etc/zaook/config.toml check
 echo "exit=$?"
 ```
 
-`check` 的输出形如：
-
-```text
-[ok]    config: /etc/zaook/config.toml 解析成功
-[ok]    storage: /var/lib/zaook/zaook.db 完整性检查通过
-[ok]    permissions: /var/lib/zaook 0700
-[warn]  listen: 0.0.0.0:8080 已对所有网卡开放
-```
-
-判定规则：出现 `[fail]` 时进程退出码为 `1`；只有 `[warn]` 或无输出时退出码为 `0`。`[warn]` 不代表服务不可用，但建议按提示收紧配置，例如将 `host` 改为 `127.0.0.1`。
+`check` 报告配置、目录可写性、数据库完整性及端口绑定情况。出现 `[fail]` 时自检失败。运行中的服务可能导致端口占用警告，需核对监听进程。
 
 ```bash
 # 3) 确认端口监听
@@ -320,7 +312,7 @@ sudo systemctl restart zaook.service
 注意：
 
 - 修改 `db_path` 后必须重启服务，且**不要**把新路径指到其他用户可写的目录；
-- 若迁移 `db_path`，请同时带走同目录的 `zaook.db-wal` 与 `zaook.db-shm`（或直接使用 `backup`/`restore` 子命令完成迁移，见[第 7 章](#7-备份恢复与自检)）；
+- 迁移 `db_path` 时请用 `backup`/`restore` 导出和恢复一致性快照，并单独迁移原主密钥（见[第 7 章](#7-备份恢复与自检)）；
 - 数据所在目录应保持 `0700`。
 
 ### 4.4 `[logging]`
@@ -444,6 +436,16 @@ secure_cookie = true
 
 ---
 
+### 4.8 可选 Agent 供应商
+
+新装默认关闭 Agent 模块和执行开关。在服务环境中配置可信的 CLI 路径，不要依赖交互式终端的 `PATH`。
+
+- Antigravity：`ZAOOK_AGY_BIN`，默认 `agy`。
+- OMP：`ZAOOK_OMP_BIN` 指定绝对路径；未指定时按 `PATH` 查找 `omp`、`omp.exe`。可设置 `OMP_MODEL`。原生 Linux 使用本地工作目录；WSL 使用 Windows 版时指定 `/mnt/c/.../omp.exe`，需要 `wslpath`。
+- Codex：`ZAOOK_CODEX_BIN`，默认 `codex`，可选 `ZAOOK_CODEX_MODEL`。使用 `codex exec --json` 和 `workspace-write` 模式。
+
+更改 systemd 单元后执行 `daemon-reload` 并重启服务。上线前在受控仓库人工验证登录、模型访问、任务执行与取消；程序可发现不代表生成成功。
+
 ## 5. 升级与回滚
 
 升级脚本用法：
@@ -460,14 +462,14 @@ scripts/upgrade.sh [--version vX.Y.Z | --package PATH]
 ### 5.1 `upgrade.sh` 执行流程
 
 1. **下载或读取目标包**，校验 `.sha256`；
-2. **升级前自动备份**：在 `/var/lib/zaook/backups/pre-upgrade-<ts>/` 下生成一份完整备份（与 `backup` 子命令产出一致，包含 SQLite 一致性快照、`config.toml`、`manifest.json`），`<ts>` 为时间戳；
-3. **停止服务**：`systemctl stop zaook.service`；
+2. **停止运行中的服务**；
+3. **升级前面板快照**：用旧二进制的 `backup` 在 `/var/lib/zaook/backups/pre-upgrade-<ts>/` 保存数据库、已有配置及清单。升级前另行保管主密钥并备份业务数据；
 4. **保留旧二进制**：将现有 `/usr/local/bin/zaook-server` 备份为 `/usr/local/bin/zaook-server.old`；
 5. **替换二进制**：写入新版本 `/usr/local/bin/zaook-server`（`0755`）；
 6. **更新单元文件**：如果包内 `zaook.service` 有更新，就同步到 `/etc/systemd/system/zaook.service` 并 `daemon-reload`；
 7. **启动服务**：`systemctl start zaook.service`；
-8. **健康检查**：确认服务处于 active、监听端口就绪、`zaook-server check` 无 `[fail]`；
-9. **失败自动回滚**：若第 8 步健康检查失败，脚本自动把 `zaook-server.old` 还原为 `zaook-server`，重启服务，并以非零退出码结束。
+8. **健康检查**：轮询回环地址的 `/api/v1/health`，最多 20 秒；
+9. **失败回滚**：替换后若启动或健康检查失败，脚本尝试恢复旧二进制和单元，不自动降级数据库。
 
 > 配置文件 `/etc/zaook/config.toml` 在升级过程中**不会被覆盖**，升级脚本保留你的既有配置。若新版本引入了新的配置项，请对照包内 `config.example.toml` 手动补齐。
 
@@ -491,7 +493,7 @@ ls -l /var/lib/zaook/backups/ | tail
 
 ### 5.3 手动回滚步骤
 
-自动回滚只在“升级后健康检查失败”时触发。如果升级成功了，但业务上发现异常（功能异常、数据表现不对），请手动回滚：
+若升级成功但业务异常，先核对迁移兼容性。若旧版本无法读取新库，需在启动旧版前恢复对应的升级前快照。
 
 ```bash
 # 1) 停止服务
@@ -518,11 +520,10 @@ systemctl status zaook.service --no-pager
 # 找到升级前的备份
 ls -ld /var/lib/zaook/backups/pre-upgrade-*
 
-# 停服务后，用备份恢复数据库
-sudo systemctl stop zaook.service
+# 将示例时间戳换成实际目录；恢复失败时不要启动服务
+sudo systemctl stop zaook.service &&
 sudo /usr/local/bin/zaook-server --config /etc/zaook/config.toml \
-    restore --from /var/lib/zaook/backups/pre-upgrade-<ts> --yes
-
+    restore --from /var/lib/zaook/backups/pre-upgrade-1738294200 --yes &&
 sudo systemctl start zaook.service
 ```
 
@@ -571,7 +572,7 @@ sudo ./uninstall.sh --purge
 - `/var/lib/zaook/`（含 `zaook.db`、WAL 侧文件、`backups/` 内全部升级前备份）
 - `/var/log/zaook/`
 
-> ⚠️ `--purge` **不可逆**，升级前备份也会一起删除。执行前请确认已经用 `backup` 子命令导出过离线副本，或已确认这些数据不再需要。
+> `--purge` 不可逆，也会删除默认数据目录中的主密钥和本地备份。先将快照与原主密钥分开安全保存到异机，核实业务数据已另外备份。
 
 卸载后自检：
 
@@ -585,6 +586,24 @@ ss -lntp | grep 8080             # 应无输出
 ## 7. 备份、恢复与自检
 
 所有子命令共用前置参数 `[--config PATH] [--data-dir DIR]`。
+
+**系统备份不含主密钥。** `ZAOOK_MASTER_KEY`（64 位十六进制）优先于数据目录的 `master.key`（默认 `/var/lib/zaook/master.key`，`0600`）。单独安全保存原值；恢复前让恢复命令和服务都能读取同一原密钥。systemd 的环境不会自动传给独立运行的 CLI。系统快照可记录已初始化主密钥的 SHA-256 指纹，恢复前会核对；无指纹的旧快照如含加密凭据也需原密钥。新生成的密钥不能解密旧数据。
+
+### 备份中心与业务数据
+
+「维护 → 备份与恢复」按目标生成 `.tar.gz` 归档，默认位于 `/var/lib/zaook/backups/center/`，与 CLI 的快照目录格式不同。单项上限 512 MiB，总量上限 1 GiB。恢复前核对清单、目标、可用空间并停写业务。
+
+| 目标 | 范围与限制 |
+| --- | --- |
+| 系统 | 面板 SQLite 快照、清单及存在的配置文件。不是整机镜像，不含主密钥、日志文件、业务目录、容器卷或外部数据库。 |
+| 网站 | 站点定义与生成的 Nginx 配置。静态站另含已登记文档根下的普通文件和目录（含隐藏文件），不支持符号链接、硬链接或特殊文件；恢复会替换现有根目录。代理站不备份上游内容。 |
+| SQLite | 实例配置及目录内 `.db`、`.sqlite`、`.sqlite3` 文件的一致性快照。恢复前停止写入。 |
+| MySQL | 实例配置及账号可见的非系统库；需 `mysql` 和 `mysqldump` 或 `mariadb-dump`。恢复不是单一事务。 |
+| PostgreSQL | 实例配置及非模板库（包括 `postgres`）；需 `psql`、`pg_dump`、`pg_restore`。角色、所有权和授权另行管理。 |
+
+外部数据库恢复会重建缺失的库，不会清空无关对象。旧归档不能补出当时未导出的文件或数据。应在隔离环境实测客户端版本、导入权限、数据完整性、站点访问及凭据可用性；证书私钥、外部依赖、容器卷和日志另作备份。归档可能含敏感业务数据，请限制访问并加密保存异机副本。
+
+「系统 → 计划任务」按备份计划和目标分别计算保留份数：`0` 不清理，`1–1000` 在新备份成功后清理超额旧份。不会清理其他计划、手动备份或 CLI 目录。
 
 ### 7.1 手动备份 `backup`
 
@@ -600,19 +619,16 @@ echo "exit=$?"
 
 行为与注意事项：
 
-- 向 `DIR` 导出**三部分内容**：
-  1. SQLite 一致性快照（在服务运行中也能安全导出，不必停服务）；
-  2. `config.toml`；
+- 向 `DIR` 导出面板快照：
+  1. `zaook.db` 一致性快照（支持在线导出）；
+  2. 若配置文件存在，复制为 `config.toml`；
   3. `manifest.json`，记录文件清单与 sha256 校验值。
 - `DIR` **必须不存在或为空目录**。若 `DIR` 已存在且非空，会以非零退出码（`1`）失败。建议直接用带时间戳的新目录名。
 - **成功退出码为 `0`，失败退出码为 `1`**。放在脚本里调用时，务必检查退出码，不要假设成功。
 - 建议把备份目录放到**本机之外**（远程同步、对象存储等），否则磁盘故障、误删或系统重装时备份也会一起丢失。
 - 长期高频备份前，可把备份目录先建好并设 `0700`，避免权限泄露。
 
-```bash
-# 建议的定期备份写法（示例：每天 03:30 导出到 /root/zaook-backups）
-# 0 3 * * * /usr/local/bin/zaook-server --config /etc/zaook/config.toml backup --output /root/zaook-backups/$(date +\%F) >/dev/null 2>&1
-```
+自建 Crontab 调用 `backup` 时需自行安排清理、失败通知和异机复制。
 
 ### 7.2 恢复 `restore`
 
@@ -620,21 +636,13 @@ echo "exit=$?"
 zaook-server [--config PATH] [--data-dir DIR] restore --from DIR --yes [--restore-config]
 ```
 
-**完整操作流程：**
+先核对原主密钥与目标路径，将示例目录替换为实际 CLI 快照目录。仅恢复成功后启动服务：
 
 ```bash
-# 1) 必须先停服务（restore 要求服务处于停止状态）
-sudo systemctl stop zaook.service
-
-# 2) 执行恢复（必须显式加 --yes）
+sudo systemctl stop zaook.service &&
 sudo /usr/local/bin/zaook-server --config /etc/zaook/config.toml \
-    restore --from /root/zaook-backup-20250131-033000 --yes
-echo "exit=$?"
-
-# 3) 启动服务
-sudo systemctl start zaook.service
-
-# 4) 自检
+    restore --from /root/zaook-backup-20250131-033000 --yes &&
+sudo systemctl start zaook.service &&
 sudo /usr/local/bin/zaook-server --config /etc/zaook/config.toml check
 ```
 
@@ -644,8 +652,8 @@ sudo /usr/local/bin/zaook-server --config /etc/zaook/config.toml check
 | --- | --- |
 | 恢复前必须停止服务 | 必须先执行 `systemctl stop zaook.service`，否则恢复可能因数据库文件被占用而失败或产生不一致数据 |
 | `--yes` | **必须显式传入**。未加 `--yes` 时 `restore` 会拒绝执行，以非零退出码退出。这是防止误操作的保护 |
-| 校验 | 会校验 `manifest.json` 与各文件的 sha256；不匹配则失败退出，不会写入 |
-| `--restore-config` | **默认不覆盖** `/etc/zaook/config.toml`。只有传入该参数才会用备份内的 `config.toml` 覆盖现有配置 |
+| 校验 | 解析清单，核验数据库大小与 SHA-256；恢复配置时再校验配置摘要。摘要不证明备份来源可信。 |
+| `--restore-config` | 默认保留当前配置。仅指定此参数且备份包含配置时才覆盖。 |
 | 自动留档 | 恢复前会把现有数据库另存为 `zaook.db.pre-restore-<ts>`，便于反悔后二次恢复 |
 | 会话失效 | 恢复后会清空 `sessions` 表，**所有旧会话全部失效**，所有用户必须重新登录 |
 | 审计日志 | 恢复动作会写入审计日志，事件名为 `system.restore` |
@@ -670,15 +678,15 @@ sudo /usr/local/bin/zaook-server --config /etc/zaook/config.toml check
 
 - 配置文件解析（语法、字段取值）；
 - 数据库完整性；
-- 目录权限（`/etc/zaook`、`/var/lib/zaook`、`/var/log/zaook` 等）；
-- 监听端口可达性。
+- 数据库与日志目录是否可写；
+- 本地监听地址及端口能否绑定（不检查外部可达性）。
 
 每项以 `[ok]` / `[warn]` / `[fail]` 开头：
 
 | 标记 | 含义 | 处理 |
 | --- | --- | --- |
 | `[ok]` | 正常 | — |
-| `[warn]` | 可用但不符合推荐配置（如监听了 `0.0.0.0`、权限偏宽） | 建议在维护窗口收紧 |
+| `[warn]` | 端口占用、绑定失败或超时 | 核实是否为运行中的面板占用 |
 | `[fail]` | 阻塞项 | **存在任何 `[fail]` 时退出码为 `1`**，必须修复 |
 
 建议把所有自动化脚本（安装后、升级后、恢复后、每日巡检）都串上 `check`，并以退出码作为判定依据：
@@ -912,7 +920,7 @@ docker info >/dev/null && echo "docker ok" || echo "docker unreachable"
 sudo /usr/local/bin/zaook-server --config /etc/zaook/config.toml check
 ```
 
-它会一次性告诉你：配置是否可解析、数据库是否完整、目录权限是否合规、端口是否可用。出现任何 `[fail]`，按提示修复后重启服务：
+自检覆盖配置、数据库、目录可写性与端口绑定。出现 `[fail]` 时先修复，再重启服务：
 
 ```bash
 sudo systemctl restart zaook.service
@@ -943,7 +951,8 @@ ls -ld /var/lib/zaook /var/lib/zaook/backups
 | `manifest.json` 校验失败 / sha256 不匹配 | 备份不完整、传输中被截断、被改动 | 换一份备份；重新从上游同步原始备份目录，不要只拷贝部分文件 |
 | 恢复后登录不上 | 会话被清空，所有旧 Cookie 失效 | **这是预期行为**，重新登录即可 |
 | 恢复后配置不对 | 忘了加 `--restore-config` | 默认不覆盖配置；需要还原配置时再加该参数重新恢复 |
-| 想撤销恢复 | — | 用 `zaook.db.pre-restore-<ts>` 作为第二次恢复的输入；同样先停服务、再加 `--yes` |
+| 主密钥预检失败 | 原密钥缺失或不匹配 | 核对 CLI 与服务的密钥来源，恢复原密钥；不要生成新密钥替代 |
+| 想撤销恢复 | 单个 `.pre-restore-*` 文件不是 CLI 快照目录 | 保留该文件；用恢复前另行导出的完整快照目录执行停服恢复 |
 
 恢复出问题时的保命步骤：**先别反复尝试**，把 `/var/lib/zaook/zaook.db.pre-restore-<ts>` 和备份目录都原样保留；`ls -l /var/lib/zaook/` 确认文件都在，再按报错逐项处理。
 
@@ -1019,12 +1028,12 @@ sudo systemctl restart zaook.service
 打包脚本：
 
 ```text
-scripts/build-release.sh [--skip-frontend]
+scripts/build-release.sh [--skip-frontend] [--portable]
 ```
 
 ```bash
-# 完整构建（构建前端 WASM + 编译后端 + 组装发布包与校验和）
-./scripts/build-release.sh
+# 与 CI 一致：使用 Docker 的 Debian 12 基线，首次运行自动构建镜像。
+bash scripts/build-release.sh --portable
 
 # 前端产物已就绪，跳过前端构建（仅重编译后端并重新打包）
 ./scripts/build-release.sh --skip-frontend
@@ -1057,14 +1066,9 @@ zaook-<ver>-linux-<arch>.tar.gz.sha256
 
 ### 11.3 GitHub Actions 多架构打包与发布流程
 
-仓库使用 GitHub Actions 完成跨架构构建与发布。整体流程如下：
+推送分支、提交 PR 或手动触发 CI 会在 `x86_64` 与 `aarch64` 的原生运行器上执行 `bash scripts/build-release.sh --portable`。两者均在 Debian 12 环境编译后端，解包校验 SHA-256、在 Debian 12 启动版本命令并执行 API 冒烟测试，再上传工作流产物。
 
-1. **触发**：打 tag 或手动触发发布流程（具体触发条件以仓库内 `.github/workflows/` 下的工作流定义为准）；
-2. **多架构矩阵构建**：对 `x86_64` 与 `aarch64` 两个目标分别构建，产出各自架构的 `zaook-<ver>-linux-<arch>.tar.gz`；
-3. **组装发布包**：每个架构包内固定包含 `zaook-server`、`zaook.service`、`config.example.toml`、`SHA256SUMS`、`install.sh`、`upgrade.sh`、`uninstall.sh`、`README.md`；
-4. **生成校验文件**：为每个压缩包生成同名 `.sha256` 文件，随包一并上传；
-5. **发布**：将各架构包与校验文件作为 Release 资产发布；
-6. **在线安装消费**：`scripts/install.sh --version vX.Y.Z` 正是按“当前架构 → 包名 → Release 资产 + `.sha256`”的方式拉取并校验。
+CI **不自动发布**。正式发布时需把两个架构的 `.tar.gz` 和对应 `.sha256` 上传到同一版本的 Release，`scripts/install.sh --version vX.Y.Z` 才能获取。
 
 > **版本节奏提醒**：`zaook` 当前为 `0.1.3`，处于 `0.1.x` 开发阶段。`v0.1.3` Release 已提供双架构资产，在线安装/升级可直接消费；后续迭代请同步更新版本号与 Release 资产。
 
@@ -1092,8 +1096,8 @@ sudo ./scripts/uninstall.sh --purge    # 彻底清除
 
 # 备份 / 恢复 / 重置密码
 sudo /usr/local/bin/zaook-server --config /etc/zaook/config.toml backup --output /root/zaook-backup-$(date +%F-%H%M%S)
-sudo systemctl stop zaook.service
-sudo /usr/local/bin/zaook-server --config /etc/zaook/config.toml restore --from /root/zaook-backup-<ts> --yes
+sudo systemctl stop zaook.service &&
+sudo /usr/local/bin/zaook-server --config /etc/zaook/config.toml restore --from /root/zaook-backup-20250131-033000 --yes &&
 sudo systemctl start zaook.service
 sudo /usr/local/bin/zaook-server --config /etc/zaook/config.toml reset-password --username admin --password 'NewStrongPassw0rd!'
 

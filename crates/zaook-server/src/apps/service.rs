@@ -622,11 +622,14 @@ impl AppService {
                             .to_string(),
                     ),
                     "monitor" => warnings.push(
-                        "停用系统监控后将立即停止后台指标采集任务以释放 CPU 与内存".to_string(),
+                        "停用系统监控后将停止历史采样持久化与告警触发，实时指标仍由核心持续采集"
+                            .to_string(),
                     ),
                     "terminal" => {
                         warnings.push("停用网页终端后将关闭所有活跃的网页终端会话".to_string())
                     }
+                    "agents" => warnings
+                        .push("停用多 Agent 协作后将立即关闭工作台与房间广播路由".to_string()),
                     _ => {}
                 }
                 steps.push("检查反向依赖与核心保护边界".to_string());
@@ -1833,7 +1836,7 @@ impl AppService {
         let mut disabled_modules = Vec::new();
         let mut warnings = Vec::new();
 
-        // 若目标不包含 monitor，先停用依赖它的 sample 模块避免反向依赖阻塞。
+        // monitor 仅负责历史持久化与告警；若目标不包含它，先停用依赖它的 sample 模块避免反向依赖阻塞。
         if !target_set.contains("monitor")
             && state
                 .modules

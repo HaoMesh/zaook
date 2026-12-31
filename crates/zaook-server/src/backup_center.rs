@@ -35,6 +35,14 @@ use crate::{
     website::{self, Website, WebsitePaths, load_website},
 };
 
+mod remote;
+pub(crate) mod retention;
+mod site;
+mod sqlite;
+
+const MAX_ENTRIES: usize = 1500;
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+
 const KINDS: [&str; 3] = ["system", "website", "database"];
 const TAR_BLOCK: usize = 512;
 const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
@@ -86,6 +94,10 @@ pub struct BackupDetail {
     pub view: BackupJobView,
     pub sha256: String,
     pub entries: Vec<EntryMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_compatible: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -143,8 +155,8 @@ pub struct RestoreResult {
     pub message: String,
 }
 
-/// 数据库实例元数据（含密码，仅存在于 0600 权限的归档与面板数据库中）。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+// Restore only against the registered endpoint, using its current credentials.
+#[derive(Clone, Serialize, Deserialize)]
 struct DbInstanceSnapshot {
     id: i64,
     name: String,
@@ -152,8 +164,11 @@ struct DbInstanceSnapshot {
     host: String,
     port: u16,
     username: String,
+    #[serde(skip)]
     password: String,
     database_path: String,
+    #[serde(default)]
+    databases: Vec<String>,
     created_at: i64,
     updated_at: i64,
 }
@@ -282,6 +297,7 @@ fn row_to_db_instance(row: &rusqlite::Row<'_>) -> rusqlite::Result<DbInstanceSna
         port: row.get::<_, i64>("port")? as u16,
         username: row.get("username")?,
         password: row.get("password")?,
+        databases: Vec::new(),
         database_path: row.get("database_path")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -315,27 +331,18 @@ fn load_target(conn: &Connection, kind: &str, target_id: &str) -> Result<TargetD
     }
 }
 
-fn upsert_db_instance(conn: &Connection, db: &DbInstanceSnapshot) -> Result<(), AppError> {
+#[cfg(test)]
+fn insert_db_instance(conn: &Connection, db: &DbInstanceSnapshot) -> Result<(), AppError> {
     conn.execute(
-        "INSERT INTO database_instances (id, name, driver, host, port, username, password,
-                                         database_path, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-         ON CONFLICT(id) DO UPDATE SET
-             name = excluded.name, driver = excluded.driver, host = excluded.host,
-             port = excluded.port, username = excluded.username,
-             password = excluded.password, database_path = excluded.database_path,
-             created_at = excluded.created_at, updated_at = excluded.updated_at",
+        "INSERT INTO database_instances (id, name, driver, database_path, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             db.id,
             db.name,
             db.driver,
-            db.host,
-            db.port as i64,
-            db.username,
-            db.password,
             db.database_path,
             db.created_at,
-            db.updated_at,
+            db.updated_at
         ],
     )?;
     Ok(())
@@ -389,15 +396,16 @@ fn center_root(db_path: &Path) -> Result<PathBuf, AppError> {
     let parent = parent_dir(db_path)
         .canonicalize()
         .map_err(|e| AppError::Internal(format!("解析备份根目录失败：{e}")))?;
-    let root = parent.join("backups").join("center");
-    ensure_dir(&root, 0o700)?;
-    if root.is_symlink() {
+    let backups = parent.join("backups");
+    let root = backups.join("center");
+    if backups.is_symlink() || root.is_symlink() {
         return Err(AppError::Validation("备份根目录不能是符号链接".into()));
     }
+    ensure_dir(&root, 0o700)?;
     Ok(root)
 }
 
-fn safe_archive_path(db_path: &Path, filename: &str) -> Result<PathBuf, AppError> {
+pub(crate) fn safe_archive_path(db_path: &Path, filename: &str) -> Result<PathBuf, AppError> {
     if !backup::valid_name(filename) {
         return Err(not_found());
     }
@@ -451,7 +459,10 @@ fn tar_header(name: &str, size: u64) -> io::Result<[u8; TAR_BLOCK]> {
 }
 
 fn verify_header(header: &[u8; TAR_BLOCK]) -> io::Result<(String, u64)> {
-    if &header[257..263] != b"ustar\0" || header[156] != b'0' {
+    if &header[257..263] != b"ustar\0"
+        || header[156] != b'0'
+        || header[345..500].iter().any(|&b| b != 0)
+    {
         return Err(io::Error::other("不支持的归档条目类型"));
     }
     let recorded = parse_octal(&header[148..156])?;
@@ -465,7 +476,7 @@ fn verify_header(header: &[u8; TAR_BLOCK]) -> io::Result<(String, u64)> {
         .map_err(|_| io::Error::other("归档名称不是 UTF-8"))?
         .trim_end_matches('\0')
         .to_string();
-    if !backup::valid_name(&name) {
+    if !backup::valid_name(&name) && !site::valid_entry(&name) {
         return Err(io::Error::other("归档包含非法文件名"));
     }
     let size = parse_octal(&header[124..136])?;
@@ -494,7 +505,7 @@ fn write_tar_entry<W: Write>(
         remaining -= n as u64;
     }
     let pad = (TAR_BLOCK - (size as usize % TAR_BLOCK)) % TAR_BLOCK;
-    out.write_all(&vec![0u8; pad])?;
+    out.write_all(&[0u8; TAR_BLOCK][..pad])?;
     Ok(())
 }
 
@@ -564,8 +575,14 @@ fn write_archive(
     let result = (|| -> Result<(u64, String), AppError> {
         let file = private_file(&temp)?;
         let mut gz = GzEncoder::new(file, Compression::fast());
-        let manifest_bytes = serde_json::to_vec_pretty(manifest)
+        let manifest_bytes = serde_json::to_vec(manifest)
             .map_err(|e| AppError::Internal(format!("生成备份清单失败：{e}")))?;
+        if entries.len() > MAX_ENTRIES
+            || manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES
+            || entries.iter().map(|e| e.size).sum::<u64>() > MAX_ARCHIVE_BYTES
+        {
+            return Err(AppError::Validation("备份数量或大小超出限制".into()));
+        }
         write_tar_entry(
             &mut gz,
             "manifest.json",
@@ -627,7 +644,7 @@ fn read_manifest_from<R: Read>(src: &mut R) -> Result<CenterManifest, AppError> 
     else {
         return Err(AppError::Validation("归档缺少备份清单".into()));
     };
-    if name != "manifest.json" || size > 256 * 1024 {
+    if name != "manifest.json" || size > MAX_MANIFEST_BYTES {
         return Err(AppError::Validation("归档清单不合法".into()));
     }
     let mut raw = vec![0u8; size as usize];
@@ -636,16 +653,40 @@ fn read_manifest_from<R: Read>(src: &mut R) -> Result<CenterManifest, AppError> 
     skip_padding(src, size).map_err(|e| AppError::Validation(format!("读取备份清单失败：{e}")))?;
     let manifest: CenterManifest = serde_json::from_slice(&raw)
         .map_err(|_| AppError::Validation("无法解析备份清单".into()))?;
-    if manifest.format != 1 || !KINDS.contains(&manifest.kind.as_str()) {
+    if manifest.format != 1
+        || manifest.entries.len() > MAX_ENTRIES
+        || !KINDS.contains(&manifest.kind.as_str())
+    {
         return Err(AppError::Validation("不支持的备份格式或类型".into()));
     }
     Ok(manifest)
 }
 
-fn archive_manifest(path: &Path) -> Result<CenterManifest, AppError> {
+fn archive_manifest(path: &Path) -> Result<(CenterManifest, Option<String>), AppError> {
     let file = backup_file(path)?;
     let mut gz = GzDecoder::new(BufReader::new(file));
-    read_manifest_from(&mut gz)
+    let manifest = read_manifest_from(&mut gz)?;
+    let fingerprint = if manifest.kind == "system" {
+        // The writer always puts the system snapshot manifest first, before the DB.
+        let (name, size) = read_next_header(&mut gz)?.ok_or_else(not_found)?;
+        let meta = manifest.entries.first().ok_or_else(not_found)?;
+        if name != "snapshot.json"
+            || name != meta.name
+            || size != meta.size_bytes
+            || size > MAX_MANIFEST_BYTES
+        {
+            return Err(AppError::Validation("系统快照清单无效".into()));
+        }
+        let mut bytes = vec![0; size as usize];
+        gz.read_exact(&mut bytes)?;
+        if hash_bytes(&bytes) != meta.sha256 {
+            return Err(AppError::Validation("系统快照清单校验失败".into()));
+        }
+        backup::snapshot_key_fingerprint(&bytes)?
+    } else {
+        None
+    };
+    Ok((manifest, fingerprint))
 }
 
 fn extract_archive(path: &Path, dest: &Path) -> Result<CenterManifest, AppError> {
@@ -667,9 +708,7 @@ fn extract_archive(path: &Path, dest: &Path) -> Result<CenterManifest, AppError>
             break;
         };
         if name == "manifest.json" {
-            skip_padding(&mut gz, size)
-                .map_err(|e| AppError::Validation(format!("归档解析失败：{e}")))?;
-            continue;
+            return Err(AppError::Validation("归档清单重复".into()));
         }
         let expected = meta
             .get(name.as_str())
@@ -686,7 +725,7 @@ fn extract_archive(path: &Path, dest: &Path) -> Result<CenterManifest, AppError>
         if total > MAX_ARCHIVE_BYTES {
             return Err(AppError::Validation("归档解压总大小超出限制".into()));
         }
-        let out_path = dest.join(&name);
+        let out_path = staged_path(dest, &name);
         let mut out = private_file(&out_path)?;
         let mut hash = Sha256::new();
         let mut remaining = size;
@@ -715,8 +754,11 @@ fn extract_archive(path: &Path, dest: &Path) -> Result<CenterManifest, AppError>
         return Err(AppError::Validation("归档条目数量与清单不匹配".into()));
     }
     // Drain the gzip trailer so CRC / length corruption is detected too.
-    io::copy(&mut gz, &mut io::sink())
-        .map_err(|e| AppError::Validation(format!("归档尾部损坏：{e}")))?;
+    let mut trailer = [0u8; TAR_BLOCK];
+    gz.read_exact(&mut trailer)?;
+    if trailer.iter().any(|&b| b != 0) || gz.read(&mut [0])? != 0 {
+        return Err(AppError::Validation("归档尾部损坏".into()));
+    }
     Ok(manifest)
 }
 
@@ -724,42 +766,12 @@ fn extract_archive(path: &Path, dest: &Path) -> Result<CenterManifest, AppError>
 // 备份生成
 // ---------------------------------------------------------------------------
 
-fn sqlite_source_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, AppError> {
-    if !dir.try_exists()? {
-        return Ok(Vec::new());
+// Keep extraction flat even for the tightly constrained website-files/ prefix.
+fn staged_path(dir: &Path, name: &str) -> PathBuf {
+    match name.strip_prefix(site::PREFIX) {
+        Some(index) => dir.join(format!(".website-{index}")),
+        None => dir.join(name),
     }
-    if dir.is_symlink() || !dir.is_dir() {
-        return Err(AppError::Validation("SQLite 数据库目录无效".into()));
-    }
-    let mut out = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !backup::valid_name(&name)
-            || !matches!(
-                Path::new(&name)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .map(str::to_ascii_lowercase)
-                    .as_deref(),
-                Some("db" | "sqlite" | "sqlite3")
-            )
-        {
-            continue;
-        }
-        let path = entry.path();
-        if path.symlink_metadata()?.file_type().is_symlink() {
-            continue;
-        }
-        out.push((format!("sqlite-{name}"), path));
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
 }
 
 fn payloads_for_target(
@@ -794,22 +806,17 @@ fn payloads_for_target(
             entries.push(EntrySource::from_bytes("website.json".into(), bytes));
             let conf = website::render_config(&site).into_bytes();
             entries.push(EntrySource::from_bytes("nginx.conf".into(), conf));
+            site::collect(&site, staging, &mut entries)?;
         }
-        TargetData::Database(instance) => {
-            let bytes = serde_json::to_vec_pretty(&instance)
-                .map_err(|e| AppError::Internal(format!("序列化数据库实例失败：{e}")))?;
-            entries.push(EntrySource::from_bytes("database.json".into(), bytes));
-            if instance.driver == "sqlite" && !instance.database_path.is_empty() {
-                for (name, path) in sqlite_source_files(Path::new(&instance.database_path))? {
-                    let original = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    sqlite_files.insert(name.clone(), original);
-                    entries.push(EntrySource::from_file(name, path)?);
-                }
+        TargetData::Database(mut instance) => {
+            if instance.driver == "sqlite" {
+                sqlite_files = sqlite::collect(state, &instance, staging, &mut entries)?;
+            } else {
+                instance.databases = remote::dump(state, &instance, staging, &mut entries)?;
             }
+            let bytes = serde_json::to_vec(&instance)
+                .map_err(|_| AppError::Internal("序列化数据库实例失败".into()))?;
+            entries.push(EntrySource::from_bytes("database.json".into(), bytes));
         }
     }
     Ok((entries, sqlite_files))
@@ -898,6 +905,12 @@ fn build_backup(
     let _guard = StagingGuard(staging.clone());
     let outcome = (|| -> Result<BackupJob, AppError> {
         let (entries, sqlite_files) = payloads_for_target(state, resolved_target, &staging)?;
+        if kind == "database" && entries.len() == 1 {
+            return Err(invalid(
+                "backup_no_databases",
+                "没有可备份的数据库，请检查实例及账号权限",
+            ));
+        }
         let created_at = now_unix();
         let manifest = CenterManifest {
             format: 1,
@@ -933,103 +946,6 @@ fn build_backup(
 // ---------------------------------------------------------------------------
 // 恢复
 // ---------------------------------------------------------------------------
-
-struct InstalledSqlite {
-    path: PathBuf,
-    previous: Option<PathBuf>,
-}
-
-fn restore_sqlite_files(
-    staging: &Path,
-    instance: &DbInstanceSnapshot,
-    manifest: &CenterManifest,
-) -> Result<(), AppError> {
-    if manifest.sqlite_files.is_empty() {
-        return Ok(());
-    }
-    if instance.driver != "sqlite" || instance.database_path.is_empty() {
-        return Err(AppError::Validation(
-            "数据库实例不是本地 SQLite 目录".into(),
-        ));
-    }
-    let dir = Path::new(&instance.database_path);
-    if !dir.is_absolute()
-        || dir
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(AppError::Validation("SQLite 目录路径无效".into()));
-    }
-    if dir.is_symlink() {
-        return Err(AppError::Validation("SQLite 目录不能是符号链接".into()));
-    }
-    ensure_dir(dir, 0o750)?;
-    let canonical_dir = dir.canonicalize()?;
-    let timestamp = now_unix();
-    let mut installed = Vec::new();
-    let result = (|| -> Result<(), AppError> {
-        for (entry_name, original) in &manifest.sqlite_files {
-            if !backup::valid_name(entry_name) || !backup::valid_name(original) {
-                return Err(AppError::Validation("SQLite 备份文件名无效".into()));
-            }
-            let source = staging.join(entry_name);
-            let (_, hash) = hash_file(&source)?;
-            let declared = manifest
-                .entries
-                .iter()
-                .find(|e| &e.name == entry_name)
-                .ok_or_else(|| AppError::Validation("SQLite 备份条目缺失".into()))?;
-            if hash != declared.sha256 {
-                return Err(AppError::Validation("SQLite 备份校验失败".into()));
-            }
-            let target = canonical_dir.join(original);
-            if target.symlink_metadata().is_ok() && !target.symlink_metadata()?.is_file() {
-                return Err(AppError::Validation("恢复目标不是普通文件".into()));
-            }
-            let temp = canonical_dir.join(format!(".{}.tmp-{}", original, random_hex(10)));
-            let mut out = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?;
-            let mut input = backup_file(&source)?;
-            io::copy(&mut input, &mut out)?;
-            let previous = if target.try_exists()? {
-                let saved = canonical_dir.join(format!(".{}.pre-restore-{}", original, timestamp));
-                if saved.try_exists()? {
-                    return Err(AppError::Validation("恢复前备份已存在".into()));
-                }
-                fs::rename(&target, &saved)?;
-                Some(saved)
-            } else {
-                None
-            };
-            if let Err(err) = fs::rename(&temp, &target) {
-                if let Some(saved) = previous {
-                    let _ = fs::rename(saved, &target);
-                }
-                let _ = fs::remove_file(&temp);
-                return Err(err.into());
-            }
-            installed.push(InstalledSqlite {
-                path: target,
-                previous,
-            });
-        }
-        Ok(())
-    })();
-    if let Err(err) = result {
-        for item in installed.into_iter().rev() {
-            if let Some(previous) = item.previous {
-                let _ = fs::rename(previous, &item.path);
-            } else {
-                let _ = fs::remove_file(&item.path);
-            }
-        }
-        return Err(err);
-    }
-    Ok(())
-}
 
 async fn perform_restore(
     state: AppState,
@@ -1105,20 +1021,35 @@ async fn perform_restore(
                 updated_at: snapshot.updated_at,
                 ..website::validate_input(&snapshot.input)?
             };
-            let prev = load_website(&conn, id)?;
-            if prev.is_some() {
-                let snap = build_backup(
-                    &state,
-                    "website",
-                    &job.target_id,
-                    &rollback_name,
-                    "恢复前自动快照",
-                    None,
-                )?;
-                rollback_job_id = Some(snap.job.id);
-                rollback_snapshot = Some(snap.job.filename);
+            let prev = load_website(&conn, id)?
+                .ok_or_else(|| invalid("backup_target_missing", "站点不存在"))?;
+            if prev.kind != site.kind
+                || prev.root_dir != site.root_dir
+                || prev.created_at != site.created_at
+            {
+                return Err(AppError::Validation(
+                    "站点类型、根目录或创建时间与备份不一致".into(),
+                ));
             }
-            website::save_site(&conn, &paths, id, |_| Ok(site))?;
+            let snap = build_backup(
+                &state,
+                "website",
+                &job.target_id,
+                &rollback_name,
+                "恢复前自动快照",
+                Some(TargetData::Website(Box::new(prev.clone()))),
+            )?;
+            rollback_job_id = Some(snap.job.id);
+            rollback_snapshot = Some(snap.job.filename);
+            site::restore(&site, &staging, &manifest, || {
+                website::save_site(&conn, &paths, id, |current| {
+                    if current != Some(&prev) {
+                        return Err(AppError::Validation("站点在恢复期间发生变更".into()));
+                    }
+                    Ok(site.clone())
+                })?;
+                Ok(())
+            })?;
         }
         "database" => {
             let bytes = fs::read(staging.join("database.json"))
@@ -1129,33 +1060,37 @@ async fn perform_restore(
             if instance.id != id {
                 return Err(AppError::Validation("数据库备份与目标不匹配".into()));
             }
-            let prev = load_db_instance(&conn, id)?;
-            if prev.is_some() {
-                let snap = build_backup(
-                    &state,
-                    "database",
-                    &job.target_id,
-                    &rollback_name,
-                    "恢复前自动快照",
-                    None,
-                )?;
-                rollback_job_id = Some(snap.job.id);
-                rollback_snapshot = Some(snap.job.filename);
+            let live = load_db_instance(&conn, id)?
+                .ok_or_else(|| invalid("backup_target_missing", "数据库实例不存在"))?;
+            if instance.driver != live.driver
+                || instance.database_path != live.database_path
+                || instance.host != live.host
+                || instance.port != live.port
+                || instance.username != live.username
+                || instance.created_at != live.created_at
+            {
+                return Err(AppError::Validation("数据库备份与当前实例不匹配".into()));
             }
-            upsert_db_instance(&conn, &instance)?;
-            if let Err(err) = restore_sqlite_files(&staging, &instance, &manifest) {
-                match &prev {
-                    Some(old) => {
-                        let _ = upsert_db_instance(&conn, old);
-                    }
-                    None => {
-                        let _ = conn.execute("DELETE FROM database_instances WHERE id = ?1", [id]);
-                    }
+            match build_backup(
+                &state,
+                "database",
+                &job.target_id,
+                &rollback_name,
+                "恢复前自动快照",
+                Some(TargetData::Database(live.clone())),
+            ) {
+                Ok(snap) => {
+                    rollback_job_id = Some(snap.job.id);
+                    rollback_snapshot = Some(snap.job.filename);
                 }
-                return Err(err);
+                // Listing succeeded but there is no existing data to snapshot.
+                Err(err) if err.code() == "backup_no_databases" => {}
+                Err(err) => return Err(err),
             }
-            if manifest.sqlite_files.is_empty() && prev.is_none() {
-                rollback_snapshot = Some("无现有目标，无需回滚快照".into());
+            if live.driver == "sqlite" {
+                sqlite::restore(&state, &staging, &live, &manifest)?;
+            } else {
+                remote::restore(&state, &live, &instance.databases, &staging, &manifest)?;
             }
         }
         _ => return Err(invalid("backup_invalid_kind", "不支持的备份类型")),
@@ -1190,7 +1125,7 @@ pub(crate) async fn list(
                 continue;
             }
             let mut view = view_for(&state, job)?;
-            view.download_url = format!("/api/v1/backups/{}", view.job.id);
+            view.download_url = format!("/api/v1/backups/{}/download", view.job.id);
             views.push(view);
         }
         Ok(views)
@@ -1212,14 +1147,18 @@ pub(crate) async fn detail(
         let conn = open_conn(&state)?;
         let job = get_job(&conn, id)?.ok_or_else(not_found)?;
         let path = safe_archive_path(&state.config.storage.db_path, &job.filename)?;
-        let manifest = archive_manifest(&path)?;
+        let (manifest, key_fingerprint) = archive_manifest(&path)?;
         let (_, sha256) = hash_file(&path)?;
         let mut view = view_for(&state, job)?;
-        view.download_url = format!("/api/v1/backups/{}", view.job.id);
+        view.download_url = format!("/api/v1/backups/{}/download", view.job.id);
         Ok(BackupDetail {
             view,
             sha256,
             entries: manifest.entries,
+            key_compatible: key_fingerprint.as_ref().map(|fingerprint| {
+                backup::current_key_matches(&state.config.storage.db_path, fingerprint)
+            }),
+            key_fingerprint,
         })
     })
     .await
@@ -1273,7 +1212,7 @@ pub(crate) async fn create(
     let mut view = access
         .audited("backups.create", &name, detail, started, result)
         .await?;
-    view.download_url = format!("/api/v1/backups/{}", view.job.id);
+    view.download_url = format!("/api/v1/backups/{}/download", view.job.id);
     Ok(Json(ApiResponse { data: view }))
 }
 
@@ -1333,11 +1272,16 @@ pub(crate) async fn restore(
     let worker_state = access.state.clone();
     let worker_job = job.clone();
     let result = tokio::task::spawn_blocking(move || {
-        perform_restore(worker_state, worker_job, path, restore_config, paths)
+        tokio::runtime::Handle::current().block_on(perform_restore(
+            worker_state,
+            worker_job,
+            path,
+            restore_config,
+            paths,
+        ))
     })
     .await
-    .map_err(|e| AppError::Internal(format!("restore backup: {e}")))?
-    .await;
+    .map_err(|e| AppError::Internal(format!("restore backup: {e}")))?;
     let detail = json!({
         "kind": job.kind,
         "name": job.name,
@@ -1535,7 +1479,7 @@ mod tests {
         };
         let (size, digest) = write_archive(&archive, &manifest, &entries).unwrap();
         assert!(size > 0 && digest.len() == 64);
-        assert_eq!(archive_manifest(&archive).unwrap().entries.len(), 2);
+        assert_eq!(archive_manifest(&archive).unwrap().0.entries.len(), 2);
         let staging = dir.join("out");
         let parsed = extract_archive(&archive, &staging).unwrap();
         assert_eq!(parsed.entries.len(), 2);
@@ -1614,6 +1558,11 @@ mod tests {
         assert_eq!(listed["data"]["items"].as_array().unwrap().len(), 1);
         let detail = app.json("GET", &format!("/backups/{id}"), 200, "").await;
         assert_eq!(detail["data"]["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(detail["data"]["key_compatible"], true);
+        assert_eq!(
+            detail["data"]["key_fingerprint"].as_str().unwrap().len(),
+            64
+        );
         assert!(
             detail["data"]["entries"]
                 .as_array()
@@ -1725,7 +1674,7 @@ mod tests {
             name: "demo".into(),
             domains: vec!["demo.example".into()],
             kind: "static".into(),
-            root_dir: "/srv/www/demo".into(),
+            root_dir: app.root.join("www").display().to_string(),
             upstream: String::new(),
             listen_port: 80,
             ssl_cert: String::new(),
@@ -1738,7 +1687,13 @@ mod tests {
         website::upsert_website(&conn, &site).unwrap();
         let db_file = app.root.join("data/sqlite/app.db");
         ensure_dir(parent_dir(&db_file), 0o700).unwrap();
-        fs::write(&db_file, b"sqlite-database-content").unwrap();
+        let root = Path::new(&site.root_dir);
+        ensure_dir(&root.join("nested/空目录"), 0o755).unwrap();
+        let index = root.join("nested/.index html");
+        fs::write(&index, b"original").unwrap();
+        let db = Connection::open(&db_file).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(n); INSERT INTO t VALUES (42);")
+            .unwrap();
         let instance = DbInstanceSnapshot {
             id: 3,
             name: "local".into(),
@@ -1747,11 +1702,12 @@ mod tests {
             port: 0,
             username: String::new(),
             password: String::new(),
+            databases: Vec::new(),
             database_path: app.root.join("data/sqlite").display().to_string(),
             created_at: now_unix(),
             updated_at: now_unix(),
         };
-        upsert_db_instance(&conn, &instance).unwrap();
+        insert_db_instance(&conn, &instance).unwrap();
         drop(conn);
 
         let site_job = app
@@ -1781,6 +1737,23 @@ mod tests {
         let conn = open_conn(&app.state).unwrap();
         let mut changed = site.clone();
         changed.domains = vec!["changed.example".into()];
+        fs::write(&index, b"changed").unwrap();
+        fs::write(root.join("obsolete"), b"extra").unwrap();
+        let extracted = app.root.join("archives/extracted");
+        let original = safe_archive_path(
+            &app.state.config.storage.db_path,
+            site_job["data"]["filename"].as_str().unwrap(),
+        )
+        .unwrap();
+        let tree = extract_archive(&original, &extracted).unwrap();
+        assert!(
+            site::restore(&site, &extracted, &tree, || {
+                assert_eq!(fs::read(&index).unwrap(), b"original");
+                Err(invalid("publish_failed", "nginx failed"))
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&index).unwrap(), b"changed");
         changed.settings = Default::default();
         website::upsert_website(&conn, &changed).unwrap();
         let result = perform_restore(
@@ -1801,6 +1774,9 @@ mod tests {
         .await
         .unwrap();
         assert!(result.rollback_job_id.is_some());
+        assert_eq!(fs::read(&index).unwrap(), b"original");
+        assert!(root.join("nested/空目录").is_dir());
+        assert!(!root.join("obsolete").exists());
         assert_eq!(
             load_website(&conn, 7).unwrap().unwrap().domains,
             vec!["demo.example"]
@@ -1816,7 +1792,33 @@ mod tests {
         );
         drop(conn);
 
-        fs::write(&db_file, b"changed-database").unwrap();
+        db.execute_batch("UPDATE t SET n=17").unwrap();
+        drop(db);
+        let extracted = app.root.join("sqlite-restore");
+        let original = safe_archive_path(
+            &app.state.config.storage.db_path,
+            db_job["data"]["filename"].as_str().unwrap(),
+        )
+        .unwrap();
+        let mut manifest = extract_archive(&original, &extracted).unwrap();
+        let item = manifest
+            .entries
+            .iter()
+            .position(|e| e.name == "sqlite-app.db")
+            .unwrap();
+        manifest.entries[item].size_bytes += 1;
+        assert!(sqlite::restore(&app.state, &extracted, &instance, &manifest).is_err());
+        manifest.entries[item].size_bytes -= 1;
+        manifest.entries[item].sha256 = "0".repeat(64);
+        assert!(sqlite::restore(&app.state, &extracted, &instance, &manifest).is_err());
+        let current = Connection::open(&db_file).unwrap();
+        assert_eq!(
+            current
+                .query_row("SELECT n FROM t", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            17
+        );
+        drop(current);
         let conn = open_conn(&app.state).unwrap();
         let db_result = perform_restore(
             app.state.clone(),
@@ -1832,7 +1834,12 @@ mod tests {
         .await
         .unwrap();
         assert!(db_result.rollback_job_id.is_some());
-        assert_eq!(fs::read(&db_file).unwrap(), b"sqlite-database-content");
+        let db = Connection::open(&db_file).unwrap();
+        assert_eq!(
+            db.query_row("SELECT n FROM t", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            42
+        );
         assert_eq!(load_db_instance(&conn, 3).unwrap().unwrap().name, "local");
         drop(conn);
 

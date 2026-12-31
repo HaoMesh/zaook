@@ -110,22 +110,24 @@ static MODULES: &[&dyn PanelModule] = &[
     &ModuleDescriptor {
         id: "overview",
         name: "系统概览",
-        description: "查看主机及面板基本信息",
+        description: "查看主机及面板基本信息与实时指标，不受历史采样开关影响",
         category: "core",
         version: VERSION,
         core: true,
         default_enabled: true,
         dependencies: &["auth"],
         supported_os: SUPPORTED_OS,
-        permissions: &["system.read"],
+        permissions: &["system.read", "metrics.read"],
         route_prefixes: &[
             "/system/info",
             "/system/backups",
             "/system/check",
             "/system/version",
+            "/system/metrics",
+            "/ws/metrics",
             "/tasks",
         ],
-        page_slugs: &["overview"],
+        page_slugs: &["overview", "monitor"],
     },
     &ModuleDescriptor {
         id: "auth",
@@ -176,7 +178,7 @@ static MODULES: &[&dyn PanelModule] = &[
         description: "管理进程、端口、系统服务与计划任务",
         category: "ops",
         version: VERSION,
-        core: false,
+        core: true,
         default_enabled: true,
         dependencies: &["auth", "audit"],
         supported_os: SUPPORTED_OS,
@@ -196,7 +198,7 @@ static MODULES: &[&dyn PanelModule] = &[
         description: "浏览和编辑文件、分析磁盘占用",
         category: "storage",
         version: VERSION,
-        core: false,
+        core: true,
         default_enabled: true,
         dependencies: &["auth", "audit"],
         supported_os: SUPPORTED_OS,
@@ -217,6 +219,27 @@ static MODULES: &[&dyn PanelModule] = &[
     &Firewall,
     &Syslog,
     &Toolbox,
+    &ModuleDescriptor {
+        id: "agents",
+        name: "多 Agent 协作",
+        description: "多 Agent 协作工作台：房间、仓库隔离、合并队列与接力上下文",
+        category: "agents",
+        version: VERSION,
+        core: false,
+        default_enabled: false,
+        dependencies: &["auth", "audit"],
+        supported_os: SUPPORTED_OS,
+        permissions: &["agents.read", "agents.run", "agents.merge", "agents.manage"],
+        route_prefixes: &["/agents", "/ws/rooms"],
+        page_slugs: &[
+            "agents",
+            "agents/rooms",
+            "agents/merges",
+            "agents/repos",
+            "agents/providers",
+            "agents/settings",
+        ],
+    },
     &Sample,
 ];
 
@@ -226,8 +249,8 @@ impl PanelModule for Monitor {
     fn descriptor(&self) -> ModuleDescriptor {
         ModuleDescriptor {
             id: "monitor",
-            name: "系统监控",
-            description: "查看实时系统指标与采样历史",
+            name: "监控历史与告警",
+            description: "管理历史采样、监控配置与告警；停用后仍可查看核心实时指标",
             category: "ops",
             version: VERSION,
             core: false,
@@ -235,28 +258,35 @@ impl PanelModule for Monitor {
             dependencies: &["auth"],
             supported_os: SUPPORTED_OS,
             permissions: &["metrics.read", "monitor.read", "monitor.manage"],
-            route_prefixes: &["/system/metrics", "/ws/metrics", "/alerts"],
-            page_slugs: &["monitor"],
+            route_prefixes: &[
+                "/system/metrics/history",
+                "/system/metrics/config",
+                "/system/metrics/alerts",
+                "/alerts",
+            ],
+            page_slugs: &[],
         }
     }
 
     fn on_enable(&self, state: &AppState) -> Result<(), AppError> {
         state
             .supervisor
-            .start_monitor(state.metrics.clone(), state.db.clone());
+            .sync_monitor(true, state.metrics.clone(), state.db.clone());
         Ok(())
     }
 
     fn on_disable(&self, state: &AppState) -> Result<(), AppError> {
-        state.supervisor.stop_monitor();
+        state
+            .supervisor
+            .sync_monitor(false, state.metrics.clone(), state.db.clone());
         Ok(())
     }
 
     fn health_check(&self, state: &AppState) -> ModuleHealth {
-        if state.supervisor.is_monitor_running() {
-            ModuleHealth::new("healthy", "后台指标采集运行中")
+        if state.metrics.monitor_enabled() && state.supervisor.is_collector_running() {
+            ModuleHealth::new("healthy", "历史采样与告警运行中")
         } else {
-            ModuleHealth::new("healthy", "模块已就绪")
+            ModuleHealth::new("degraded", "历史采样与告警未运行")
         }
     }
 }
@@ -694,7 +724,16 @@ impl PanelModule for Mail {
             supported_os: SUPPORTED_OS,
             permissions: &["mail.read", "mail.manage"],
             route_prefixes: &["/mail"],
-            page_slugs: &["mail"],
+            page_slugs: &[
+                "mail",
+                "mail/inbox",
+                "mail/drafts",
+                "mail/outbox",
+                "mail/sent",
+                "mail/trash",
+                "mail/accounts",
+                "mail/local",
+            ],
         }
     }
 
@@ -796,6 +835,8 @@ impl Entry {
     fn health(&self, state: &AppState, enabled: bool) -> ModuleHealth {
         if enabled {
             self.module.health_check(state)
+        } else if self.descriptor.id == "monitor" {
+            ModuleHealth::new("disabled", "历史采样、配置与告警已停用，实时指标由核心提供")
         } else {
             ModuleHealth::new("disabled", "模块已停用")
         }
@@ -1028,7 +1069,7 @@ pub async fn module_guard(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{net::SocketAddr, path::Path};
+    use std::{net::SocketAddr, path::Path, time::Duration};
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::{TcpListener, TcpStream},
@@ -1092,6 +1133,12 @@ mod tests {
             let state = AppState::new(cfg, "zaook.toml".into(), db, MetricsHub::new())
                 .await
                 .unwrap();
+            // 与生产启动一致：实时指标采集始终运行，monitor 状态决定持久化与告警。
+            state.supervisor.sync_monitor(
+                state.modules.is_enabled("monitor"),
+                state.metrics.clone(),
+                state.db.clone(),
+            );
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let router = crate::panel_access::protect(crate::api_router(state.clone()), &state);
@@ -1151,9 +1198,19 @@ mod tests {
             headers: &str,
             expected: u16,
         ) -> BufReader<TcpStream> {
+            self.ws_upgrade(&format!("/ws/services/journal?{query}"), headers, expected)
+                .await
+        }
+
+        async fn ws_upgrade(
+            &self,
+            path: &str,
+            headers: &str,
+            expected: u16,
+        ) -> BufReader<TcpStream> {
             let mut stream = TcpStream::connect(self.addr).await.unwrap();
             let req = format!(
-                "GET /api/v1/ws/services/journal?{query} HTTP/1.1\r\nHost: localhost\r\n{headers}\
+                "GET /api/v1{path} HTTP/1.1\r\nHost: localhost\r\n{headers}\
                  Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
             );
@@ -1875,6 +1932,26 @@ esac"#,
         for path in ["/syslogs/sources", "/syslogs/query?source=journald"] {
             assert_eq!(app.get(path, 403).await["error"]["code"], "module_disabled");
         }
+        app.get("/audit/logs", 200).await;
+        app.post("/modules/syslog/enable", 200).await;
+        registry.guard("/syslogs/sources").unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_and_firewall_switch_independently() {
+        let app = App::new_fresh().await;
+        let registry = &app.state.modules;
+        app.post("/modules/firewall/disable", 200).await;
+        registry.guard("/network/summary").unwrap();
+        assert!(registry.guard("/firewalls").is_err());
+        app.post("/modules/network/disable", 200).await;
+        assert!(registry.guard("/network/summary").is_err());
+        assert!(registry.guard("/firewall/ip-bans").is_err());
+        app.post("/modules/firewall/enable", 200).await;
+        registry.guard("/firewalls").unwrap();
+        assert!(registry.guard("/network/summary").is_err());
+        app.post("/modules/network/enable", 200).await;
+        registry.guard("/network/summary").unwrap();
     }
     #[tokio::test]
     async fn mail_is_optional_and_manages_domains_mailboxes_with_rollback_safe_files() {
@@ -1914,7 +1991,19 @@ esac"#,
         assert_eq!(d.dependencies, ["auth", "audit"]);
         assert_eq!(d.permissions, ["mail.read", "mail.manage"]);
         assert_eq!(d.route_prefixes, ["/mail"]);
-        assert_eq!(d.page_slugs, ["mail"]);
+        assert_eq!(
+            d.page_slugs,
+            [
+                "mail",
+                "mail/inbox",
+                "mail/drafts",
+                "mail/outbox",
+                "mail/sent",
+                "mail/trash",
+                "mail/accounts",
+                "mail/local",
+            ]
+        );
         assert_eq!(
             app.get("/mail", 403).await["error"]["code"],
             "module_disabled"
@@ -2444,28 +2533,47 @@ esac"#,
         // 全新安装：核心模块与全部内置应用默认启用（示例模块除外）。
         let app = App::new_fresh().await;
         let db = &app.state.db;
-        assert_eq!(db.migrations().await.unwrap().last().unwrap().version, 26);
+        let schema_epoch = db
+            .with_conn(|c| Ok(c.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?))
+            .await
+            .unwrap();
+        assert_eq!(schema_epoch, crate::db::SCHEMA_EPOCH);
         assert_eq!(db.list_module_states().await.unwrap().len(), MODULES.len());
         let list = app.get("/modules", 200).await;
         let items = list["data"]["items"].as_array().unwrap();
         assert_eq!(items.len(), MODULES.len());
         for item in items {
             let id = item["id"].as_str().unwrap();
-            let default_on = id != "sample";
+            let default_on = id != "sample" && id != "agents";
             assert_eq!(item["enabled"], default_on, "fresh module {id}");
             assert_eq!(item["version"], VERSION);
             assert!(item["config"].is_object());
             assert!(item["health"]["checked_at"].as_i64().unwrap() > 0);
             assert!(item.get("default_enabled").is_none());
         }
-        // 可选内置应用停用后路由立即拦截，启用后恢复。
+        // 停用 monitor 只拦截历史/配置/告警，实时指标仍由核心提供。
         app.post("/modules/monitor/disable", 200).await;
+        app.get("/system/metrics", 200).await;
         assert_eq!(
-            app.get("/system/metrics", 403).await["error"]["code"],
+            app.get("/system/metrics/history", 403).await["error"]["code"],
             "module_disabled"
         );
         app.post("/modules/monitor/enable", 200).await;
-        app.get("/system/metrics", 200).await;
+        app.get("/system/metrics/history", 200).await;
+
+        let agents = app.get("/modules/agents", 200).await;
+        assert_eq!(agents["data"]["enabled"], false);
+        assert_eq!(agents["data"]["core"], false);
+        assert_eq!(agents["data"]["name"], "多 Agent 协作");
+        assert_eq!(agents["data"]["dependencies"], json!(["auth", "audit"]));
+        assert_eq!(
+            agents["data"]["permissions"],
+            json!(["agents.read", "agents.run", "agents.merge", "agents.manage"])
+        );
+        assert_eq!(
+            agents["data"]["route_prefixes"],
+            json!(["/agents", "/ws/rooms"])
+        );
 
         // 旧配置保存的启用状态在重启后完整保留。
         let upgraded = App::new().await;
@@ -2481,15 +2589,15 @@ esac"#,
         );
 
         let cfg = json!({"sort": "size"});
-        db.upsert_module_state("files", false, &cfg.to_string(), 123)
+        db.upsert_module_state("terminal", false, &cfg.to_string(), 123)
             .await
             .unwrap();
         let restored = ModuleRegistry::new(db).await.unwrap();
-        let row = db.get_module_state("files").await.unwrap().unwrap();
+        let row = db.get_module_state("terminal").await.unwrap().unwrap();
         assert!(!row.enabled);
         assert_eq!(row.updated_at, 123);
         assert_eq!(row.config_json, cfg.to_string());
-        let view = restored.view(&app.state, "files").unwrap();
+        let view = restored.view(&app.state, "terminal").unwrap();
         assert_eq!(view.health.status, "disabled");
         assert_eq!(*view.runtime.config, cfg);
     }
@@ -2499,10 +2607,15 @@ esac"#,
         let app = App::new().await;
         app.get("/system/metrics", 200).await;
         app.post("/modules/monitor/disable", 200).await;
+        // 实时指标属于核心：HTTP 与 WebSocket 均不受 monitor 停用影响。
+        assert!(app.state.modules.guard("/system/metrics").is_ok());
+        assert!(app.state.modules.guard("/ws/metrics").is_ok());
+        app.get("/system/metrics?x=1", 200).await;
+        app.ws_upgrade("/ws/metrics", SESSION, 101).await;
         for path in [
-            "/system/metrics?x=1",
-            "/ws/metrics",
             "/system/metrics/history",
+            "/system/metrics/history/export?range=1h&format=csv",
+            "/system/metrics/config",
             "/system/metrics/alerts",
             "/system/metrics/alerts/notify",
             "/alerts/rules",
@@ -2535,15 +2648,14 @@ esac"#,
         app.get("/system/metrics-extra", 404).await;
         app.get("/system/info", 200).await;
         app.post("/modules/monitor/enable", 200).await;
-        app.get("/system/metrics", 200).await;
+        app.get("/system/metrics/history", 200).await;
 
         for (id, path) in [
-            ("ops", "/services/ssh.service/journal"),
-            ("ops", "/ws/services/journal"),
-            ("files", "/files/scan/status"),
             ("terminal", "/ws/terminal"),
             ("network", "/network/interfaces"),
             ("docker", "/docker/containers"),
+            ("agents", "/agents/status"),
+            ("agents", "/ws/rooms/demo"),
         ] {
             app.post(&format!("/modules/{id}/disable"), 200).await;
             assert_eq!(app.get(path, 403).await["error"]["detail"]["module"], id);
@@ -2571,12 +2683,14 @@ esac"#,
             );
             assert_eq!(ws.read_u8().await.unwrap(), 0x88);
         }
-        app.post("/modules/ops/disable", 200).await;
-        app.journal_upgrade("unit=ssh.service", SESSION, 403).await;
+        // 系统运维已转为核心：不可停用，服务日志 WebSocket 始终可用。
+        let denied = app.post("/modules/ops/disable", 400).await;
+        assert_eq!(denied["error"]["code"], "module_core_locked");
+        app.journal_upgrade("unit=ssh.service", SESSION, 101).await;
     }
 
     #[tokio::test]
-    async fn cron_validation_requires_login_csrf_and_enabled_ops() {
+    async fn cron_validation_requires_login_csrf_and_core_ops() {
         let app = App::new().await;
         let path = "/cron/validate";
         let body = r##"{"content":"# test\r\n61 * * * * x\r\n\n@foo x"}"##;
@@ -2602,9 +2716,11 @@ esac"#,
             .await,
             json!({"data": {"valid": true, "errors": []}})
         );
-        app.post("/modules/ops/disable", 200).await;
-        let denied = app.request("POST", path, SESSION, body, 403).await;
-        assert_eq!(denied["error"]["code"], "module_disabled");
+        // 系统运维已转为核心：不可停用，计划任务校验始终可用。
+        let denied = app.post("/modules/ops/disable", 400).await;
+        assert_eq!(denied["error"]["code"], "module_core_locked");
+        let ok = app.request("POST", path, SESSION, body, 200).await;
+        assert_eq!(ok["data"]["valid"], false);
     }
 
     #[tokio::test]
@@ -3001,9 +3117,10 @@ esac"#,
     #[tokio::test]
     async fn core_modules_cannot_be_disabled() {
         let app = App::new().await;
-        for id in ["auth", "settings", "overview", "audit"] {
+        for id in ["auth", "settings", "overview", "audit", "files", "ops"] {
             let resp = app.post(&format!("/modules/{id}/disable"), 400).await;
             assert_eq!(resp["error"]["code"], "module_core_locked");
+            assert!(app.state.modules.is_enabled(id));
             assert!(
                 app.state
                     .db
@@ -3013,6 +3130,13 @@ esac"#,
                     .unwrap()
                     .enabled
             );
+        }
+        // 新转核心的文件管理与系统运维在全新安装即默认启用。
+        let fresh = App::new_fresh().await;
+        for id in ["files", "ops"] {
+            let view = fresh.get(&format!("/modules/{id}"), 200).await;
+            assert_eq!(view["data"]["core"], true);
+            assert_eq!(view["data"]["enabled"], true);
         }
     }
 
@@ -3091,12 +3215,12 @@ esac"#,
         assert_eq!(missing["error"]["code"], "module_not_found");
         let missing = app.post("/modules/missing/check", 404).await;
         assert_eq!(missing["error"]["code"], "module_not_found");
-        app.post("/modules/files/disable", 200).await;
-        let invalid = app.configure("files", &json!([]), 400).await;
+        app.post("/modules/terminal/disable", 200).await;
+        let invalid = app.configure("terminal", &json!([]), 400).await;
         assert_eq!(invalid["error"]["code"], "module_invalid_config");
-        app.configure("files", &json!({"text":"never log this"}), 200)
+        app.configure("terminal", &json!({"text":"never log this"}), 200)
             .await;
-        app.post("/modules/files/enable", 200).await;
+        app.post("/modules/terminal/enable", 200).await;
         let (rows, total) = app
             .state
             .db
@@ -3119,7 +3243,7 @@ esac"#,
             ]
         );
         assert_eq!(rows[1].actor, "admin");
-        assert_eq!(rows[1].target, "files");
+        assert_eq!(rows[1].target, "terminal");
         assert!(!rows[1].detail.contains("never log"));
         assert!(rows[2].detail.contains("module_invalid_config"));
     }
@@ -3146,13 +3270,9 @@ esac"#,
         app.get("/terminal/sessions", 200).await;
         app.get("/docker/summary", 200).await;
 
-        // 停用文件管理：仅 /files 被拦截，终端与 Docker 不受影响。
-        app.post("/modules/files/disable", 200).await;
-        let denied = app.get("/files/list?path=/", 403).await;
-        assert_eq!(denied["error"]["code"], "module_disabled");
-        app.get("/terminal/sessions", 200).await;
-        app.get("/docker/summary", 200).await;
-        app.post("/modules/files/enable", 200).await;
+        // 文件管理已转为核心：不可停用，路由始终开放。
+        let denied = app.post("/modules/files/disable", 400).await;
+        assert_eq!(denied["error"]["code"], "module_core_locked");
         app.get("/files/list?path=/", 200).await;
 
         // 停用终端：只拦截 /terminal 与 /ws/terminal，文件列表照常。
@@ -3164,6 +3284,7 @@ esac"#,
             .await;
         assert_eq!(denied["error"]["code"], "module_disabled");
         app.get("/files/list?path=/", 200).await;
+        app.get("/docker/summary", 200).await;
         app.post("/modules/terminal/enable", 200).await;
         app.get("/terminal/sessions", 200).await;
 
@@ -3183,6 +3304,112 @@ esac"#,
             .await;
         assert_eq!(denied["error"]["code"], "module_disabled");
         app.post("/modules/docker/enable", 200).await;
+    }
+
+    #[tokio::test]
+    async fn realtime_metrics_keep_collecting_when_monitor_is_disabled() {
+        let app = App::new_fresh().await;
+        for _ in 0..100 {
+            if !app.state.metrics.snapshot().samples.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let first = app
+            .state
+            .metrics
+            .snapshot()
+            .samples
+            .last()
+            .expect("realtime sample collected")
+            .timestamp_ms;
+
+        let overview = app.state.modules.entry("overview").unwrap().descriptor;
+        assert!(overview.core && overview.page_slugs.contains(&"monitor"));
+        assert!(overview.permissions.contains(&"metrics.read"));
+        let disabled = app.post("/modules/monitor/disable", 200).await;
+        assert_eq!(disabled["data"]["health"]["status"], "disabled");
+        assert_eq!(disabled["data"]["page_slugs"], json!([]));
+        assert!(!app.state.metrics.monitor_enabled());
+        assert!(app.state.supervisor.is_collector_running());
+
+        // 实时指标属于核心：HTTP 与 WebSocket 接口均保持可用。
+        let snap = app.get("/system/metrics", 200).await;
+        assert!(snap["data"]["samples"].is_array());
+        app.ws_upgrade("/ws/metrics", SESSION, 101).await;
+
+        // monitor 关闭后实时样本仍持续产生。
+        let mut grown = false;
+        for _ in 0..100 {
+            let latest = app
+                .state
+                .metrics
+                .snapshot()
+                .samples
+                .last()
+                .map(|s| s.timestamp_ms);
+            if latest.is_some_and(|ts| ts > first) {
+                grown = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(grown, "realtime samples should keep arriving");
+
+        for path in [
+            "/system/metrics/history",
+            "/system/metrics/config",
+            "/system/metrics/alerts",
+            "/alerts/rules",
+        ] {
+            let resp = app.get(path, 403).await;
+            assert_eq!(resp["error"]["code"], "module_disabled");
+            assert_eq!(resp["error"]["detail"]["module"], "monitor");
+        }
+
+        app.post("/modules/monitor/enable", 200).await;
+        assert!(app.state.metrics.monitor_enabled());
+        app.get("/system/metrics/history", 200).await;
+    }
+
+    #[tokio::test]
+    async fn agents_module_defaults_disabled_and_gates_workbench_routes() {
+        let app = App::new_fresh().await;
+        let d = app.state.modules.entry("agents").unwrap().descriptor;
+        assert_eq!(d.name, "多 Agent 协作");
+        assert!(!d.core);
+        assert!(!d.default_enabled);
+        assert_eq!(d.dependencies, ["auth", "audit"]);
+        assert_eq!(
+            d.permissions,
+            ["agents.read", "agents.run", "agents.merge", "agents.manage"]
+        );
+        assert_eq!(d.route_prefixes, ["/agents", "/ws/rooms"]);
+        assert_eq!(
+            d.page_slugs,
+            [
+                "agents",
+                "agents/rooms",
+                "agents/merges",
+                "agents/repos",
+                "agents/providers",
+                "agents/settings",
+            ]
+        );
+        assert!(!app.state.modules.is_enabled("agents"));
+        for path in ["/agents/rooms", "/ws/rooms/demo"] {
+            let resp = app.get(path, 403).await;
+            assert_eq!(resp["error"]["code"], "module_disabled");
+            assert_eq!(resp["error"]["detail"]["module"], "agents");
+        }
+
+        app.post("/modules/agents/enable", 200).await;
+        app.get("/agents/rooms", 200).await;
+        app.post("/modules/agents/disable", 200).await;
+        assert_eq!(
+            app.get("/agents/rooms", 403).await["error"]["detail"]["module"],
+            "agents"
+        );
     }
 
     #[tokio::test]
@@ -3286,6 +3513,12 @@ esac"#,
         let items = list["data"]["items"].as_array().unwrap();
         assert!(items.iter().any(|a| a["id"] == "panel.monitor"));
         assert!(items.iter().any(|a| a["id"] == "panel.docker"));
+        // 多 Agent 协作作为可选内置应用默认停用，并带高风险标记。
+        let agents = items.iter().find(|a| a["id"] == "panel.agents").unwrap();
+        assert_eq!(agents["enabled"], false);
+        assert_eq!(agents["core"], false);
+        assert_eq!(agents["risk"], "critical");
+        assert_eq!(agents["category"], "agents");
         let ssh = items.iter().find(|a| a["id"] == "panel.ssh").unwrap();
         assert_eq!(ssh["risk"], "critical");
         assert_eq!(ssh["category"], "security");
@@ -3338,7 +3571,8 @@ esac"#,
         assert_eq!(op["data"]["state"], "succeeded");
         assert_eq!(op["data"]["steps"][2]["state"], "succeeded");
         assert!(app.state.modules.is_enabled("monitor"));
-        assert!(app.state.supervisor.is_monitor_running());
+        assert!(app.state.metrics.monitor_enabled());
+        assert!(app.state.supervisor.is_collector_running());
 
         // 幂等键重放不重复执行
         let replay = app
@@ -3416,8 +3650,14 @@ esac"#,
             .await;
         assert_eq!(done["data"]["status"], "succeeded");
         assert!(!app.state.modules.is_enabled("monitor"));
-        assert!(!app.state.supervisor.is_monitor_running());
-        app.get("/system/metrics", 403).await;
+        assert!(!app.state.metrics.monitor_enabled());
+        // 实时指标采集属于核心，停用 monitor 后仍继续运行且接口可用。
+        assert!(app.state.supervisor.is_collector_running());
+        app.get("/system/metrics", 200).await;
+        assert_eq!(
+            app.get("/system/metrics/history", 403).await["error"]["code"],
+            "module_disabled"
+        );
     }
 
     #[tokio::test]
@@ -3481,9 +3721,11 @@ esac"#,
             .await;
         assert_eq!(applied["data"]["profile_id"], "basic_ops");
         assert!(app.state.modules.is_enabled("monitor"));
+        assert!(app.state.metrics.monitor_enabled());
+        // 系统运维与文件管理已转为核心，不受预设切换影响。
         assert!(app.state.modules.is_enabled("ops"));
-        assert!(!app.state.modules.is_enabled("files"));
-        assert!(app.state.supervisor.is_monitor_running());
+        assert!(app.state.modules.is_enabled("files"));
+        assert!(app.state.supervisor.is_collector_running());
         let after = app.get("/apps/profiles", 200).await;
         assert_eq!(after["data"]["applied_profile"], "basic_ops");
         assert_eq!(after["data"]["profile_configured"], true);
@@ -3500,8 +3742,17 @@ esac"#,
             .await;
         assert_eq!(minimal["data"]["profile_id"], "minimal");
         assert!(!app.state.modules.is_enabled("monitor"));
-        assert!(!app.state.modules.is_enabled("ops"));
-        assert!(!app.state.supervisor.is_monitor_running());
+        assert!(!app.state.metrics.monitor_enabled());
+        assert!(app.state.modules.is_enabled("ops"));
+        assert!(app.state.modules.is_enabled("files"));
+        // 极简模式只停历史与告警，实时采集仍持续运行。
+        assert!(app.state.supervisor.is_collector_running());
+        app.get("/system/metrics", 200).await;
+        assert_eq!(
+            app.get("/system/metrics/history", 403).await["error"]["code"],
+            "module_disabled"
+        );
+        assert!(!app.state.modules.is_enabled("agents"));
 
         // 自定义非法模块被拒绝
         let bad = app

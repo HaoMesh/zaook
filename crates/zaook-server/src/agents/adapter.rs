@@ -1,5 +1,5 @@
 //! AgentAdapter trait、能力声明与 NDJSON 流式事件归一化。
-//! 具体供应商在 `harness_agy.rs` / `harness_omp.rs` 中实现真实子进程调用。
+//! 供应商实现位于 `harness_*`，均通过固定 argv 启动独立进程。
 
 use std::{
     path::PathBuf,
@@ -20,7 +20,46 @@ use tokio::{
     time::sleep,
 };
 
-use crate::agents::{AgentError, harness_agy::AgyAdapter, harness_omp::OmpAdapter};
+use crate::agents::{
+    AgentError, harness_agy::AgyAdapter, harness_codex::CodexAdapter, harness_omp::OmpAdapter,
+};
+
+pub(super) fn find_executable(path: &std::ffi::OsStr, name: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|file| {
+            file.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .and_then(|file| file.into_os_string().into_string().ok())
+}
+
+pub(super) fn configured_program(key: &str, name: &str) -> String {
+    if let Some(program) = std::env::var_os(key) {
+        return program.into_string().unwrap_or_default();
+    }
+    find_executable(&std::env::var_os("PATH").unwrap_or_default(), name)
+        .unwrap_or_else(|| name.into())
+}
+
+pub(super) async fn probe_command(argv: &[&str]) -> Result<String, String> {
+    if !std::path::Path::new(argv[0]).is_absolute() {
+        return Err("provider executable not found or not absolute".into());
+    }
+    let mut cmd = Command::new(argv[0]);
+    cmd.args(&argv[1..]).stdin(Stdio::null()).kill_on_drop(true);
+    crate::agents::sandbox::apply(&mut cmd, 10);
+    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| "probe timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("provider probe exited with {}", out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AdapterCapabilities {
@@ -100,6 +139,7 @@ pub trait AgentAdapter: Send + Sync {
 pub enum Harness {
     Agy(AgyAdapter),
     Omp(OmpAdapter),
+    Codex(CodexAdapter),
 }
 
 impl Harness {
@@ -107,6 +147,7 @@ impl Harness {
         match id {
             "agy" => Some(Self::Agy(AgyAdapter::new())),
             "omp" => Some(Self::Omp(OmpAdapter::new())),
+            "codex" => Some(Self::Codex(CodexAdapter::new())),
             _ => None,
         }
     }
@@ -117,6 +158,7 @@ impl AgentAdapter for Harness {
         match self {
             Self::Agy(a) => a.harness_id(),
             Self::Omp(a) => a.harness_id(),
+            Self::Codex(a) => a.harness_id(),
         }
     }
 
@@ -124,6 +166,7 @@ impl AgentAdapter for Harness {
         match self {
             Self::Agy(a) => a.capabilities(),
             Self::Omp(a) => a.capabilities(),
+            Self::Codex(a) => a.capabilities(),
         }
     }
 
@@ -131,6 +174,7 @@ impl AgentAdapter for Harness {
         match self {
             Self::Agy(a) => a.probe().await,
             Self::Omp(a) => a.probe().await,
+            Self::Codex(a) => a.probe().await,
         }
     }
 
@@ -138,6 +182,7 @@ impl AgentAdapter for Harness {
         match self {
             Self::Agy(a) => a.start(spec).await,
             Self::Omp(a) => a.start(spec).await,
+            Self::Codex(a) => a.start(spec).await,
         }
     }
 
@@ -145,6 +190,7 @@ impl AgentAdapter for Harness {
         match self {
             Self::Agy(a) => a.prompt(handle, text).await,
             Self::Omp(a) => a.prompt(handle, text).await,
+            Self::Codex(a) => a.prompt(handle, text).await,
         }
     }
 
@@ -152,6 +198,7 @@ impl AgentAdapter for Harness {
         match self {
             Self::Agy(a) => a.interrupt(handle).await,
             Self::Omp(a) => a.interrupt(handle).await,
+            Self::Codex(a) => a.interrupt(handle).await,
         }
     }
 
@@ -159,18 +206,19 @@ impl AgentAdapter for Harness {
         match self {
             Self::Agy(a) => a.close(handle).await,
             Self::Omp(a) => a.close(handle).await,
+            Self::Codex(a) => a.close(handle).await,
         }
     }
 }
 
 pub async fn probe_all() -> Vec<HarnessProbe> {
-    let mut out = Vec::new();
-    for id in ["agy", "omp"] {
-        if let Some(h) = Harness::by_id(id) {
-            out.push(h.probe().await);
-        }
-    }
-    out
+    futures_util::future::join_all(
+        ["agy", "omp", "codex"]
+            .into_iter()
+            .filter_map(Harness::by_id)
+            .map(|h| async move { h.probe().await }),
+    )
+    .await
 }
 
 /// 解析 NDJSON 行；无效行静默跳过（CLI 常把日志混进 stdout）。
@@ -264,18 +312,7 @@ pub(crate) async fn run_cli(
         .spawn()
         .map_err(|e| AgentError::Unavailable(format!("cannot start `{program}`: {e}")))?;
     handle.interrupted.store(false, Ordering::SeqCst);
-    if let Some(prompt) = stdin_prompt
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .map_err(|e| AgentError::Io(format!("write agent stdin: {e}")))?;
-        stdin
-            .shutdown()
-            .await
-            .map_err(|e| AgentError::Io(format!("close agent stdin: {e}")))?;
-    }
+    let input = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     *handle.child.lock().await = Some(child);
@@ -325,7 +362,11 @@ pub(crate) async fn run_cli(
     let timeout_dur = handle.spec.timeout;
     let outcome = tokio::select! {
         code = async {
-            loop {
+            if let (Some(prompt), Some(mut stdin)) = (stdin_prompt, input) {
+                stdin.write_all(prompt.as_bytes()).await
+                    .map_err(|e| AgentError::Io(format!("write agent stdin: {e}")))?;
+            }
+            Ok(loop {
                 {
                     let mut slot = child_ref.lock().await;
                     if let Some(c) = slot.as_mut() {
@@ -339,8 +380,15 @@ pub(crate) async fn run_cli(
                     }
                 }
                 sleep(Duration::from_millis(50)).await;
+            })
+        } => match code {
+            _ if interrupted_ref.load(Ordering::SeqCst) => Outcome::Interrupted,
+            Ok(code) => Outcome::Exited(code),
+            Err(err) => {
+                let _ = kill_child(handle).await;
+                return Err(err);
             }
-        } => Outcome::Exited(code),
+        },
         _ = async {
             loop {
                 if interrupted_ref.load(Ordering::SeqCst) {
@@ -352,22 +400,22 @@ pub(crate) async fn run_cli(
         _ = sleep(timeout_dur) => Outcome::TimedOut,
     };
 
+    // A running child still owns the pipe writers. Terminate it before waiting for EOF.
+    if !matches!(outcome, Outcome::Exited(_)) {
+        kill_child(handle).await?;
+    }
     let (mut turn, usage) = out_handle.await.unwrap_or_default();
     let err_text = err_handle.await.unwrap_or_default();
     turn.usage = usage;
     match outcome {
         Outcome::Interrupted => {
-            let _ = kill_child(handle).await;
             turn.interrupted = true;
             Ok(turn)
         }
-        Outcome::TimedOut => {
-            let _ = kill_child(handle).await;
-            Err(AgentError::Timeout(format!(
-                "`{program}` exceeded {}s timeout",
-                timeout_dur.as_secs()
-            )))
-        }
+        Outcome::TimedOut => Err(AgentError::Timeout(format!(
+            "`{program}` exceeded {}s timeout",
+            timeout_dur.as_secs()
+        ))),
         Outcome::Exited(code) => {
             *handle.child.lock().await = None;
             if code != 0 {
@@ -420,8 +468,37 @@ mod tests {
         assert!(parse_json_line("not json").is_none());
     }
 
+    #[tokio::test]
+    async fn deadline_stops_process_even_if_it_does_not_consume_stdin() {
+        let handle = AgentHandle {
+            member_id: 1,
+            harness: "test".into(),
+            spec: AgentLaunchSpec {
+                member_id: 1,
+                model: String::new(),
+                cwd: std::env::temp_dir(),
+                role_prompt: String::new(),
+                native_session_id: None,
+                timeout: Duration::from_millis(100),
+            },
+            child: Default::default(),
+            interrupted: Default::default(),
+        };
+        let argv = ["/bin/sleep".into(), "5".into()];
+        let input = "x".repeat(2 * 1024 * 1024);
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_cli(&handle, &argv, Some(&input), |_, _, _| {}),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(res, Err(AgentError::Timeout(_))));
+        assert!(handle.child.lock().await.is_none());
+    }
+
     #[test]
-    fn registry_knows_both_harnesses() {
+    fn registry_knows_installed_harness_types() {
+        assert_eq!(Harness::by_id("codex").unwrap().harness_id(), "codex");
         assert_eq!(Harness::by_id("agy").unwrap().harness_id(), "agy");
         assert_eq!(Harness::by_id("omp").unwrap().harness_id(), "omp");
         assert!(Harness::by_id("unknown").is_none());

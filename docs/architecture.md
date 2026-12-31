@@ -55,38 +55,36 @@ crates/zaook-web/src
 
 | 字段 | 作用 |
 |---|---|
-| `id` / `name` / `description` / `category` / `version` | 模块中心展示与审计目标 |
-| `core` | 核心模块（overview / auth / audit / settings）不可停用，始终加载 |
+| `id` / `name` / `description` / `category` / `version` | 应用中心展示与审计目标 |
+| `core` | 核心模块（`overview`、`auth`、`audit`、`settings`、`ops`、`files`）不可停用 |
 | `default_enabled` | 首次启动写入 `module_states` 的默认开关 |
 | `dependencies` | 启停时校验的强依赖（必须已启用才能启用本模块，被依赖时禁止停用对方） |
 | `route_prefixes` | 模块拥有的 API / WS 路径前缀，停用后中间件按前缀拒绝 |
 | `page_slugs` | 前端页面标识，侧栏隐藏与页面守卫据此判断 |
-| `supported_os` / `permissions` | 元数据，供模块中心展示 |
+| `supported_os` / `permissions` | 元数据，供应用中心展示 |
 
-当前强依赖关系：
+除 `auth` 自身与依赖 `monitor` 的 `sample` 外，各模块均依赖 `auth`；除 `overview`、`audit`、`monitor` 外，这些模块还依赖 `audit`。新装仅 `agents` 和 `sample` 默认停用。`ops` 包含进程与端口、服务、计划任务；`files` 包含文件管理。
 
-```
-auth (core) ← overview / audit / settings / monitor / ops / files / terminal / docker / network
-audit (core) ← settings / ops / files / terminal / docker / network
-monitor ← sample（示例模块，演示依赖：monitor 停用时 sample 不能启用）
-```
+SQLite schema：当前开发分支采用单一快照（`db::SCHEMA_EPOCH = 1`），由 `schema.sql`、`connections.sql`、`hub.sql` 组成，不维护历史迁移链。启动时核对 epoch 与关键表，旧库返回 `schema_reset_required`；备份与恢复同样执行只读 schema 校验。面板快照与主密钥分开存放，见[恢复要求](deployment.md#7-备份恢复与自检)。
+
+枢纽领域：`connections` 保存个人服务账号的加密凭据引用与状态，`bots` 保存独立身份、会话、运行、事件与审批。所有个人资源通过 `hub::Access` 绑定登录用户与角色权限；独立 API Key 没有个人归属，不能访问账号库与 Bot 历史。Bot 的只读检查来自 `health_center::CHECKS`，外部模型摘要必须先获得明确审批，并绑定账号凭据版本。
 
 ## 3. 停用与未安装时的隔离行为
 
 ### 3.1 后端守卫
 
 - `modules::module_guard` 作为全局中间件挂在所有 `/api/v1` 路由上：请求路径命中某个非核心模块的 `route_prefixes` 且该模块已停用时，返回 `403 module_disabled`。
-- 切换模块只影响**新请求**：不中断已建立的终端 WebSocket 会话，也不回收已有进程；重新启用后路由立即恢复。
+- 停用后拒绝新请求；已有资源由模块钩子处理。停用 `terminal` 会关闭全部终端会话；停用 `monitor` 会停止历史采集和告警，核心实时指标与 WebSocket 仍可用。
 - 强依赖：启用时若依赖未启用返回 `409 module_dependency_disabled`；停用被其他已启用模块依赖的模块返回 `409 module_has_dependents`；停用核心模块返回 `400 module_core_locked`。
 - 可选跨模块能力不使用强依赖，而是在请求入口显式走守卫。例如 `POST /terminal/sessions` 带 `container` 时先 `modules.guard("/docker")` 再调用 Docker 探测，Docker 模块停用即返回 `403 module_disabled`，普通终端会话不受影响。
 - 未知模块 id 返回 `404 module_not_found`。
 
 ### 3.2 前端守卫
 
-- `ModulesState` 缓存模块列表；`is_page_enabled(slug)` 决定侧栏是否显示页面，并在页面渲染处用 `module_disabled_card` 兜底（显示停用说明与「前往模块中心」入口）。
+- `ModulesState` 结合 `page_slugs` 控制入口和页面守卫。`NAV_LAYOUT` 在「工作区」使用 Agent 与邮局手风琴；「维护 → 日志」合并 `audit` 与 `syslog`，「安全 → 网络与防火墙」合并 `network` 与 `firewall`。页面合并不改变各自的 API 前缀、权限和模块开关。
 - 跨页面跳转不直接调用对方模块函数，而是通过中性信号（`terminal_target.open_at(path)`、`files_target.request_path(path)`）+ 切换路由实现。目标模块被停用时，跳转后自然落在停用卡片，不会报错。
 - Docker 页面整体受 `docker` 模块门控；Docker 不可用（未安装或守护进程停止）时 `GET /docker/summary` 返回 `available:false`，其余接口返回 `503 docker_unavailable`，前端展示引导态。
-- 已知缺口：文件页「在此打开终端」与 Docker「终端」按钮在目标模块停用时仍可点击（分别落到停用卡片 / 403 提示），尚未按 `ModulesState` 直接置灰。
+- Agent 还需在「Agent 设置」显式开启执行开关 `agents.enabled`；该开关与应用中心的 `panel.agents` 分开管理。
 
 ### 3.3 未安装 / 缺少外部依赖
 
@@ -127,7 +125,7 @@ WebOS 桌面模式完全位于前端 `crates/zaook-web/src/desktop_ui/`，在不
 | `state.rs` | 纯窗口状态机（`DesktopState` / `AppId` / `WindowId` / `Rect` / `WindowMode`），维护 `MAX_WINDOWS = 8` 上限及 `open` / `dock_toggle` / `close` / `focus` / `minimize` / `restore` / `toggle_maximize` / `move_to` / `resize_to` / `clamp_to_viewport` |
 | `window.rs` | 浮动窗口外壳（标题栏拖拽、8 方向缩放、双击最大化/还原、最小化/关闭、点击置顶）；按 `(WindowId, AppId)` 键控列表，仅增删窗口时重排 |
 | `topbar.rs` | 32px 顶栏（`TOPBAR_HEIGHT = 32`）：品牌、活动应用、切换经典、CPU/内存/网络速率、主题、壁纸、UTC+8 时钟、用户与退出 |
-| `dock.rs` | 底部 Dock（6 固定应用 `DOCK_APPS` + 启动台全部 11 应用 `AppId::ALL`）与左侧桌面快捷图标 |
+| `dock.rs` | 实验性桌面的底部 Dock、启动台与快捷图标 |
 | `wallpaper.rs` | 6 套浅/深主题自适应纯矢量壁纸（`COUNT = 6`）与壁纸选择器，同时供 `auth_pages.rs` 毛玻璃登录页复用 |
 | `widget.rs` | 右侧悬浮监控小组件，复用 `MonitorState::latest` 展示 CPU / 内存 / 网络 / 负载，可隐藏 |
 | `mod.rs` | `Desktop` 句柄、`desktop_page` 总入口、桌面右键菜单（启动台 / 壁纸与外观 / 显隐监控小组件 / 打开终端 / 打开文件管理 / 切换经典）及 `localStorage` 读写 |
@@ -142,13 +140,13 @@ WebOS 桌面模式完全位于前端 `crates/zaook-web/src/desktop_ui/`，在不
 ### 5.3 状态上提与保活
 
 - **会话级状态上提**：`DockerState` / `NetState` 在 `App` 根通过 `create_root` 按登录会话保活一份（`session_pages`），与 `MonitorState` / `TerminalState` / `FilesState` / `OpsState` 同级，不随模式切换或窗口开关重建；登出或 401 时统一调用 `reset()` 并延迟释放。
-- **最小化暂停轮询**：`Docker` 与 `Network` 在模块门控内部通过 `desk.pause_on_minimize` 监听窗口可见性，驱动 `set_paused(!is_visible)`，最小化或关闭时暂停轮询。
-- **终端输入门控**：`authed_shell` 根据 `terminal_active`（桌面模式为 `desk.active == Some(AppId::Terminal)`，经典模式为 `active == Page::Terminal`）调用 `TerminalState::set_keyboard_enabled`；失焦、最小化或打开遮罩菜单时不抢占键盘，且不断开既有 PTY 会话。
+- **最小化暂停轮询**：`Docker` 与 `Firewall` 窗口通过 `desk.pause_on_minimize` 管理容器和网络轮询。
+- **终端输入门控**：桌面模式按活动窗口、经典模式按终端页或工作区分屏状态控制键盘输入。
 
 ### 5.4 主线定位与 `localStorage` 键
 
 - 主线为**经典侧栏面板**：顶栏复用 `MonitorState` 展示实时 CPU / 内存 / 网络速率，概览页常驻 `live_monitor_card(monitor)`，沿用桌面模式沉淀的监控与会话保活能力。
-- WebOS 桌面定位为**实验性可选模式**：`desktop = computed(|| window().width.0 >= 760.0)`，启动时读取 `zaook.desktop.optin`（仅显式 `"1"` 时启用），生效条件为 `desk.enabled = desktop && desktop_mode`。宽屏经典顶栏的「桌面实验模式」按钮调用 `desk.switch_mode(true)` 写入同意标记；返回经典时清除。
+- WebOS 为实验性可选模式：宽屏经典顶栏的账户菜单提供「桌面实验模式」。仅 `zaook.desktop.optin = "1"` 时启动进入桌面；返回经典模式会清除该偏好。
 - 视口宽度 `<760px` 时桌面模式自动回退经典响应式布局。
 - 登录页开发凭据提示与「一键登录」在本地主机名（`127.0.0.1` / `localhost` 等）访问或后端为 debug 构建（开发环境）时渲染（`auth_pages::is_local_dev`），其它情况不展示。
 

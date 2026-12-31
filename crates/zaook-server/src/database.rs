@@ -41,7 +41,7 @@ fn secret_store(state: &AppState) -> Result<SecretStore, AppError> {
     SecretStore::open(dir)
 }
 
-fn decrypt_password(secrets: &SecretStore, stored: &str) -> Result<String, AppError> {
+pub(crate) fn decrypt_password(secrets: &SecretStore, stored: &str) -> Result<String, AppError> {
     if stored.is_empty() {
         Ok(String::new())
     } else if stored.starts_with("v1:") {
@@ -517,7 +517,7 @@ async fn run_command(cmd: Command, password: &str, limit: Duration) -> Result<St
 const SQLITE_EXTENSIONS: [&str; 3] = ["db", "sqlite", "sqlite3"];
 
 /// 逐级固定目录句柄，不跟随中间或最后一级软链接。
-fn sqlite_directory(path: &str, create: bool) -> Result<Option<Directory>, AppError> {
+pub(crate) fn sqlite_directory(path: &str, create: bool) -> Result<Option<Directory>, AppError> {
     if !valid_path(path) {
         return Err(invalid_path());
     }

@@ -30,6 +30,7 @@ pub struct JobParams {
     workdir: String,
     backup_kind: String,
     backup_target_id: String,
+    backup_keep: u32,
     cert_name: String,
 }
 
@@ -200,15 +201,20 @@ fn trigger_label(triggered_by: &str) -> String {
 fn job_summary(job: &ManagedJob) -> String {
     match job.kind.as_str() {
         "shell" => job.params.command.clone(),
-        "backup" => format!(
-            "{} · {}",
-            backup_kind_label(&job.params.backup_kind),
-            if job.params.backup_target_id.is_empty() {
-                nsh_core::t!("cron.backup_system").to_string()
-            } else {
-                job.params.backup_target_id.clone()
+        "backup" => {
+            let mut summary = backup_kind_label(&job.params.backup_kind);
+            if !job.params.backup_target_id.is_empty() {
+                summary.push_str(&format!(" · #{}", job.params.backup_target_id));
             }
-        ),
+            if job.params.backup_keep > 0 {
+                summary.push_str(" · ");
+                summary.push_str(&nsh_core::t!(
+                    "cron.backup_keep_summary",
+                    count = job.params.backup_keep.to_string()
+                ));
+            }
+            summary
+        }
         "ssl_renew" => {
             if job.params.cert_name.is_empty() {
                 nsh_core::t!("cron.cert_all").to_string()
@@ -265,6 +271,12 @@ fn form_error(form: &FormState) -> Option<String> {
             if bk != "system" && form.backup_target_id.get_untracked().trim().is_empty() {
                 return Some(nsh_core::t!("cron.err_backup_target").to_string());
             }
+            if !matches!(
+                form.backup_keep.get_untracked().trim().parse::<u32>(),
+                Ok(0..=1000)
+            ) {
+                return Some(nsh_core::t!("cron.err_backup_keep").to_string());
+            }
         }
         "ssl_renew" => {}
         _ => return Some(nsh_core::t!("cron.err_kind").to_string()),
@@ -288,6 +300,7 @@ pub struct FormState {
     pub workdir: Signal<String>,
     pub backup_kind: Signal<String>,
     pub backup_target_id: Signal<String>,
+    pub backup_keep: Signal<String>,
     pub cert_name: Signal<String>,
     pub error: Signal<Option<SharedString>>,
     pub busy: Signal<bool>,
@@ -320,6 +333,7 @@ impl FormState {
                 params.backup_kind
             }),
             backup_target_id: signal(params.backup_target_id),
+            backup_keep: signal(params.backup_keep.to_string()),
             cert_name: signal(params.cert_name),
             error: signal(None),
             busy: signal(false),
@@ -339,6 +353,7 @@ impl FormState {
                 "workdir": if kind == "shell" { self.workdir.get_untracked().trim().to_string() } else { String::new() },
                 "backup_kind": if kind == "backup" { self.backup_kind.get_untracked() } else { String::new() },
                 "backup_target_id": if kind == "backup" { self.backup_target_id.get_untracked().trim().to_string() } else { String::new() },
+                "backup_keep": if kind == "backup" { self.backup_keep.get_untracked().trim().parse::<u32>().unwrap_or(0) } else { 0 },
                 "cert_name": if kind == "ssl_renew" { self.cert_name.get_untracked().trim().to_string() } else { String::new() }
             }
         })
@@ -1361,6 +1376,13 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
                             .into_element(),
                         )
                     }))
+                    .child(field_group(
+                        nsh_core::t!("cron.field_backup_keep").to_string(),
+                        text_field("0".to_string(), form.backup_keep, move |v| {
+                            form.backup_keep.set(v)
+                        }),
+                        Some(nsh_core::t!("cron.hint_backup_keep").to_string()),
+                    ))
                     .into_element(),
             ),
             "ssl_renew" => Some(
@@ -1823,6 +1845,36 @@ mod tests {
                 nsh_core::t!("cron.log_trigger_schedule").to_string()
             );
             assert_ne!(trigger_label("manual:admin"), trigger_label("schedule"));
+        });
+    }
+
+    #[test]
+    fn backup_retention_round_trips_and_rejects_invalid_cleanup_limits() {
+        crate::with_page_owner(|| {
+            let job = ManagedJob {
+                kind: "backup".into(),
+                name: "nightly".into(),
+                schedule: "@daily".into(),
+                params: JobParams {
+                    backup_kind: "system".into(),
+                    backup_keep: 7,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let form = FormState::new(Some(42), Some(&job));
+            assert_eq!(form.payload()["params"]["backup_keep"], 7);
+            for bad in ["", "-1", "1001", "3.4"] {
+                form.backup_keep.set(bad.into());
+                assert!(form_error(&form).is_some(), "{bad}");
+            }
+            for keep in [0, 1, 1000] {
+                form.backup_keep.set(keep.to_string());
+                assert_eq!(form_error(&form), None);
+                assert_eq!(form.payload()["params"]["backup_keep"], keep);
+            }
+            form.kind.set("shell".into());
+            assert_eq!(form.payload()["params"]["backup_keep"], 0);
         });
     }
 

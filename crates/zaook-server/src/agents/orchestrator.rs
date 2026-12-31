@@ -22,11 +22,12 @@ use crate::{
             AgentRepo, CreateMemoryInput, MessageListData, Room, RoomEvent, RoomMember, RoomMessage,
         },
         store,
-        worktree::{aggregate_isolated, boundary_violations, validate_repo_root},
+        worktree::{boundary_violations, validate_repo_root, validate_worktree_path},
     },
-    auth::{now_unix, random_hex},
+    auth::random_hex,
     db::Db,
     error::AppError,
+    hub_common::now_unix,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,9 +78,6 @@ pub fn parse_directives(content: &str, members: &[RoomMember]) -> Directives {
     }
     body = lines.join("\n").trim().to_string();
 
-    let mut sorted: Vec<&RoomMember> = members.iter().collect();
-    sorted.sort_by_key(|m| std::cmp::Reverse(m.display_name.len()));
-
     for (_, token) in scan_mentions(&body) {
         let is_interrupt = token.starts_with('!');
         let name = token.trim_start_matches('!');
@@ -90,7 +88,7 @@ pub fn parse_directives(content: &str, members: &[RoomMember]) -> Directives {
                     out.interrupts.insert(m.id);
                 }
             }
-        } else if let Some(m) = sorted.iter().find(|m| m.display_name == name) {
+        } else if let Some(m) = match_member(members, name) {
             out.mentions.push(m.id);
             if is_interrupt {
                 out.interrupts.insert(m.id);
@@ -107,10 +105,11 @@ pub fn parse_directives(content: &str, members: &[RoomMember]) -> Directives {
 }
 
 fn match_member<'a>(members: &'a [RoomMember], name: &str) -> Option<&'a RoomMember> {
-    members
-        .iter()
-        .find(|m| m.display_name.eq_ignore_ascii_case(name))
-        .or_else(|| members.iter().find(|m| m.display_name.contains(name)))
+    members.iter().find(|m| m.display_name == name).or_else(|| {
+        members
+            .iter()
+            .find(|m| m.display_name.eq_ignore_ascii_case(name))
+    })
 }
 
 /// 扫描 `@` 后的连续非空白 token。
@@ -141,6 +140,9 @@ fn scan_mentions(text: &str) -> Vec<(usize, &str)> {
 }
 
 pub fn mentions_in_output(content: &str, members: &[RoomMember]) -> Vec<i64> {
+    if content.contains("[[NO_REPLY]]") {
+        return Vec::new();
+    }
     let mut ids = Vec::new();
     for (_, token) in scan_mentions(content) {
         if let Some(m) = match_member(members, token.trim_start_matches('!')) {
@@ -283,7 +285,11 @@ fn to_agent_io(err: AppError) -> AgentError {
 }
 
 pub fn estimate_tokens(text: &str) -> i64 {
-    (text.chars().count() as i64 / 2 + 1).max(1)
+    estimate_chars(text.chars().count())
+}
+
+fn estimate_chars(chars: usize) -> i64 {
+    (chars / 2 + 1).min(i64::MAX as usize) as i64
 }
 
 pub fn extract_memory_lines(text: &str) -> Vec<(String, String)> {
@@ -306,12 +312,42 @@ pub fn extract_memory_lines(text: &str) -> Vec<(String, String)> {
     out
 }
 
+#[derive(Default)]
+struct RelayBudget {
+    rounds: usize,
+    pairs: HashMap<(i64, i64), usize>,
+}
+
+impl RelayBudget {
+    fn take_round(&mut self) -> bool {
+        if self.rounds >= MAX_ROOM_ROUNDS {
+            return false;
+        }
+        self.rounds += 1;
+        true
+    }
+
+    fn allow_pair(&mut self, src: i64, target: i64) -> bool {
+        if src == target {
+            return false;
+        }
+        let count = self.pairs.entry((src, target)).or_default();
+        *count += 1;
+        *count <= 2
+    }
+}
+
+fn relay_prompt(src: i64, text: &str) -> Arc<str> {
+    format!("[relay from @{src}]\n{}", truncate_utf8(text, 2000)).into()
+}
+
 #[derive(Clone)]
 pub struct RoomOrchestrator {
     db: Db,
     hub: broadcast::Sender<RoomEvent>,
     merge: Arc<MergeQueue>,
     handles: Arc<Mutex<HashMap<i64, AgentHandle>>>,
+    member_locks: Arc<Mutex<HashMap<i64, std::sync::Weak<Mutex<()>>>>>,
 }
 
 impl RoomOrchestrator {
@@ -321,6 +357,7 @@ impl RoomOrchestrator {
             hub,
             merge,
             handles: Arc::new(Mutex::new(HashMap::new())),
+            member_locks: Arc::default(),
         }
     }
 
@@ -387,11 +424,10 @@ impl RoomOrchestrator {
             directives.silent,
         )
         .await?;
-        self.broadcast(
-            room_id,
-            "message",
-            serde_json::to_value(&msg).unwrap_or(json!({})),
-        );
+        if directives.silent {
+            return Ok(msg);
+        }
+        self.broadcast(room_id, "message", json!(msg));
 
         let mut targets = directives.targets;
         if targets.is_empty() && !directives.parallel {
@@ -416,8 +452,7 @@ impl RoomOrchestrator {
                     directives.parallel,
                     msg.id,
                     0,
-                    MAX_ROOM_ROUNDS,
-                    HashMap::new(),
+                    &mut RelayBudget::default(),
                 )
                 .await;
             });
@@ -437,8 +472,7 @@ impl RoomOrchestrator {
         parallel: bool,
         parent_message_id: i64,
         hop: u32,
-        rounds_left: usize,
-        pair_counts: HashMap<(i64, i64), usize>,
+        budget: &'a mut RelayBudget,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(self.dispatch_inner(
             room,
@@ -450,8 +484,7 @@ impl RoomOrchestrator {
             parallel,
             parent_message_id,
             hop,
-            rounds_left,
-            pair_counts,
+            budget,
         ))
     }
 
@@ -467,27 +500,18 @@ impl RoomOrchestrator {
         parallel: bool,
         parent_message_id: i64,
         hop: u32,
-        rounds_left: usize,
-        pair_counts: HashMap<(i64, i64), usize>,
+        budget: &mut RelayBudget,
     ) {
-        if rounds_left == 0 || hop > MAX_RELAY_HOPS {
-            let note =
-                format!("已达接力/轮次上限（hop={hop}, rounds={rounds_left}），暂停自动派发");
-            let _ = self.note(room.id, &note).await;
-            return;
-        }
-        let mut pair_counts = pair_counts;
-        let mut rounds = rounds_left;
-        let mut next_waves: Vec<(i64, i64, String)> = Vec::new();
+        let mut next_waves = Vec::new();
 
         if parallel {
             let task_id = random_hex(6);
             let mut handles = Vec::new();
             for member_id in &targets {
-                if rounds == 0 {
+                if !budget.take_round() {
+                    let _ = self.note(room.id, "接力达到轮次上限，已停止后续派发").await;
                     break;
                 }
-                rounds -= 1;
                 let Some(member) = members.iter().find(|m| m.id == *member_id).cloned() else {
                     continue;
                 };
@@ -499,36 +523,42 @@ impl RoomOrchestrator {
                 let interrupts = interrupts.clone();
                 let task_id = task_id.clone();
                 handles.push(tokio::spawn(async move {
-                    orch.run_turn(
-                        &room,
-                        &repo,
-                        &members,
-                        &member,
-                        &text,
-                        Some(parent_message_id),
-                        Some(&task_id),
-                        interrupts.contains(&member.id),
-                    )
-                    .await
+                    let result = orch
+                        .run_turn(
+                            &room,
+                            &repo,
+                            &members,
+                            &member,
+                            &text,
+                            Some(parent_message_id),
+                            Some(&task_id),
+                            interrupts.contains(&member.id),
+                        )
+                        .await;
+                    (member.id, result)
                 }));
             }
             let results = futures_util::future::join_all(handles).await;
             let mut parts = Vec::new();
-            for res in results.into_iter().flatten() {
+            for (src, res) in results.into_iter().flatten() {
                 match res {
                     Ok(turn) if !turn.text.is_empty() => {
-                        parts.push(turn.text.clone());
+                        let prompt = relay_prompt(src, &turn.text);
                         for t in mentions_in_output(&turn.text, &members) {
-                            next_waves.push((0, t, turn.text.clone()));
+                            next_waves.push((src, t, prompt.clone()));
                         }
+                        parts.push(turn.text);
                     }
                     Ok(_) => {}
                     Err(err) => parts.push(format!("[error] {err}")),
                 }
             }
+            if parts.is_empty() {
+                return;
+            }
             let summary = format!(
                 "[parallel:{task_id}] {} 个并行任务汇总\n{}",
-                targets.len(),
+                parts.len(),
                 truncate_utf8(&parts.join("\n---\n"), 8000)
             );
             let _ = self
@@ -545,10 +575,10 @@ impl RoomOrchestrator {
                 .await;
         } else {
             for member_id in targets {
-                if rounds == 0 {
+                if !budget.take_round() {
+                    let _ = self.note(room.id, "接力达到轮次上限，已停止后续派发").await;
                     break;
                 }
-                rounds -= 1;
                 let Some(member) = members.iter().find(|m| m.id == member_id).cloned() else {
                     continue;
                 };
@@ -566,16 +596,9 @@ impl RoomOrchestrator {
                     .await
                 {
                     Ok(turn) if !turn.text.is_empty() => {
-                        let reply_targets = mentions_in_output(&turn.text, &members);
-                        for t in reply_targets {
-                            if t == member.id {
-                                continue;
-                            }
-                            let count = pair_counts.entry((member.id, t)).or_insert(0);
-                            *count += 1;
-                            if *count <= 2 {
-                                next_waves.push((member.id, t, turn.text.clone()));
-                            }
+                        let prompt = relay_prompt(member.id, &turn.text);
+                        for t in mentions_in_output(&turn.text, &members) {
+                            next_waves.push((member.id, t, prompt.clone()));
                         }
                     }
                     Ok(_) => {}
@@ -591,28 +614,24 @@ impl RoomOrchestrator {
             }
         }
 
-        for (src, target_id, context) in next_waves {
-            if hop + 1 > MAX_RELAY_HOPS || rounds == 0 {
+        for (src, target_id, prompt) in next_waves {
+            if hop >= MAX_RELAY_HOPS || budget.rounds == MAX_ROOM_ROUNDS {
                 let _ = self
                     .note(room.id, "接力达到跳数或轮次上限，已停止后续派发")
                     .await;
                 break;
             }
-            if src != 0 {
-                let count = pair_counts.entry((src, target_id)).or_insert(0);
-                *count += 1;
-                if *count > 2 {
+            if !budget.allow_pair(src, target_id) {
+                if src != target_id {
                     let _ = self
                         .note(
                             room.id,
                             &format!("检测到成员 {src} ↔ {target_id} 互 @ 循环，自动暂停接力"),
                         )
                         .await;
-                    continue;
                 }
+                continue;
             }
-            rounds -= 1;
-            let prompt = format!("[relay from @{src}]\n{}", truncate_utf8(&context, 2000));
             self.dispatch(
                 room.clone(),
                 repo.clone(),
@@ -623,8 +642,7 @@ impl RoomOrchestrator {
                 false,
                 parent_message_id,
                 hop + 1,
-                rounds,
-                pair_counts.clone(),
+                budget,
             )
             .await;
         }
@@ -642,18 +660,29 @@ impl RoomOrchestrator {
         parent_task_id: Option<&str>,
         interrupt: bool,
     ) -> Result<AgentTurn, AgentError> {
+        if interrupt {
+            self.interrupt_member(room.id, member.id)
+                .await
+                .map_err(to_agent_io)?;
+        }
+        let lock = {
+            let mut locks = self.member_locks.lock().await;
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            let lock = locks
+                .get(&member.id)
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap_or_default();
+            locks.insert(member.id, Arc::downgrade(&lock));
+            lock
+        };
+        let _guard = lock.lock().await;
+        self.ensure_enabled().await.map_err(to_agent_io)?;
+        let member = store::get_member(&self.db, room.id, member.id)
+            .await
+            .map_err(to_agent_io)?
+            .ok_or_else(|| AgentError::NotFound("member not found".into()))?;
         if member.status == "disabled" {
             return Err(AgentError::Unavailable("member is disabled".into()));
-        }
-        if member.budget_tokens > 0
-            && member.used_tokens + estimate_tokens(text) >= member.budget_tokens
-        {
-            let note = format!(
-                "成员 {} 已达到 token 预算 {}，跳过本次派发",
-                member.display_name, member.budget_tokens
-            );
-            let _ = self.note(room.id, &note).await;
-            return Ok(AgentTurn::default());
         }
         let harness = Harness::by_id(&member.harness).ok_or_else(|| {
             AgentError::Validation(format!("unknown harness `{}`", member.harness))
@@ -670,38 +699,19 @@ impl RoomOrchestrator {
                 cwd.display()
             )));
         }
-        let spec = AgentLaunchSpec {
-            member_id: member.id,
-            model: member.model.clone(),
-            cwd: cwd.clone(),
-            role_prompt: member.role_prompt.clone(),
-            native_session_id: member.native_session_id.clone(),
-            timeout: default_timeout(),
-        };
-        let handle = harness.start(&spec).await?;
-        if interrupt {
-            let _ = harness.interrupt(&handle).await;
-        }
-        self.handles.lock().await.insert(member.id, handle.clone());
-        store::update_member_runtime(&self.db, member.id, "running", None, 0)
-            .await
-            .map_err(to_agent_io)?;
-        self.broadcast(
-            room.id,
-            "member_status",
-            json!({"member_id": member.id, "status": "running"}),
-        );
-
+        validate_repo_root(&repo.root)?;
+        let cwd = validate_worktree_path(&cwd, repo.worktree_root.as_ref())?;
         let mut prompt = text.to_string();
         let history = store::list_messages(&self.db, room.id, 20, None)
             .await
             .map_err(to_agent_io)?;
         if history.len() > 1 {
             let turns: Vec<HandoffTurn> = history
-                .iter()
+                .into_iter()
+                .filter(|m| !m.silent && Some(m.id) != parent_message_id)
                 .map(|m| HandoffTurn {
-                    role: m.role.clone(),
-                    content: m.content.clone(),
+                    role: m.role,
+                    content: m.content,
                 })
                 .collect();
             let lookup = format!("grep -R \"room:{}\" .", room.id);
@@ -715,6 +725,33 @@ impl RoomOrchestrator {
             prompt = format!("{ctx}\n\n{text}");
         }
 
+        let chars = prompt.chars().count() + member.role_prompt.chars().count();
+        if !budget_allows(&member, chars) {
+            let note = format!(
+                "成员 {} 已达到 token 预算 {}，跳过本次派发",
+                member.display_name, member.budget_tokens
+            );
+            let _ = self.note(room.id, &note).await;
+            return Ok(AgentTurn::default());
+        }
+        let spec = AgentLaunchSpec {
+            member_id: member.id,
+            model: member.model.clone(),
+            cwd: cwd.clone(),
+            role_prompt: member.role_prompt.clone(),
+            native_session_id: member.native_session_id.clone(),
+            timeout: default_timeout(),
+        };
+        let handle = harness.start(&spec).await?;
+        store::update_member_runtime(&self.db, member.id, "running", None, 0)
+            .await
+            .map_err(to_agent_io)?;
+        self.handles.lock().await.insert(member.id, handle.clone());
+        self.broadcast(
+            room.id,
+            "member_status",
+            json!({"member_id": member.id, "status": "running"}),
+        );
         let result = harness.prompt(&handle, &prompt).await;
         self.handles.lock().await.remove(&member.id);
 
@@ -748,7 +785,12 @@ impl RoomOrchestrator {
             member.id,
             status,
             session.as_deref(),
-            turn.usage.total(),
+            match turn.usage.total() {
+                0 if member.budget_tokens > 0 => {
+                    estimate_chars(chars) + estimate_tokens(&turn.text)
+                }
+                total => total,
+            },
         )
         .await
         .map_err(to_agent_io)?;
@@ -758,68 +800,39 @@ impl RoomOrchestrator {
             json!({"member_id": member.id, "status": "idle"}),
         );
 
+        if member.isolated_worktree.is_some() {
+            if let Err(err) = self.merge.aggregate_member(repo, room, &member).await {
+                let _ = self.note(room.id, &format!("强隔离汇总失败: {err}")).await;
+                return Err(err);
+            }
+        } else {
+            let locks = store::list_locks(&self.db, room.id)
+                .await
+                .map_err(to_agent_io)?;
+            let violations = boundary_violations(&cwd, &locks, member.id).await?;
+            if !violations.is_empty() {
+                let msg = format!(
+                    "文件所有权越界：成员 {} 修改了未声明所有权的文件: {}",
+                    member.display_name,
+                    violations.join(", ")
+                );
+                let _ = self.note(room.id, &msg).await;
+                turn.events.push(AgentEvent {
+                    kind: "boundary_violation".into(),
+                    text: msg,
+                });
+            }
+        }
         let silent = turn.text.contains("[[NO_REPLY]]");
         turn.text = turn.text.replace("[[NO_REPLY]]", "").trim().to_string();
         if turn.text.is_empty() {
             return Ok(turn);
         }
-
-        let locks = store::list_locks(&self.db, room.id)
-            .await
-            .map_err(to_agent_io)?;
-        match validate_repo_root(&repo.root).and_then(|root| {
-            std::fs::canonicalize(&cwd)
-                .map(|c| (root, c))
-                .map_err(|e| AgentError::Io(e.to_string()))
-        }) {
-            Ok((_root, canonical_cwd)) => {
-                match boundary_violations(&canonical_cwd, &locks, member.id).await {
-                    Ok(violations) if !violations.is_empty() => {
-                        let msg = format!(
-                            "文件所有权越界：成员 {} 修改了未声明所有权的文件: {}",
-                            member.display_name,
-                            violations.join(", ")
-                        );
-                        let _ = self.note(room.id, &msg).await;
-                        turn.events.push(AgentEvent {
-                            kind: "boundary_violation".into(),
-                            text: msg,
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(room_id = room.id, error = %err, "boundary check skipped")
-                    }
-                }
-            }
-            Err(err) => tracing::warn!(room_id = room.id, error = %err, "cwd validation skipped"),
-        }
-
-        if member.isolated_worktree.is_some() {
-            let room_cwd = PathBuf::from(&room.worktree_path);
-            let isolated_branch = crate::agents::worktree::isolated_branch_name(room.id, member.id);
-            match aggregate_isolated(
-                &PathBuf::from(&repo.root),
-                &room_cwd,
-                &cwd,
-                &isolated_branch,
-                &member.display_name,
-            )
-            .await
-            {
-                Ok(Some(conflict)) => {
-                    let _ = self
-                        .note(room.id, &format!("强隔离汇总冲突，需人工处理: {conflict}"))
-                        .await;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    let _ = self.note(room.id, &format!("强隔离汇总失败: {err}")).await;
-                }
-            }
-        }
-
-        let mentions = mentions_in_output(&turn.text, members);
+        let mentions = if silent {
+            Vec::new()
+        } else {
+            mentions_in_output(&turn.text, members)
+        };
         self.store_and_broadcast(
             room.id,
             Some(member.id),
@@ -833,6 +846,10 @@ impl RoomOrchestrator {
         .await
         .map_err(to_agent_io)?;
 
+        if silent {
+            turn.text.clear();
+            return Ok(turn);
+        }
         for (kind, content) in extract_memory_lines(&turn.text) {
             let item =
                 store::insert_memory(&self.db, room.id, &CreateMemoryInput { kind, content })
@@ -889,6 +906,14 @@ impl RoomOrchestrator {
     /// `@!` 插话：中断指定成员当前进程。
     pub async fn interrupt_member(&self, room_id: i64, member_id: i64) -> Result<(), AppError> {
         self.ensure_enabled().await?;
+        if store::get_member(&self.db, room_id, member_id)
+            .await?
+            .is_none()
+        {
+            return Err(AppError::Validation(
+                "member does not belong to room".into(),
+            ));
+        }
         let handle = self.handles.lock().await.get(&member_id).cloned();
         if let Some(h) = handle
             && let Some(harness) = Harness::by_id(&h.harness)
@@ -919,7 +944,10 @@ pub fn budget_allows(member: &RoomMember, incoming_chars: usize) -> bool {
     if member.budget_tokens <= 0 {
         return true;
     }
-    member.used_tokens + estimate_tokens(&"x".repeat(incoming_chars)) < member.budget_tokens
+    member
+        .used_tokens
+        .saturating_add(estimate_chars(incoming_chars))
+        < member.budget_tokens
 }
 
 pub fn now() -> i64 {
@@ -1027,6 +1055,28 @@ mod tests {
                 ("note".to_string(), "keep logs".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn relay_counts_each_pair_once_and_shares_the_round_cap() {
+        let mut budget = RelayBudget::default();
+        assert!(!budget.allow_pair(1, 1));
+        assert!(budget.allow_pair(1, 2));
+        assert!(budget.allow_pair(1, 2));
+        assert!(!budget.allow_pair(1, 2));
+        assert!(budget.allow_pair(2, 1));
+        for _ in 0..MAX_ROOM_ROUNDS {
+            assert!(budget.take_round());
+        }
+        assert!(!budget.take_round());
+    }
+
+    #[test]
+    fn silent_partial_and_empty_mentions_do_not_relay() {
+        let ms = members();
+        assert!(mentions_in_output("@Bob [[NO_REPLY]]", &ms).is_empty());
+        assert!(mentions_in_output("@! @Ali", &ms).is_empty());
+        assert!(!parse_directives("# A\nnot assigned", &ms).parallel);
     }
 
     #[test]

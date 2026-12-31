@@ -748,10 +748,105 @@ impl State {
     }
 }
 
-pub fn firewall_page() -> impl IntoElement {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UnifiedTab {
+    Firewall,
+    Network,
+}
+
+impl UnifiedTab {
+    fn available(self, firewall: bool, network: bool) -> Self {
+        match (firewall, network) {
+            (true, false) => Self::Firewall,
+            (false, true) => Self::Network,
+            _ => self,
+        }
+    }
+}
+
+/// 「网络与防火墙」：各自守卫；全部停用时两个页签分别提供恢复入口。
+pub fn unified_page(
+    network: crate::network_ui::NetState,
+    modules: crate::modules_ui::ModulesState,
+) -> impl IntoElement {
+    let firewall = modules.module_enabled("firewall");
+    let net = modules.module_enabled("network");
+    let requested = signal(UnifiedTab::Firewall);
+    let tab = computed(move || requested.get().available(firewall.get(), net.get()));
     let state = State::new();
-    state.load();
-    page_view(state)
+    let load_state = state;
+    effect(move || {
+        if firewall.get() {
+            load_state.load();
+        }
+    });
+
+    view()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .flex_col()
+        .child(
+            view().w_full().px(px(16.0)).pt(px(12.0)).child(
+                chip_group()
+                    .child(when(
+                        move || firewall.get() || !net.get(),
+                        move || {
+                            filter_chip(
+                                t!("nav.firewall"),
+                                move || tab.get() == UnifiedTab::Firewall,
+                                move || requested.set(UnifiedTab::Firewall),
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || net.get() || !firewall.get(),
+                        move || {
+                            filter_chip(
+                                t!("nav.network_overview"),
+                                move || tab.get() == UnifiedTab::Network,
+                                move || requested.set(UnifiedTab::Network),
+                            )
+                        },
+                    )),
+            ),
+        )
+        .child(
+            view()
+                .flex_1()
+                .w_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .flex_col()
+                .child(dynamic(move || {
+                    if let Some(pending) = modules.pending_view() {
+                        return pending.into_element();
+                    }
+                    match tab.get() {
+                        UnifiedTab::Firewall if firewall.get() => page_view(state).into_element(),
+                        UnifiedTab::Network if net.get() => {
+                            crate::network_ui::page_with_state(network.clone()).into_element()
+                        }
+                        disabled => {
+                            let slug = match disabled {
+                                UnifiedTab::Firewall => "firewall",
+                                UnifiedTab::Network => "network",
+                            };
+                            crate::modules_ui::module_disabled_card(
+                                modules.clone(),
+                                slug,
+                                move || {
+                                    requested.set(disabled);
+                                },
+                            )
+                            .into_element()
+                        }
+                    }
+                })),
+        )
 }
 
 fn page_view(state: State) -> View {
@@ -1778,6 +1873,17 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
 mod tests {
     use super::*;
     use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+
+    #[test]
+    fn unified_tabs_prefer_available_services_and_keep_both_recovery_paths() {
+        use UnifiedTab::{Firewall, Network};
+        for tab in [Firewall, Network] {
+            assert_eq!(tab.available(true, true), tab);
+            assert_eq!(tab.available(false, true), Network);
+            assert_eq!(tab.available(true, false), Firewall);
+            assert_eq!(tab.available(false, false), tab);
+        }
+    }
 
     #[test]
     fn editor_validates_and_trims_payload_before_submit() {

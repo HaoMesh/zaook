@@ -1,18 +1,20 @@
 //! 合并队列：按目标分支全局串行；门禁 `bash scripts/check.sh` 通过才 `--no-ff` 合并，
-//! 失败 `git reset --hard` 回滚并经 `notify.rs` 通知；支持人工审批与强隔离汇总。
+//! 门禁失败不修改主仓库，合并冲突由 merge_into_main 中止并经 `notify.rs` 通知。
 
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use serde_json::json;
 use tokio::sync::{Mutex, broadcast};
 
 use crate::{
     agents::{
-        model::{MergeJob, RoomEvent},
+        AgentError,
+        model::{AgentRepo, MergeJob, Room, RoomEvent, RoomMember},
         store,
         worktree::{
-            aggregate_isolated, current_branch, is_clean, isolated_branch_name,
-            isolated_worktree_path, merge_into_main, reset_hard, run_gate, validate_repo_root,
+            aggregate_isolated, boundary_violations, current_branch, head_commit, is_clean,
+            isolated_branch_name, merge_into_main, run_gate, validate_repo_root,
+            validate_worktree_path,
         },
     },
     auth::now_unix,
@@ -54,6 +56,56 @@ impl MergeQueue {
             .clone()
     }
 
+    pub(super) async fn aggregate_member(
+        &self,
+        repo: &AgentRepo,
+        room: &Room,
+        member: &RoomMember,
+    ) -> Result<(), AgentError> {
+        let lock = self.branch_lock(&room.base_branch).await;
+        let _guard = lock.lock().await;
+        self.aggregate_locked(repo, room, member).await
+    }
+
+    async fn aggregate_locked(
+        &self,
+        repo: &AgentRepo,
+        room: &Room,
+        member: &RoomMember,
+    ) -> Result<(), AgentError> {
+        let Some(path) = &member.isolated_worktree else {
+            return Ok(());
+        };
+        let root = validate_repo_root(&repo.root)?;
+        let room_cwd =
+            validate_worktree_path(room.worktree_path.as_ref(), repo.worktree_root.as_ref())?;
+        let cwd = validate_worktree_path(path.as_ref(), repo.worktree_root.as_ref())?;
+        let branch = isolated_branch_name(room.id, member.id);
+        if current_branch(&room_cwd).await? != room.branch || current_branch(&cwd).await? != branch
+        {
+            return Err(AgentError::Validation("unexpected worktree branch".into()));
+        }
+        let locks = store::list_locks(&self.db, room.id)
+            .await
+            .map_err(|err| AgentError::Io(err.to_string()))?;
+        let violations = boundary_violations(&cwd, &locks, member.id).await?;
+        if !violations.is_empty() {
+            return Err(AgentError::Validation(format!(
+                "文件所有权越界：成员 {} 修改了未声明所有权的文件: {}",
+                member.display_name,
+                violations.join(", ")
+            )));
+        }
+        if let Some(conflict) =
+            aggregate_isolated(&root, &room_cwd, &cwd, &branch, &member.display_name).await?
+        {
+            return Err(AgentError::Validation(format!(
+                "强隔离汇总冲突: {conflict}"
+            )));
+        }
+        Ok(())
+    }
+
     /// 入队：先汇总强隔离成员变更并确认房间 worktree 干净；按房间 `auto_merge` 决定是否自动执行。
     pub async fn enqueue(&self, room_id: i64) -> Result<MergeJob, AppError> {
         if !store::enabled(&self.db).await? {
@@ -74,6 +126,8 @@ impl MergeQueue {
             .await?
             .ok_or_else(|| AppError::Internal("missing repo".into()))?;
         let repo_root = validate_repo_root(&repo.root).map_err(AppError::from)?;
+        let lock = self.branch_lock(&room.base_branch).await;
+        let _guard = lock.lock().await;
         if store::has_active_merge_for_base(&self.db, &room.base_branch).await? {
             return Err(AppError::api(
                 axum::http::StatusCode::CONFLICT,
@@ -84,30 +138,14 @@ impl MergeQueue {
                 ),
             ));
         }
-        let room_cwd = PathBuf::from(&room.worktree_path);
+        let room_cwd =
+            validate_worktree_path(room.worktree_path.as_ref(), repo.worktree_root.as_ref())?;
         if !room_cwd.is_dir() {
             return Err(AppError::Validation("room worktree missing".into()));
         }
         let members = store::list_members(&self.db, room_id).await?;
-        for member in members.iter().filter(|m| m.isolated_worktree.is_some()) {
-            let iso_cwd = if let Some(iso) = member.isolated_worktree.clone() {
-                PathBuf::from(iso)
-            } else {
-                isolated_worktree_path(&repo.worktree_root, room.id, member.id)
-                    .map_err(AppError::from)?
-            };
-            if iso_cwd.is_dir() {
-                let branch = isolated_branch_name(room.id, member.id);
-                aggregate_isolated(
-                    &repo_root,
-                    &room_cwd,
-                    &iso_cwd,
-                    &branch,
-                    &member.display_name,
-                )
-                .await
-                .map_err(|e| AppError::Validation(format!("isolated aggregation failed: {e}")))?;
-            }
+        for member in &members {
+            self.aggregate_locked(&repo, &room, member).await?;
         }
         if !is_clean(&room_cwd).await.map_err(AppError::from)? {
             return Err(AppError::Validation(
@@ -161,7 +199,7 @@ impl MergeQueue {
         let Ok(Some(job)) = store::get_merge_job(&self.db, job_id).await else {
             return;
         };
-        if !matches!(job.status.as_str(), "queued" | "awaiting_approval") {
+        if job.status != "queued" {
             return;
         }
         let Ok(Some(room)) = store::get_room(&self.db, job.room_id).await else {
@@ -173,38 +211,59 @@ impl MergeQueue {
         let lock = self.branch_lock(&room.base_branch).await;
         let _guard = lock.lock().await;
 
-        let repo_root = PathBuf::from(&repo.root);
-        let worktree = PathBuf::from(&room.worktree_path);
-        let _ = store::update_merge_job(&self.db, job.id, "gating", None, None, false).await;
+        if let Err(err) =
+            store::update_merge_job(&self.db, job.id, "gating", None, None, false).await
+        {
+            tracing::warn!(job_id, %err, "merge claim failed");
+            return;
+        }
         self.broadcast(room.id, "merge", json!({"id": job.id, "status": "gating"}));
 
-        let gate = run_gate(&worktree, &repo.gate_command).await;
+        let gate = async {
+            let root = validate_repo_root(&repo.root)?;
+            let cwd =
+                validate_worktree_path(room.worktree_path.as_ref(), repo.worktree_root.as_ref())?;
+            if current_branch(&cwd).await? != room.branch || !is_clean(&cwd).await? {
+                return Err(AgentError::Validation(
+                    "room branch changed or dirty".into(),
+                ));
+            }
+            let head = head_commit(&cwd).await?;
+            let out = run_gate(&cwd, &repo.gate_command).await?;
+            if out.ok()
+                && (head_commit(&cwd).await? != head
+                    || current_branch(&cwd).await? != room.branch
+                    || !is_clean(&cwd).await?)
+            {
+                return Err(AgentError::Validation("room changed during gate".into()));
+            }
+            Ok((root, out))
+        }
+        .await;
         let gate_text = match &gate {
-            Ok(out) => format!(
+            Ok((_, out)) => format!(
                 "exit={}\n{}",
                 out.code,
                 crate::agents::orchestrator::truncate_utf8(&out.combined(), GATE_OUTPUT_LIMIT)
             ),
             Err(err) => format!("gate error: {err}"),
         };
-        let gate_ok = matches!(&gate, Ok(out) if out.ok());
-        let _ = store::update_merge_job(
-            &self.db,
-            job.id,
-            if gate_ok { "merging" } else { "rolled_back" },
-            Some(&gate_text),
-            if gate_ok { None } else { Some("gate failed") },
-            !gate_ok,
-        )
-        .await;
-
-        if !gate_ok {
-            let _ = reset_hard(&repo_root, "HEAD").await;
-            self.finish_failed(room.id, job.id, &repo.name, "门禁失败", &gate_text)
-                .await;
+        let repo_root = match gate {
+            Ok((root, out)) if out.ok() => root,
+            _ => {
+                self.finish_failed(&job, &repo.name, "门禁失败", &gate_text, &gate_text)
+                    .await;
+                return;
+            }
+        };
+        if let Err(err) =
+            store::update_merge_job(&self.db, job.id, "merging", Some(&gate_text), None, false)
+                .await
+        {
+            tracing::error!(job_id, %err, "cannot persist merge gate result");
             return;
         }
-
+        self.broadcast(room.id, "merge", json!({"id": job.id, "status": "merging"}));
         let msg = format!("merge: room {} ({})", room.name, room.branch);
         let merged = merge_into_main(&repo_root, &room.branch, &room.base_branch, &msg).await;
         match merged {
@@ -242,12 +301,11 @@ impl MergeQueue {
                 }
             }
             Err(err) => {
-                let _ = reset_hard(&repo_root, "HEAD").await;
                 self.finish_failed(
-                    room.id,
-                    job.id,
+                    &job,
                     &repo.name,
                     "合并冲突/失败",
+                    &gate_text,
                     &err.to_string(),
                 )
                 .await;
@@ -257,25 +315,33 @@ impl MergeQueue {
 
     async fn finish_failed(
         &self,
-        room_id: i64,
-        job_id: i64,
+        job: &MergeJob,
         repo_name: &str,
         reason: &str,
+        gate_text: &str,
         detail: &str,
     ) {
-        let job =
-            store::update_merge_job(&self.db, job_id, "rolled_back", None, Some(detail), true)
-                .await;
-        if let Ok(job) = job {
-            self.broadcast(
-                room_id,
-                "merge",
-                serde_json::to_value(&job).unwrap_or(json!({})),
-            );
+        let job_id = job.id;
+        let room_id = job.room_id;
+        let result = store::update_merge_job(
+            &self.db,
+            job_id,
+            "rolled_back",
+            Some(gate_text),
+            Some(detail),
+            true,
+        )
+        .await;
+        match result {
+            Ok(done) => self.broadcast(room_id, "merge", json!(done)),
+            Err(err) => {
+                tracing::error!(job_id, %err, "cannot persist merge failure");
+                return;
+            }
         }
         let title = format!("Agent 合并回滚：{repo_name}");
         let body = format!(
-            "队列 #{job_id} {reason}，已执行 git reset --hard 回滚。\n{}",
+            "队列 #{job_id} {reason}，未合并到目标分支。\n{}",
             crate::agents::orchestrator::truncate_utf8(detail, 1200)
         );
         let _ = store::insert_message(
@@ -330,7 +396,16 @@ impl MergeQueue {
                 job.status
             )));
         }
-        let job = store::update_merge_job(&self.db, job_id, "queued", None, None, false).await?;
+        let job = store::transition_merge_job(
+            &self.db,
+            job_id,
+            Some("awaiting_approval"),
+            "queued",
+            None,
+            None,
+            false,
+        )
+        .await?;
         self.broadcast(
             job.room_id,
             "merge",
@@ -392,19 +467,21 @@ impl MergeQueue {
         let room = store::get_room(&self.db, job.room_id)
             .await?
             .ok_or_else(|| AppError::Internal("missing room".into()))?;
-        if store::has_active_merge_for_base(&self.db, &room.base_branch).await? {
-            return Err(AppError::api(
-                axum::http::StatusCode::CONFLICT,
-                "merge_in_progress",
-                "another merge for this base branch is active",
-            ));
-        }
+        let lock = self.branch_lock(&room.base_branch).await;
+        let _guard = lock.lock().await;
         let status = if room.auto_merge {
             "queued"
         } else {
             "awaiting_approval"
         };
-        let job = store::update_merge_job(&self.db, job_id, status, None, None, false).await?;
+        let from = if job.status == "failed" {
+            "failed"
+        } else {
+            "rolled_back"
+        };
+        let job =
+            store::transition_merge_job(&self.db, job_id, Some(from), status, None, None, false)
+                .await?;
         self.broadcast(
             job.room_id,
             "merge",
@@ -424,14 +501,14 @@ impl MergeQueue {
     }
 }
 
-/// 供测试验证状态迁移的纯判定。
+/// 合并任务允许的状态迁移。
 pub fn can_transition(from: &str, to: &str) -> bool {
     match from {
         "queued" => matches!(to, "gating" | "failed"),
         "gating" => matches!(to, "merging" | "rolled_back"),
         "merging" => matches!(to, "merged" | "rolled_back"),
         "awaiting_approval" => matches!(to, "queued" | "failed"),
-        "failed" | "rolled_back" => to == "queued",
+        "failed" | "rolled_back" => matches!(to, "queued" | "awaiting_approval"),
         _ => false,
     }
 }

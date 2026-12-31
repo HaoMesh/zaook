@@ -112,7 +112,7 @@ enum Dialog {
 }
 
 #[derive(Clone, Copy)]
-struct SyslogState {
+pub(crate) struct SyslogState {
     owner: Owner,
     sources: Signal<Vec<Source>>,
     selected: Signal<usize>,
@@ -124,7 +124,7 @@ struct SyslogState {
 }
 
 impl SyslogState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             owner: Owner::current(),
             sources: signal(Vec::new()),
@@ -158,7 +158,7 @@ impl SyslogState {
             .with(|result| matches!(result, Results::Loading))
     }
 
-    fn load(self, refresh: bool) {
+    pub(crate) fn load(self, refresh: bool) {
         if self
             .results
             .with_untracked(|result| matches!(result, Results::Loading))
@@ -197,13 +197,13 @@ impl SyslogState {
     }
 }
 
-pub fn syslog_page(wide: Memo<bool>) -> impl IntoElement {
+pub(crate) fn syslog_page(wide: Memo<bool>) -> View {
     let state = SyslogState::new();
     state.load(true);
     page_view(state, wide)
 }
 
-fn page_view(state: SyslogState, wide: Memo<bool>) -> View {
+pub(crate) fn page_view(state: SyslogState, wide: Memo<bool>) -> View {
     let disabled = move || state.loading() || state.sources.with(Vec::is_empty);
     let source = button_secondary_state(
         move || {

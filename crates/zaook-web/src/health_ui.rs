@@ -1,0 +1,295 @@
+//! 健康中心：只读检查页，按权限展示有界证据与对应模块入口。
+use nsh_base::theme;
+use nsh_core::prelude::*;
+use serde::Deserialize;
+
+use crate::{
+    hub_ui::stamp,
+    icons::Icon,
+    ui::{Tone, icon_button, status_badge},
+    ui_layout::{action_group, empty_state, error_state, loading_state, page_shell, toolbar},
+};
+
+const API: &str = "/api/v1/health-center";
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct HealthCheck {
+    id: String,
+    title: String,
+    status: String,
+    detail: String,
+    checked_at: i64,
+}
+
+#[derive(Deserialize)]
+struct Report {
+    items: Vec<HealthCheck>,
+}
+
+#[derive(Clone, Copy)]
+struct HealthState {
+    owner: Owner,
+    items: Signal<Vec<HealthCheck>>,
+    loading: Signal<bool>,
+    error: Signal<Option<SharedString>>,
+    request_id: Signal<u64>,
+}
+
+impl HealthState {
+    fn new(owner: Owner) -> Self {
+        Self {
+            owner,
+            items: signal(Vec::new()),
+            loading: signal(true),
+            error: signal(None),
+            request_id: signal(0),
+        }
+    }
+
+    fn load(self) {
+        let request = self.request_id.get_untracked() + 1;
+        self.request_id.set(request);
+        self.loading.set(true);
+        crate::spawn_root(self.owner, async move {
+            match crate::api_get_authed::<Report>(API).await {
+                Ok(report) => {
+                    if self.request_id.get_untracked() == request {
+                        self.items.set(report.items);
+                        self.error.set(None);
+                    }
+                }
+                Err(error) => {
+                    if self.request_id.get_untracked() == request {
+                        self.error.set(Some(error.into()));
+                    }
+                }
+            }
+            if self.request_id.get_untracked() == request {
+                self.loading.set(false);
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Ok,
+    Warning,
+    Critical,
+    Disabled,
+    Unknown,
+}
+
+impl Status {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "ok" => Self::Ok,
+            "warning" => Self::Warning,
+            "critical" => Self::Critical,
+            "disabled" => Self::Disabled,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn tone(self) -> Tone {
+        match self {
+            Self::Ok => Tone::Success,
+            Self::Warning => Tone::Warning,
+            Self::Critical => Tone::Danger,
+            Self::Disabled | Self::Unknown => Tone::Muted,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "正常",
+            Self::Warning => "需关注",
+            Self::Critical => "异常",
+            Self::Disabled => "已停用",
+            Self::Unknown => "未知",
+        }
+    }
+}
+
+fn module_link(id: &str) -> Option<&'static str> {
+    match id {
+        "system.health.read" => Some("settings"),
+        "metrics.read" | "disk.usage.read" | "disk.inodes.read" => Some("monitor"),
+        "services.list" => Some("services"),
+        "backup.status.read" => Some("backups"),
+        "certificates.expiry.read" => Some("certificate"),
+        "apps.status.read" => Some("apps"),
+        "connections.status.read" => Some("connections"),
+        _ => None,
+    }
+}
+
+/// 用户可直接打开的模块页；分组来自检查 ID，不依赖后端返回的路径。
+fn check_row(item: HealthCheck) -> View {
+    let status = Status::parse(&item.status);
+    let badge = status_badge(status.label(), move || status.tone());
+    let slug = module_link(&item.id);
+    let jump = slug.map(|target| {
+        let target = target.to_string();
+        move || crate::navigate(&target)
+    });
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            text(item.title.clone())
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(item.detail.clone())
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(format!("检查于 {}", stamp(item.checked_at)))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    let mut row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_start()
+        .gap(px(10.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(200.0))
+                .flex_col()
+                .gap(px(4.0))
+                .child(body),
+        )
+        .child(view().flex_none().child(badge));
+    if let Some(press) = jump {
+        row = row.child(icon_button(
+            Icon::ChevronRight,
+            "打开对应模块".into(),
+            || false,
+            || false,
+            press,
+        ));
+    }
+    row
+}
+
+pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
+    let owner = Owner::current();
+    let state = HealthState::new(owner);
+    state.load();
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(12.0))
+        .child(toolbar(
+            text("仅显示已授权的只读检查，数值为当前样本与本地记录。")
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+            action_group().child(icon_button(
+                Icon::Refresh,
+                nsh_core::t!("common.refresh").to_string(),
+                || false,
+                move || state.loading.get(),
+                move || state.load(),
+            )),
+        ))
+        .child(dynamic(move || state.error.get().map(error_state)))
+        .child(dynamic(move || {
+            if state.loading.get() && state.items.with(|items| items.is_empty()) {
+                return loading_state(SharedString::from("正在采集健康状态…")).into_element();
+            }
+            let items = state.items.get();
+            if items.is_empty() {
+                return empty_state(
+                    SharedString::from("暂无可执行的检查"),
+                    Some("请为当前角色授予读取权限后刷新。".into()),
+                    None,
+                )
+                .into_element();
+            }
+            let (ok, warn, crit) = items.iter().fold((0, 0, 0), |(ok, warn, crit), item| {
+                match Status::parse(&item.status) {
+                    Status::Ok => (ok + 1, warn, crit),
+                    Status::Warning => (ok, warn + 1, crit),
+                    Status::Critical => (ok, warn, crit + 1),
+                    Status::Disabled | Status::Unknown => (ok, warn, crit),
+                }
+            });
+            let summary = format!("正常 {ok} · 需关注 {warn} · 异常 {crit}");
+            let cols = if wide.get() { 2 } else { 1 };
+            let mut groups: Vec<Vec<HealthCheck>> = vec![Vec::new(); cols];
+            for (index, item) in items.into_iter().enumerate() {
+                groups[index % cols].push(item);
+            }
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    text(summary)
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_start()
+                        .gap(px(12.0))
+                        .children(groups.into_iter().map(|group| {
+                            view()
+                                .flex_1()
+                                .min_w(px(260.0))
+                                .flex_col()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().card)
+                                .overflow_hidden()
+                                .children(group.into_iter().map(check_row))
+                        })),
+                )
+                .into_element()
+        }))
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col();
+    page_shell(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_labels_and_module_links_cover_known_checks() {
+        assert_eq!(Status::parse("ok").label(), "正常");
+        assert_eq!(Status::parse("critical").label(), "异常");
+        assert_eq!(Status::parse("unknown").label(), "未知");
+        assert_eq!(Status::parse("disabled").label(), "已停用");
+        assert_eq!(module_link("disk.inodes.read"), Some("monitor"));
+        assert_eq!(module_link("backup.status.read"), Some("backups"));
+        assert_eq!(module_link("connections.status.read"), Some("connections"));
+        assert_eq!(module_link("not.a.check"), None);
+    }
+}

@@ -88,6 +88,11 @@ enum Commands {
         #[arg(long)]
         restore_config: bool,
     },
+    /// 离线检查或重置数据库（重置前请停止服务）
+    Db {
+        #[command(subcommand)]
+        command: DbCommand,
+    },
     /// 检查配置、数据库完整性、目录权限及监听端口
     Check,
     /// 清除面板安全入口和 IP 白名单，重启服务生效
@@ -100,6 +105,18 @@ enum Commands {
         /// 新密码（至少 8 位）
         #[arg(long, value_name = "PASSWORD")]
         password: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DbCommand {
+    /// 只读检查数据库结构、完整性与外键
+    Check,
+    /// 归档当前数据库及 WAL 文件并初始化全新数据库
+    Reset {
+        /// 确认归档旧数据库并创建全新数据库
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -160,6 +177,10 @@ async fn main() {
     let failure = match &cli.command {
         Some(Commands::Backup { .. }) => "备份失败",
         Some(Commands::Restore { .. }) => "恢复失败",
+        Some(Commands::Db {
+            command: DbCommand::Reset { .. },
+        }) => "数据库重置失败",
+        Some(Commands::Db { .. }) => "数据库检查失败",
         Some(Commands::Check) => "[fail] 自检失败",
         _ => "zaook-server failed",
     };
@@ -211,9 +232,19 @@ async fn run(cli: Cli) -> Result<(), AppError> {
                 "恢复会覆盖现有数据，请加 --yes 确认".into(),
             ));
         }
-        Some(Commands::Backup { .. } | Commands::Restore { .. } | Commands::Check) => {
-            Config::load_readonly(cli.config.as_deref(), cli.data_dir.as_deref())?
+        Some(Commands::Db {
+            command: DbCommand::Reset { yes: false },
+        }) => {
+            return Err(AppError::Validation(
+                "重置数据库会替换当前数据库，请加 --yes 确认；原数据库会被归档保留".into(),
+            ));
         }
+        Some(
+            Commands::Backup { .. }
+            | Commands::Restore { .. }
+            | Commands::Check
+            | Commands::Db { .. },
+        ) => Config::load_readonly(cli.config.as_deref(), cli.data_dir.as_deref())?,
         _ => Config::load_or_init(cli.config.as_deref(), cli.data_dir.as_deref())?,
     };
     let cfg = &mut resolved.config;
@@ -238,6 +269,43 @@ async fn run(cli: Cli) -> Result<(), AppError> {
     api::PANEL_PORT.store(cfg.server.port, std::sync::atomic::Ordering::Relaxed);
 
     match cli.command {
+        Some(Commands::Db { command }) => {
+            let db_path = resolved.config.storage.db_path.clone();
+            match command {
+                DbCommand::Reset { yes } => {
+                    let summary = zaook_server::db::reset(db_path.clone(), yes).await?;
+                    match summary.archive {
+                        Some(archive) => println!(
+                            "数据库已重置；原数据库及 WAL 文件已归档保留：{}",
+                            archive.display()
+                        ),
+                        None => println!("数据库不存在，已初始化全新数据库：{}", db_path.display()),
+                    }
+                    if cfg!(debug_assertions) {
+                        let db = Db::open_async(db_path.clone()).await?;
+                        if db.ensure_dev_admin().await? {
+                            println!("开发环境已创建默认管理员：admin / passw0rd!");
+                        }
+                    }
+                    return Ok(());
+                }
+                DbCommand::Check => {
+                    let shown = db_path.clone();
+                    let report = tokio::task::spawn_blocking(move || {
+                        zaook_server::db::check_database(&db_path)
+                    })
+                    .await
+                    .map_err(|e| AppError::Internal(format!("db check task failed: {e}")))??;
+                    println!(
+                        "[ok] 数据库检查通过：{}（{} 字节，结构版本 {}）",
+                        shown.display(),
+                        report.size,
+                        report.schema_epoch
+                    );
+                    return Ok(());
+                }
+            }
+        }
         Some(Commands::Backup { output }) => {
             let size = backup::backup(&resolved, &output)?;
             println!(
@@ -297,6 +365,9 @@ async fn run(cli: Cli) -> Result<(), AppError> {
         created_default_config = resolved.using_defaults,
         "zaook-server booting"
     );
+    if cfg!(debug_assertions) && db.ensure_dev_admin().await? {
+        info!("开发环境已创建默认管理员 admin（密码 passw0rd!），仅 debug 构建生效");
+    }
 
     let journal = db.journal_mode().await.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "failed to read sqlite journal_mode during startup");

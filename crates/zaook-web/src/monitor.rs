@@ -498,7 +498,7 @@ pub struct Inner {
     pub error: Signal<Option<SharedString>>,
     connecting: Cell<bool>,
     owner: Owner,
-    started: Cell<bool>,
+    history_owner: Cell<Option<Owner>>,
     pub history_range: Signal<SharedString>,
     pub history: Signal<Vec<HistoryPoint>>,
     pub history_loading: Signal<bool>,
@@ -616,7 +616,7 @@ impl MonitorState {
                 error: signal::<Option<SharedString>>(None),
                 connecting: Cell::new(false),
                 owner: Owner::current(),
-                started: Cell::new(false),
+                history_owner: Cell::new(None),
                 history_range: signal::<SharedString>(SharedString::from("1h")),
                 history: signal::<Vec<HistoryPoint>>(Vec::new()),
                 history_loading: signal::<bool>(false),
@@ -973,11 +973,21 @@ impl MonitorState {
         self.refresh_alerts();
     }
 
-    pub fn ensure_history_started(&self) {
-        if self.started.get() {
+    fn start_history(&self) {
+        if self.history_owner.get().is_some() {
             return;
         }
-        self.started.set(true);
+        self.history_owner.set(Some(Owner::current()));
+        let state = self.clone();
+        cleanup(move || {
+            state.history_owner.set(None);
+            state.tab.set("live".into());
+            state.alert_open.set(false);
+            state.notify_open.set(false);
+            state.history_cfg_open.set(false);
+            state.rule_open.set(false);
+            state.channel_open.set(false);
+        });
         self.refresh_history_data();
         self.refresh_history_config(false);
         self.refresh_rules();
@@ -991,7 +1001,9 @@ impl MonitorState {
     #[cfg(target_arch = "wasm32")]
     fn schedule_history_poll(&self) {
         let st = self.clone();
-        let owner = self.owner;
+        let Some(owner) = self.history_owner.get() else {
+            return;
+        };
         owner.run(move || {
             set_timeout(std::time::Duration::from_secs(15), move || {
                 st.refresh_history_data();
@@ -1003,6 +1015,9 @@ impl MonitorState {
     }
 
     pub fn set_history_range(&self, range: &'static str) {
+        if self.history_owner.get().is_none() {
+            return;
+        }
         if self.history_range.get_untracked().as_ref() == range {
             return;
         }
@@ -1012,6 +1027,9 @@ impl MonitorState {
     }
 
     fn refresh_history_config(&self, apply_draft: bool) {
+        if self.history_owner.get().is_none() {
+            return;
+        }
         let st = self.clone();
         crate::spawn_root(self.owner, async move {
             if let Ok(cfg) =
@@ -1028,6 +1046,9 @@ impl MonitorState {
     }
 
     pub fn open_history_cfg_modal(&self) {
+        if self.history_owner.get().is_none() {
+            return;
+        }
         let cfg = self.history_config.get_untracked();
         self.history_cfg_interval
             .set(cfg.persist_interval_secs.to_string());
@@ -1083,6 +1104,9 @@ impl MonitorState {
     }
 
     pub fn open_alert_modal(&self) {
+        if self.history_owner.get().is_none() {
+            return;
+        }
         let cfg = self
             .alerts
             .get_untracked()
@@ -1458,6 +1482,9 @@ impl MonitorState {
     }
 
     fn refresh_rules(&self) {
+        if self.history_owner.get().is_none() {
+            return;
+        }
         let st = self.clone();
         st.rules_loading.set(true);
         crate::spawn_root(self.owner, async move {
@@ -1473,6 +1500,9 @@ impl MonitorState {
     }
 
     fn refresh_channels(&self) {
+        if self.history_owner.get().is_none() {
+            return;
+        }
         let st = self.clone();
         st.channels_loading.set(true);
         crate::spawn_root(self.owner, async move {
@@ -1488,6 +1518,9 @@ impl MonitorState {
     }
 
     pub fn refresh_events(&self) {
+        if self.history_owner.get().is_none() {
+            return;
+        }
         let st = self.clone();
         st.events_loading.set(true);
         let status = st.events_status.get_untracked().to_string();
@@ -1519,6 +1552,9 @@ impl MonitorState {
     }
 
     pub fn refresh_snapshots(&self) {
+        if self.history_owner.get().is_none() {
+            return;
+        }
         let st = self.clone();
         st.snapshots_loading.set(true);
         crate::spawn_root(self.owner, async move {
@@ -3983,7 +4019,7 @@ fn event_status_label(status: &str) -> String {
     }
 }
 
-fn tab_bar(state: MonitorState) -> View {
+fn tab_bar(state: MonitorState, history_enabled: Memo<bool>) -> View {
     let tab_signal = state.tab;
     let mut row = view()
         .w_full()
@@ -3993,6 +4029,9 @@ fn tab_bar(state: MonitorState) -> View {
         .items_center()
         .gap(px(6.0));
     for (key, label_key) in MONITOR_TABS {
+        if key != "live" && !history_enabled.get() {
+            continue;
+        }
         let click_state = state.clone();
         row = row.child(filter_chip(
             t!(label_key).to_string(),
@@ -5320,9 +5359,13 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
         )
 }
 
-pub fn monitor_page(state: MonitorState, wide: Memo<bool>) -> impl IntoElement {
+pub fn monitor_page_with_history(
+    state: MonitorState,
+    wide: Memo<bool>,
+    history_enabled: Memo<bool>,
+) -> impl IntoElement {
     state.ensure_connected();
-    state.ensure_history_started();
+    let hist_state = state.clone();
     let system = state.system;
     let latest = state.latest;
     let cpu_hist = state.cpu_hist;
@@ -5366,9 +5409,15 @@ pub fn monitor_page(state: MonitorState, wide: Memo<bool>) -> impl IntoElement {
                 )
             },
         ))
-        .child(alert_banner(alerts))
         .child(when(
-            move || notice.get().is_some(),
+            move || history_enabled.get(),
+            move || {
+                hist_state.start_history();
+                alert_banner(alerts)
+            },
+        ))
+        .child(when(
+            move || history_enabled.get() && notice.get().is_some(),
             move || {
                 inline_alert(
                     move || notice.get().map(|e| e.to_string()).unwrap_or_default(),
@@ -5395,12 +5444,12 @@ pub fn monitor_page(state: MonitorState, wide: Memo<bool>) -> impl IntoElement {
                 )
             },
         ))
-        .child(tab_bar(tab_state))
+        .child(dynamic(move || tab_bar(tab_state.clone(), history_enabled)))
         .child(when(
             move || tab.get().as_ref() == "live",
             move || {
                 let open_state = live_state.clone();
-                let hist_state = live_state.clone();
+                let history_panel = live_state.clone();
                 let snapshots_state = live_state.clone();
                 view()
                     .w_full()
@@ -5457,23 +5506,33 @@ pub fn monitor_page(state: MonitorState, wide: Memo<bool>) -> impl IntoElement {
                                 .child(trend_card(latest, mem_hist, "monitor.mem_trend", false))
                         },
                     ))
-                    .child(
-                        view()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(button_secondary_state(
-                                t!("monitor.alerts_button"),
-                                || false,
-                                move || open_state.open_alert_modal(),
-                            )),
-                    )
-                    .child(history_section(hist_state))
-                    .child(snapshots_card(snapshots_state))
+                    .child(when(
+                        move || history_enabled.get(),
+                        move || {
+                            let open_state = open_state.clone();
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .justify_end()
+                                .child(button_secondary_state(
+                                    t!("monitor.alerts_button"),
+                                    || false,
+                                    move || open_state.open_alert_modal(),
+                                ))
+                        },
+                    ))
+                    .child(when(
+                        move || history_enabled.get(),
+                        move || history_section(history_panel.clone()),
+                    ))
+                    .child(when(
+                        move || !history_enabled.get(),
+                        move || inline_alert(t!("monitor.monitor_disabled_hint"), || Tone::Warning),
+                    ))
+                    .child(when(
+                        move || history_enabled.get(),
+                        move || snapshots_card(snapshots_state.clone()),
+                    ))
                     .child(disks_card(latest))
                     .child(filesystems_card(latest))
                     .child(networks_card(latest))

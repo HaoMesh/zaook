@@ -27,8 +27,9 @@ use tokio::sync::broadcast;
 
 use crate::{
     agents::{
-        DEFAULT_GATE_COMMAND, DEFAULT_WORKTREE_ROOT, ENABLED_SETTING_KEY,
+        DEFAULT_GATE_COMMAND, ENABLED_SETTING_KEY,
         adapter::{AgentAdapter, Harness, probe_all},
+        default_worktree_root,
         merge_queue::MergeQueue,
         model::{
             AgentStatusData, ClaimLockInput, CreateMemberInput, CreateMemoryInput, CreateRepoInput,
@@ -44,20 +45,13 @@ use crate::{
             validate_repo_root,
         },
     },
-    api::{AppState, authenticate_ws},
-    audit::write_audit,
+    api::{AppState, authenticate_ws, json_body},
     auth::{
         authenticate, client_ip, has_role_permission, resolve_role_permissions, scoped_permission,
     },
     error::AppError,
+    hub_common::now_unix,
 };
-
-fn now_ts() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
 
 struct AgentsRuntime {
     orchestrator: RoomOrchestrator,
@@ -196,20 +190,17 @@ impl AgentAccess {
         detail: Value,
         started: Instant,
     ) {
-        if let Err(e) = write_audit(
+        crate::hub::write_audit(
             &self.state.db,
             &self.actor,
             &self.ip,
             action,
             target,
             result,
-            &detail,
+            detail,
             started.elapsed().as_millis() as i64,
         )
-        .await
-        {
-            tracing::error!(error = %e, action, "failed to write agent audit");
-        }
+        .await;
     }
 
     fn failed(&self, err: &AppError) -> Value {
@@ -246,16 +237,6 @@ macro_rules! agent_handler {
         }
         outcome.map(|data| Json(json!({"data": data})))
     }};
-}
-
-fn json_body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, AppError> {
-    payload.map(|Json(v)| v).map_err(|_| {
-        AppError::api(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            rust_i18n::t!("errors.bad_request").to_string(),
-        )
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -336,7 +317,7 @@ async fn create_repo(
             }
             let root = validate_repo_root(&body.root).map_err(AppError::from)?;
             let worktree_root = if body.worktree_root.trim().is_empty() {
-                DEFAULT_WORKTREE_ROOT.to_string()
+                default_worktree_root(&root.to_string_lossy())
             } else {
                 body.worktree_root.trim().to_string()
             };
@@ -424,7 +405,7 @@ async fn create_room(
                 format!(
                     "agents/room-{}-{}",
                     slug.trim_matches('-'),
-                    now_ts() % 100000
+                    now_unix() % 100000
                 )
             } else {
                 body.branch.trim().to_string()
@@ -466,7 +447,7 @@ async fn create_room(
                                 input.base_branch,
                                 input.mode,
                                 i64::from(input.auto_merge),
-                                now_ts()
+                                now_unix()
                             ],
                         )?;
                         Ok((c.last_insert_rowid(),))
@@ -1143,12 +1124,13 @@ async fn handoff_preview(
     let room = store::get_room(&state.db, id)
         .await?
         .ok_or_else(|| AppError::api(StatusCode::NOT_FOUND, "room_not_found", "room not found"))?;
-    let history = store::list_messages(&state.db, id, 30, None).await?;
+    let history = store::list_messages(&state.db, id, 20, None).await?;
     let turns: Vec<HandoffTurn> = history
-        .iter()
+        .into_iter()
+        .filter(|m| !m.silent)
         .map(|m| HandoffTurn {
-            role: m.role.clone(),
-            content: m.content.clone(),
+            role: m.role,
+            content: m.content,
         })
         .collect();
     let ctx = build_handoff_context(
@@ -1251,17 +1233,10 @@ async fn handle_room_ws(
 mod tests {
     use super::*;
     use std::{net::SocketAddr, path::Path as FsPath, process::Command, time::Duration};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
-    };
 
     use crate::{
-        api_router,
-        auth::{now_unix, sha256_hex},
-        config::Config,
         db::Db,
-        metrics::MetricsHub,
+        hub_common::{request_json, sha256_hex, spawn_test_app},
     };
 
     const SESSION: &str = "Cookie: zaook_session=session\r\nX-CSRF-Token: csrf\r\n";
@@ -1285,7 +1260,7 @@ mod tests {
             "zaook-agent-api-{}-{}-{}",
             name,
             std::process::id(),
-            now_ts()
+            now_unix()
         ));
         let repo = base.join("repo");
         let wt = base.join("worktrees");
@@ -1319,43 +1294,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut cfg = Config::default();
-        cfg.storage.db_path = db_path;
-        let state = AppState::new(cfg, "zaook.toml".into(), db, MetricsHub::new())
+        let (state, addr) = spawn_test_app(db, "zaook.toml", db_path).await;
+        // 多 Agent 协作作为可选模块默认关闭；这些用例验证模块启用后的工作台行为。
+        state
+            .modules
+            .change(&state, "agents", crate::modules::Change::Enable)
             .await
             .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let router = api_router(state.clone());
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
         (state, addr)
-    }
-
-    async fn request(
-        addr: SocketAddr,
-        method: &str,
-        path: &str,
-        auth: &str,
-        body: &str,
-        expected: u16,
-    ) -> Value {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        let req = format!(
-            "{method} /api/v1{path} HTTP/1.1\r\nHost: localhost\r\n{auth}\
-             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(req.as_bytes()).await.unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        let (head, data) = response.split_once("\r\n\r\n").unwrap();
-        assert!(
-            head.starts_with(&format!("HTTP/1.1 {expected} ")),
-            "{method} {path}: {response}"
-        );
-        serde_json::from_str(data).unwrap()
     }
 
     #[tokio::test]
@@ -1364,11 +1310,11 @@ mod tests {
         let (state, addr) = spawn_app(wt.join("zaook.db")).await;
 
         // 未授权拒绝；默认关闭。
-        request(addr, "GET", "/agents/status", "", "", 401).await;
-        let status = request(addr, "GET", "/agents/status", SESSION, "", 200).await;
+        request_json(addr, "GET", "/agents/status", "", "", 401).await;
+        let status = request_json(addr, "GET", "/agents/status", SESSION, "", 200).await;
         assert_eq!(status["data"]["enabled"], false);
 
-        let enabled = request(
+        let enabled = request_json(
             addr,
             "POST",
             "/agents/enabled",
@@ -1380,7 +1326,7 @@ mod tests {
         assert_eq!(enabled["data"]["enabled"], true);
 
         // 路径白名单拒绝逃逸仓库。
-        let bad = request(
+        let bad = request_json(
             addr,
             "POST",
             "/agents/repos",
@@ -1398,7 +1344,7 @@ mod tests {
             "gate_command": "bash scripts/check.sh",
         })
         .to_string();
-        let created = request(addr, "POST", "/agents/repos", SESSION, &repo_body, 200).await;
+        let created = request_json(addr, "POST", "/agents/repos", SESSION, &repo_body, 200).await;
         let repo_id = created["data"]["id"].as_i64().unwrap();
         assert!(created["data"]["gate_command"] == "bash scripts/check.sh");
 
@@ -1410,13 +1356,13 @@ mod tests {
             "auto_merge": true,
         })
         .to_string();
-        let room = request(addr, "POST", "/agents/rooms", SESSION, &room_body, 200).await;
+        let room = request_json(addr, "POST", "/agents/rooms", SESSION, &room_body, 200).await;
         let room_id = room["data"]["id"].as_i64().unwrap();
         let room_wt = PathBuf::from(room["data"]["worktree_path"].as_str().unwrap());
         assert!(room_wt.is_dir());
         assert!(room_wt.join(".git").exists());
 
-        let wt_status = request(
+        let wt_status = request_json(
             addr,
             "GET",
             &format!("/agents/rooms/{room_id}/worktree"),
@@ -1427,7 +1373,7 @@ mod tests {
         .await;
         assert_eq!(wt_status["data"]["clean"], true);
 
-        let history = request(
+        let history = request_json(
             addr,
             "GET",
             &format!("/agents/rooms/{room_id}/messages?limit=20"),
@@ -1438,7 +1384,7 @@ mod tests {
         .await;
         assert_eq!(history["data"]["total"], 0);
 
-        let posted = request(
+        let posted = request_json(
             addr,
             "POST",
             &format!("/agents/rooms/{room_id}/messages"),
@@ -1458,7 +1404,7 @@ mod tests {
         git(&room_wt, &["add", "-A"]);
         git(&room_wt, &["commit", "-q", "-m", "add failing gate"]);
 
-        let queued = request(
+        let queued = request_json(
             addr,
             "POST",
             &format!("/agents/rooms/{room_id}/merge"),
@@ -1470,7 +1416,7 @@ mod tests {
         let job_id = queued["data"]["id"].as_i64().unwrap();
         let mut final_status = String::new();
         for _ in 0..40 {
-            let job = request(
+            let job = request_json(
                 addr,
                 "GET",
                 &format!("/agents/merge/{job_id}"),
@@ -1497,7 +1443,7 @@ mod tests {
         assert_eq!(final_status, "rolled_back");
         assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head_before);
 
-        let deleted = request(
+        let deleted = request_json(
             addr,
             "DELETE",
             &format!("/agents/rooms/{room_id}"),
@@ -1523,7 +1469,7 @@ mod tests {
     async fn rejects_unauthorized_delete_and_unknown_harness() {
         let (repo, wt) = fresh_repo("authz");
         let (_, addr) = spawn_app(wt.join("zaook.db")).await;
-        request(
+        request_json(
             addr,
             "POST",
             "/agents/enabled",
@@ -1538,13 +1484,13 @@ mod tests {
             "worktree_root": wt.to_string_lossy(),
         })
         .to_string();
-        let created = request(addr, "POST", "/agents/repos", SESSION, &repo_body, 200).await;
+        let created = request_json(addr, "POST", "/agents/repos", SESSION, &repo_body, 200).await;
         let repo_id = created["data"]["id"].as_i64().unwrap();
         let room_body =
             json!({"repo_id": repo_id, "name": "demo", "branch": "feat/demo"}).to_string();
-        let room = request(addr, "POST", "/agents/rooms", SESSION, &room_body, 200).await;
+        let room = request_json(addr, "POST", "/agents/rooms", SESSION, &room_body, 200).await;
         let room_id = room["data"]["id"].as_i64().unwrap();
-        let unknown = request(
+        let unknown = request_json(
             addr,
             "POST",
             &format!("/agents/rooms/{room_id}/members"),
@@ -1561,7 +1507,7 @@ mod tests {
     async fn merge_gate_pass_auto_merge_and_manual_approval() {
         let (repo, wt) = fresh_repo("merge-pass");
         let (_, addr) = spawn_app(wt.join("zaook.db")).await;
-        request(
+        request_json(
             addr,
             "POST",
             "/agents/enabled",
@@ -1577,7 +1523,7 @@ mod tests {
             "gate_command": "bash scripts/check.sh",
         })
         .to_string();
-        let created = request(addr, "POST", "/agents/repos", SESSION, &repo_body, 200).await;
+        let created = request_json(addr, "POST", "/agents/repos", SESSION, &repo_body, 200).await;
         let repo_id = created["data"]["id"].as_i64().unwrap();
 
         let room_body = json!({
@@ -1588,7 +1534,7 @@ mod tests {
             "auto_merge": true,
         })
         .to_string();
-        let room = request(addr, "POST", "/agents/rooms", SESSION, &room_body, 200).await;
+        let room = request_json(addr, "POST", "/agents/rooms", SESSION, &room_body, 200).await;
         let room_id = room["data"]["id"].as_i64().unwrap();
         let cwd = PathBuf::from(room["data"]["worktree_path"].as_str().unwrap());
         let scripts = cwd.join("scripts");
@@ -1597,7 +1543,7 @@ mod tests {
         git(&cwd, &["add", "-A"]);
         git(&cwd, &["commit", "-q", "-m", "passing gate"]);
 
-        let queued = request(
+        let queued = request_json(
             addr,
             "POST",
             &format!("/agents/rooms/{room_id}/merge"),
@@ -1609,7 +1555,7 @@ mod tests {
         let job_id = queued["data"]["id"].as_i64().unwrap();
         let mut status = String::new();
         for _ in 0..60 {
-            let job = request(
+            let job = request_json(
                 addr,
                 "GET",
                 &format!("/agents/merge/{job_id}"),
@@ -1640,14 +1586,14 @@ mod tests {
             "auto_merge": false,
         })
         .to_string();
-        let manual = request(addr, "POST", "/agents/rooms", SESSION, &manual_body, 200).await;
+        let manual = request_json(addr, "POST", "/agents/rooms", SESSION, &manual_body, 200).await;
         let manual_id = manual["data"]["id"].as_i64().unwrap();
         let manual_cwd = PathBuf::from(manual["data"]["worktree_path"].as_str().unwrap());
         std::fs::write(manual_cwd.join("note.txt"), "reviewed\n").unwrap();
         git(&manual_cwd, &["add", "-A"]);
         git(&manual_cwd, &["commit", "-q", "-m", "manual change"]);
 
-        let pending = request(
+        let pending = request_json(
             addr,
             "POST",
             &format!("/agents/rooms/{manual_id}/merge"),
@@ -1660,7 +1606,7 @@ mod tests {
         assert_eq!(pending["data"]["status"], "awaiting_approval");
         assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head_after_auto);
 
-        request(
+        request_json(
             addr,
             "POST",
             &format!("/agents/merge/{pending_id}/approve"),
@@ -1671,7 +1617,7 @@ mod tests {
         .await;
         let mut approved_status = String::new();
         for _ in 0..60 {
-            let job = request(
+            let job = request_json(
                 addr,
                 "GET",
                 &format!("/agents/merge/{pending_id}"),

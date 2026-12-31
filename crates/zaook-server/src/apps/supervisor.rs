@@ -1,4 +1,5 @@
-//! 模块运行时监督器：确保内置面板应用停用时真实释放后台采集与会话资源，启用时按需拉起。
+//! 模块运行时监督器：实时指标采集始终运行，`monitor` 模块只控制历史持久化与告警；
+//! 其余内置模块停用时真实释放后台采集与会话资源，启用时按需拉起。
 
 use std::sync::{Arc, Mutex};
 
@@ -7,18 +8,18 @@ use tokio::{sync::watch, task::JoinHandle};
 use crate::{db::Db, metrics::MetricsHub};
 
 #[derive(Default)]
-struct MonitorRuntime {
+struct CollectorRuntime {
     stop_tx: Option<watch::Sender<bool>>,
     handle: Option<JoinHandle<()>>,
 }
 
 /// 统一托管可选内置模块的后台任务生命周期。
 ///
-/// 停用模块时不再仅仅隐藏路由，而是同步终止其后台采集任务与活跃会话，
-/// 避免在 1C1G 低配环境下持续消耗 CPU/内存。
+/// 实时指标属于核心能力，采集任务不随 `monitor` 停用而终止；停用 `monitor`
+/// 仅关闭历史持久化与告警触发，避免在 1C1G 低配环境下持续写库。
 #[derive(Clone, Default)]
 pub struct ModuleSupervisor {
-    monitor: Arc<Mutex<MonitorRuntime>>,
+    collector: Arc<Mutex<CollectorRuntime>>,
 }
 
 impl ModuleSupervisor {
@@ -26,18 +27,15 @@ impl ModuleSupervisor {
         Self::default()
     }
 
-    /// 按当前模块启用状态初始化后台运行时（仅在 `monitor` 启用时拉起采集器）。
+    /// 同步模块状态：确保实时采集任务已启动，并按 `monitor` 启停切换持久化与告警。
     pub fn sync_monitor(&self, enabled: bool, hub: MetricsHub, db: Db) {
-        if enabled {
-            self.start_monitor(hub, db);
-        } else {
-            self.stop_monitor();
-        }
+        hub.set_monitor_enabled(enabled);
+        self.start_collector(hub, db);
     }
 
-    /// 启动监控后台采样任务；若已在运行则幂等跳过。
-    pub fn start_monitor(&self, hub: MetricsHub, db: Db) {
-        let mut guard = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+    /// 启动实时指标采集任务；若已在运行则幂等跳过。
+    pub fn start_collector(&self, hub: MetricsHub, db: Db) {
+        let mut guard = self.collector.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = guard.handle.as_ref()
             && !handle.is_finished()
         {
@@ -49,9 +47,9 @@ impl ModuleSupervisor {
         guard.handle = Some(handle);
     }
 
-    /// 停止监控后台采样任务并回收句柄。
-    pub fn stop_monitor(&self) {
-        let mut guard = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+    /// 停止实时指标采集任务并回收句柄。
+    pub fn stop_collector(&self) {
+        let mut guard = self.collector.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = guard.stop_tx.take() {
             let _ = tx.send(true);
         }
@@ -60,9 +58,9 @@ impl ModuleSupervisor {
         }
     }
 
-    /// 监控采集器是否处于活跃运行状态（用于健康检查与测试验证）。
-    pub fn is_monitor_running(&self) -> bool {
-        let guard = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+    /// 实时采集任务是否处于活跃运行状态（用于健康检查与测试验证）。
+    pub fn is_collector_running(&self) -> bool {
+        let guard = self.collector.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .handle
             .as_ref()
@@ -72,34 +70,51 @@ impl ModuleSupervisor {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{path::Path, time::Duration};
 
     use super::*;
 
     #[tokio::test]
-    async fn monitor_supervisor_starts_and_stops_cleanly_without_leaks() {
+    async fn realtime_collector_runs_while_monitor_only_controls_persistence() {
         let db = Db::open(Path::new(":memory:")).unwrap();
         let hub = MetricsHub::new();
         let supervisor = ModuleSupervisor::new();
 
-        assert!(!supervisor.is_monitor_running());
+        assert!(!supervisor.is_collector_running());
 
-        supervisor.sync_monitor(true, hub.clone(), db.clone());
-        assert!(supervisor.is_monitor_running());
+        // monitor 关闭时实时采集仍启动并产出样本。
+        supervisor.sync_monitor(false, hub.clone(), db.clone());
+        assert!(supervisor.is_collector_running());
+        assert!(!hub.monitor_enabled());
+        for _ in 0..100 {
+            if !hub.snapshot().samples.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!hub.snapshot().samples.is_empty());
 
         // 幂等重复启动不会替换或泄露已有句柄
-        supervisor.start_monitor(hub.clone(), db.clone());
-        assert!(supervisor.is_monitor_running());
+        supervisor.sync_monitor(true, hub.clone(), db.clone());
+        assert!(hub.monitor_enabled());
+        assert!(supervisor.is_collector_running());
+        supervisor.start_collector(hub.clone(), db.clone());
+        assert!(supervisor.is_collector_running());
 
+        // 停用 monitor 不终止实时采集，仅关闭历史持久化与告警
         supervisor.sync_monitor(false, hub.clone(), db.clone());
-        assert!(!supervisor.is_monitor_running());
+        assert!(!hub.monitor_enabled());
+        assert!(supervisor.is_collector_running());
+
+        supervisor.stop_collector();
+        assert!(!supervisor.is_collector_running());
 
         // 连续多次启停保持稳定
         for _ in 0..3 {
-            supervisor.start_monitor(hub.clone(), db.clone());
-            assert!(supervisor.is_monitor_running());
-            supervisor.stop_monitor();
-            assert!(!supervisor.is_monitor_running());
+            supervisor.start_collector(hub.clone(), db.clone());
+            assert!(supervisor.is_collector_running());
+            supervisor.stop_collector();
+            assert!(!supervisor.is_collector_running());
         }
     }
 }

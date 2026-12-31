@@ -16,18 +16,25 @@ pub mod audit;
 pub mod auth;
 pub mod backup;
 pub mod backup_center;
+mod bot_runtime;
+mod bots;
 pub mod certificate;
 pub mod config;
+mod connections;
 pub mod cron;
 pub mod database;
 pub mod db;
 pub mod diskscan;
 pub mod docker;
 pub mod error;
+pub mod events;
 pub mod ext_auth;
 pub mod files;
 pub mod firewall;
 pub mod ftp;
+mod health_center;
+mod hub;
+mod hub_common;
 pub mod mail;
 pub mod mailagg;
 pub mod metrics;
@@ -45,11 +52,14 @@ pub mod syslog;
 pub mod tasks;
 pub mod terminal;
 pub mod toolbox;
+mod tooling;
+mod triggers;
 pub mod website;
 
 rust_i18n::i18n!("locales", fallback = "zh-CN");
 
 pub fn api_router(state: api::AppState) -> Router {
+    mailagg::ensure_worker(&state);
     let api_routes = Router::new()
         .route("/health", get(api::health))
         .route("/auth/status", get(api::auth_status))
@@ -207,6 +217,13 @@ pub fn api_router(state: api::AppState) -> Router {
         .merge(resource_scope::routes())
         .merge(ext_auth::routes())
         .merge(toolbox::routes())
+        .merge(agents::routes())
+        .merge(connections::routes())
+        .merge(health_center::routes())
+        .merge(bots::routes())
+        .merge(tooling::routes())
+        .merge(triggers::routes())
+        .merge(events::routes())
         .fallback(api::api_not_found)
         .layer(middleware::from_fn_with_state(
             state.modules.clone(),
@@ -223,7 +240,6 @@ pub fn api_router(state: api::AppState) -> Router {
         )
         .route("/modules/{id}/check", post(api::check_module))
         .merge(apps::api::routes())
-        .merge(agents::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::rbac_guard,

@@ -21,9 +21,8 @@ pub enum AppId {
     Services,
     Cron,
     Logs,
-    Syslog,
+    Agents,
     Docker,
-    Network,
     Website,
     Certificate,
     Database,
@@ -33,12 +32,17 @@ pub enum AppId {
     Ftp,
     Backups,
     Toolbox,
+    HealthCenter,
+    Connections,
+    Bots,
+    Approvals,
+    Connectors,
     Modules,
     Settings,
 }
 
 impl AppId {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 25] = [
         Self::Overview,
         Self::Monitor,
         Self::Files,
@@ -46,9 +50,8 @@ impl AppId {
         Self::Services,
         Self::Cron,
         Self::Logs,
-        Self::Syslog,
+        Self::Agents,
         Self::Docker,
-        Self::Network,
         Self::Website,
         Self::Certificate,
         Self::Database,
@@ -58,6 +61,11 @@ impl AppId {
         Self::Ftp,
         Self::Backups,
         Self::Toolbox,
+        Self::HealthCenter,
+        Self::Connections,
+        Self::Bots,
+        Self::Approvals,
+        Self::Connectors,
         Self::Modules,
         Self::Settings,
     ];
@@ -77,24 +85,38 @@ impl AppId {
         match page {
             Page::Overview => Self::Overview,
             Page::Monitor | Page::Processes => Self::Monitor,
+            Page::AgentRooms
+            | Page::AgentMerges
+            | Page::AgentRepos
+            | Page::AgentProviders
+            | Page::AgentSettings => Self::Agents,
+            Page::MailInbox
+            | Page::MailDrafts
+            | Page::MailOutbox
+            | Page::MailSent
+            | Page::MailTrash
+            | Page::MailAccounts
+            | Page::MailLocal => Self::Mail,
             Page::Files => Self::Files,
             Page::Terminal => Self::Terminal,
             Page::Services => Self::Services,
             Page::Cron => Self::Cron,
             Page::Logs => Self::Logs,
-            Page::Syslog => Self::Syslog,
             Page::Docker => Self::Docker,
-            Page::Network => Self::Network,
+            Page::Firewall => Self::Firewall,
             Page::Website => Self::Website,
             Page::Certificate => Self::Certificate,
             Page::Database => Self::Database,
-            Page::Firewall => Self::Firewall,
             Page::Ssh => Self::Ssh,
-            Page::Mail => Self::Mail,
             Page::Ftp => Self::Ftp,
             Page::Backups => Self::Backups,
             Page::Toolbox => Self::Toolbox,
-            Page::Apps | Page::Agents => Self::Modules,
+            Page::HealthCenter => Self::HealthCenter,
+            Page::Connections => Self::Connections,
+            Page::Bots => Self::Bots,
+            Page::Approvals => Self::Approvals,
+            Page::Connectors => Self::Connectors,
+            Page::Apps => Self::Modules,
             Page::Settings => Self::Settings,
         }
     }
@@ -103,23 +125,27 @@ impl AppId {
         match self {
             Self::Overview => Page::Overview,
             Self::Monitor => Page::Monitor,
+            Self::Agents => Page::AgentRooms,
             Self::Files => Page::Files,
             Self::Terminal => Page::Terminal,
             Self::Services => Page::Services,
             Self::Cron => Page::Cron,
             Self::Logs => Page::Logs,
-            Self::Syslog => Page::Syslog,
             Self::Docker => Page::Docker,
-            Self::Network => Page::Network,
             Self::Website => Page::Website,
             Self::Certificate => Page::Certificate,
             Self::Database => Page::Database,
             Self::Firewall => Page::Firewall,
             Self::Ssh => Page::Ssh,
-            Self::Mail => Page::Mail,
+            Self::Mail => Page::MailInbox,
             Self::Ftp => Page::Ftp,
             Self::Backups => Page::Backups,
             Self::Toolbox => Page::Toolbox,
+            Self::HealthCenter => Page::HealthCenter,
+            Self::Connections => Page::Connections,
+            Self::Bots => Page::Bots,
+            Self::Approvals => Page::Approvals,
+            Self::Connectors => Page::Connectors,
             Self::Modules => Page::Apps,
             Self::Settings => Page::Settings,
         }
@@ -129,7 +155,7 @@ impl AppId {
         match self {
             Self::Terminal => (520.0, 340.0),
             Self::Files => (760.0, 480.0),
-            Self::Docker | Self::Network => (680.0, 440.0),
+            Self::Docker => (680.0, 440.0),
             _ => (560.0, 380.0),
         }
     }
@@ -151,9 +177,8 @@ impl AppId {
             Self::Services => "services",
             Self::Cron => "cron",
             Self::Logs => "logs",
-            Self::Syslog => "syslogs",
+            Self::Agents => "agents",
             Self::Docker => "docker",
-            Self::Network => "network",
             Self::Website => "website",
             Self::Certificate => "certificate",
             Self::Database => "database",
@@ -163,6 +188,11 @@ impl AppId {
             Self::Ftp => "ftp",
             Self::Backups => "backups",
             Self::Toolbox => "toolbox",
+            Self::HealthCenter => "health-center",
+            Self::Connections => "connections",
+            Self::Bots => "bots",
+            Self::Approvals => "approvals",
+            Self::Connectors => "connectors",
             Self::Modules => "modules",
             Self::Settings => "settings",
         }
@@ -177,9 +207,8 @@ impl AppId {
             "services" => Self::Services,
             "cron" => Self::Cron,
             "logs" => Self::Logs,
-            "syslogs" => Self::Syslog,
+            "agents" => Self::Agents,
             "docker" => Self::Docker,
-            "network" => Self::Network,
             "website" => Self::Website,
             "certificate" => Self::Certificate,
             "database" => Self::Database,
@@ -189,6 +218,11 @@ impl AppId {
             "ftp" => Self::Ftp,
             "backups" => Self::Backups,
             "toolbox" => Self::Toolbox,
+            "health-center" => Self::HealthCenter,
+            "connections" => Self::Connections,
+            "bots" => Self::Bots,
+            "approvals" => Self::Approvals,
+            "connectors" => Self::Connectors,
             "modules" => Self::Modules,
             "settings" => Self::Settings,
             _ => return None,
@@ -587,15 +621,20 @@ mod tests {
         assert_eq!(AppId::Ssh.storage_key(), Page::Ssh.slug());
         assert_eq!(AppId::from_storage_key("ssh"), Some(AppId::Ssh));
         assert!(!Page::Ssh.is_core());
-        assert!(AppId::ALL.contains(&AppId::Syslog));
-        assert_eq!(AppId::Syslog.to_page(), Page::from_url("#/syslogs"));
-        assert_eq!(AppId::Syslog.storage_key(), Page::Syslog.slug());
-        assert_eq!(AppId::from_storage_key("syslogs"), Some(AppId::Syslog));
-        assert!(!Page::Syslog.is_core());
+        assert!(AppId::ALL.contains(&AppId::Agents));
+        assert_eq!(AppId::Agents.to_page(), Page::from_url("#/agents"));
+        assert_eq!(
+            AppId::from_storage_key(AppId::Agents.storage_key()),
+            Some(AppId::Agents)
+        );
+        assert_eq!(AppId::from_storage_key("agents"), Some(AppId::Agents));
         assert!(AppId::ALL.contains(&AppId::Mail));
         assert_eq!(AppId::Mail.to_page(), Page::from_url("#/mail"));
-        assert_eq!(AppId::Mail.storage_key(), Page::Mail.slug());
-        assert!(!Page::Mail.is_core());
+        assert_eq!(
+            AppId::from_storage_key(AppId::Mail.storage_key()),
+            Some(AppId::Mail)
+        );
+        assert!(!Page::MailInbox.is_core());
         for app in AppId::ALL {
             assert_eq!(AppId::from_page(app.to_page()), app);
         }
@@ -621,7 +660,7 @@ mod tests {
         let first = state.windows()[0].id;
         state.minimize(first);
         assert_eq!(
-            state.open(AppId::Network, VIEWPORT),
+            state.open(AppId::Mail, VIEWPORT),
             Err(DesktopError::WindowLimitReached { max: 8 })
         );
         assert_eq!(state.open(AppId::Overview, VIEWPORT), Ok(first));
@@ -629,10 +668,10 @@ mod tests {
         assert_eq!(state.windows().len(), 8);
         assert!(state.close(first));
         assert!(!state.close(first));
-        let new_id = state.open(AppId::Network, VIEWPORT).unwrap();
+        let new_id = state.open(AppId::Mail, VIEWPORT).unwrap();
         assert_ne!(new_id, first);
         assert_eq!(state.windows().len(), 8);
-        assert!(state.is_focused(AppId::Network));
+        assert!(state.is_focused(AppId::Mail));
     }
 
     #[test]

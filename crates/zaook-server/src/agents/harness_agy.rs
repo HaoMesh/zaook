@@ -9,11 +9,14 @@ use crate::agents::{
     AGENT_TIMEOUT_SECS, AgentError,
     adapter::{
         AdapterCapabilities, AgentAdapter, AgentEvent, AgentHandle, AgentLaunchSpec, AgentTurn,
-        HarnessProbe, Usage, extract_text, extract_usage, kill_child, parse_json_line, run_cli,
+        HarnessProbe, Usage, configured_program, extract_text, extract_usage, kill_child,
+        parse_json_line, probe_command, run_cli,
     },
 };
 
-pub const DEFAULT_MODEL: &str = "gemini-pro-orchestrator-neon";
+fn binary() -> String {
+    configured_program("ZAOOK_AGY_BIN", "agy")
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct AgyAdapter;
@@ -25,15 +28,16 @@ impl AgyAdapter {
 
     /// 固定参数集，禁止 shell 拼接；`--dangerously-skip-permissions` 仅用于已注册仓库 cwd。
     pub fn build_argv(model: &str) -> Vec<String> {
-        vec![
-            "agy".into(),
-            "-p".into(),
-            "--model".into(),
-            model.to_string(),
+        let mut argv = vec![binary(), "-p".into()];
+        if !model.trim().is_empty() {
+            argv.extend(["--model".into(), model.trim().to_owned()]);
+        }
+        argv.extend([
             "--output-format".into(),
             "stream-json".into(),
             "--dangerously-skip-permissions".into(),
-        ]
+        ]);
+        argv
     }
 }
 
@@ -79,24 +83,6 @@ pub fn consume_line(line: &str, turn: &mut AgentTurn, usage: &mut Usage) {
     }
 }
 
-async fn run_probe_argv(argv: &[&str]) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new(argv[0]);
-    cmd.args(&argv[1..])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    crate::agents::sandbox::apply(&mut cmd, 10);
-    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
-        .await
-        .map_err(|_| "probe timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 impl AgentAdapter for AgyAdapter {
     fn harness_id(&self) -> &'static str {
         "agy"
@@ -112,7 +98,8 @@ impl AgentAdapter for AgyAdapter {
     }
 
     async fn probe(&self) -> HarnessProbe {
-        let version = match run_probe_argv(&["agy", "--version"]).await {
+        let binary = binary();
+        let version = match probe_command(&[&binary, "--version"]).await {
             Ok(text) => text.lines().next().unwrap_or("").trim().to_string(),
             Err(_) => {
                 return HarnessProbe {
@@ -120,16 +107,16 @@ impl AgentAdapter for AgyAdapter {
                     available: false,
                     version: String::new(),
                     models: Vec::new(),
-                    binary: "agy".into(),
+                    binary,
                 };
             }
         };
         let mut models = Vec::new();
         for cmd in [
-            &["agy", "models", "list"][..],
-            &["agy", "--list-models"][..],
+            &[binary.as_str(), "models", "list"][..],
+            &[binary.as_str(), "--list-models"][..],
         ] {
-            if let Ok(text) = run_probe_argv(cmd).await {
+            if let Ok(text) = probe_command(cmd).await {
                 for line in text.lines() {
                     let trimmed = line.trim().trim_start_matches(['-', '*', ' ']);
                     if trimmed.len() > 2
@@ -147,15 +134,12 @@ impl AgentAdapter for AgyAdapter {
                 }
             }
         }
-        if models.is_empty() {
-            models.push(DEFAULT_MODEL.into());
-        }
         HarnessProbe {
             id: "agy".into(),
             available: true,
             version,
             models,
-            binary: "agy".into(),
+            binary,
         }
     }
 
@@ -174,12 +158,7 @@ impl AgentAdapter for AgyAdapter {
     }
 
     async fn prompt(&self, handle: &AgentHandle, text: &str) -> Result<AgentTurn, AgentError> {
-        let model = if handle.spec.model.trim().is_empty() {
-            DEFAULT_MODEL
-        } else {
-            handle.spec.model.as_str()
-        };
-        let argv = Self::build_argv(model);
+        let argv = Self::build_argv(&handle.spec.model);
         let mut full_prompt = String::new();
         if !handle.spec.role_prompt.trim().is_empty() {
             full_prompt.push_str("[ROLE]\n");
@@ -213,9 +192,8 @@ mod tests {
     fn argv_is_fixed_and_shell_free() {
         let argv = AgyAdapter::build_argv("gemini-pro-orchestrator-neon");
         assert_eq!(
-            argv,
-            vec![
-                "agy",
+            &argv[1..],
+            &[
                 "-p",
                 "--model",
                 "gemini-pro-orchestrator-neon",

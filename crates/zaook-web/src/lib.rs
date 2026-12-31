@@ -5,11 +5,15 @@
 
 mod agents_ui;
 mod app_icons;
+mod approvals_ui;
 mod apps_ui;
 mod auth_pages;
 mod backup_ui;
+mod bot_ui;
 mod certificate_ui;
 mod command_ui;
+mod connections_ui;
+mod connectors_ui;
 mod cron_ui;
 mod database_ui;
 mod desktop_ui;
@@ -17,7 +21,10 @@ mod docker_ui;
 mod files_ui;
 mod firewall_ui;
 mod ftp_ui;
+mod health_ui;
+mod hub_ui;
 mod icons;
+mod logs_ui;
 mod mail_ui;
 mod modules_ui;
 mod monitor;
@@ -26,6 +33,7 @@ mod ops_ui;
 mod pages;
 mod process_ui;
 mod rbac_ui;
+mod sidebar_ui;
 mod ssh_ui;
 mod syslog_ui;
 mod task_ui;
@@ -39,7 +47,7 @@ mod workspace_ui;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use nsh_base::{button, dialog, theme};
+use nsh_base::{button, dialog, menu, menu_item, menu_separator, theme};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::platform::{Appearance, Locale};
 use nsh_core::prelude::*;
@@ -55,20 +63,19 @@ use crate::auth_pages::{
 use crate::cron_ui::{CronState, cron_overlays, cron_page};
 use crate::desktop_ui::{AppId, Desktop, DesktopState, RenderPage};
 use crate::modules_ui::{ModulesState, module_disabled_card};
-use crate::monitor::{MonitorState, monitor_page};
+use crate::monitor::MonitorState;
 use crate::ops_ui::{OpsState, ops_overlays, services_page};
 use crate::pages::{
     AccountCardState, AuditPageState, PasswordCardState, SessionsCardState, TotpSetupData,
-    UserListData, UsersCardState, audit_logs_page, overview_page, placeholder_page, settings_page,
+    UserListData, UsersCardState, overview_page, placeholder_page, settings_page,
 };
 use crate::rbac_ui::{
     ApiKeyConfirm, ApiKeyCreated, ApiKeyItem, ApiKeyListData, ApiKeysCardState, LoginLogItem,
     LoginLogListData, LoginLogsCardState, PermissionListData, PermissionPoint, RoleItem,
     RoleListData, RolesCardState, SettingsRbacState,
 };
-use crate::ui::{
-    SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, Tone, nav_item, section_label, status_badge,
-};
+use crate::sidebar_ui::{SidebarState, nav_all_pages, sidebar_panel};
+use crate::ui::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, Tone, status_badge};
 
 #[native_module("zaook-web/native")]
 fn native(registry: &mut Registry) {
@@ -688,58 +695,84 @@ impl ThemeMode {
 // 页面 / 路由
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Page {
     Overview,
     Monitor,
+    HealthCenter,
+    Connections,
+    Bots,
+    Approvals,
+    Connectors,
+    AgentRooms,
+    AgentMerges,
+    AgentRepos,
+    AgentProviders,
+    AgentSettings,
+    MailInbox,
+    MailDrafts,
+    MailOutbox,
+    MailSent,
+    MailTrash,
+    MailAccounts,
+    MailLocal,
     Processes,
     Files,
     Terminal,
     Services,
     Cron,
     Logs,
-    Syslog,
     Docker,
-    Network,
     Website,
     Certificate,
     Database,
     Firewall,
     Ssh,
-    Mail,
     Ftp,
     Backups,
     Toolbox,
     Apps,
-    Agents,
     Settings,
 }
 
 impl Page {
-    fn slug(self) -> &'static str {
+    pub(crate) fn slug(self) -> &'static str {
         match self {
             Self::Overview => "overview",
             Self::Monitor => "monitor",
+            Self::HealthCenter => "health-center",
+            Self::Connections => "connections",
+            Self::Bots => "bots",
+            Self::Approvals => "approvals",
+            Self::Connectors => "connectors",
+            Self::AgentRooms => "agents/rooms",
+            Self::AgentMerges => "agents/merges",
+            Self::AgentRepos => "agents/repos",
+            Self::AgentProviders => "agents/providers",
+            Self::AgentSettings => "agents/settings",
+            Self::MailInbox => "mail/inbox",
+            Self::MailDrafts => "mail/drafts",
+            Self::MailOutbox => "mail/outbox",
+            Self::MailSent => "mail/sent",
+            Self::MailTrash => "mail/trash",
+            Self::MailAccounts => "mail/accounts",
+            Self::MailLocal => "mail/local",
             Self::Processes => "processes",
             Self::Files => "files",
             Self::Terminal => "terminal",
             Self::Services => "services",
             Self::Cron => "cron",
             Self::Logs => "logs",
-            Self::Syslog => "syslogs",
             Self::Docker => "docker",
-            Self::Network => "network",
             Self::Website => "website",
             Self::Certificate => "certificate",
             Self::Database => "database",
             Self::Firewall => "firewall",
             Self::Ssh => "ssh",
-            Self::Mail => "mail",
             Self::Ftp => "ftp",
             Self::Backups => "backups",
             Self::Toolbox => "toolbox",
             Self::Apps => "apps",
-            Self::Agents => "agents",
             Self::Settings => "settings",
         }
     }
@@ -747,7 +780,20 @@ impl Page {
     fn is_core(self) -> bool {
         matches!(
             self,
-            Self::Overview | Self::Logs | Self::Apps | Self::Settings
+            Self::Overview
+                | Self::Monitor
+                | Self::HealthCenter
+                | Self::Connections
+                | Self::Bots
+                | Self::Approvals
+                | Self::Connectors
+                | Self::Logs
+                | Self::Files
+                | Self::Processes
+                | Self::Services
+                | Self::Cron
+                | Self::Apps
+                | Self::Settings
         )
     }
 
@@ -755,26 +801,39 @@ impl Page {
         let frag = url.split('#').nth(1).unwrap_or("").trim_start_matches('/');
         match frag {
             "monitor" => Self::Monitor,
+            "health-center" => Self::HealthCenter,
+            "connections" => Self::Connections,
+            "bots" => Self::Bots,
+            "approvals" => Self::Approvals,
+            "connectors" => Self::Connectors,
+            "agents" | "agents/rooms" => Self::AgentRooms,
+            "agents/merges" => Self::AgentMerges,
+            "agents/repos" => Self::AgentRepos,
+            "agents/providers" => Self::AgentProviders,
+            "agents/settings" => Self::AgentSettings,
+            "mail" | "mail/inbox" => Self::MailInbox,
+            "mail/drafts" => Self::MailDrafts,
+            "mail/outbox" => Self::MailOutbox,
+            "mail/sent" => Self::MailSent,
+            "mail/trash" => Self::MailTrash,
+            "mail/accounts" => Self::MailAccounts,
+            "mail/local" => Self::MailLocal,
             "processes" => Self::Processes,
             "files" => Self::Files,
             "terminal" => Self::Terminal,
             "services" => Self::Services,
             "cron" => Self::Cron,
-            "logs" => Self::Logs,
-            "syslogs" => Self::Syslog,
+            "logs" | "syslog" | "syslogs" => Self::Logs,
+            "network" | "firewall" => Self::Firewall,
             "docker" => Self::Docker,
-            "network" => Self::Network,
             "website" => Self::Website,
             "certificate" => Self::Certificate,
             "database" => Self::Database,
-            "firewall" => Self::Firewall,
             "ssh" => Self::Ssh,
-            "mail" => Self::Mail,
             "ftp" => Self::Ftp,
             "backups" => Self::Backups,
             "toolbox" => Self::Toolbox,
             "apps" | "modules" => Self::Apps,
-            "agents" => Self::Agents,
             "settings" => Self::Settings,
             _ => Self::Overview,
         }
@@ -792,26 +851,39 @@ impl Page {
         match self {
             Self::Overview => "pages.overview.title",
             Self::Monitor => "pages.monitor.title",
+            Self::HealthCenter
+            | Self::Connections
+            | Self::Bots
+            | Self::Approvals
+            | Self::Connectors => self.nav_key(),
+            Self::AgentRooms => "nav.agent_rooms",
+            Self::AgentMerges => "nav.agent_merges",
+            Self::AgentRepos => "nav.agent_repos",
+            Self::AgentProviders => "nav.agent_providers",
+            Self::AgentSettings => "nav.agent_settings",
+            Self::MailInbox => "nav.mail_inbox",
+            Self::MailDrafts => "nav.mail_drafts",
+            Self::MailOutbox => "nav.mail_outbox",
+            Self::MailSent => "nav.mail_sent",
+            Self::MailTrash => "nav.mail_trash",
+            Self::MailAccounts => "nav.mail_accounts",
+            Self::MailLocal => "nav.mail_local",
             Self::Processes => "pages.processes.title",
             Self::Files => "pages.files.title",
             Self::Terminal => "pages.terminal.title",
             Self::Services => "pages.services.title",
             Self::Cron => "pages.cron.title",
-            Self::Logs => "pages.logs.title",
-            Self::Syslog => "pages.syslog.title",
+            Self::Logs => "nav.logs",
             Self::Docker => "pages.docker.title",
-            Self::Network => "pages.network.title",
             Self::Website => "pages.website.title",
             Self::Certificate => "pages.certificate.title",
             Self::Database => "pages.database.title",
-            Self::Firewall => "pages.firewall.title",
+            Self::Firewall => "nav.firewall",
             Self::Ssh => "pages.ssh.title",
-            Self::Mail => "pages.mail.title",
             Self::Ftp => "pages.ftp.title",
             Self::Backups => "pages.backups.title",
             Self::Toolbox => "pages.toolbox.title",
             Self::Apps => "pages.apps.title",
-            Self::Agents => "pages.agents.title",
             Self::Settings => "pages.settings.title",
         }
     }
@@ -820,83 +892,122 @@ impl Page {
         match self {
             Self::Overview => "pages.overview.subtitle",
             Self::Monitor => "pages.monitor.subtitle",
+            Self::HealthCenter => "pages.health_center.subtitle",
+            Self::Connections => "pages.connections.subtitle",
+            Self::Bots => "pages.bots.subtitle",
+            Self::Approvals => "pages.approvals.subtitle",
+            Self::Connectors => "pages.connectors.subtitle",
+            Self::AgentRooms
+            | Self::AgentMerges
+            | Self::AgentRepos
+            | Self::AgentProviders
+            | Self::AgentSettings => "pages.agents.subtitle",
+            Self::MailInbox
+            | Self::MailDrafts
+            | Self::MailOutbox
+            | Self::MailSent
+            | Self::MailTrash
+            | Self::MailAccounts
+            | Self::MailLocal => "pages.mail.subtitle",
             Self::Processes => "pages.processes.subtitle",
             Self::Files => "pages.files.subtitle",
             Self::Terminal => "pages.terminal.subtitle",
             Self::Services => "pages.services.subtitle",
             Self::Cron => "pages.cron.subtitle",
             Self::Logs => "pages.logs.subtitle",
-            Self::Syslog => "pages.syslog.subtitle",
             Self::Docker => "pages.docker.subtitle",
-            Self::Network => "pages.network.subtitle",
             Self::Website => "pages.website.subtitle",
             Self::Certificate => "pages.certificate.subtitle",
             Self::Database => "pages.database.subtitle",
             Self::Firewall => "pages.firewall.subtitle",
             Self::Ssh => "pages.ssh.subtitle",
-            Self::Mail => "pages.mail.subtitle",
             Self::Ftp => "pages.ftp.subtitle",
             Self::Backups => "pages.backups.subtitle",
             Self::Toolbox => "pages.toolbox.subtitle",
             Self::Apps => "pages.apps.subtitle",
-            Self::Agents => "pages.agents.subtitle",
             Self::Settings => "pages.settings.subtitle",
         }
     }
 
-    fn nav_key(self) -> &'static str {
+    pub(crate) fn nav_key(self) -> &'static str {
         match self {
             Self::Overview => "nav.overview",
             Self::Monitor => "nav.monitor",
+            Self::HealthCenter => "nav.health_center",
+            Self::Connections => "nav.connections",
+            Self::Bots => "nav.bots",
+            Self::Approvals => "nav.approvals",
+            Self::Connectors => "nav.connectors",
+            Self::AgentRooms => "nav.agent_rooms",
+            Self::AgentMerges => "nav.agent_merges",
+            Self::AgentRepos => "nav.agent_repos",
+            Self::AgentProviders => "nav.agent_providers",
+            Self::AgentSettings => "nav.agent_settings",
+            Self::MailInbox => "nav.mail_inbox",
+            Self::MailDrafts => "nav.mail_drafts",
+            Self::MailOutbox => "nav.mail_outbox",
+            Self::MailSent => "nav.mail_sent",
+            Self::MailTrash => "nav.mail_trash",
+            Self::MailAccounts => "nav.mail_accounts",
+            Self::MailLocal => "nav.mail_local",
             Self::Processes => "nav.processes",
             Self::Files => "nav.files",
             Self::Terminal => "nav.terminal",
             Self::Services => "nav.services",
             Self::Cron => "nav.cron",
             Self::Logs => "nav.logs",
-            Self::Syslog => "nav.syslog",
             Self::Docker => "nav.docker",
-            Self::Network => "nav.network",
             Self::Website => "nav.website",
             Self::Certificate => "nav.certificate",
             Self::Database => "nav.database",
             Self::Firewall => "nav.firewall",
             Self::Ssh => "nav.ssh",
-            Self::Mail => "nav.mail",
             Self::Ftp => "nav.ftp",
             Self::Backups => "nav.backups",
             Self::Toolbox => "nav.toolbox",
             Self::Apps => "nav.apps",
-            Self::Agents => "nav.agents",
             Self::Settings => "nav.settings",
         }
     }
 
-    fn icon(self) -> crate::icons::Icon {
+    pub(crate) fn icon(self) -> crate::icons::Icon {
         use crate::icons::Icon;
         match self {
             Self::Overview => Icon::Overview,
             Self::Monitor => Icon::Monitor,
+            Self::HealthCenter => Icon::PieChart,
+            Self::Connections => Icon::Link,
+            Self::Bots => Icon::Processes,
+            Self::Approvals => Icon::Shield,
+            Self::Connectors => Icon::GridLarge,
+            Self::AgentRooms
+            | Self::AgentMerges
+            | Self::AgentRepos
+            | Self::AgentProviders
+            | Self::AgentSettings => Icon::Modules,
+            Self::MailInbox
+            | Self::MailDrafts
+            | Self::MailOutbox
+            | Self::MailSent
+            | Self::MailTrash
+            | Self::MailAccounts
+            | Self::MailLocal => Icon::Mail,
             Self::Processes => Icon::Processes,
             Self::Files => Icon::Files,
             Self::Terminal => Icon::Terminal,
             Self::Services => Icon::Services,
             Self::Cron => Icon::Cron,
             Self::Logs => Icon::Logs,
-            Self::Syslog => Icon::Syslog,
             Self::Docker => Icon::Docker,
-            Self::Network => Icon::Network,
             Self::Website => Icon::Website,
             Self::Certificate => Icon::Shield,
             Self::Database => Icon::Database,
             Self::Firewall => Icon::Firewall,
             Self::Ssh => Icon::Ssh,
-            Self::Mail => Icon::Mail,
             Self::Ftp => Icon::Folder,
             Self::Backups => Icon::FileArchive,
             Self::Toolbox => Icon::PackageOpen,
             Self::Apps => Icon::Modules,
-            Self::Agents => Icon::Modules,
             Self::Settings => Icon::Settings,
         }
     }
@@ -949,39 +1060,6 @@ pub(crate) fn navigate(slug: &str) {
         }
     }
 }
-
-pub(crate) const NAV_GROUPS: [(&str, &[Page]); 8] = [
-    (
-        "nav.section_core",
-        &[Page::Overview, Page::Monitor, Page::Processes],
-    ),
-    (
-        "nav.section_ops",
-        &[
-            Page::Files,
-            Page::Services,
-            Page::Cron,
-            Page::Toolbox,
-            Page::Backups,
-        ],
-    ),
-    (
-        "nav.section_security",
-        &[
-            Page::Network,
-            Page::Firewall,
-            Page::Terminal,
-            Page::Ssh,
-            Page::Syslog,
-            Page::Logs,
-        ],
-    ),
-    ("nav.section_container", &[Page::Docker]),
-    ("nav.section_web", &[Page::Website, Page::Certificate]),
-    ("nav.section_data", &[Page::Database, Page::Mail, Page::Ftp]),
-    ("nav.section_system", &[Page::Apps, Page::Settings]),
-    ("nav.section_agent", &[Page::Agents]),
-];
 
 fn hash_of(url: &str) -> String {
     match url.find('#') {
@@ -1036,150 +1114,6 @@ fn health_label(health: Option<&HealthData>) -> String {
 // ---------------------------------------------------------------------------
 // 侧边栏
 // ---------------------------------------------------------------------------
-
-fn brand_logo() -> View {
-    view()
-        .w(px(28.0))
-        .h(px(28.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(8.0))
-        .bg(move || theme().sidebar_primary)
-        .child(
-            text("z")
-                .text_size(px(15.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(move || theme().sidebar_primary_foreground),
-        )
-}
-
-fn sidebar_panel(
-    collapsed: Signal<bool>,
-    active: Signal<Page>,
-    mobile_open: Signal<bool>,
-    current_url: Signal<SharedString>,
-) -> View {
-    let mut nav_children: Vec<AnyElement> = Vec::new();
-    for (group_key, pages) in NAV_GROUPS {
-        nav_children.push(section_label(nsh_core::t!(group_key), collapsed).into_element());
-        for &p in pages {
-            nav_children.push(
-                nav_item(
-                    nsh_core::t!(p.nav_key()),
-                    p.icon(),
-                    move || active.get() == p,
-                    collapsed,
-                    move || go(p, active, mobile_open, current_url),
-                )
-                .into_element(),
-            );
-        }
-    }
-
-    view()
-        .h_full()
-        .flex_none()
-        .overflow_hidden()
-        .flex_col()
-        .bg(move || theme().sidebar)
-        .border_r_1()
-        .border_color(move || theme().sidebar_border)
-        .w(move || {
-            px(if collapsed.get() {
-                SIDEBAR_COLLAPSED_WIDTH
-            } else {
-                SIDEBAR_WIDTH
-            })
-        })
-        // Brand row: the logo itself toggles the sidebar between expanded and rail.
-        .child(
-            view()
-                .h(px(56.0))
-                .px(px(10.0))
-                .flex_row()
-                .items_center()
-                .child(when(
-                    move || collapsed.get(),
-                    move || {
-                        button()
-                            .w_full()
-                            .h(px(40.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.0))
-                            .hover(move |s| s.bg(move || theme().sidebar_accent))
-                            .active(|s| s.opacity(0.85))
-                            .accessibility_label(nsh_core::t!("nav.expand"))
-                            .on_press(move || collapsed.set(false))
-                            .child(brand_logo())
-                    },
-                ))
-                .child(when(
-                    move || !collapsed.get(),
-                    move || {
-                        button()
-                            .w_full()
-                            .h(px(40.0))
-                            .px(px(4.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.0))
-                            .rounded(px(8.0))
-                            .hover(move |s| s.bg(move || theme().sidebar_accent))
-                            .active(|s| s.opacity(0.85))
-                            .accessibility_label(nsh_core::t!("nav.collapse"))
-                            .on_press(move || collapsed.set(true))
-                            .child(brand_logo())
-                            .child(
-                                view()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .child(
-                                        text(nsh_core::t!("app.name"))
-                                            .text_size(px(15.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(move || theme().sidebar_foreground),
-                                    )
-                                    .child(
-                                        text(nsh_core::t!("app.subtitle"))
-                                            .text_size(px(10.0))
-                                            .text_color(move || theme().muted_foreground),
-                                    ),
-                            )
-                    },
-                )),
-        )
-        // Navigation
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .py(px(6.0))
-                    .children(nav_children),
-            ),
-        )
-        // Footer (hidden while collapsed to icon rail)
-        .child(when(
-            move || !collapsed.get(),
-            move || {
-                view()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .border_t_1()
-                    .border_color(move || theme().sidebar_border)
-                    .child(
-                        text(move || {
-                            nsh_core::t!("nav.footer", version = env!("CARGO_PKG_VERSION"))
-                        })
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                    )
-            },
-        ))
-}
 
 // ---------------------------------------------------------------------------
 // 顶栏
@@ -1267,50 +1201,15 @@ fn topbar(
                 .text_color(move || theme().foreground)
                 .into_element(),
         ))
-        .child(when(
-            move || desktop.get(),
-            move || {
-                topbar_action(
-                    nsh_core::t!("desktop_ui.mode_switch_desktop"),
-                    move || desk.switch_mode(true),
-                    icons::icon(icons::Icon::System)
-                        .w(px(15.0))
-                        .h(px(15.0))
-                        .text_color(move || theme().foreground)
-                        .into_element(),
-                )
-            },
-        ))
-        .child(topbar_action(
-            nsh_core::t!("common.toggle_theme"),
+        .child(topbar_account_menu(
+            compact,
+            desktop,
+            desk,
+            theme_mode,
+            auth_username,
+            logout_busy,
             on_cycle_theme,
-            theme_icon(theme_mode),
-        ))
-        .child(when(
-            move || auth_username.get().is_some(),
-            move || {
-                text(move || {
-                    auth_username
-                        .get()
-                        .map(|name| name.to_string())
-                        .unwrap_or_default()
-                })
-                .max_w(px(110.0))
-                .truncate()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().foreground)
-            },
-        ))
-        .child(topbar_action_with(
-            nsh_core::t!("auth.logout"),
             on_logout,
-            icons::icon(icons::Icon::LogOut)
-                .w(px(15.0))
-                .h(px(15.0))
-                .text_color(move || theme().destructive)
-                .into_element(),
-            move || logout_busy.get(),
         ))
 }
 
@@ -1319,15 +1218,6 @@ fn topbar_action(
     label: String,
     on_press: impl Fn() + 'static,
     glyph: AnyElement,
-) -> impl IntoElement {
-    topbar_action_with(label, on_press, glyph, || false)
-}
-
-fn topbar_action_with(
-    label: String,
-    on_press: impl Fn() + 'static,
-    glyph: AnyElement,
-    disabled: impl Fn() -> bool + 'static,
 ) -> impl IntoElement {
     button()
         .h(px(30.0))
@@ -1342,11 +1232,167 @@ fn topbar_action_with(
         .bg(move || theme().background)
         .hover(move |s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.85))
-        .disabled(disabled)
-        .disabled_style(|s| s.opacity(0.6))
         .accessibility_label(label)
         .on_press(on_press)
         .child(glyph)
+}
+
+const TOPBAR_MENU_ITEM_CLASS: &str = "flex-row items-center gap-2 rounded-md px-2 py-1.5 text-xs text-popover-foreground hover:bg-accent focus:bg-accent";
+
+/// 顶部账户菜单：主题、桌面实验模式与退出登录统一收进 NSH Menu，减少顶栏按钮。
+#[allow(clippy::too_many_arguments)]
+fn topbar_account_menu(
+    compact: Memo<bool>,
+    desktop: Memo<bool>,
+    desk: Desktop,
+    theme_mode: Signal<ThemeMode>,
+    auth_username: Signal<Option<SharedString>>,
+    logout_busy: Signal<bool>,
+    on_cycle_theme: impl Fn() + 'static,
+    on_logout: impl Fn() + 'static,
+) -> impl IntoElement {
+    let initial = move || {
+        auth_username
+            .get()
+            .and_then(|name| name.chars().find(|c| !c.is_whitespace()))
+            .map(|c| c.to_uppercase().collect::<String>())
+            .unwrap_or_else(|| "?".to_string())
+    };
+    let trigger = button()
+        .h(px(30.0))
+        .px(px(6.0))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .hover(move |s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.85))
+        .accessibility_label(nsh_core::t!("nav.account_menu"))
+        .child(
+            view()
+                .w(px(20.0))
+                .h(px(20.0))
+                .flex_none()
+                .rounded(px(999.0))
+                .bg(move || theme().primary.opacity(0.14))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .child(
+                    text(move || SharedString::from(initial()))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().primary),
+                ),
+        )
+        .child(when(
+            move || !compact.get() && auth_username.get().is_some(),
+            move || {
+                text(move || {
+                    auth_username
+                        .get()
+                        .map(|name| name.to_string())
+                        .unwrap_or_default()
+                })
+                .max_w(px(96.0))
+                .truncate()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().foreground)
+            },
+        ))
+        .child(
+            icons::icon(icons::Icon::ChevronDown)
+                .w(px(13.0))
+                .h(px(13.0))
+                .text_color(move || theme().muted_foreground),
+        );
+
+    let menu_item_class = TOPBAR_MENU_ITEM_CLASS;
+    menu()
+        .popup_class("min-w-48 rounded-lg border border-border bg-popover p-1 shadow-lg")
+        .trigger(trigger)
+        .child(
+            menu_item()
+                .app_class(menu_item_class)
+                .on_select(on_cycle_theme)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(theme_icon(theme_mode))
+                        .child(
+                            text(SharedString::from(nsh_core::t!("common.toggle_theme")))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                        ),
+                ),
+        )
+        .child(when(
+            move || desktop.get(),
+            move || {
+                menu_item()
+                    .app_class(menu_item_class)
+                    .on_select(move || desk.switch_mode(true))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                icons::icon(icons::Icon::System)
+                                    .w(px(15.0))
+                                    .h(px(15.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(SharedString::from(nsh_core::t!(
+                                    "desktop_ui.mode_switch_desktop"
+                                )))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                            ),
+                    )
+            },
+        ))
+        .child(menu_separator().app_class("my-1 h-px bg-border"))
+        .child(
+            menu_item()
+                .destructive(true)
+                .disabled(move || logout_busy.get())
+                .app_class(format!(
+                    "{menu_item_class} data-destructive:text-destructive data-destructive:hover:bg-destructive/10"
+                ))
+                .on_select(on_logout)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            icons::icon(icons::Icon::LogOut)
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .text_color(move || theme().destructive),
+                        )
+                        .child(
+                            text(move || {
+                                SharedString::from(if logout_busy.get() {
+                                    nsh_core::t!("auth.logout_busy")
+                                } else {
+                                    nsh_core::t!("auth.logout")
+                                })
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || theme().destructive),
+                        ),
+                ),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -1399,6 +1445,13 @@ fn authed_shell(
         desk,
         container_request,
     } = nav;
+    let sidebar = SidebarState::new(collapsed, active.get_untracked());
+    effect(move || {
+        sidebar.sync_active_page(active.get());
+    });
+    let on_sidebar_select: Rc<dyn Fn(Page)> = Rc::new(move |target| {
+        go(target, active, mobile_open, current_url);
+    });
     let files = files_ui::FilesState::new();
     let files_request = signal(0_u64);
     let workspace = workspace_ui::WorkspaceState::new(active.get_untracked());
@@ -1409,6 +1462,10 @@ fn authed_shell(
     let monitor_for_desktop = monitor_for_bar.clone();
     let ops_for_overlays = ops_state.clone();
     let cron_for_overlays = cron_state.clone();
+    let shell_modules = modules_state.clone();
+    let content_modules = shell_modules.clone();
+    let desktop_sidebar_modules = shell_modules.clone();
+    let mobile_sidebar_modules = shell_modules.clone();
 
     let keyboard = terminal.clone();
     let terminal_active = computed(move || {
@@ -1432,7 +1489,16 @@ fn authed_shell(
         let wide = if desk.enabled.get_untracked()
             && matches!(
                 page,
-                Page::Overview | Page::Monitor | Page::Settings | Page::Services | Page::Syslog
+                Page::Overview
+                    | Page::Monitor
+                    | Page::Settings
+                    | Page::Services
+                    | Page::Logs
+                    | Page::HealthCenter
+                    | Page::Connections
+                    | Page::Bots
+                    | Page::Approvals
+                    | Page::Connectors
             ) {
             let app = AppId::from_page(page);
             computed(move || {
@@ -1459,7 +1525,35 @@ fn authed_shell(
             )
             .into_element(),
             Page::Apps => apps_page(apps_state.clone()).into_element(),
-            Page::Agents => agents_ui::agents_page().into_element(),
+            Page::HealthCenter => health_ui::page(wide).into_element(),
+            Page::Connections => connections_ui::page(wide).into_element(),
+            Page::Bots => bot_ui::page(wide).into_element(),
+            Page::Approvals => approvals_ui::page(wide).into_element(),
+            Page::Connectors => connectors_ui::page(wide).into_element(),
+            Page::AgentRooms => {
+                agents_ui::agents_subpage(agents_ui::AgentSubpage::Rooms).into_element()
+            }
+            Page::AgentMerges => {
+                agents_ui::agents_subpage(agents_ui::AgentSubpage::Merges).into_element()
+            }
+            Page::AgentRepos => {
+                agents_ui::agents_subpage(agents_ui::AgentSubpage::Repos).into_element()
+            }
+            Page::AgentProviders => {
+                agents_ui::agents_subpage(agents_ui::AgentSubpage::Providers).into_element()
+            }
+            Page::AgentSettings => {
+                agents_ui::agents_subpage(agents_ui::AgentSubpage::Settings).into_element()
+            }
+            Page::MailInbox => mail_ui::mail_subpage(mail_ui::MailSubpage::Inbox).into_element(),
+            Page::MailDrafts => mail_ui::mail_subpage(mail_ui::MailSubpage::Drafts).into_element(),
+            Page::MailOutbox => mail_ui::mail_subpage(mail_ui::MailSubpage::Outbox).into_element(),
+            Page::MailSent => mail_ui::mail_subpage(mail_ui::MailSubpage::Sent).into_element(),
+            Page::MailTrash => mail_ui::mail_subpage(mail_ui::MailSubpage::Trash).into_element(),
+            Page::MailAccounts => {
+                mail_ui::mail_subpage(mail_ui::MailSubpage::Accounts).into_element()
+            }
+            Page::MailLocal => mail_ui::mail_subpage(mail_ui::MailSubpage::Local).into_element(),
             Page::Settings => {
                 let rbac = rbac_for_pages.clone();
                 let rbac_for_load = rbac.clone();
@@ -1493,12 +1587,14 @@ fn authed_shell(
                 )
                 .into_element()
             }
-            Page::Syslog => syslog_ui::syslog_page(wide).into_element(),
-            Page::Logs => {
-                untracked(|| (audit_state.on_load)(0, 1));
-                audit_logs_page(audit_state.clone()).into_element()
-            }
-            Page::Monitor => monitor_page(monitor_state.clone(), wide).into_element(),
+            Page::Logs => logs_ui::logs_page(audit_state.clone(), wide, content_modules.clone())
+                .into_element(),
+            Page::Monitor => monitor::monitor_page_with_history(
+                monitor_state.clone(),
+                wide,
+                content_modules.module_enabled("monitor"),
+            )
+            .into_element(),
             Page::Processes => process_ui::process_page().into_element(),
             Page::Files => {
                 let files = files_for_otherwise.clone();
@@ -1544,18 +1640,16 @@ fn authed_shell(
                 desk.pause_on_minimize(AppId::Docker, move |paused| state.set_paused(paused));
                 page.into_element()
             }
-            Page::Network => {
-                let page = network_ui::page_with_state(network_state.clone());
-                let state = network_state.clone();
-                desk.pause_on_minimize(AppId::Network, move |paused| state.set_paused(paused));
-                page.into_element()
-            }
             Page::Website => website_ui::website_page().into_element(),
             Page::Certificate => certificate_ui::certificate_page().into_element(),
             Page::Database => database_ui::database_page().into_element(),
-            Page::Firewall => firewall_ui::firewall_page().into_element(),
+            Page::Firewall => {
+                let state = network_state.clone();
+                desk.pause_on_minimize(AppId::Firewall, move |paused| state.set_paused(paused));
+                firewall_ui::unified_page(network_state.clone(), content_modules.clone())
+                    .into_element()
+            }
             Page::Ssh => ssh_ui::ssh_page().into_element(),
-            Page::Mail => mail_ui::mail_page().into_element(),
             Page::Ftp => ftp_ui::ftp_page().into_element(),
             Page::Backups => backup_ui::backup_page().into_element(),
             Page::Toolbox => toolbox_ui::toolbox_page().into_element(),
@@ -1614,6 +1708,7 @@ fn authed_shell(
                 let files = files_for_shell.clone();
                 let terminal = terminal_for_shell.clone();
                 let classic_pages = render_page.clone();
+                let mobile_mods = mobile_sidebar_modules.clone();
                 view()
                     .flex_1()
                     .w_full()
@@ -1630,10 +1725,16 @@ fn authed_shell(
                     })
                     .on_mouse_move(move |e: &MouseEvent| workspace.on_mouse_move(e))
                     .on_mouse_up(move |_: &MouseEvent| workspace.on_mouse_up())
-                    .child(when(
-                        move || desktop.get(),
-                        move || sidebar_panel(collapsed, active, mobile_open, current_url),
-                    ))
+                    .child({
+                        let mods = desktop_sidebar_modules.clone();
+                        let select = on_sidebar_select.clone();
+                        when(
+                            move || desktop.get(),
+                            move || {
+                                sidebar_panel(sidebar, active, mods.clone(), false, select.clone())
+                            },
+                        )
+                    })
                     .child(
                         view()
                             .flex_1()
@@ -1728,29 +1829,31 @@ fn authed_shell(
                                 }),
                             )),
                     )
-                    .child(when(
-                        move || mobile_open.get() && !desktop.get(),
-                        move || {
-                            dialog().on_cancel(move || mobile_open.set(false)).child(
-                                view()
-                                    .flex_1()
-                                    .flex_row()
-                                    .bg(move || theme().foreground.opacity(0.45))
-                                    .child(sidebar_panel(
-                                        collapsed,
-                                        active,
-                                        mobile_open,
-                                        current_url,
-                                    ))
-                                    .child(
-                                        button()
-                                            .flex_1()
-                                            .h_full()
-                                            .on_press(move || mobile_open.set(false)),
-                                    ),
-                            )
-                        },
-                    ))
+                    .child({
+                        let mobile_select = on_sidebar_select.clone();
+                        when(
+                            move || mobile_open.get() && !desktop.get(),
+                            move || {
+                                dialog().on_cancel(move || mobile_open.set(false)).child(
+                                    view()
+                                        .flex_1()
+                                        .flex_row()
+                                        .bg(move || theme().foreground.opacity(0.45))
+                                        .child({
+                                            let mods = mobile_mods.clone();
+                                            let select = mobile_select.clone();
+                                            sidebar_panel(sidebar, active, mods, true, select)
+                                        })
+                                        .child(
+                                            button()
+                                                .flex_1()
+                                                .h_full()
+                                                .on_press(move || mobile_open.set(false)),
+                                        ),
+                                )
+                            },
+                        )
+                    })
             }),
         )
         .child(ops_overlays(ops_for_overlays))
@@ -3594,38 +3697,118 @@ pub fn App() -> impl IntoElement {
 }
 
 #[cfg(test)]
-mod nav_tests {
-    use super::{NAV_GROUPS, Page};
+mod topbar_menu_tests {
+    use super::*;
+    use nsh_core::{ApproxTextEngine, Core, MountItem, NodeId, element::Root, platform::Os};
+
+    thread_local! {
+        static THEME_CYCLES: Cell<u32> = const { Cell::new(0) };
+        static LOGOUTS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    #[component]
+    fn TopbarMenuSurface() -> impl IntoElement {
+        let desktop = computed(|| true);
+        let desk = Desktop::new(
+            desktop,
+            signal(false),
+            signal(DesktopState::new()),
+            signal(0_u8),
+        );
+        topbar_account_menu(
+            computed(|| false),
+            desktop,
+            desk,
+            signal(ThemeMode::System),
+            signal(Some(SharedString::from("admin"))),
+            signal(false),
+            || THEME_CYCLES.with(|count| count.set(count.get() + 1)),
+            || LOGOUTS.with(|count| count.set(count.get() + 1)),
+        )
+    }
+
+    fn has_text(items: &[MountItem], needle: &str) -> bool {
+        items
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { text, .. } if text.text.contains(needle)))
+    }
+
+    fn press_target(core: &Core<ApproxTextEngine>, items: &[MountItem], needle: &str) -> NodeId {
+        let mut node = items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text.contains(needle) => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("text {needle:?} should be rendered"));
+        while !core.listens(node, EventKind::Press) {
+            node = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                    _ => None,
+                })
+                .expect("text should have a pressable ancestor");
+        }
+        node
+    }
+
+    fn open_menu() -> (Core<ApproxTextEngine>, NodeId, Vec<MountItem>) {
+        let size = Size::new(Points(1280.0), Points(800.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<TopbarMenuSurface>(|| ()));
+        let mounted = core.commit().unwrap().items;
+        assert!(has_text(&mounted, "admin"));
+        let trigger = press_target(&core, &mounted, "admin");
+        core.component_event(trigger, EventKind::Press, &EventPayload::None);
+        let opened = core.commit().unwrap().items;
+        assert!(has_text(&opened, "common.toggle_theme"));
+        assert!(has_text(&opened, "desktop_ui.mode_switch_desktop"));
+        assert!(has_text(&opened, "auth.logout"));
+        (core, trigger, opened)
+    }
 
     #[test]
-    fn security_group_contains_all_security_pages() {
-        let (_, security) = NAV_GROUPS
-            .iter()
-            .find(|(key, _)| *key == "nav.section_security")
-            .expect("security nav section");
-        for page in [
-            Page::Network,
-            Page::Firewall,
-            Page::Terminal,
-            Page::Ssh,
-            Page::Syslog,
-            Page::Logs,
-        ] {
-            assert!(security.contains(&page), "missing {}", page.slug());
+    fn account_menu_theme_item_fires() {
+        THEME_CYCLES.with(|count| count.set(0));
+        let (mut core, _trigger, opened) = open_menu();
+        let theme_item = press_target(&core, &opened, "common.toggle_theme");
+        core.component_event(theme_item, EventKind::Press, &EventPayload::None);
+        let _ = core.commit().unwrap();
+        assert_eq!(THEME_CYCLES.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn account_menu_logout_item_fires() {
+        LOGOUTS.with(|count| count.set(0));
+        let (mut core, _trigger, opened) = open_menu();
+        let logout_item = press_target(&core, &opened, "auth.logout");
+        core.component_event(logout_item, EventKind::Press, &EventPayload::None);
+        let _ = core.commit().unwrap();
+        assert_eq!(LOGOUTS.with(Cell::get), 1);
+    }
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::{Page, nav_all_pages};
+
+    #[test]
+    fn url_routing_covers_every_nav_page() {
+        assert_eq!(Page::from_url("#/network"), Page::Firewall);
+        assert_eq!(Page::from_url("#/syslogs"), Page::Logs);
+        assert_eq!(Page::from_url("#/agents"), Page::AgentRooms);
+        assert_eq!(Page::from_url("#/mail"), Page::MailInbox);
+        for page in nav_all_pages() {
+            assert_eq!(Page::from_url(&format!("#/{}", page.slug())), page);
         }
-        let (_, agent) = NAV_GROUPS
-            .iter()
-            .find(|(key, _)| *key == "nav.section_agent")
-            .expect("agent nav section");
-        assert!(
-            agent.contains(&Page::Agents),
-            "Agent group holds Page::Agents"
-        );
-        let all: Vec<Page> = NAV_GROUPS
-            .iter()
-            .flat_map(|(_, pages)| pages.iter().copied())
-            .collect();
-        assert_eq!(all.len(), 23, "every page appears exactly once");
     }
 }
 

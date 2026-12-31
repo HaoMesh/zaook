@@ -1,4 +1,4 @@
-//! 聚合邮箱前端：账号 + 文件夹树、邮件列表与搜索、纯文本读信、写信/草稿/发送队列。
+//! 聚合邮箱前端：邮件列表与搜索、纯文本读信、草稿、发送队列与账号管理。
 
 use std::{rc::Rc, time::Duration};
 
@@ -9,15 +9,22 @@ use serde_json::{Value, json};
 
 use crate::icons::Icon;
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_primary_state, button_secondary,
+    ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state, button_secondary,
     button_secondary_state, field_group, filter_chip, icon_button, inline_alert, modal_frame,
     password_field, status_badge, text_field,
 };
 use crate::ui_layout::{
-    SECTION_GAP, action_group, chip_group, empty_state, error_state, loading_state, toolbar,
+    SECTION_GAP, action_group, chip_group, empty_state, error_state, loading_state, page_shell,
+    table_head, table_panel, table_row, td, td_muted, th, toolbar,
 };
 
 const API: &str = "/api/v1/mail";
+const DELETE_LABEL: &str = "删除";
+const DRAFT_DELETED_LABEL: &str = "草稿已删除";
+const NEVER_SYNCED_LABEL: &str = "尚未同步";
+const SYNC_STATUS_LABEL: &str = "同步状态";
+const NO_SUBJECT_LABEL: &str = "(无主题)";
+const DRAFTS_EMPTY_DESC: &str = "点击「写邮件」创建新草稿。";
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -213,8 +220,6 @@ fn t(key: &str) -> String {
 pub enum AggDialog {
     Account(AccountEditor),
     Compose(ComposeEditor),
-    Drafts,
-    Outbox,
     DeleteAccount(i64, String),
 }
 
@@ -457,8 +462,18 @@ impl ComposeEditor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggScope {
+    Mail,
+    Drafts,
+    Outbox,
+    Accounts,
+}
+
 #[derive(Clone, Copy)]
 pub struct AggState {
+    pub scope: AggScope,
+    pub special_use: &'static str,
     pub accounts: Signal<Vec<Account>>,
     pub folders: Signal<Vec<Folder>>,
     pub providers: Signal<Vec<ProviderPreset>>,
@@ -481,8 +496,10 @@ pub struct AggState {
 }
 
 impl AggState {
-    pub fn new() -> Self {
+    pub fn new(scope: AggScope, special_use: &'static str) -> Self {
         Self {
+            scope,
+            special_use,
             accounts: signal(Vec::new()),
             folders: signal(Vec::new()),
             providers: signal(Vec::new()),
@@ -543,11 +560,65 @@ impl AggState {
     }
 
     async fn load_secondary(self) {
+        match self.scope {
+            AggScope::Mail => self.load_mail().await,
+            AggScope::Drafts => {
+                match crate::api_get_authed::<DraftsData>(&format!("{API}/drafts")).await {
+                    Ok(data) => self.drafts.set(data.items),
+                    Err(e) => self.error.set(Some(e.into())),
+                }
+            }
+            AggScope::Outbox => {
+                match crate::api_get_authed::<OutboxData>(&format!("{API}/outbox")).await {
+                    Ok(data) => self.outbox.set(data.items),
+                    Err(e) => self.error.set(Some(e.into())),
+                }
+            }
+            AggScope::Accounts => {}
+        }
+    }
+
+    async fn load_mail(self) {
         let account_id = self.account_id.get_untracked();
-        let folder_id = self.folder_id.get_untracked();
         let search = self.search.get_untracked();
         let unread = self.unread_only.get_untracked();
         let page = self.page.get_untracked();
+        let special_use = self.special_use;
+        let folders: Result<FoldersData, String> =
+            crate::api_get_authed(&format!("{API}/folders?account_id={account_id}")).await;
+        let mut folder_id = self.folder_id.get_untracked();
+        let mut missing_special = false;
+        match folders {
+            Ok(data) => {
+                if !special_use.is_empty() {
+                    match resolve_special_folder(&data.items, special_use) {
+                        Some(id) => {
+                            folder_id = id;
+                            self.folder_id.set(id);
+                        }
+                        None => {
+                            folder_id = 0;
+                            self.folder_id.set(0);
+                            missing_special = true;
+                        }
+                    }
+                }
+                self.folders.set(data.items);
+            }
+            Err(e) => {
+                self.error.set(Some(e.into()));
+                if !special_use.is_empty() {
+                    self.messages.set(Vec::new());
+                    self.total.set(0);
+                    return;
+                }
+            }
+        }
+        if missing_special {
+            self.messages.set(Vec::new());
+            self.total.set(0);
+            return;
+        }
         let mut query = format!("page={page}&page_size=30");
         if account_id > 0 {
             query.push_str(&format!("&account_id={account_id}"));
@@ -561,41 +632,18 @@ impl AggState {
         if !search.trim().is_empty() {
             query.push_str(&format!("&search={}", url_encode(search.trim())));
         }
-        let folders: Result<FoldersData, String> =
-            crate::api_get_authed(&format!("{API}/folders?account_id={account_id}")).await;
-        let messages: Result<PagedData, String> =
-            crate::api_get_authed(&format!("{API}/messages?{query}")).await;
-        let drafts: Result<DraftsData, String> =
-            crate::api_get_authed(&format!("{API}/drafts")).await;
-        let outbox: Result<OutboxData, String> =
-            crate::api_get_authed(&format!("{API}/outbox")).await;
-        if let Ok(data) = folders {
-            self.folders.set(data.items);
-        }
-        if let Ok(data) = messages {
-            self.total.set(data.total);
-            self.messages.set(data.items);
-        } else if let Err(e) = messages {
-            self.error.set(Some(e.into()));
-        }
-        if let Ok(data) = drafts {
-            self.drafts.set(data.items);
-        }
-        if let Ok(data) = outbox {
-            self.outbox.set(data.items);
+        match crate::api_get_authed::<PagedData>(&format!("{API}/messages?{query}")).await {
+            Ok(data) => {
+                self.total.set(data.total);
+                self.messages.set(data.items);
+            }
+            Err(e) => self.error.set(Some(e.into())),
         }
     }
 
     fn select_account(self, id: i64) {
         self.account_id.set(id);
         self.folder_id.set(0);
-        self.page.set(1);
-        self.selected.set(None);
-        self.refresh();
-    }
-
-    fn select_folder(self, id: i64) {
-        self.folder_id.set(id);
         self.page.set(1);
         self.selected.set(None);
         self.refresh();
@@ -687,6 +735,22 @@ impl AggState {
                     self.selected.set(None);
                     self.notice
                         .set(Some(SharedString::from(t("mailagg_ui.delete_done"))));
+                    self.refresh();
+                }
+                Err(e) => self.error.set(Some(e.into())),
+            }
+        });
+    }
+
+    fn delete_draft(self, id: i64) {
+        if read_only() {
+            return;
+        }
+        spawn(async move {
+            match crate::api_delete_ok_authed(&format!("{API}/drafts/{id}")).await {
+                Ok(()) => {
+                    self.notice
+                        .set(Some(SharedString::from(DRAFT_DELETED_LABEL)));
                     self.refresh();
                 }
                 Err(e) => self.error.set(Some(e.into())),
@@ -969,6 +1033,16 @@ impl AggState {
     }
 }
 
+fn resolve_special_folder(items: &[Folder], special_use: &str) -> Option<i64> {
+    if special_use.is_empty() {
+        return None;
+    }
+    items
+        .iter()
+        .find(|folder| folder.special_use == special_use)
+        .map(|folder| folder.id)
+}
+
 fn url_encode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
@@ -997,14 +1071,8 @@ fn label(caption: String) -> View {
     )
 }
 
-fn unread_dot(unread: i64) -> impl IntoElement {
-    status_badge(unread.to_string(), move || {
-        if unread > 0 {
-            Tone::Warning
-        } else {
-            Tone::Info
-        }
-    })
+fn col() -> View {
+    view().flex_1().min_w(px(0.0)).flex_col()
 }
 
 fn alerts(error: Message, notice: Message) -> impl IntoElement {
@@ -1017,79 +1085,43 @@ fn alerts(error: Message, notice: Message) -> impl IntoElement {
     })
 }
 
-pub fn aggregator_view(state: AggState) -> View {
+pub fn mailbox_page(special_use: &'static str) -> View {
+    let state = AggState::new(AggScope::Mail, special_use);
+    state.load();
+    subpage_shell(state, mailbox_body(state))
+}
+
+pub fn drafts_page() -> View {
+    let state = AggState::new(AggScope::Drafts, "");
+    state.load();
+    subpage_shell(state, drafts_body(state))
+}
+
+pub fn outbox_page() -> View {
+    let state = AggState::new(AggScope::Outbox, "");
+    state.load();
+    subpage_shell(state, outbox_body(state))
+}
+
+pub fn accounts_page() -> View {
+    let state = AggState::new(AggScope::Accounts, "");
+    state.load();
+    subpage_shell(state, accounts_body(state))
+}
+
+fn subpage_shell(state: AggState, body: View) -> View {
     view()
+        .flex_1()
         .w_full()
         .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
         .flex_col()
-        .gap(px(SECTION_GAP))
-        .child(toolbar(
-            dynamic(move || {
-                action_group()
-                    .child(status_badge(t("mailagg_ui.tab_aggregated"), || Tone::Info))
-                    .child(dynamic(move || {
-                        state
-                            .fixtures
-                            .get()
-                            .then(|| status_badge(t("mailagg_ui.demo_badge"), || Tone::Warning))
-                    }))
-            }),
-            action_group()
-                .child(icon_button(
-                    Icon::Refresh,
-                    nsh_core::t!("common.refresh"),
-                    || false,
-                    move || state.loading.get() || state.busy.get(),
-                    move || state.load(),
-                ))
-                .child(button_secondary_state(
-                    t("mailagg_ui.manage_accounts"),
-                    read_only,
-                    move || {
-                        let providers = state.providers.get_untracked();
-                        state.dialog.set(Some(AggDialog::Account(AccountEditor::new(
-                            None, &providers,
-                        ))));
-                    },
-                ))
-                .child(button_secondary_state(
-                    t("mailagg_ui.drafts"),
-                    read_only,
-                    move || state.dialog.set(Some(AggDialog::Drafts)),
-                ))
-                .child(button_secondary_state(
-                    t("mailagg_ui.outbox"),
-                    || false,
-                    move || state.dialog.set(Some(AggDialog::Outbox)),
-                ))
-                .child(button_primary_state(
-                    t("mailagg_ui.compose"),
-                    move || read_only() || state.accounts.get().is_empty(),
-                    move || {
-                        let account_id = state.account_id.get_untracked();
-                        state.dialog.set(Some(AggDialog::Compose(ComposeEditor::new(
-                            account_id, None, None,
-                        ))));
-                    },
-                )),
-        ))
-        .child(alerts(state.error, state.notice))
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .gap(px(10.0))
-                .child(sidebar(state))
-                .child(message_list(state))
-                .child(reader(state)),
-        )
+        .child(page_shell(body))
         .child(dynamic(move || {
             state.dialog.get().map(|dialog| match dialog {
                 AggDialog::Account(ed) => account_modal(state, ed).into_element(),
                 AggDialog::Compose(ed) => compose_modal(state, ed).into_element(),
-                AggDialog::Drafts => drafts_modal(state).into_element(),
-                AggDialog::Outbox => outbox_modal(state).into_element(),
                 AggDialog::DeleteAccount(id, name) => {
                     delete_account_modal(state, id, name).into_element()
                 }
@@ -1097,245 +1129,381 @@ pub fn aggregator_view(state: AggState) -> View {
         }))
 }
 
-fn sidebar(state: AggState) -> View {
+fn account_switcher(state: AggState) -> View {
+    let accounts = dynamic(move || {
+        let items = state.accounts.get();
+        if items.is_empty() {
+            return view().child(label(t("mailagg_ui.no_accounts")));
+        }
+        chip_group().children(items.into_iter().map(|acc| {
+            let id = acc.id;
+            filter_chip(
+                acc.name.clone(),
+                move || state.account_id.get() == id,
+                move || state.select_account(id),
+            )
+        }))
+    });
+    let selected_actions = dynamic(move || {
+        let id = state.account_id.get();
+        if id <= 0 {
+            return view();
+        }
+        action_group()
+            .child(button_secondary_state(
+                t("mailagg_ui.sync_now"),
+                move || state.busy.get() || read_only(),
+                move || state.sync(id),
+            ))
+            .child(button_secondary_state(
+                t("mailagg_ui.test_connection"),
+                read_only,
+                move || state.test_connection(id),
+            ))
+    });
     view()
-        .w(px(210.0))
-        .flex_none()
-        .min_h(px(420.0))
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(6.0))
-                .child(label(t("mailagg_ui.accounts")))
-                .child(dynamic(move || {
-                    let items = state.accounts.get();
-                    if items.is_empty() {
-                        return empty_state(
-                            t("mailagg_ui.no_accounts"),
-                            Some(t("mailagg_ui.no_accounts_desc")),
-                            None,
-                        );
-                    }
-                    chip_group().children(items.into_iter().map(|acc| {
-                        let id = acc.id;
-                        let err = acc.last_error.clone();
-                        let selected = state.account_id.get_untracked() == id;
-                        view()
-                            .w_full()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(filter_chip(
-                                acc.name.clone(),
-                                move || state.account_id.get() == id,
-                                move || state.select_account(id),
-                            ))
-                            .child(dynamic(move || {
-                                if err.is_empty() {
-                                    return view();
-                                }
-                                view().child(
-                                    text(SharedString::from(format!(
-                                        "{}: {}",
-                                        t("mailagg_ui.sync_error"),
-                                        err
-                                    )))
-                                    .text_size(px(10.0))
-                                    .text_color(move || theme().destructive),
-                                )
-                            }))
-                            .child(dynamic(move || {
-                                if !selected {
-                                    return view();
-                                }
-                                action_group()
-                                    .child(button_secondary(t("mailagg_ui.sync_now"), move || {
-                                        state.sync(id)
-                                    }))
-                                    .child(button_secondary(
-                                        t("mailagg_ui.test_connection"),
-                                        move || state.test_connection(id),
-                                    ))
-                            }))
-                    }))
-                })),
-        )
-        .child(
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(6.0))
-                .child(label(t("mailagg_ui.folders")))
-                .child(dynamic(move || {
-                    let items = state.folders.get();
-                    if items.is_empty() {
-                        return view();
-                    }
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .child(filter_chip(
-                            t("mailagg_ui.all_mail"),
-                            move || state.folder_id.get() == 0,
-                            move || state.select_folder(0),
-                        ))
-                        .children(items.into_iter().map(|f| {
-                            let id = f.id;
-                            let unread = f.unread;
-                            let title = format!("{} ({})", f.name, f.total);
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(filter_chip(
-                                    title,
-                                    move || state.folder_id.get() == id,
-                                    move || state.select_folder(id),
-                                ))
-                                .child(unread_dot(unread))
-                        }))
-                })),
-        )
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(label(t("mailagg_ui.accounts")))
+        .child(accounts)
+        .child(selected_actions)
         .child(dynamic(move || {
-            if !state.fixtures.get() {
-                return view();
-            }
-            view().child(button_secondary(t("mailagg_ui.reset_demo"), move || {
-                state.reset_demo()
-            }))
+            state
+                .fixtures
+                .get()
+                .then(|| status_badge(t("mailagg_ui.demo_badge"), || Tone::Warning))
         }))
 }
 
-fn message_list(state: AggState) -> View {
+fn list_filters(state: AggState) -> View {
     view()
         .w_full()
-        .flex_1()
-        .min_w(px(260.0))
-        .min_h(px(420.0))
-        .flex_col()
-        .gap(px(8.0))
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
         .child(
-            view()
-                .w_full()
-                .flex_row()
-                .gap(px(6.0))
-                .child(
-                    input(&t("mailagg_ui.search_hint"), state.search, move |v| {
-                        state.search.set(v)
-                    })
-                    .on_submit(move |_: &str| {
-                        state.page.set(1);
-                        state.refresh();
-                    }),
-                )
-                .child(button_secondary(t("common.search"), move || {
+            view().flex_1().min_w(px(180.0)).child(
+                input(&t("mailagg_ui.search_hint"), state.search, move |v| {
+                    state.search.set(v)
+                })
+                .on_submit(move |_: &str| {
                     state.page.set(1);
                     state.refresh();
-                })),
+                }),
+            ),
         )
-        .child(
-            chip_group()
-                .child(filter_chip(
-                    t("mailagg_ui.unread_only"),
-                    move || state.unread_only.get(),
-                    move || {
-                        state.unread_only.set(!state.unread_only.get_untracked());
-                        state.page.set(1);
-                        state.refresh();
-                    },
-                ))
-                .child(dynamic(move || {
-                    status_badge(
-                        format!("{} / {}", state.page.get(), state.total.get()),
-                        || Tone::Info,
-                    )
-                })),
-        )
+        .child(button_secondary(t("common.search"), move || {
+            state.page.set(1);
+            state.refresh();
+        }))
+        .child(filter_chip(
+            t("mailagg_ui.unread_only"),
+            move || state.unread_only.get(),
+            move || {
+                state.unread_only.set(!state.unread_only.get_untracked());
+                state.page.set(1);
+                state.refresh();
+            },
+        ))
         .child(dynamic(move || {
-            if state.loading.get() {
-                return loading_state(t("mailagg_ui.loading"));
-            }
-            let items = state.messages.get();
-            if items.is_empty() {
-                return empty_state(
-                    t("mailagg_ui.messages_empty"),
-                    Some(t("mailagg_ui.messages_empty_desc")),
-                    None,
-                );
-            }
+            status_badge(
+                format!("{} / {}", state.page.get(), state.total.get()),
+                || Tone::Info,
+            )
+        }))
+}
+
+fn refresh_button(state: AggState) -> nsh_base::ButtonElement {
+    icon_button(
+        Icon::Refresh,
+        nsh_core::t!("common.refresh"),
+        || false,
+        move || state.loading.get() || state.busy.get(),
+        move || state.load(),
+    )
+}
+
+fn open_compose(state: AggState) {
+    if read_only() || state.accounts.get_untracked().is_empty() {
+        return;
+    }
+    let account_id = state.account_id.get_untracked();
+    state.dialog.set(Some(AggDialog::Compose(ComposeEditor::new(
+        account_id, None, None,
+    ))));
+}
+
+fn compose_button(state: AggState) -> nsh_base::ButtonElement {
+    button_primary_state(
+        t("mailagg_ui.compose"),
+        move || read_only() || state.accounts.get().is_empty(),
+        move || open_compose(state),
+    )
+}
+
+const MAIL_SPLIT_WIDTH: f32 = 760.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MailPanes {
+    Split,
+    List,
+    Reader,
+}
+
+fn mail_panes(width: f32, selected: bool) -> MailPanes {
+    if width >= MAIL_SPLIT_WIDTH {
+        MailPanes::Split
+    } else if selected {
+        MailPanes::Reader
+    } else {
+        MailPanes::List
+    }
+}
+
+fn mailbox_body(state: AggState) -> View {
+    let width = signal(0.0_f32);
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toolbar(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(account_switcher(state)),
+            action_group()
+                .child(refresh_button(state))
+                .child(compose_button(state)),
+        ))
+        .child(alerts(state.error, state.notice))
+        .child(
             view()
                 .w_full()
-                .flex_col()
-                .gap(px(4.0))
-                .children(items.into_iter().map(|m| {
-                    let id = m.id;
-                    let unread = !m.flags.contains("\\Seen");
-                    let starred = m.flags.contains("\\Flagged");
-                    let raw_subject = m.subject.trim();
-                    let short_subject: String = if raw_subject.is_empty() {
-                        "(无主题)".into()
-                    } else if raw_subject.chars().count() > 64 {
-                        let head: String = raw_subject.chars().take(60).collect();
-                        format!("{head}…")
-                    } else {
-                        raw_subject.to_string()
-                    };
-                    let subject = short_subject.as_str();
-                    nsh_base::button()
-                        .w_full()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(move || theme().card)
-                        .child(
+                .min_w(px(0.0))
+                .h(move || px((window().height.0 - 230.0).clamp(420.0, 760.0)))
+                .flex_row()
+                .overflow_hidden()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    let next = bounds.size.width.0;
+                    if (width.get_untracked() >= MAIL_SPLIT_WIDTH) != (next >= MAIL_SPLIT_WIDTH) {
+                        width.set(next);
+                    }
+                })
+                .child(dynamic(move || {
+                    let w = width.get();
+                    let selected = w < MAIL_SPLIT_WIDTH && state.selected.with(Option::is_some);
+                    match mail_panes(w, selected) {
+                        MailPanes::Split => view()
+                            .w_full()
+                            .h_full()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .child(message_list(state, false))
+                            .child(reader(state)),
+                        MailPanes::List => message_list(state, true),
+                        MailPanes::Reader => {
                             view()
                                 .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(dynamic(move || {
-                                    if unread {
-                                        status_badge("●", || Tone::Warning)
+                                .h_full()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .child(action_group().child(button_secondary(
+                                    t("mailagg_ui.back_to_list"),
+                                    move || state.selected.set(None),
+                                )))
+                                .child(reader(state))
+                        }
+                    }
+                })),
+        )
+}
+
+fn format_mail_time(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let secs = if ts > 100_000_000_000 { ts / 1000 } else { ts };
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, rem % 3600 / 60)
+}
+
+fn truncated_line(content: String, size: f32, weight: FontWeight, muted: bool) -> View {
+    view().w_full().min_w(px(0.0)).overflow_hidden().child(
+        text(SharedString::from(content))
+            .w_full()
+            .truncate()
+            .text_size(px(size))
+            .font_weight(weight)
+            .text_color(move || {
+                if muted {
+                    theme().muted_foreground
+                } else {
+                    theme().foreground
+                }
+            }),
+    )
+}
+
+fn message_list(state: AggState, compact: bool) -> View {
+    let pane = if compact {
+        view().w_full()
+    } else {
+        view().w(relative(0.4)).max_w(px(420.0)).border_r_1()
+    };
+    pane.min_w(px(0.0))
+        .flex_none()
+        .h_full()
+        .border_color(move || theme().border)
+        .overflow_hidden()
+        .flex_col()
+        .child(
+            view()
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(move || theme().border)
+                .child(list_filters(state)),
+        )
+        .child(
+            scroll()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.0))
+                .child(dynamic(move || {
+                    if state.loading.get() {
+                        return loading_state(t("mailagg_ui.loading"));
+                    }
+                    let items = state.messages.get();
+                    if items.is_empty() {
+                        return empty_state(
+                            t("mailagg_ui.messages_empty"),
+                            Some(t("mailagg_ui.messages_empty_desc")),
+                            None,
+                        );
+                    }
+                    let selected_id = state.selected.with(|d| d.as_ref().map(|d| d.item.id));
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .children(items.into_iter().map(|m| {
+                            let id = m.id;
+                            let unread = !m.flags.contains("\\Seen");
+                            let starred = m.flags.contains("\\Flagged");
+                            let active = selected_id == Some(id);
+                            let raw_subject = m.subject.trim();
+                            let subject = if raw_subject.is_empty() {
+                                "(无主题)".to_string()
+                            } else {
+                                raw_subject.to_string()
+                            };
+                            let weight = if unread {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            };
+                            let mut marks = String::new();
+                            if starred {
+                                marks.push('★');
+                            }
+                            if m.has_attachments {
+                                marks.push_str("附件");
+                            }
+                            if compact {
+                                if !marks.is_empty() {
+                                    marks.push_str(" · ");
+                                }
+                                marks.push_str(&t("mailagg_ui.read_message"));
+                            }
+                            nsh_base::button()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .items_start()
+                                .gap(px(3.0))
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .border_b_1()
+                                .border_color(move || theme().border)
+                                .bg(move || {
+                                    if active {
+                                        theme().accent
                                     } else {
-                                        view()
+                                        theme().background
                                     }
-                                }))
+                                })
+                                .hover(move |s| s.bg(move || theme().accent.opacity(0.6)))
                                 .child(
-                                    text(SharedString::from(subject.to_string()))
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().foreground),
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(dynamic(move || {
+                                            if unread {
+                                                status_badge("●", || Tone::Info)
+                                            } else {
+                                                view()
+                                            }
+                                        }))
+                                        .child(view().flex_1().min_w(px(0.0)).child(
+                                            truncated_line(
+                                                m.from_addr.clone(),
+                                                13.0,
+                                                weight,
+                                                false,
+                                            ),
+                                        ))
+                                        .child(
+                                            text(SharedString::from(format_mail_time(m.date_ts)))
+                                                .text_size(px(11.0))
+                                                .text_color(move || theme().muted_foreground),
+                                        ),
                                 )
-                                .child(dynamic(move || {
-                                    if starred {
-                                        status_badge("★", || Tone::Warning)
-                                    } else {
-                                        view()
-                                    }
-                                }))
-                                .child(dynamic(move || {
-                                    if m.has_attachments {
-                                        status_badge("📎", || Tone::Info)
-                                    } else {
-                                        view()
-                                    }
-                                })),
-                        )
-                        .child(label(m.from_addr.clone()))
-                        .child(label(m.snippet.clone()))
-                        .on_press(move || state.open_message(id))
-                }))
-        }))
+                                .child(truncated_line(subject, 12.0, weight, false))
+                                .child(truncated_line(
+                                    m.snippet.clone(),
+                                    12.0,
+                                    FontWeight::NORMAL,
+                                    true,
+                                ))
+                                .child(truncated_line(marks, 11.0, FontWeight::NORMAL, true))
+                                .on_press(move || state.open_message(id))
+                        }))
+                })),
+        )
         .child(
             view()
                 .w_full()
                 .flex_row()
                 .justify_between()
+                .px(px(10.0))
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(move || theme().border)
                 .child(button_secondary(t("mailagg_ui.page_prev"), move || {
                     if state.page.get_untracked() > 1 {
                         state.page.set(state.page.get_untracked() - 1);
@@ -1353,19 +1521,25 @@ fn message_list(state: AggState) -> View {
 
 fn reader(state: AggState) -> View {
     view()
-        .w_full()
         .flex_1()
-        .min_w(px(280.0))
-        .min_h(px(420.0))
+        .min_w(px(0.0))
+        .h_full()
         .flex_col()
-        .gap(px(8.0))
+        .overflow_hidden()
         .child(dynamic(move || {
             let Some(detail) = state.selected.get() else {
-                return empty_state(
-                    t("mailagg_ui.select_message"),
-                    Some(t("mailagg_ui.plain_only_hint")),
-                    None,
-                );
+                return view()
+                    .w_full()
+                    .h_full()
+                    .flex_1()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .child(empty_state(
+                        t("mailagg_ui.select_message"),
+                        Some(t("mailagg_ui.plain_only_hint")),
+                        None,
+                    ));
             };
             let id = detail.item.id;
             let seen = detail.item.flags.contains("\\Seen");
@@ -1373,98 +1547,455 @@ fn reader(state: AggState) -> View {
             let subject = detail.item.subject.clone();
             let from = detail.item.from_addr.clone();
             let to = detail.item.to_addrs.clone();
-            let body = detail.body_text.clone();
-            let attachments = detail.attachments.clone();
+            let when = format_mail_time(detail.item.date_ts);
+            let body = detail.body_text;
+            let attachments = detail.attachments;
             view()
                 .w_full()
+                .h_full()
+                .flex_1()
+                .min_h(px(0.0))
                 .flex_col()
-                .gap(px(8.0))
-                .child(
-                    text(SharedString::from(subject))
-                        .w_full()
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
-                )
-                .child(label(format!(
-                    "{}: {}",
-                    t("mailagg_ui.account_email"),
-                    from
-                )))
-                .child(label(to))
-                .child(
-                    action_group()
-                        .child(button_secondary(
-                            if seen {
-                                t("mailagg_ui.mark_unread")
-                            } else {
-                                t("mailagg_ui.mark_read")
-                            },
-                            move || state.set_flags(id, Some(!seen), None),
-                        ))
-                        .child(button_secondary(
-                            if starred {
-                                t("mailagg_ui.unstar")
-                            } else {
-                                t("mailagg_ui.star")
-                            },
-                            move || state.set_flags(id, None, Some(!starred)),
-                        ))
-                        .child(button_secondary(t("mailagg_ui.reply"), move || {
-                            let item = state.selected.get_untracked().map(|d| d.item);
-                            let account_id = state.account_id.get_untracked();
-                            state.dialog.set(Some(AggDialog::Compose(ComposeEditor::new(
-                                account_id,
-                                None,
-                                item.as_ref(),
-                            ))));
-                        }))
-                        .child(button_secondary(
-                            t("mailagg_ui.delete_message"),
-                            move || state.delete_message(id),
-                        )),
-                )
-                .child(label(t("mailagg_ui.plain_only_hint")))
                 .child(
                     view()
                         .w_full()
-                        .flex_1()
-                        .min_h(px(160.0))
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(6.0))
-                        .bg(move || theme().background)
+                        .flex_col()
+                        .gap(px(6.0))
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .border_b_1()
+                        .border_color(move || theme().border)
                         .child(
-                            text(SharedString::from(body))
-                                .text_size(px(12.0))
+                            text(SharedString::from(subject))
+                                .w_full()
+                                .truncate()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(truncated_line(
+                                            format!("{}: {}", t("mailagg_ui.account_email"), from),
+                                            12.0,
+                                            FontWeight::SEMIBOLD,
+                                            false,
+                                        ))
+                                        .child(truncated_line(to, 12.0, FontWeight::NORMAL, true)),
+                                )
+                                .child(
+                                    text(SharedString::from(when))
+                                        .text_size(px(11.0))
+                                        .text_color(move || theme().muted_foreground),
+                                ),
+                        )
+                        .child(
+                            action_group()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .child(button_secondary(
+                                    if seen {
+                                        t("mailagg_ui.mark_unread")
+                                    } else {
+                                        t("mailagg_ui.mark_read")
+                                    },
+                                    move || state.set_flags(id, Some(!seen), None),
+                                ))
+                                .child(button_secondary(
+                                    if starred {
+                                        t("mailagg_ui.unstar")
+                                    } else {
+                                        t("mailagg_ui.star")
+                                    },
+                                    move || state.set_flags(id, None, Some(!starred)),
+                                ))
+                                .child(button_secondary(t("mailagg_ui.reply"), move || {
+                                    let item = state.selected.get_untracked().map(|d| d.item);
+                                    let account_id = state.account_id.get_untracked();
+                                    state.dialog.set(Some(AggDialog::Compose(ComposeEditor::new(
+                                        account_id,
+                                        None,
+                                        item.as_ref(),
+                                    ))));
+                                }))
+                                .child(button_secondary(
+                                    t("mailagg_ui.delete_message"),
+                                    move || state.delete_message(id),
+                                )),
+                        ),
+                )
+                .child(
+                    scroll().flex_1().w_full().min_h(px(0.0)).child(
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .child(
+                                text(SharedString::from(body))
+                                    .w_full()
+                                    .text_size(px(13.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(dynamic(move || {
+                                if attachments.is_empty() {
+                                    return view();
+                                }
+                                view()
+                                    .w_full()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(label(t("mailagg_ui.attachments")))
+                                    .children(attachments.iter().map(|att| {
+                                        let url = format!(
+                                            "{}/api/v1/mail/attachments/{}",
+                                            crate::api_base(),
+                                            att.id
+                                        );
+                                        view()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .child(col().child(truncated_line(
+                                                format!("{} ({} B)", att.filename, att.size),
+                                                12.0,
+                                                FontWeight::NORMAL,
+                                                false,
+                                            )))
+                                            .child(button_secondary(
+                                                t("mailagg_ui.attachment_download"),
+                                                move || open_url(&url),
+                                            ))
+                                    }))
+                            })),
+                    ),
+                )
+        }))
+}
+
+fn drafts_body(state: AggState) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toolbar(
+            account_switcher(state),
+            action_group()
+                .child(refresh_button(state))
+                .child(compose_button(state)),
+        ))
+        .child(alerts(state.error, state.notice))
+        .child(
+            table_panel()
+                .child(
+                    table_head()
+                        .child(col().child(th(t("mailagg_ui.subject"))))
+                        .child(col().child(th(t("mailagg_ui.to"))))
+                        .child(
+                            view()
+                                .w(px(180.0))
+                                .flex_none()
+                                .child(th(nsh_core::t!("mail.actions"))),
                         ),
                 )
                 .child(dynamic(move || {
-                    if attachments.is_empty() {
-                        return view();
+                    if state.loading.get() {
+                        return loading_state(t("mailagg_ui.loading"));
+                    }
+                    let items = state.drafts.get();
+                    if items.is_empty() {
+                        return empty_state(
+                            t("mailagg_ui.drafts_empty"),
+                            Some(DRAFTS_EMPTY_DESC.to_string()),
+                            None,
+                        );
                     }
                     view()
                         .w_full()
                         .flex_col()
-                        .gap(px(4.0))
-                        .child(label(t("mailagg_ui.attachments")))
-                        .children(attachments.iter().map(|att| {
-                            let url =
-                                format!("{}/api/v1/mail/attachments/{}", crate::api_base(), att.id);
-                            let name = att.filename.clone();
-                            button_secondary(
-                                format!(
-                                    "{} ({} B) · {}",
-                                    name,
-                                    att.size,
-                                    t("mailagg_ui.attachment_download")
-                                ),
-                                move || open_url(&url),
-                            )
-                        }))
+                        .children(items.into_iter().map(|d| draft_row(state, d)))
+                })),
+        )
+}
+
+fn draft_row(state: AggState, d: Draft) -> View {
+    let id = d.id;
+    let subject = if d.subject.trim().is_empty() {
+        NO_SUBJECT_LABEL.to_string()
+    } else {
+        d.subject.clone()
+    };
+    let to = d.to_addrs.clone();
+    let downloads = attachment_downloads(&d.attachments_json);
+    table_row()
+        .child(col().child(td(subject)).child(downloads))
+        .child(col().child(td_muted(to)))
+        .child(
+            action_group()
+                .w(px(180.0))
+                .flex_none()
+                .justify_end()
+                .child(button_secondary_state(
+                    t("mailagg_ui.open_draft"),
+                    read_only,
+                    move || {
+                        let ed = ComposeEditor::new(d.account_id, Some(&d), None);
+                        state.dialog.set(Some(AggDialog::Compose(ed)));
+                    },
+                ))
+                .child(button_danger_outline(
+                    t("mailagg_ui.delete_draft"),
+                    read_only,
+                    move || state.delete_draft(id),
+                )),
+        )
+}
+
+fn outbox_body(state: AggState) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toolbar(
+            account_switcher(state),
+            action_group()
+                .child(refresh_button(state))
+                .child(compose_button(state)),
+        ))
+        .child(alerts(state.error, state.notice))
+        .child(label(t("mailagg_ui.undo_window")))
+        .child(
+            table_panel()
+                .child(
+                    table_head()
+                        .child(col().child(th(t("mailagg_ui.to"))))
+                        .child(col().child(th(t("mailagg_ui.subject"))))
+                        .child(
+                            view()
+                                .w(px(120.0))
+                                .flex_none()
+                                .child(th(nsh_core::t!("mail.status"))),
+                        )
+                        .child(
+                            view()
+                                .w(px(190.0))
+                                .flex_none()
+                                .child(th(nsh_core::t!("mail.actions"))),
+                        ),
+                )
+                .child(dynamic(move || {
+                    if state.loading.get() {
+                        return loading_state(t("mailagg_ui.loading"));
+                    }
+                    let items = state.outbox.get();
+                    if items.is_empty() {
+                        return empty_state(t("mailagg_ui.outbox_empty"), None, None);
+                    }
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .children(items.into_iter().map(|item| outbox_row(state, item)))
+                })),
+        )
+}
+
+fn outbox_row(state: AggState, item: OutboxItem) -> View {
+    let id = item.id;
+    let is_failed = item.status == "failed";
+    let can_cancel = item.can_cancel;
+    let (status, tone) = match item.status.as_str() {
+        "queued" => (t("mailagg_ui.status_queued"), Tone::Info),
+        "sending" => (t("mailagg_ui.status_sending"), Tone::Info),
+        "accepted" => (t("mailagg_ui.status_accepted"), Tone::Success),
+        "failed" => (t("mailagg_ui.status_failed"), Tone::Danger),
+        "unknown" => (t("mailagg_ui.status_unknown"), Tone::Warning),
+        _ => (t("mailagg_ui.status_canceled"), Tone::Muted),
+    };
+    let subject = if item.subject.trim().is_empty() {
+        NO_SUBJECT_LABEL.to_string()
+    } else {
+        item.subject.clone()
+    };
+    let to = item.to_addrs.clone();
+    let last_error = item.last_error.clone();
+    let downloads = attachment_downloads(&item.attachments_json);
+    let mut subject_cell = col().child(td(subject)).child(downloads);
+    if !last_error.is_empty() {
+        subject_cell = subject_cell.child(label(last_error));
+    }
+    table_row()
+        .child(col().child(td(to)))
+        .child(subject_cell)
+        .child(
+            view()
+                .w(px(120.0))
+                .flex_none()
+                .child(status_badge(status, move || tone)),
+        )
+        .child(
+            action_group()
+                .w(px(190.0))
+                .flex_none()
+                .justify_end()
+                .child(button_secondary_state(
+                    t("mailagg_ui.retry_send"),
+                    move || !is_failed || read_only(),
+                    move || state.retry_outbox(id),
+                ))
+                .child(button_danger_outline(
+                    DELETE_LABEL,
+                    move || !can_cancel || read_only(),
+                    move || state.cancel_outbox(id),
+                )),
+        )
+}
+
+fn accounts_body(state: AggState) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toolbar(
+            account_switcher(state),
+            action_group()
+                .child(refresh_button(state))
+                .child(button_secondary_state(
+                    t("mailagg_ui.add_account"),
+                    read_only,
+                    move || {
+                        let providers = state.providers.get_untracked();
+                        state.dialog.set(Some(AggDialog::Account(AccountEditor::new(
+                            None, &providers,
+                        ))));
+                    },
+                ))
+                .child(dynamic(move || {
+                    state.fixtures.get().then(|| {
+                        button_secondary_state(t("mailagg_ui.reset_demo"), read_only, move || {
+                            state.reset_demo()
+                        })
+                    })
                 }))
-        }))
+                .child(compose_button(state)),
+        ))
+        .child(alerts(state.error, state.notice))
+        .child(
+            table_panel()
+                .child(
+                    table_head()
+                        .child(col().child(th(t("mailagg_ui.account_name"))))
+                        .child(view().w(px(260.0)).flex_none().child(th(SYNC_STATUS_LABEL)))
+                        .child(
+                            view()
+                                .w(px(300.0))
+                                .flex_none()
+                                .child(th(nsh_core::t!("mail.actions"))),
+                        ),
+                )
+                .child(dynamic(move || {
+                    if state.loading.get() {
+                        return loading_state(t("mailagg_ui.loading"));
+                    }
+                    let items = state.accounts.get();
+                    if items.is_empty() {
+                        return empty_state(
+                            t("mailagg_ui.no_accounts"),
+                            Some(t("mailagg_ui.no_accounts_desc")),
+                            None,
+                        );
+                    }
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .children(items.into_iter().map(|acc| account_row(state, acc)))
+                })),
+        )
+}
+
+fn account_row(state: AggState, acc: Account) -> View {
+    let id = acc.id;
+    let name = acc.name.clone();
+    let email = acc.email.clone();
+    let provider = acc.provider.clone();
+    let last_error = acc.last_error.clone();
+    let synced = acc.last_sync_at.is_some();
+    let enabled = acc.enabled;
+    let edit_acc = acc.clone();
+    let delete_name = acc.name.clone();
+    let title = format!("{name} <{email}>");
+    let mut sync_cell = view().w(px(260.0)).flex_none().flex_col().gap(px(3.0));
+    if !last_error.is_empty() {
+        sync_cell = sync_cell
+            .child(status_badge(t("mailagg_ui.sync_error"), || Tone::Danger))
+            .child(label(last_error));
+    } else if synced {
+        sync_cell = sync_cell.child(status_badge(t("mailagg_ui.sync_ok"), || Tone::Success));
+    } else {
+        sync_cell = sync_cell.child(status_badge(NEVER_SYNCED_LABEL, || Tone::Muted));
+    }
+    table_row()
+        .child(
+            col()
+                .child(td(title))
+                .child(td_muted(if provider.is_empty() {
+                    "-".to_string()
+                } else {
+                    provider
+                })),
+        )
+        .child(sync_cell.child(view().child(if enabled {
+            status_badge(t("mailagg_ui.enabled"), || Tone::Success)
+        } else {
+            status_badge(t("mailagg_ui.disabled"), || Tone::Muted)
+        })))
+        .child(
+            action_group()
+                .w(px(300.0))
+                .flex_none()
+                .justify_end()
+                .child(button_secondary_state(
+                    t("mailagg_ui.edit_account"),
+                    read_only,
+                    move || {
+                        state.dialog.set(Some(AggDialog::Account(AccountEditor::new(
+                            Some(&edit_acc),
+                            &[],
+                        ))));
+                    },
+                ))
+                .child(button_secondary_state(
+                    t("mailagg_ui.sync_now"),
+                    move || state.busy.get() || read_only(),
+                    move || state.sync(id),
+                ))
+                .child(button_secondary_state(
+                    t("mailagg_ui.test_connection"),
+                    read_only,
+                    move || state.test_connection(id),
+                ))
+                .child(button_danger_outline(DELETE_LABEL, read_only, move || {
+                    state
+                        .dialog
+                        .set(Some(AggDialog::DeleteAccount(id, delete_name.clone())));
+                })),
+        )
 }
 
 fn modal_shell(
@@ -1760,146 +2291,6 @@ fn attachment_downloads(raw: &str) -> View {
         }))
 }
 
-fn drafts_modal(state: AggState) -> impl IntoElement {
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(8.0))
-        .child(dynamic(move || {
-            let items = state.drafts.get();
-            if items.is_empty() {
-                return empty_state(t("mailagg_ui.drafts_empty"), None, None);
-            }
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(6.0))
-                .children(items.into_iter().map(|d| {
-                    let id = d.id;
-                    let downloads = attachment_downloads(&d.attachments_json);
-                    let title = format!(
-                        "{} → {}",
-                        if d.subject.is_empty() {
-                            "(无主题)"
-                        } else {
-                            &d.subject
-                        },
-                        d.to_addrs
-                    );
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(button_secondary(title, move || {
-                                    let ed = ComposeEditor::new(d.account_id, Some(&d), None);
-                                    state.dialog.set(Some(AggDialog::Compose(ed)));
-                                }))
-                                .child(icon_button(
-                                    Icon::Trash2,
-                                    t("mailagg_ui.delete_draft"),
-                                    || false,
-                                    read_only,
-                                    move || {
-                                        spawn(async move {
-                                            let _ = crate::api_delete_ok_authed(&format!(
-                                                "{API}/drafts/{id}"
-                                            ))
-                                            .await;
-                                            state.refresh();
-                                        });
-                                    },
-                                )),
-                        )
-                        .child(downloads)
-                }))
-        }));
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary(nsh_core::t!("common.close"), move || {
-            state.dialog.set(None)
-        }));
-    modal_shell(state, t("mailagg_ui.drafts"), 560.0, body, footer)
-}
-
-fn outbox_modal(state: AggState) -> impl IntoElement {
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(8.0))
-        .child(label(t("mailagg_ui.undo_window")))
-        .child(dynamic(move || {
-            let items = state.outbox.get();
-            if items.is_empty() {
-                return empty_state(t("mailagg_ui.outbox_empty"), None, None);
-            }
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(6.0))
-                .children(items.into_iter().map(|item| {
-                    let id = item.id;
-                    let is_failed = item.status == "failed";
-                    let status = match item.status.as_str() {
-                        "queued" => t("mailagg_ui.status_queued"),
-                        "sending" => t("mailagg_ui.status_sending"),
-                        "accepted" => t("mailagg_ui.status_accepted"),
-                        "failed" => t("mailagg_ui.status_failed"),
-                        "unknown" => t("mailagg_ui.status_unknown"),
-                        _ => t("mailagg_ui.status_canceled"),
-                    };
-                    let title = format!("{} → {} [{}]", item.subject, item.to_addrs, status);
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(label(title))
-                                .child(icon_button(
-                                    Icon::Refresh,
-                                    t("mailagg_ui.retry_send"),
-                                    || false,
-                                    move || !is_failed,
-                                    move || state.retry_outbox(id),
-                                )),
-                        )
-                        .child(
-                            action_group()
-                                .child(button_secondary(t("mailagg_ui.cancel_send"), move || {
-                                    state.cancel_outbox(id)
-                                })),
-                        )
-                        .child(attachment_downloads(&item.attachments_json))
-                        .child(dynamic(move || {
-                            if item.last_error.is_empty() {
-                                return view();
-                            }
-                            label(item.last_error.clone())
-                        }))
-                }))
-        }));
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary(nsh_core::t!("common.close"), move || {
-            state.dialog.set(None)
-        }));
-    modal_shell(state, t("mailagg_ui.outbox"), 560.0, body, footer)
-}
-
 fn delete_account_modal(state: AggState, id: i64, name: String) -> impl IntoElement {
     let body = view().w_full().child(
         text(SharedString::from(nsh_core::t!(
@@ -1949,6 +2340,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn narrow_mailbox_switches_between_list_and_reader() {
+        assert_eq!(mail_panes(320.0, false), MailPanes::List);
+        assert_eq!(mail_panes(320.0, true), MailPanes::Reader);
+        assert_eq!(mail_panes(759.0, true), MailPanes::Reader);
+        assert_eq!(mail_panes(760.0, true), MailPanes::Split);
+        assert_eq!(mail_panes(1024.0, false), MailPanes::Split);
+    }
+
+    #[test]
     fn editor_payloads_validate_and_apply_provider() {
         crate::with_page_owner(|| {
             let providers = vec![ProviderPreset {
@@ -1981,5 +2381,29 @@ mod tests {
     fn url_encode_escapes_special_chars() {
         assert_eq!(url_encode("a b&c"), "a%20b%26c");
         assert_eq!(url_encode("中文"), "%E4%B8%AD%E6%96%87");
+    }
+
+    #[test]
+    fn special_use_selects_matching_folder() {
+        let folders = vec![
+            Folder {
+                id: 1,
+                special_use: "inbox".into(),
+                ..Default::default()
+            },
+            Folder {
+                id: 2,
+                special_use: "sent".into(),
+                ..Default::default()
+            },
+            Folder {
+                id: 3,
+                special_use: String::new(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(resolve_special_folder(&folders, "sent"), Some(2));
+        assert_eq!(resolve_special_folder(&folders, "trash"), None);
+        assert_eq!(resolve_special_folder(&folders, ""), None);
     }
 }

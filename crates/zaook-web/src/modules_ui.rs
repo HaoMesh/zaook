@@ -170,8 +170,40 @@ impl ModulesState {
         });
     }
 
+    // 页面可以先显示，但可选服务须等模块列表确认启用后再发起请求。
+    pub fn module_enabled(&self, id: &str) -> Memo<bool> {
+        let items = self.inner.items;
+        let loaded = self.inner.loaded;
+        let id = id.to_owned();
+        computed(move || {
+            loaded.get()
+                && items.with(|list| {
+                    list.iter()
+                        .find(|m| m.id == id)
+                        .is_some_and(|m| m.core || m.enabled)
+                })
+        })
+    }
+
+    pub(crate) fn pending_view(&self) -> Option<View> {
+        if self.inner.loaded.get() {
+            return None;
+        }
+        if let Some(error) = self.inner.error.get() {
+            let state = self.clone();
+            return Some(
+                view()
+                    .flex_col()
+                    .child(crate::ui_layout::error_state(error))
+                    .child(button_secondary(t!("common.refresh"), move || state.load())),
+            );
+        }
+        Some(crate::ui_layout::loading_state(t!("common.loading")))
+    }
+
     pub fn is_page_enabled(&self, slug: &str) -> bool {
-        if !self.inner.loaded.get() {
+        // 实时监控、审计日志属于核心；网络与防火墙分别在合并页内守卫。
+        if matches!(slug, "monitor" | "logs" | "firewall") || !self.inner.loaded.get() {
             return true;
         }
         self.inner.items.with(|items| {
@@ -1131,18 +1163,21 @@ fn module_card(state: ModulesState, item: ReadSignal<ModuleView>) -> impl IntoEl
 fn install_app_id(slug: &str) -> Option<&'static str> {
     match slug {
         "monitor" => Some("panel.monitor"),
+        "agents" | "agents/rooms" | "agents/merges" | "agents/repos" | "agents/providers"
+        | "agents/settings" => Some("panel.agents"),
+        "mail" | "mail/inbox" | "mail/drafts" | "mail/outbox" | "mail/sent" | "mail/trash"
+        | "mail/accounts" | "mail/local" => Some("panel.mail"),
         "services" | "cron" | "processes" => Some("panel.ops"),
         "files" => Some("panel.files"),
         "terminal" => Some("panel.terminal"),
         "network" => Some("panel.network"),
+        "firewall" => Some("panel.firewall"),
         "docker" => Some("panel.docker"),
         "website" => Some("panel.website"),
         "certificate" => Some("panel.certificate"),
         "database" => Some("panel.database"),
-        "firewall" => Some("panel.firewall"),
         "ssh" => Some("panel.ssh"),
-        "syslogs" => Some("panel.syslog"),
-        "mail" => Some("panel.mail"),
+        "logs" | "syslogs" => Some("panel.syslog"),
         "ftp" => Some("panel.ftp"),
         _ => None,
     }

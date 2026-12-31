@@ -74,6 +74,8 @@ pub struct JobParams {
     pub backup_kind: String,
     /// backup 目标 ID。
     pub backup_target_id: String,
+    /// 仅清理本任务同一目标的旧备份。零表示保留全部。
+    pub backup_keep: u32,
     /// ssl_renew 目标：面板自签证书名、certbot 证书名或 acme.sh 域名，留空续签全部。
     pub cert_name: String,
 }
@@ -533,6 +535,9 @@ fn validate_job(state: &AppState, input: &JobInput) -> Result<(JobParams, u32), 
     params.backup_kind = params.backup_kind.trim().to_string();
     params.backup_target_id = params.backup_target_id.trim().to_string();
     params.cert_name = params.cert_name.trim().to_string();
+    if input.kind != "backup" {
+        params.backup_keep = 0;
+    }
     match input.kind.as_str() {
         "shell" => {
             if params.command.is_empty()
@@ -558,6 +563,12 @@ fn validate_job(state: &AppState, input: &JobInput) -> Result<(JobParams, u32), 
                 return Err(invalid(
                     "cron_invalid_backup_kind",
                     "备份类型仅支持 system、website、database",
+                ));
+            }
+            if params.backup_keep > 1000 {
+                return Err(invalid(
+                    "cron_invalid_backup_keep",
+                    "备份保留份数须为 0–1000，0 表示不清理",
                 ));
             }
             backup_center::validate_target_for_cron(
@@ -853,25 +864,42 @@ async fn execute_backup(state: &AppState, job: &ManagedJob) -> RunOutcome {
     let kind = job.params.backup_kind.clone();
     let target_id = job.params.backup_target_id.clone();
     let name = format!("cron-{}-{}", job.id, now_unix());
-    let result = tokio::task::spawn_blocking(move || {
-        backup_center::create_for_cron(&s, &kind, &target_id, &name)
+    let id = job.id;
+    let keep = job.params.backup_keep;
+    let result = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+        let view = backup_center::create_for_cron(&s, &kind, &target_id, &name)?;
+        let pruned = backup_center::retention::record_and_prune(&s, id, &view.job, keep);
+        Ok((view, pruned))
     })
     .await;
     match result {
-        Ok(Ok(view)) => RunOutcome {
-            status: "success",
-            exit_code: Some(0),
-            stdout: format!(
+        Ok(Ok((view, pruned))) => {
+            let mut stdout = format!(
                 "备份已创建：{}（类型：{}，目标：{}，文件：{}，{} 字节）",
                 view.job.name,
                 view.job.kind,
                 view.target_name,
                 view.job.filename,
                 view.job.size_bytes
-            ),
-            stderr: String::new(),
-            duration_ms: started.elapsed().as_millis() as i64,
-        },
+            );
+            let stderr = match pruned {
+                Ok(count) => {
+                    if keep > 0 {
+                        stdout.push_str(&format!("；保留最近 {keep} 份，已清理 {count} 份"));
+                    }
+                    String::new()
+                }
+                Err(e) => format!("备份已保存，但保留策略执行失败：{}", e.public_message()),
+            };
+            let success = stderr.is_empty();
+            RunOutcome {
+                status: if success { "success" } else { "failed" },
+                exit_code: Some(if success { 0 } else { 1 }),
+                stdout,
+                stderr,
+                duration_ms: started.elapsed().as_millis() as i64,
+            }
+        }
         Ok(Err(e)) => RunOutcome {
             status: "failed",
             exit_code: Some(1),
@@ -1580,6 +1608,61 @@ mod tests {
         let (status, res) = app.request("POST", "/cron/jobs", &body).await;
         assert_eq!(status, 403);
         assert_eq!(res["error"]["code"], "cron_workdir_not_allowed");
+    }
+
+    #[tokio::test]
+    async fn retention_only_removes_old_archives_owned_by_the_same_schedule() {
+        let app = TestApp::new().await;
+        let create = |keep| {
+            json!({
+                "name": "nightly", "kind": "backup", "schedule": "@daily",
+                "params": {"backup_kind": "system", "backup_keep": keep}
+            })
+            .to_string()
+        };
+        let (status, body) = app.request("POST", "/cron/jobs", &create(1001)).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["code"], "cron_invalid_backup_keep");
+        let (_, first) = app.request("POST", "/cron/jobs", &create(1)).await;
+        let (_, other) = app.request("POST", "/cron/jobs", &create(0)).await;
+        let id = first["data"]["id"].as_i64().unwrap();
+        let other_id = other["data"]["id"].as_i64().unwrap();
+        assert_ne!(id, other_id);
+        // A user can reuse a cron-looking name and note; neither proves ownership.
+        let manual = json!({"kind":"system","name":format!("cron-{id}-123"),"note":"计划任务"});
+        let (status, saved) = app.request("POST", "/backups", &manual.to_string()).await;
+        assert_eq!(status, 200, "{saved}");
+        let mut archives = Vec::new();
+        for job_id in [id, other_id, other_id, id] {
+            let (status, run) = app
+                .request("POST", &format!("/cron/jobs/{job_id}/run"), "")
+                .await;
+            assert_eq!(status, 200, "{run}");
+            assert_eq!(run["data"]["status"], "success", "{run}");
+            let (_, list) = app.request("GET", "/backups", "").await;
+            archives.push(list["data"]["items"][0].clone());
+        }
+        let (_, list) = app.request("GET", "/backups", "").await;
+        let rows = list["data"]["items"].as_array().unwrap();
+        // The second schedule has cleanup disabled: both its archives and the manual one survive.
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().any(|row| row["id"] == saved["data"]["id"]));
+        for (index, item) in archives.iter().enumerate() {
+            let path = app
+                .root
+                .join("data/backups/center")
+                .join(item["filename"].as_str().unwrap());
+            assert_eq!(path.exists(), index != 0);
+            assert_eq!(rows.iter().any(|row| row["id"] == item["id"]), index != 0);
+        }
+        assert_eq!(
+            app.request("DELETE", &format!("/cron/jobs/{id}"), "")
+                .await
+                .0,
+            200
+        );
+        let (_, list) = app.request("GET", "/backups", "").await;
+        assert_eq!(list["data"]["items"].as_array().unwrap().len(), 4);
     }
 
     #[tokio::test]

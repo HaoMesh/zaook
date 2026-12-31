@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::{
     agents::{
-        DEFAULT_GATE_COMMAND, DEFAULT_WORKTREE_ROOT, ENABLED_SETTING_KEY,
+        DEFAULT_GATE_COMMAND, ENABLED_SETTING_KEY,
         model::{
             AgentRepo, ClaimLockInput, CreateMemberInput, CreateMemoryInput, CreateRepoInput,
             CreateRoomInput, FileLock, MergeJob, Room, RoomDetail, RoomMember, RoomMemory,
@@ -17,10 +17,7 @@ use crate::{
 };
 
 fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    crate::hub_common::now_unix()
 }
 
 pub async fn enabled(db: &Db) -> Result<bool, AppError> {
@@ -181,7 +178,7 @@ pub async fn create_repo(db: &Db, input: &CreateRepoInput) -> Result<AgentRepo, 
     let root = input.root.trim().to_string();
     let default_branch = input.default_branch.trim().to_string();
     let worktree_root = if input.worktree_root.trim().is_empty() {
-        DEFAULT_WORKTREE_ROOT.to_string()
+        crate::agents::default_worktree_root(&input.root)
     } else {
         input.worktree_root.trim().to_string()
     };
@@ -764,36 +761,49 @@ pub async fn create_merge_job(
     let branch = branch.to_string();
     let status = status.to_string();
     db.with_conn(move |c| -> Result<MergeJob, AppError> {
-        c.execute(
+        let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+        ensure_base_available(&tx, room_id)?;
+        let job = tx.query_row(
             "INSERT INTO merge_queue (room_id, repo_id, branch, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             RETURNING id, room_id, repo_id, branch, status, gate_output, error, created_at, finished_at",
             params![room_id, repo_id, branch, status, now()],
-        )?;
-        let id = c.last_insert_rowid();
-        c.query_row(
-            "SELECT id, room_id, repo_id, branch, status, gate_output, error, created_at, finished_at
-             FROM merge_queue WHERE id = ?1",
-            params![id],
             row_merge,
-        )
-        .map_err(Into::into)
+        )?;
+        tx.commit()?;
+        Ok(job)
     })
     .await
 }
 
+fn active_merge(c: &rusqlite::Connection, base: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM merge_queue m JOIN rooms r ON r.id = m.room_id
+         WHERE r.base_branch = ?1 AND m.status IN ('queued','gating','awaiting_approval','merging'))",
+        params![base],
+        |r| r.get(0),
+    )
+}
+
+fn ensure_base_available(c: &rusqlite::Connection, room_id: i64) -> Result<(), AppError> {
+    let base: String = c.query_row(
+        "SELECT base_branch FROM rooms WHERE id = ?1",
+        params![room_id],
+        |r| r.get(0),
+    )?;
+    if active_merge(c, &base)? {
+        return Err(AppError::api(
+            axum::http::StatusCode::CONFLICT,
+            "merge_in_progress",
+            format!("a merge targeting `{base}` is already in progress"),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn has_active_merge_for_base(db: &Db, base: &str) -> Result<bool, AppError> {
     let base = base.to_string();
-    db.with_conn(move |c| {
-        let count: i64 = c.query_row(
-            "SELECT COUNT(*) FROM merge_queue m
-             JOIN rooms r ON r.id = m.room_id
-             WHERE r.base_branch = ?1 AND m.status IN ('queued','gating','awaiting_approval','merging')",
-            params![base],
-            |r| r.get(0),
-        )?;
-        Ok(count > 0)
-    })
-    .await
+    db.with_conn(move |c| Ok(active_merge(c, &base)?)).await
 }
 
 pub async fn update_merge_job(
@@ -804,32 +814,51 @@ pub async fn update_merge_job(
     error: Option<&str>,
     finished: bool,
 ) -> Result<MergeJob, AppError> {
+    transition_merge_job(db, id, None, status, gate_output, error, finished).await
+}
+
+/// 在同一写事务内校验审批/执行前态及重试的分支占用，避免并发请求覆盖已完成的任务。
+pub(super) async fn transition_merge_job(
+    db: &Db,
+    id: i64,
+    expected: Option<&'static str>,
+    status: &str,
+    gate_output: Option<&str>,
+    error: Option<&str>,
+    finished: bool,
+) -> Result<MergeJob, AppError> {
     let status = status.to_string();
     let gate_output = gate_output.map(str::to_string);
     let error = error.map(str::to_string);
-    db.with_conn(move |c| -> Result<MergeJob, AppError> {
-        c.execute(
-            "UPDATE merge_queue SET status = ?2,
-                gate_output = COALESCE(?3, gate_output),
-                error = COALESCE(?4, error),
-                finished_at = CASE WHEN ?5 THEN ?6 ELSE finished_at END
-             WHERE id = ?1",
-            params![
-                id,
-                status,
-                gate_output,
-                error,
-                if finished { 1 } else { 0 },
-                now()
-            ],
-        )?;
-        c.query_row(
-            "SELECT id, room_id, repo_id, branch, status, gate_output, error, created_at, finished_at
-             FROM merge_queue WHERE id = ?1",
+    db.with_conn(move |c| {
+        let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+        let (room_id, from): (i64, String) = tx.query_row(
+            "SELECT room_id, status FROM merge_queue WHERE id = ?1",
             params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if expected.is_some_and(|s| s != from)
+            || !super::merge_queue::can_transition(&from, &status)
+        {
+            return Err(AppError::Validation(format!(
+                "cannot transition merge job from `{from}` to `{status}`"
+            )));
+        }
+        let retry = matches!(from.as_str(), "rolled_back" | "failed");
+        if retry {
+            ensure_base_available(&tx, room_id)?;
+        }
+        let job = tx.query_row(
+            "UPDATE merge_queue SET status = ?2,
+                gate_output = CASE WHEN ?3 THEN '' ELSE COALESCE(?4, gate_output) END,
+                error = COALESCE(?5, ''), finished_at = ?6
+             WHERE id = ?1
+             RETURNING id, room_id, repo_id, branch, status, gate_output, error, created_at, finished_at",
+            params![id, status, retry, gate_output, error, finished.then(now)],
             row_merge,
-        )
-        .map_err(Into::into)
+        )?;
+        tx.commit()?;
+        Ok(job)
     })
     .await
 }
@@ -986,6 +1015,56 @@ mod tests {
             assert!(list_locks(&db, room.id).await.unwrap().is_empty());
             assert!(list_memory(&db, room.id, 20).await.unwrap().is_empty());
         });
+    }
+
+    #[tokio::test]
+    async fn merge_claim_is_exclusive_and_retry_clears_results() {
+        let db = temp_db("merge-claim");
+        let repo = create_repo(&db, &sample_repo("/repo")).await.unwrap();
+        let mut input = sample_room();
+        input.auto_merge = false;
+        let room = create_room(&db, &repo, &input, "feat/demo", "/room")
+            .await
+            .unwrap();
+        let enqueue = || create_merge_job(&db, room.id, repo.id, &room.branch, "awaiting_approval");
+        let (a, b) = tokio::join!(enqueue(), enqueue());
+        assert_ne!(a.is_ok(), b.is_ok());
+        let id = a.or(b).unwrap().id;
+        let claim = || update_merge_job(&db, id, "gating", None, None, false);
+        assert!(claim().await.is_err());
+        update_merge_job(&db, id, "queued", None, None, false)
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(claim(), claim());
+        assert_ne!(a.is_ok(), b.is_ok());
+        let failed = update_merge_job(
+            &db,
+            id,
+            "rolled_back",
+            Some("exit=1"),
+            Some("gate failed"),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(failed.finished_at.is_some());
+        assert_eq!(failed.gate_output, "exit=1");
+        let (hub, _) = tokio::sync::broadcast::channel(8);
+        let queue = crate::agents::merge_queue::MergeQueue::new(db.clone(), hub);
+        let retried = queue.retry(id).await.unwrap();
+        assert_eq!(retried.status, "awaiting_approval");
+        assert!(retried.error.is_empty());
+        assert!(retried.gate_output.is_empty());
+        assert!(retried.finished_at.is_none());
+        queue.process(id).await;
+        assert_eq!(
+            get_merge_job(&db, id).await.unwrap().unwrap().status,
+            "awaiting_approval"
+        );
+        queue.reject(id, "not ready").await.unwrap();
+        assert!(queue.approve(id).await.is_err());
+        enqueue().await.unwrap();
+        assert!(queue.retry(id).await.is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! 多 Agent 协作工作台页面（`Page::Agents`）：仓库/Room 列表、消息流与 @mention/# 输入、
-//! 成员座位、审批与合并队列、文件所有权与共享记忆、交接预览与新建弹窗。
+//! 多 Agent 协作工作台页面（`Page::Agents`）：房间、合并队列、代码仓库、供应商与模型、
+//! Agent 设置五个子页；房间内提供消息流与 @mention/# 输入、成员座位、文件所有权与共享记忆、
+//! 审批与合并队列、交接预览与新建弹窗。
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,9 +11,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::ui::{
-    ModalFrame, Tone, button_danger_outline, button_primary, button_primary_state,
-    button_secondary, button_secondary_state, card, choice_field, field_group, filter_chip,
-    inline_alert, modal_frame, status_badge, text_field,
+    ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
+    button_secondary_state, card, choice_field, field_group, filter_chip, inline_alert, kv_row,
+    modal_frame, status_badge, text_field,
 };
 use crate::ui_layout::{
     SECTION_GAP, empty_state, form_cell, form_grid, page_shell, td_muted, toolbar,
@@ -169,6 +170,12 @@ struct MessageListData {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
+struct MergeListData {
+    items: Vec<MergeRow>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 struct HandoffData {
     context: String,
     bytes: usize,
@@ -181,6 +188,17 @@ enum ModalKind {
     NewRoom,
     AddMember,
     Handoff,
+    Review(i64),
+}
+
+/// 工作台子页：由外层导航选择后传入 [`agents_subpage`]。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentSubpage {
+    Rooms,
+    Merges,
+    Repos,
+    Providers,
+    Settings,
 }
 
 // ---------------------------------------------------------------------------
@@ -191,11 +209,7 @@ fn fmt_time(ts: i64) -> String {
     if ts <= 0 {
         return "--:--".to_string();
     }
-    // 仅展示月-日 时:分，避免依赖本地时区库。
-    let secs = ts % 86400;
-    let days = ts / 86400;
-    let month_day = ((days % 365) + 1) as u32;
-    format!("D{month_day} {:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+    crate::pages::format_datetime_utc8((ts as u64).saturating_mul(1000))
 }
 
 fn truncate_display(text: &str, max_chars: usize) -> String {
@@ -253,6 +267,7 @@ fn room_title(room: &Room) -> String {
 
 #[derive(Clone, Copy)]
 struct AgentsState {
+    sub: AgentSubpage,
     enabled: Signal<bool>,
     adapters: Signal<Vec<AdapterProbe>>,
     repos: Signal<Vec<Repo>>,
@@ -261,6 +276,9 @@ struct AgentsState {
     detail: Signal<Option<RoomDetailData>>,
     messages: Signal<Vec<MessageRow>>,
     message_total: Signal<i64>,
+    merge_jobs: Signal<Vec<MergeRow>>,
+    merge_target: Signal<String>,
+    merge_filter: Signal<Option<i64>>,
     input: Signal<String>,
     error: Signal<Option<String>>,
     toast: Signal<Option<String>>,
@@ -296,11 +314,13 @@ struct AgentsState {
     // 交接预览
     handoff_text: Signal<String>,
     handoff_meta: Signal<String>,
+    review_reason: Signal<String>,
 }
 
 impl AgentsState {
-    fn new() -> Self {
+    fn new(sub: AgentSubpage) -> Self {
         Self {
+            sub,
             enabled: signal(false),
             adapters: signal(Vec::new()),
             repos: signal(Vec::new()),
@@ -309,6 +329,9 @@ impl AgentsState {
             detail: signal(None),
             messages: signal(Vec::new()),
             message_total: signal(0),
+            merge_jobs: signal(Vec::new()),
+            merge_target: signal(String::new()),
+            merge_filter: signal(None),
             input: signal(String::new()),
             error: signal(None),
             toast: signal(None),
@@ -316,9 +339,9 @@ impl AgentsState {
             loading: signal(true),
             alive: signal(true),
             modal: signal(None),
-            repo_name: signal("zaook".to_string()),
-            repo_root: signal("/root/zaook".to_string()),
-            repo_worktree_root: signal("/root/zaook-worktrees".to_string()),
+            repo_name: signal(String::new()),
+            repo_root: signal(String::new()),
+            repo_worktree_root: signal(String::new()),
             repo_gate: signal("bash scripts/check.sh".to_string()),
             room_name: signal(String::new()),
             room_branch: signal(String::new()),
@@ -327,7 +350,7 @@ impl AgentsState {
             room_mode: signal("p2p".to_string()),
             room_auto_merge: signal(true),
             member_name: signal(String::new()),
-            member_harness: signal("omp".to_string()),
+            member_harness: signal(String::new()),
             member_model: signal(String::new()),
             member_role: signal(String::new()),
             member_isolated: signal(false),
@@ -339,6 +362,7 @@ impl AgentsState {
             memory_content: signal(String::new()),
             handoff_text: signal(String::new()),
             handoff_meta: signal(String::new()),
+            review_reason: signal(String::new()),
         }
     }
 
@@ -360,8 +384,7 @@ impl AgentsState {
         spawn(async move {
             st.load_status_inner().await;
             if st.enabled.get_untracked() {
-                st.load_lists_inner().await;
-                st.load_room_inner().await;
+                st.load_subpage_data().await;
             }
             st.loading.set(false);
         });
@@ -370,18 +393,45 @@ impl AgentsState {
     async fn load_status_inner(self) {
         match crate::api_get_authed::<StatusData>(&format!("{API}/status")).await {
             Ok(status) => {
-                let was_enabled = self.enabled.get_untracked();
                 self.enabled.set(status.enabled);
-                self.adapters.set(status.adapters);
-                if !was_enabled && status.enabled {
-                    self.load_lists_inner().await;
+                let selected = self.member_harness.get_untracked();
+                if !status
+                    .adapters
+                    .iter()
+                    .any(|a| a.available && a.id == selected)
+                {
+                    self.member_harness.set(
+                        status
+                            .adapters
+                            .iter()
+                            .find(|a| a.available)
+                            .map(|a| a.id.clone())
+                            .unwrap_or_default(),
+                    );
+                    self.member_model.set(String::new());
                 }
+                self.adapters.set(status.adapters);
             }
             Err(err) => self.set_error(format!("status: {err}")),
         }
     }
 
-    async fn load_lists_inner(self) {
+    async fn load_subpage_data(self) {
+        match self.sub {
+            AgentSubpage::Rooms => {
+                self.load_lists_inner().await;
+                self.load_room_inner().await;
+            }
+            AgentSubpage::Merges => {
+                self.load_rooms_inner().await;
+                self.load_merge_jobs_inner().await;
+            }
+            AgentSubpage::Repos => self.load_repos_inner().await,
+            AgentSubpage::Providers | AgentSubpage::Settings => {}
+        }
+    }
+
+    async fn load_repos_inner(self) {
         if let Ok(data) = crate::api_get_authed::<RepoListData>(&format!("{API}/repos")).await {
             if self.room_repo.get_untracked().is_empty()
                 && let Some(first) = data.items.first()
@@ -390,15 +440,52 @@ impl AgentsState {
             }
             self.repos.set(data.items);
         }
+    }
+
+    async fn load_rooms_inner(self) {
         if let Ok(data) = crate::api_get_authed::<RoomListData>(&format!("{API}/rooms")).await {
             let selected = self.selected_room.get_untracked();
             let needs_select =
                 selected.is_none() || !data.items.iter().any(|r| Some(r.id) == selected);
+            let target = self.merge_target.get_untracked();
+            let needs_target =
+                target.is_empty() || !data.items.iter().any(|r| r.id.to_string() == target);
+            if let Some(filter) = self.merge_filter.get_untracked()
+                && !data.items.iter().any(|r| r.id == filter)
+            {
+                self.merge_filter.set(None);
+            }
             self.rooms.set(data.items);
             if needs_select && let Some(first) = self.rooms.get_untracked().first() {
                 self.selected_room.set(Some(first.id));
             }
+            if needs_target && let Some(first) = self.rooms.get_untracked().first() {
+                self.merge_target.set(first.id.to_string());
+            }
         }
+    }
+
+    async fn load_lists_inner(self) {
+        self.load_repos_inner().await;
+        self.load_rooms_inner().await;
+    }
+
+    async fn load_merge_jobs_inner(self) {
+        let mut jobs = Vec::new();
+        for room in self.rooms.get_untracked() {
+            if let Ok(data) =
+                crate::api_get_authed::<MergeListData>(&format!("{API}/rooms/{}/merge", room.id))
+                    .await
+            {
+                jobs.extend(data.items);
+            }
+        }
+        jobs.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        self.merge_jobs.set(jobs);
     }
 
     async fn load_room_inner(self) {
@@ -408,6 +495,9 @@ impl AgentsState {
         if let Ok(detail) =
             crate::api_get_authed::<RoomDetailData>(&format!("{API}/rooms/{room_id}")).await
         {
+            if self.selected_room.get_untracked() != Some(room_id) {
+                return;
+            }
             // 切换房间时重置锁/成员表单选择。
             if self.detail.get_untracked().map(|d| d.room.id) != Some(room_id) {
                 self.lock_member.set(
@@ -421,7 +511,9 @@ impl AgentsState {
             self.detail.set(Some(detail));
         }
         let path = format!("{API}/rooms/{room_id}/messages?limit=100");
-        if let Ok(data) = crate::api_get_authed::<MessageListData>(&path).await {
+        if let Ok(data) = crate::api_get_authed::<MessageListData>(&path).await
+            && self.selected_room.get_untracked() == Some(room_id)
+        {
             self.messages.set(data.items);
             self.message_total.set(data.total);
         }
@@ -429,15 +521,18 @@ impl AgentsState {
 
     fn poll(self) {
         let st = self;
-        if !st.alive.get_untracked() {
+        if !st.alive.get_untracked()
+            || !st.enabled.get_untracked()
+            || st.loading.get_untracked()
+            || st.busy.get_untracked()
+        {
             return;
         }
+        // Discovery starts real CLI processes: run it on entry and explicit refresh, not each tick.
+        st.loading.set(true);
         spawn(async move {
-            st.load_status_inner().await;
-            if st.enabled.get_untracked() {
-                st.load_lists_inner().await;
-                st.load_room_inner().await;
-            }
+            st.load_subpage_data().await;
+            st.loading.set(false);
         });
     }
 
@@ -455,11 +550,14 @@ impl AgentsState {
             match res {
                 Ok(status) => {
                     st.enabled.set(status.enabled);
-                    st.toast.set(Some(if on {
+                    st.toast.set(Some(if status.enabled {
                         nsh_core::t!("agents_ui.toast_enabled").to_string()
                     } else {
                         nsh_core::t!("agents_ui.toast_disabled").to_string()
                     }));
+                    if status.enabled {
+                        st.load_subpage_data().await;
+                    }
                 }
                 Err(err) => st.set_error(err),
             }
@@ -532,10 +630,22 @@ impl AgentsState {
     }
 
     fn enqueue_merge(self) {
-        let st = self;
-        let Some(room_id) = st.selected_room.get_untracked() else {
+        let Some(room_id) = self.selected_room.get_untracked() else {
             return;
         };
+        self.enqueue_merge_room(room_id);
+    }
+
+    fn enqueue_merge_target(self) {
+        let room_id: i64 = self.merge_target.get_untracked().parse().unwrap_or(0);
+        if room_id == 0 {
+            return;
+        }
+        self.enqueue_merge_room(room_id);
+    }
+
+    fn enqueue_merge_room(self, room_id: i64) {
+        let st = self;
         st.busy.set(true);
         st.clear_feedback();
         spawn(async move {
@@ -552,7 +662,7 @@ impl AgentsState {
                         id = job.id,
                         status = job.status
                     )));
-                    st.load_room_inner().await;
+                    st.after_merge_change().await;
                 }
                 Err(err) => st.set_error(err),
             }
@@ -561,22 +671,60 @@ impl AgentsState {
 
     fn merge_action(self, job_id: i64, action: &'static str) {
         let st = self;
+        let reason = st.review_reason.get_untracked();
+        if st.busy.get_untracked() || (action == "reject" && reason.trim().is_empty()) {
+            return;
+        }
+        st.busy.set(true);
         st.clear_feedback();
         spawn(async move {
             let path = format!("{API}/merge/{job_id}/{action}");
             let body = if action == "reject" {
-                json!({"reason": "rejected from workbench"})
+                json!({"reason": reason.trim()})
             } else {
                 json!({})
             };
-            match crate::api_post_authed::<MergeRow>(&path, &body).await {
+            let result = crate::api_post_authed::<MergeRow>(&path, &body).await;
+            st.busy.set(false);
+            match result {
                 Ok(job) => {
+                    st.modal.set(None);
                     st.toast.set(Some(nsh_core::t!(
                         "agents_ui.toast_merge_action",
                         id = job.id,
                         status = job.status
                     )));
-                    st.load_room_inner().await;
+                    st.after_merge_change().await;
+                }
+                Err(err) => st.set_error(err),
+            }
+        });
+    }
+
+    async fn after_merge_change(self) {
+        match self.sub {
+            AgentSubpage::Rooms => self.load_room_inner().await,
+            AgentSubpage::Merges => self.load_merge_jobs_inner().await,
+            AgentSubpage::Repos | AgentSubpage::Providers | AgentSubpage::Settings => {}
+        }
+    }
+
+    fn refresh_merge_job(self, job_id: i64) {
+        let st = self;
+        st.clear_feedback();
+        spawn(async move {
+            match crate::api_get_authed::<MergeRow>(&format!("{API}/merge/{job_id}")).await {
+                Ok(job) => {
+                    let id = job.id;
+                    let status = job.status.clone();
+                    let mut jobs = st.merge_jobs.get_untracked();
+                    if let Some(slot) = jobs.iter_mut().find(|j| j.id == id) {
+                        *slot = job;
+                    } else {
+                        jobs.push(job);
+                    }
+                    st.merge_jobs.set(jobs);
+                    st.toast.set(Some(format!("合并任务 #{id} · {status}")));
                 }
                 Err(err) => st.set_error(err),
             }
@@ -664,11 +812,14 @@ impl AgentsState {
             match res {
                 Ok(repo) => {
                     st.modal.set(None);
+                    st.repo_name.set(String::new());
+                    st.repo_root.set(String::new());
+                    st.repo_worktree_root.set(String::new());
                     st.toast.set(Some(nsh_core::t!(
                         "agents_ui.toast_repo_created",
                         name = repo.name
                     )));
-                    st.load_lists_inner().await;
+                    st.load_repos_inner().await;
                 }
                 Err(err) => st.set_error(err),
             }
@@ -862,6 +1013,9 @@ impl AgentsState {
                 .await
             {
                 Ok(data) => {
+                    if st.selected_room.get_untracked() != Some(room_id) {
+                        return;
+                    }
                     st.handoff_text.set(data.context);
                     st.handoff_meta
                         .set(format!("{} / {} bytes", data.bytes, data.limit));
@@ -887,23 +1041,17 @@ impl AgentsState {
 // 页面入口
 // ---------------------------------------------------------------------------
 
-pub fn agents_page() -> impl IntoElement {
-    let state = AgentsState::new();
+pub fn agents_subpage(sub: AgentSubpage) -> impl IntoElement {
+    let state = AgentsState::new(sub);
     state.refresh_all();
     let st_poll = state;
     set_interval(POLL_INTERVAL, move || st_poll.poll());
     let st_cleanup = state;
     cleanup(move || st_cleanup.stop());
 
-    let st_header = state;
-    let st_enable = state;
-    let st_repo = state;
-    let st_room = state;
     let enabled = state.enabled;
-    let busy = state.busy;
     let error = state.error;
     let toast = state.toast;
-    let adapters = state.adapters;
 
     view()
         .flex_1()
@@ -917,29 +1065,7 @@ pub fn agents_page() -> impl IntoElement {
                 .min_w(px(0.0))
                 .flex_col()
                 .gap(px(12.0))
-                .child(toolbar(
-                    view(),
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(button_secondary_state(
-                            nsh_core::t!("agents_ui.refresh"),
-                            move || busy.get(),
-                            move || st_header.refresh_all(),
-                        ))
-                        .child(button_secondary_state(
-                            nsh_core::t!("agents_ui.new_repo"),
-                            move || busy.get() || !enabled.get(),
-                            move || st_repo.modal.set(Some(ModalKind::NewRepo)),
-                        ))
-                        .child(button_primary_state(
-                            nsh_core::t!("agents_ui.new_room"),
-                            move || busy.get() || !enabled.get(),
-                            move || st_room.modal.set(Some(ModalKind::NewRoom)),
-                        )),
-                ))
+                .child(subpage_toolbar(state, sub))
                 .child(when(
                     move || error.get().is_some(),
                     move || {
@@ -959,42 +1085,116 @@ pub fn agents_page() -> impl IntoElement {
                     },
                 ))
                 .child(when(
-                    move || !enabled.get(),
-                    move || {
-                        card().child(
-                            view()
-                                .w_full()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    text(nsh_core::t!("agents_ui.disabled_title"))
-                                        .text_size(px(14.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || theme().card_foreground),
-                                )
-                                .child(
-                                    text(nsh_core::t!("agents_ui.disabled_desc"))
-                                        .text_size(px(12.0))
-                                        .text_color(move || theme().muted_foreground),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(button_primary_state(
-                                            nsh_core::t!("agents_ui.enable"),
-                                            move || busy.get(),
-                                            move || st_enable.toggle_enabled(true),
-                                        ))
-                                        .child(adapters_badges(adapters)),
-                                ),
-                        )
-                    },
+                    move || !enabled.get() && sub != AgentSubpage::Settings,
+                    move || disabled_card(state),
                 ))
-                .child(when(move || enabled.get(), move || workbench_grid(state))),
+                .child(when(
+                    move || enabled.get() || sub == AgentSubpage::Settings,
+                    move || subpage_body(state, sub),
+                )),
         ))
         .child(render_modals(state))
+}
+
+fn subpage_title(sub: AgentSubpage) -> &'static str {
+    match sub {
+        AgentSubpage::Rooms => "房间",
+        AgentSubpage::Merges => "合并队列",
+        AgentSubpage::Repos => "代码仓库",
+        AgentSubpage::Providers => "供应商与模型",
+        AgentSubpage::Settings => "Agent 设置",
+    }
+}
+
+fn subpage_toolbar(state: AgentsState, sub: AgentSubpage) -> View {
+    let st_refresh = state;
+    let st_new_repo = state;
+    let st_new_room = state;
+    let busy = state.busy;
+    let enabled = state.enabled;
+
+    let title = text(subpage_title(sub))
+        .text_size(px(14.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || theme().card_foreground);
+
+    let mut actions = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(button_secondary_state(
+            if sub == AgentSubpage::Providers {
+                "刷新探测".to_string()
+            } else {
+                nsh_core::t!("agents_ui.refresh").to_string()
+            },
+            move || busy.get(),
+            move || st_refresh.refresh_all(),
+        ));
+    match sub {
+        AgentSubpage::Rooms => {
+            actions = actions.child(button_primary_state(
+                nsh_core::t!("agents_ui.new_room"),
+                move || busy.get() || !enabled.get(),
+                move || st_new_room.modal.set(Some(ModalKind::NewRoom)),
+            ));
+        }
+        AgentSubpage::Repos => {
+            actions = actions.child(button_secondary_state(
+                nsh_core::t!("agents_ui.new_repo"),
+                move || busy.get() || !enabled.get(),
+                move || st_new_repo.modal.set(Some(ModalKind::NewRepo)),
+            ));
+        }
+        AgentSubpage::Merges | AgentSubpage::Providers | AgentSubpage::Settings => {}
+    }
+    toolbar(view().child(title), actions)
+}
+
+fn subpage_body(state: AgentsState, sub: AgentSubpage) -> View {
+    match sub {
+        AgentSubpage::Rooms => workbench_grid(state),
+        AgentSubpage::Merges => merge_queue_view(state),
+        AgentSubpage::Repos => repos_view(state),
+        AgentSubpage::Providers => providers_view(state),
+        AgentSubpage::Settings => settings_view(state),
+    }
+}
+
+fn disabled_card(state: AgentsState) -> View {
+    let st_enable = state;
+    let busy = state.busy;
+    let adapters = state.adapters;
+    card().child(
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                text(nsh_core::t!("agents_ui.disabled_title"))
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().card_foreground),
+            )
+            .child(
+                text(nsh_core::t!("agents_ui.disabled_desc"))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(button_primary_state(
+                        nsh_core::t!("agents_ui.enable"),
+                        move || busy.get(),
+                        move || st_enable.toggle_enabled(true),
+                    ))
+                    .child(adapters_badges(adapters)),
+            ),
+    )
 }
 
 fn adapters_badges(adapters: Signal<Vec<AdapterProbe>>) -> View {
@@ -1046,69 +1246,24 @@ fn workbench_grid(state: AgentsState) -> View {
         .flex_wrap()
         .items_start()
         .gap(px(12.0))
-        .child(repo_room_column(state))
+        .child(rooms_column(state))
         .child(message_column(state))
         .child(control_column(state))
 }
 
 // ---------------------------------------------------------------------------
-// 左栏：仓库与 Room
+// 左栏：Room 列表
 // ---------------------------------------------------------------------------
 
-fn repo_room_column(state: AgentsState) -> View {
-    let repos = state.repos;
+fn rooms_column(state: AgentsState) -> View {
     let rooms = state.rooms;
-    let st_repo = state;
+    let st_click = state;
 
     view()
         .w(px(230.0))
         .flex_none()
         .flex_col()
         .gap(px(12.0))
-        .child(
-            card()
-                .child(
-                    text(nsh_core::t!("agents_ui.repos_title"))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
-                )
-                .child(when(
-                    move || repos.get().is_empty(),
-                    move || td_muted(nsh_core::t!("agents_ui.repos_empty")),
-                ))
-                .child(when(
-                    move || !repos.get().is_empty(),
-                    move || {
-                        each(
-                            repos,
-                            |r: &Repo| r.id,
-                            move |repo: ReadSignal<Repo>, _| {
-                                view()
-                                    .w_full()
-                                    .min_w(px(0.0))
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .py(px(4.0))
-                                    .child(
-                                        text(move || repo.get().name)
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || theme().foreground),
-                                    )
-                                    .child(
-                                        text(move || repo.get().root)
-                                            .min_w(px(0.0))
-                                            .max_w_full()
-                                            .truncate()
-                                            .text_size(px(11.0))
-                                            .text_color(move || theme().muted_foreground),
-                                    )
-                            },
-                        )
-                    },
-                )),
-        )
         .child(
             card()
                 .child(
@@ -1128,7 +1283,6 @@ fn repo_room_column(state: AgentsState) -> View {
                             rooms,
                             |r: &Room| r.id,
                             move |room: ReadSignal<Room>, _| {
-                                let st_click = st_repo;
                                 button()
                                     .w_full()
                                     .min_w(px(0.0))
@@ -1281,7 +1435,7 @@ fn message_column(state: AgentsState) -> View {
         ))
 }
 
-fn message_bubble(_detail: Signal<Option<RoomDetailData>>, msg: ReadSignal<MessageRow>) -> View {
+fn message_bubble(detail: Signal<Option<RoomDetailData>>, msg: ReadSignal<MessageRow>) -> View {
     view()
         .w_full()
         .min_w(px(0.0))
@@ -1301,7 +1455,31 @@ fn message_bubble(_detail: Signal<Option<RoomDetailData>>, msg: ReadSignal<Messa
                     move || msg.get().role,
                     move || role_tone(&msg.get().role),
                 ))
-                .child(td_muted(move || fmt_time(msg.get().created_at)))
+                .child(td_muted(move || {
+                    msg.with(|row| {
+                        let mut line = format!("#{} · {}", row.id, fmt_time(row.created_at));
+                        if let Some(id) = row.member_id {
+                            detail.with(|room| {
+                                if let Some(member) = room
+                                    .as_ref()
+                                    .and_then(|r| r.members.iter().find(|m| m.id == id))
+                                {
+                                    line.push_str(&format!(
+                                        " · {} ({})",
+                                        member.display_name, member.harness
+                                    ));
+                                }
+                            });
+                        }
+                        if let Some(parent) = row.parent_message_id {
+                            line.push_str(&format!(" · ↳ #{parent}"));
+                        }
+                        if let Some(task) = &row.parent_task_id {
+                            line.push_str(&format!(" · {task}"));
+                        }
+                        line
+                    })
+                }))
                 .child(when(
                     move || msg.get().silent,
                     move || td_muted(nsh_core::t!("agents_ui.silent_tag")),
@@ -1873,7 +2051,6 @@ fn memory_card(state: AgentsState) -> View {
 }
 
 fn merge_card(state: AgentsState) -> View {
-    let st = state;
     let detail = state.detail;
     card()
         .child(
@@ -1889,74 +2066,595 @@ fn merge_card(state: AgentsState) -> View {
             }
             Some(
                 view()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex_col()
                     .gap(px(8.0))
-                    .children(d.merge_jobs.into_iter().map(|job| {
-                        let st_approve = st;
-                        let st_reject = st;
-                        let st_retry = st;
-                        let jid = job.id;
-                        let status = job.status.clone();
-                        let tone = merge_tone(&status);
-                        let title = format!("#{} {}", job.id, job.branch);
-                        let has_error = !job.error.is_empty();
-                        let err_text = job.error.clone();
-                        let has_gate = !job.gate_output.is_empty();
-                        let gate_text = truncate_display(&job.gate_output, 600);
-                        let awaiting = job.status == "awaiting_approval";
-                        let retryable = job.status == "failed" || job.status == "rolled_back";
-                        let mut row = view()
+                    .children(
+                        d.merge_jobs
+                            .into_iter()
+                            .map(|job| merge_job_view(state, job, None, false).into_element()),
+                    )
+                    .into_element(),
+            )
+        }))
+}
+
+fn merge_job_view(
+    st: AgentsState,
+    job: MergeRow,
+    room_name: Option<String>,
+    show_status_refresh: bool,
+) -> View {
+    let st_retry = st;
+    let st_refresh = st;
+    let jid = job.id;
+    let status = job.status.clone();
+    let tone = merge_tone(&status);
+    let mut title = format!("#{} {}", job.id, job.branch);
+    if let Some(room) = room_name {
+        title = format!("{title} · {room}");
+    }
+    let has_error = !job.error.is_empty();
+    let err_text = job.error.clone();
+    let has_gate = !job.gate_output.is_empty();
+    let gate_text = truncate_display(&job.gate_output, 600);
+    let awaiting = job.status == "awaiting_approval";
+    let retryable = job.status == "failed" || job.status == "rolled_back";
+    let timing = format!(
+        "创建 {} · 完成 {}",
+        fmt_time(job.created_at),
+        job.finished_at
+            .map(fmt_time)
+            .unwrap_or_else(|| "-".to_string())
+    );
+    let mut row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(4.0))
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(6.0))
+        .bg(move || theme().background)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    text(title)
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(status_badge(move || status.clone(), move || tone)),
+        )
+        .child(td_muted(timing));
+    if has_error {
+        row = row.child(td_muted(err_text));
+    }
+    if has_gate {
+        row = row.child(
+            text(gate_text)
+                .text_size(px(10.5))
+                .text_color(move || theme().muted_foreground),
+        );
+    }
+    let mut actions = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+    if show_status_refresh {
+        actions = actions.child(button_secondary("刷新状态".to_string(), move || {
+            st_refresh.refresh_merge_job(jid)
+        }));
+    }
+    if awaiting || has_gate || has_error {
+        actions = actions.child(button_secondary_state(
+            nsh_core::t!("agents_ui.review_job"),
+            move || st.busy.get(),
+            move || {
+                st.clear_feedback();
+                st.review_reason.set(String::new());
+                st.modal.set(Some(ModalKind::Review(jid)));
+            },
+        ));
+    }
+    if retryable {
+        actions = actions.child(button_secondary(
+            nsh_core::t!("agents_ui.retry").to_string(),
+            move || st_retry.merge_action(jid, "retry"),
+        ));
+    }
+    row.child(actions)
+}
+
+// ---------------------------------------------------------------------------
+// 合并队列子页
+// ---------------------------------------------------------------------------
+
+fn merge_queue_view(state: AgentsState) -> View {
+    let rooms = state.rooms;
+    let merge_target = state.merge_target;
+    let merge_filter = state.merge_filter;
+    let merge_jobs = state.merge_jobs;
+    let busy = state.busy;
+    let enabled = state.enabled;
+    let st_enqueue = state;
+    let st_filter = state;
+
+    let enqueue_card = card()
+        .child(
+            text("发起合并")
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+        )
+        .child(dynamic(move || {
+            let room_items: Vec<SelectItem> = rooms
+                .get()
+                .iter()
+                .map(|r| SelectItem::new(r.id.to_string(), format!("{} · {}", r.name, r.branch)))
+                .collect();
+            if room_items.is_empty() {
+                return Some(td_muted(nsh_core::t!("agents_ui.rooms_empty")).into_element());
+            }
+            Some(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_end()
+                            .gap(px(8.0))
+                            .child(view().flex_1().min_w(px(200.0)).child(choice_field(
+                                "目标房间".to_string(),
+                                merge_target,
+                                room_items,
+                                move || busy.get() || !enabled.get(),
+                                |_| {},
+                            )))
+                            .child(button_primary_state(
+                                nsh_core::t!("agents_ui.merge_button"),
+                                move || busy.get() || merge_target.get().is_empty(),
+                                move || st_enqueue.enqueue_merge_target(),
+                            )),
+                    )
+                    .child(td_muted(
+                        "选择房间后可将其分支入队合并；审批通过后执行门禁并合并到目标分支。",
+                    ))
+                    .into_element(),
+            )
+        }));
+
+    let list_card = card()
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(nsh_core::t!("agents_ui.merge_title"))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(dynamic(move || {
+                    let mut chips = view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(filter_chip(
+                            "汇总".to_string(),
+                            move || merge_filter.get().is_none(),
+                            move || st_filter.merge_filter.set(None),
+                        ));
+                    for room in rooms.get() {
+                        let rid = room.id;
+                        let st_chip = st_filter;
+                        chips = chips.child(filter_chip(
+                            room.name.clone(),
+                            move || merge_filter.get() == Some(rid),
+                            move || st_chip.merge_filter.set(Some(rid)),
+                        ));
+                    }
+                    chips
+                })),
+        )
+        .child(dynamic(move || {
+            let filter = merge_filter.get();
+            let current_rooms = rooms.get();
+            let jobs = filter_merge_jobs(merge_jobs.get(), filter);
+            if jobs.is_empty() {
+                return Some(td_muted(nsh_core::t!("agents_ui.merge_empty")).into_element());
+            }
+            Some(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(jobs.into_iter().map(|job| {
+                        let label = room_label(&current_rooms, job.room_id);
+                        merge_job_view(state, job, Some(label), true).into_element()
+                    }))
+                    .into_element(),
+            )
+        }));
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(enqueue_card)
+        .child(list_card)
+}
+
+fn filter_merge_jobs(jobs: Vec<MergeRow>, filter: Option<i64>) -> Vec<MergeRow> {
+    match filter {
+        Some(room_id) => jobs.into_iter().filter(|j| j.room_id == room_id).collect(),
+        None => jobs,
+    }
+}
+
+fn room_label(rooms: &[Room], room_id: i64) -> String {
+    rooms
+        .iter()
+        .find(|r| r.id == room_id)
+        .map(|r| format!("{} · {}", r.name, r.branch))
+        .unwrap_or_else(|| format!("Room #{room_id}"))
+}
+
+// ---------------------------------------------------------------------------
+// 代码仓库子页
+// ---------------------------------------------------------------------------
+
+fn repos_view(state: AgentsState) -> View {
+    let repos = state.repos;
+    card()
+        .child(
+            text(nsh_core::t!("agents_ui.repos_title"))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+        )
+        .child(dynamic(move || {
+            let items = repos.get();
+            if items.is_empty() {
+                return Some(td_muted(nsh_core::t!("agents_ui.repos_empty")).into_element());
+            }
+            Some(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(items.into_iter().map(|repo| {
+                        view()
                             .w_full()
                             .min_w(px(0.0))
                             .flex_col()
-                            .gap(px(4.0))
-                            .px(px(8.0))
-                            .py(px(6.0))
+                            .gap(px(2.0))
+                            .px(px(10.0))
+                            .py(px(8.0))
                             .rounded(px(6.0))
                             .bg(move || theme().background)
                             .child(
                                 view()
+                                    .w_full()
+                                    .min_w(px(0.0))
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(6.0))
-                                    .child(td_muted(title))
-                                    .child(status_badge(move || status.clone(), move || tone)),
-                            );
-                        if has_error {
-                            row = row.child(td_muted(err_text));
-                        }
-                        if has_gate {
-                            row = row.child(
-                                text(gate_text)
-                                    .text_size(px(10.5))
-                                    .text_color(move || theme().muted_foreground),
-                            );
-                        }
-                        let mut actions = view().flex_row().flex_wrap().items_center().gap(px(6.0));
-                        if awaiting {
-                            actions = actions
-                                .child(button_primary(
-                                    nsh_core::t!("agents_ui.approve").to_string(),
-                                    move || st_approve.merge_action(jid, "approve"),
-                                ))
-                                .child(button_danger_outline(
-                                    nsh_core::t!("agents_ui.reject"),
-                                    || false,
-                                    move || st_reject.merge_action(jid, "reject"),
-                                ));
-                        }
-                        if retryable {
-                            actions = actions.child(button_secondary(
-                                nsh_core::t!("agents_ui.retry").to_string(),
-                                move || st_retry.merge_action(jid, "retry"),
-                            ));
-                        }
-                        row.child(actions).into_element()
+                                    .gap(px(8.0))
+                                    .child(
+                                        text(repo.name.clone())
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(td_muted(format!("#{}", repo.id))),
+                            )
+                            .child(kv_row("路径".to_string(), repo.root.clone()))
+                            .child(kv_row(
+                                nsh_core::t!("agents_ui.field_worktree_root").to_string(),
+                                repo.worktree_root.clone(),
+                            ))
+                            .child(kv_row(
+                                "默认分支".to_string(),
+                                if repo.default_branch.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    repo.default_branch.clone()
+                                },
+                            ))
+                            .child(kv_row(
+                                nsh_core::t!("agents_ui.field_gate").to_string(),
+                                if repo.gate_command.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    repo.gate_command.clone()
+                                },
+                            ))
+                            .into_element()
                     }))
                     .into_element(),
             )
         }))
+}
+
+// ---------------------------------------------------------------------------
+// 供应商与模型子页
+// ---------------------------------------------------------------------------
+
+fn providers_view(state: AgentsState) -> View {
+    let adapters = state.adapters;
+    card()
+        .child(
+            text(subpage_title(AgentSubpage::Providers))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+        )
+        .child(td_muted(
+            "探测本机可用的 CLI 适配器（供应商）及其模型与能力；点击顶部「刷新探测」可重新探测。",
+        ))
+        .child(dynamic(move || {
+            let items = adapters.get();
+            if items.is_empty() {
+                return Some(td_muted("尚未探测到 CLI 适配器").into_element());
+            }
+            Some(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(
+                        items
+                            .into_iter()
+                            .map(|probe| adapter_row(probe).into_element()),
+                    )
+                    .into_element(),
+            )
+        }))
+}
+
+fn adapter_row(probe: AdapterProbe) -> View {
+    let available = probe.available;
+    let status_label = if available {
+        "可用".to_string()
+    } else {
+        "不可用".to_string()
+    };
+    let tone = if available {
+        Tone::Success
+    } else {
+        Tone::Muted
+    };
+    let models = if probe.models.is_empty() {
+        "-".to_string()
+    } else {
+        probe.models.join(", ")
+    };
+    let binary = if probe.binary.is_empty() {
+        "-".to_string()
+    } else {
+        probe.binary.clone()
+    };
+    let version = if probe.version.is_empty() {
+        "-".to_string()
+    } else {
+        probe.version.clone()
+    };
+    let tags = adapter_capability_tags(&probe.id);
+
+    let mut row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(2.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(6.0))
+        .bg(move || theme().background)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(probe.id.clone())
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(status_badge(move || status_label.clone(), move || tone)),
+        )
+        .child(kv_row("二进制路径".to_string(), binary))
+        .child(kv_row("版本".to_string(), version))
+        .child(kv_row("模型".to_string(), models));
+    if !tags.is_empty() {
+        row = row.child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(td_muted("能力标签"))
+                .children(tags.iter().map(|tag| {
+                    status_badge((*tag).to_string(), move || {
+                        if available { Tone::Info } else { Tone::Muted }
+                    })
+                })),
+        );
+    }
+    row
+}
+
+fn adapter_capability_tags(id: &str) -> &'static [&'static str] {
+    match id {
+        "agy" => &["流式输出", "中断", "交接上下文"],
+        "omp" | "codex" => &["流式输出", "中断", "会话续跑", "交接上下文"],
+        _ => &[],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agent 设置子页
+// ---------------------------------------------------------------------------
+
+fn settings_view(state: AgentsState) -> View {
+    let enabled = state.enabled;
+    let adapters = state.adapters;
+    let st_toggle = state;
+
+    let toggle_card = card()
+        .child(
+            text("工作台启停")
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            text("启用多 Agent 协作工作台")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(td_muted(
+                            "关闭后房间、消息、合并与 Agent 执行不可用；设置页与启停开关始终可用。",
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(status_badge(
+                            move || {
+                                if enabled.get() {
+                                    "已启用".to_string()
+                                } else {
+                                    "已停用".to_string()
+                                }
+                            },
+                            move || {
+                                if enabled.get() {
+                                    Tone::Success
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        ))
+                        .child(filter_chip(
+                            "启用工作台".to_string(),
+                            move || enabled.get(),
+                            move || {
+                                if st_toggle.busy.get_untracked() {
+                                    return;
+                                }
+                                let next = !st_toggle.enabled.get_untracked();
+                                st_toggle.toggle_enabled(next);
+                            },
+                        )),
+                ),
+        );
+
+    let params_card = card()
+        .child(
+            text("默认协作限制与运行参数")
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+        )
+        .child(td_muted("以下为后端内置默认值，房间与成员按此约束运行。"))
+        .child(
+            view().w_full().min_w(px(0.0)).flex_col().children(
+                runtime_params()
+                    .into_iter()
+                    .map(|(label, value)| kv_row(label.to_string(), value)),
+            ),
+        );
+
+    let health_card = card()
+        .child(
+            text("适配器健康摘要")
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+        )
+        .child(td_muted(move || adapter_health_summary(&adapters.get())))
+        .child(adapters_badges(adapters));
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toggle_card)
+        .child(params_card)
+        .child(health_card)
+}
+
+fn runtime_params() -> Vec<(&'static str, String)> {
+    vec![
+        ("默认门禁命令", "bash scripts/check.sh".to_string()),
+        ("默认 worktree 根目录", "<仓库目录>-worktrees".to_string()),
+        ("交接上下文上限", "16 KB（16384 字节）".to_string()),
+        ("最大接力跳数", "4".to_string()),
+        ("单条消息最大派发轮次", "16".to_string()),
+        ("单次 Agent 运行超时", "600 秒".to_string()),
+        ("默认成员 Token 预算", "0（不限制）".to_string()),
+        ("门禁输出保留上限", "32 KB（32768 字节）".to_string()),
+        ("沙箱内存上限", "4096 MB".to_string()),
+        ("单文件大小上限", "512 MB".to_string()),
+        ("最大打开文件数", "1024".to_string()),
+        ("最大进程数", "256".to_string()),
+    ]
+}
+
+fn adapter_health_summary(adapters: &[AdapterProbe]) -> String {
+    if adapters.is_empty() {
+        return "尚未探测到供应商".to_string();
+    }
+    let available = adapters.iter().filter(|a| a.available).count();
+    format!("可用 {available} / 共 {} 个适配器", adapters.len())
 }
 
 // ---------------------------------------------------------------------------
@@ -1972,6 +2670,7 @@ fn render_modals(state: AgentsState) -> impl IntoElement {
             Some(ModalKind::NewRoom) => new_room_modal(state).into_element(),
             Some(ModalKind::AddMember) => add_member_modal(state).into_element(),
             Some(ModalKind::Handoff) => handoff_modal(state).into_element(),
+            Some(ModalKind::Review(id)) => review_modal(state, id).into_element(),
             None => view().into_element(),
         },
     ))
@@ -2018,7 +2717,7 @@ fn new_repo_modal(state: AgentsState) -> impl IntoElement {
                 state.repo_worktree_root,
                 move |v| state.repo_worktree_root.set(v),
             ),
-            None,
+            Some(nsh_core::t!("agents_ui.hint_worktree")),
         ))
         .child(field_group(
             nsh_core::t!("agents_ui.field_gate").to_string(),
@@ -2164,15 +2863,10 @@ fn add_member_modal(state: AgentsState) -> impl IntoElement {
         .adapters
         .get_untracked()
         .iter()
-        .map(|a| {
-            let label = if a.available {
-                format!("{} {}", a.id, a.version)
-            } else {
-                format!("{} (unavailable)", a.id)
-            };
-            SelectItem::new(a.id.clone(), label)
-        })
+        .filter(|a| a.available)
+        .map(|a| SelectItem::new(a.id.clone(), format!("{} {}", a.id, a.version)))
         .collect();
+    let has_provider = !adapters.is_empty();
     let st_iso = state;
     let st_leader = state;
     let body = view()
@@ -2194,10 +2888,8 @@ fn add_member_modal(state: AgentsState) -> impl IntoElement {
                     nsh_core::t!("agents_ui.field_harness").to_string(),
                     state.member_harness,
                     adapters,
-                    move || busy.get(),
-                    |v| {
-                        let _ = v;
-                    },
+                    move || busy.get() || !has_provider,
+                    move |_| state.member_model.set(String::new()),
                 )))
                 .child(form_cell(field_group(
                     nsh_core::t!("agents_ui.field_model").to_string(),
@@ -2208,6 +2900,47 @@ fn add_member_modal(state: AgentsState) -> impl IntoElement {
                     ),
                     Some(nsh_core::t!("agents_ui.hint_model").to_string()),
                 ))),
+        )
+        .child(dynamic(move || {
+            let selected = state.member_harness.get();
+            state.adapters.with(|probes| {
+                let Some(probe) = probes.iter().find(|p| p.available && p.id == selected) else {
+                    return inline_alert(nsh_core::t!("agents_ui.no_provider"), || Tone::Warning)
+                        .into_element();
+                };
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .children(probe.models.iter().map(|name| {
+                        let model = name.clone();
+                        button_secondary(name.clone(), move || {
+                            state.member_model.set(model.clone())
+                        })
+                    }))
+                    .into_element()
+            })
+        }))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.0))
+                .children(
+                    [
+                        ("agents_ui.role_developer", "agents_ui.prompt_developer"),
+                        ("agents_ui.role_reviewer", "agents_ui.prompt_reviewer"),
+                        ("agents_ui.role_tester", "agents_ui.prompt_tester"),
+                    ]
+                    .into_iter()
+                    .map(|(title, template)| {
+                        button_secondary(nsh_core::t!(title), move || {
+                            state.member_role.set(nsh_core::t!(template))
+                        })
+                    }),
+                ),
         )
         .child(field_group(
             nsh_core::t!("agents_ui.field_role_prompt").to_string(),
@@ -2263,16 +2996,114 @@ fn add_member_modal(state: AgentsState) -> impl IntoElement {
                 ))
                 .child(button_primary_state(
                     nsh_core::t!("agents_ui.save"),
-                    move || busy.get(),
+                    move || {
+                        busy.get()
+                            || !has_provider
+                            || state.member_name.get().trim().is_empty()
+                            || !matches!(state.member_budget.get().parse::<i64>(), Ok(0..))
+                    },
                     move || st_save.add_member(),
                 )),
         ),
     )
 }
 
+fn review_modal(state: AgentsState, id: i64) -> impl IntoElement {
+    let job = move || match state.sub {
+        AgentSubpage::Rooms => state
+            .detail
+            .with(|d| d.as_ref()?.merge_jobs.iter().find(|j| j.id == id).cloned()),
+        _ => state
+            .merge_jobs
+            .with(|rows| rows.iter().find(|j| j.id == id).cloned()),
+    };
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(dynamic(move || {
+            let Some(row) = job() else {
+                return td_muted(nsh_core::t!("agents_ui.merge_empty")).into_element();
+            };
+            let mut body = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(6.0))
+                .child(td_muted(format!(
+                    "#{} · {} · {}",
+                    id, row.branch, row.status
+                )))
+                .child(td_muted(fmt_time(row.created_at)));
+            if row.status == "awaiting_approval" {
+                body = body.child(inline_alert(
+                    nsh_core::t!("agents_ui.approval_hint"),
+                    || Tone::Info,
+                ));
+            }
+            for content in [row.error, row.gate_output] {
+                if !content.is_empty() {
+                    body = body.child(
+                        text(content)
+                            .text_size(px(12.0))
+                            .text_color(move || theme().foreground),
+                    );
+                }
+            }
+            body.into_element()
+        }))
+        .child(when(
+            move || job().is_some_and(|j| j.status == "awaiting_approval"),
+            move || {
+                field_group(
+                    nsh_core::t!("agents_ui.reject_reason"),
+                    text_field(
+                        nsh_core::t!("agents_ui.reject_reason"),
+                        state.review_reason,
+                        move |v| state.review_reason.set(v),
+                    ),
+                    None,
+                )
+            },
+        ))
+        .child(dynamic(move || {
+            state
+                .error
+                .get()
+                .map(|err| inline_alert(err, || Tone::Danger))
+        }));
+    let footer = view().child(when(
+        move || job().is_some_and(|j| j.status == "awaiting_approval"),
+        move || {
+            view()
+                .flex_row()
+                .gap(px(8.0))
+                .child(button_danger_outline(
+                    nsh_core::t!("agents_ui.reject"),
+                    move || state.busy.get() || state.review_reason.get().trim().is_empty(),
+                    move || state.merge_action(id, "reject"),
+                ))
+                .child(button_primary_state(
+                    nsh_core::t!("agents_ui.approve"),
+                    move || state.busy.get(),
+                    move || state.merge_action(id, "approve"),
+                ))
+        },
+    ));
+    modal_frame(
+        ModalFrame::new(
+            nsh_core::t!("agents_ui.review_job"),
+            640.0,
+            close_fn(state),
+            body,
+        )
+        .footer(footer),
+    )
+}
+
 fn handoff_modal(state: AgentsState) -> impl IntoElement {
     let on_close = close_fn(state);
-    let st_close = state;
     let body = view()
         .w_full()
         .min_w(px(0.0))
@@ -2304,10 +3135,27 @@ fn handoff_modal(state: AgentsState) -> impl IntoElement {
             on_close,
             body,
         )
-        .footer(view().flex_row().justify_end().child(button_secondary(
-            nsh_core::t!("common.close").to_string(),
-            move || st_close.modal.set(None),
-        ))),
+        .footer(
+            view().flex_row().flex_wrap().gap(px(8.0)).children(
+                state
+                    .detail
+                    .get_untracked()
+                    .into_iter()
+                    .flat_map(|d| d.members)
+                    .filter(|m| m.status != "disabled")
+                    .map(move |m| {
+                        let token = format!("@{}", m.display_name);
+                        button_secondary(
+                            nsh_core::t!("agents_ui.handoff_to", member = token.clone()),
+                            move || {
+                                let draft = state.input.get_untracked();
+                                state.input.set(format!("{token} {draft}"));
+                                state.modal.set(None);
+                            },
+                        )
+                    }),
+            ),
+        ),
     )
 }
 
@@ -2342,7 +3190,7 @@ mod tests {
     fn formats_timestamp_and_room_title() {
         assert_eq!(fmt_time(0), "--:--");
         let ts = 2 * 86400 + 3600 * 3 + 60 * 5;
-        assert_eq!(fmt_time(ts), "D3 03:05");
+        assert_eq!(fmt_time(ts), "1970-01-03 11:05:00");
         let room = Room {
             id: 1,
             name: "demo".into(),
@@ -2350,5 +3198,73 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(room_title(&room), "demo · feat/demo");
+    }
+
+    #[test]
+    fn adapter_capabilities_and_health_summary() {
+        assert!(adapter_capability_tags("omp").contains(&"会话续跑"));
+        assert!(!adapter_capability_tags("agy").contains(&"会话续跑"));
+        assert!(adapter_capability_tags("unknown").is_empty());
+
+        let probes = vec![
+            AdapterProbe {
+                id: "omp".into(),
+                available: true,
+                ..Default::default()
+            },
+            AdapterProbe {
+                id: "agy".into(),
+                available: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(adapter_health_summary(&probes), "可用 1 / 共 2 个适配器");
+        assert_eq!(adapter_health_summary(&[]), "尚未探测到供应商");
+    }
+
+    #[test]
+    fn merge_queue_filters_by_room_and_labels_room() {
+        let jobs = vec![
+            MergeRow {
+                id: 1,
+                room_id: 10,
+                branch: "a".into(),
+                ..Default::default()
+            },
+            MergeRow {
+                id: 2,
+                room_id: 20,
+                branch: "b".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(filter_merge_jobs(jobs.clone(), None).len(), 2);
+        let filtered = filter_merge_jobs(jobs, Some(20));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, 2);
+
+        let rooms = vec![Room {
+            id: 20,
+            name: "demo".into(),
+            branch: "feat/x".into(),
+            ..Default::default()
+        }];
+        assert_eq!(room_label(&rooms, 20), "demo · feat/x");
+        assert_eq!(room_label(&rooms, 99), "Room #99");
+    }
+
+    #[test]
+    fn runtime_params_cover_collaboration_limits() {
+        let params = runtime_params();
+        let get = |key: &str| {
+            params
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("最大接力跳数"), Some("4"));
+        assert_eq!(get("单次 Agent 运行超时"), Some("600 秒"));
+        assert!(get("默认门禁命令").is_some_and(|v| v.contains("scripts/check.sh")));
+        assert!(get("默认成员 Token 预算").is_some_and(|v| v.contains('0')));
     }
 }

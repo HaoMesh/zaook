@@ -1,5 +1,5 @@
 //! Maintenance commands never open the live database with Db::open: startup
-//! migrations and WAL settings must not run during backup or diagnostics.
+//! initialization and WAL settings must not run during backup or diagnostics.
 use std::{
     fs::{self, File},
     io::{self, BufReader, Read, Write},
@@ -28,6 +28,23 @@ const DB_FILE: &str = "zaook.db";
 const CONFIG_FILE: &str = "config.toml";
 const MANIFEST: &str = "manifest.json";
 
+mod keys;
+
+pub(crate) fn snapshot_key_fingerprint(bytes: &[u8]) -> Result<Option<String>, AppError> {
+    let manifest: Manifest = serde_json::from_slice(bytes)
+        .map_err(|_| AppError::Validation("无法解析系统备份清单".into()))?;
+    if let Some(value) = &manifest.master_key_sha256
+        && (value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(AppError::Validation("系统备份主密钥指纹无效".into()));
+    }
+    Ok(manifest.master_key_sha256)
+}
+
+pub(crate) fn current_key_matches(db: &Path, expected: &str) -> bool {
+    keys::current(db).is_ok_and(|key| key.is_some_and(|(hash, _)| hash == expected))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     format: u32,
@@ -39,6 +56,8 @@ struct Manifest {
     config_file: Option<String>,
     config_sha256: Option<String>,
     source_db_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    master_key_sha256: Option<String>,
 }
 
 // Hash exactly the bytes written, without loading a full database into memory.
@@ -81,8 +100,6 @@ pub fn backup(resolved: &ResolvedConfig, output: &Path) -> Result<u64, AppError>
 }
 
 fn write_snapshot(source: &Path, config_path: &Path, output: &Path) -> Result<Manifest, AppError> {
-    let db = open_source(source)?;
-
     ensure_dir(output, 0o700)?;
     if fs::read_dir(output)?.next().transpose()?.is_some() {
         return Err(AppError::Validation(format!(
@@ -91,16 +108,8 @@ fn write_snapshot(source: &Path, config_path: &Path, output: &Path) -> Result<Ma
         )));
     }
     let snapshot = output.join(DB_FILE);
-    // SQLite accepts an empty destination. Reserve it with mode 0600 even
-    // when the caller supplied a pre-existing, less restrictive directory.
-    private_file(&snapshot)?;
-    let filename = snapshot
-        .to_str()
-        .ok_or_else(|| AppError::Validation("备份路径必须为 UTF-8".into()))?;
-    db.execute("VACUUM INTO ?1", [filename])
-        .map_err(|e| AppError::Internal(format!("创建数据库快照失败：{e}")))?;
-    drop(db);
-
+    sqlite_snapshot(source, &snapshot)?;
+    let master_key_sha256 = keys::fingerprint(source, &snapshot)?;
     let (db_size, db_sha256) = copy_hashed(File::open(&snapshot)?, io::sink())?;
     let config_sha256 = if config_path.try_exists()? {
         let (_, hash) = copy_hashed(
@@ -121,11 +130,29 @@ fn write_snapshot(source: &Path, config_path: &Path, output: &Path) -> Result<Ma
         config_file: config_sha256.as_ref().map(|_| CONFIG_FILE.into()),
         config_sha256,
         source_db_path: source.to_owned(),
+        master_key_sha256,
     };
     let bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| AppError::Internal(format!("生成备份清单失败：{e}")))?;
     private_file(&output.join(MANIFEST))?.write_all(&bytes)?;
     Ok(manifest)
+}
+
+pub(crate) fn sqlite_snapshot(source: &Path, snapshot: &Path) -> Result<(), AppError> {
+    let db = Connection::open_with_flags(
+        source,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::from_bits_retain(rusqlite::ffi::SQLITE_OPEN_NOFOLLOW),
+    )?;
+    // Reserve the destination at 0600. Binding also handles quotes in its path.
+    private_file(snapshot)?;
+    let filename = snapshot
+        .to_str()
+        .ok_or_else(|| AppError::Validation("备份路径必须为 UTF-8".into()))?;
+    db.execute("VACUUM INTO ?1", [filename]).map_err(|_| {
+        AppError::Validation("创建 SQLite 快照失败，请检查数据库完整性和磁盘空间".into())
+    })?;
+    Ok(())
 }
 
 fn backup_root(db_path: &Path) -> io::Result<PathBuf> {
@@ -352,14 +379,14 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-struct Replacement<'a> {
+pub(crate) struct Replacement<'a> {
     target: &'a Path,
     temp: PathBuf,
     previous: Option<PathBuf>,
 }
 
 impl<'a> Replacement<'a> {
-    fn stage(
+    pub(crate) fn stage(
         target: &'a Path,
         source: &Path,
         sha256: &str,
@@ -367,6 +394,9 @@ impl<'a> Replacement<'a> {
         timestamp: i64,
     ) -> Result<Self, AppError> {
         let input = backup_file(source)?;
+        if target.is_symlink() {
+            return Err(AppError::Validation("恢复目标不能是符号链接".into()));
+        }
         let previous = if target.try_exists()? {
             if !target.symlink_metadata()?.is_file() {
                 return Err(AppError::Validation(format!(
@@ -375,7 +405,7 @@ impl<'a> Replacement<'a> {
                 )));
             }
             let path = with_suffix(target, &format!(".pre-restore-{timestamp}"));
-            if path.try_exists()? {
+            if path.is_symlink() || path.try_exists()? {
                 return Err(AppError::Validation(format!(
                     "恢复前备份已存在：{}",
                     path.display()
@@ -410,7 +440,7 @@ impl<'a> Replacement<'a> {
         Ok(staged)
     }
 
-    fn install(&self) -> io::Result<()> {
+    pub(crate) fn install(&self) -> io::Result<()> {
         if let Some(path) = &self.previous {
             fs::rename(self.target, path)?;
         }
@@ -423,7 +453,7 @@ impl<'a> Replacement<'a> {
         Ok(())
     }
 
-    fn rollback(&self) -> io::Result<()> {
+    pub(crate) fn rollback(&self) -> io::Result<()> {
         match &self.previous {
             Some(path) => fs::rename(path, self.target),
             None => fs::remove_file(self.target),
@@ -480,6 +510,12 @@ pub async fn restore(
         &manifest.db_sha256,
         Some(manifest.db_size),
         timestamp,
+    )?;
+    crate::db::require_current_schema(&open_source(&db_file.temp)?)?;
+    keys::preflight(
+        db_path,
+        &db_file.temp,
+        manifest.master_key_sha256.as_deref(),
     )?;
     let config = match (
         restore_config,
@@ -538,6 +574,7 @@ pub async fn restore(
 
 fn check_database(path: &Path) -> Result<u64, AppError> {
     let db = open_source(path)?;
+    crate::db::require_current_schema(&db)?;
     let result: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if result != "ok" {
         return Err(AppError::Validation("数据库完整性检查失败".into()));
@@ -779,6 +816,59 @@ mod tests {
                 "config_restored": true,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn key_preflight_precedes_install_and_handles_legacy_snapshots() {
+        let fixture = Fixture::new();
+        let cfg = &fixture.resolved;
+        let path = &cfg.config.storage.db_path;
+        let output = &fixture.output;
+        let key_path = parent_dir(path).join("master.key");
+        let store = crate::secret::SecretStore::open(parent_dir(path)).unwrap();
+        let db = Db::open(path).unwrap();
+        let encrypted = store.encrypt("private").unwrap();
+        db.set_setting(
+            "security.ext_auth",
+            &json!({"oidc": {"client_secret_enc": encrypted}}).to_string(),
+        )
+        .await
+        .unwrap();
+        drop(db);
+        backup(cfg, output).unwrap();
+        let mut manifest = read_manifest(output).unwrap();
+        assert_eq!(manifest.master_key_sha256.as_ref().unwrap().len(), 64);
+        let original = fs::read(path).unwrap();
+        let original_key = fs::read(&key_path).ok();
+        if let Some(key) = &original_key {
+            let bytes = fs::read(output.join(MANIFEST)).unwrap();
+            assert!(!bytes.windows(key.len()).any(|window| window == key));
+            fs::remove_file(&key_path).unwrap();
+            let err = restore(cfg, output, false).await.err().unwrap();
+            assert_eq!(err.code(), "backup_master_key");
+            assert!(!key_path.exists());
+            fs::write(&key_path, "00".repeat(32)).unwrap();
+        } else {
+            manifest.master_key_sha256 = Some("0".repeat(64));
+            fs::write(
+                output.join(MANIFEST),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+        assert!(restore(cfg, output, false).await.is_err());
+        assert_eq!(fs::read(path).unwrap(), original);
+        manifest.master_key_sha256 = None;
+        fs::write(
+            output.join(MANIFEST),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        if let Some(key) = original_key {
+            assert!(restore(cfg, output, false).await.is_err());
+            fs::write(&key_path, key).unwrap();
+        }
+        restore(cfg, output, false).await.unwrap();
     }
 
     #[tokio::test]

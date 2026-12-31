@@ -1,13 +1,13 @@
-# 性能与稳定性基线
+# 性能与稳定性基线（历史测量）
 
-> 采集日期：2026-12-28；版本：`0.1.0` 基线（适用于 0.1.x，含 Argon2 堆回收修复）；
+> 采集日期：2026-12-28；实测版本：`0.1.0`（含 Argon2 堆回收修复），不是 `0.1.3` 的测试结果。
 > 环境：WSL2 Ubuntu x86_64（26 逻辑核，tokio 默认每核 1 个 worker），
 > 使用 release 构建 `target/release/zaook-server`（内嵌完整前端，约 19 MB）。
 > 目标环境为 1C1G 低配 VPS，内存目标是常驻 RSS < 100 MB。
 
 ## 1. 空载基线（全新数据目录，仅 `/api/v1/health` 探活）
 
-新装默认启用核心模块与全部内置应用（示例模块除外）。
+以下模块集合与默认值仅描述当时的测试环境；当前开关见[架构说明](architecture.md#2-模块声明)。
 
 | 指标 | 实测值 |
 |---|---|
@@ -55,15 +55,15 @@ export PATH="/root/.cargo/bin:/root/.local/bin:$PATH"
 cd /root/zaook && cargo build --release -p zaook-server
 
 # 临时目录 + 独立端口（示例 18077）
-rm -rf /tmp/zaook-perf && mkdir -p /tmp/zaook-perf/data
+bench_dir=$(mktemp -d) || exit 1
 ./target/release/zaook-server --host 127.0.0.1 --port 18077 \
-  --data-dir /tmp/zaook-perf/data &
+  --data-dir "$bench_dir/data" &
 PID=$!
 sleep 2
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18077/api/v1/health
 grep -E 'VmRSS|VmHWM|Threads' /proc/$PID/status
 
-# 通过 /api/v1/onboarding/setup 初始化管理员，启用全部内置应用后重复读取 VmRSS
+# 初始化管理员，按第 2 节记录测试模块和负载，再次读取 VmRSS
 ```
 
-结论：在 1C1G 目标与 26 核开发机上，空载、全模块轻负载与多次登录场景的常驻 RSS 均保持在 **18–43 MB** 区间，峰值低于 38 MB（不含登录场景），满足 RSS < 100 MB 的设计目标。
+历史结论：该次 WSL2 开发机实测常驻 RSS 约 **18–43 MB**，不含登录场景的峰值低于 38 MB。1C1G 是目标配置；上线前仍需在目标机器按实际模块和负载复测。

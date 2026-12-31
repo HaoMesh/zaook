@@ -191,6 +191,12 @@ pub fn role_permissions(role: &str) -> &'static [&'static str] {
             "agents.run",
             "agents.merge",
             "agents.manage",
+            "bots.read",
+            "bots.manage",
+            "bots.run",
+            "bots.approve",
+            "connections.read",
+            "connections.manage",
             "ftp.read",
             "ftp.manage",
             "backups.read",
@@ -285,6 +291,12 @@ pub const PERMISSION_CATALOG: &[(&str, &str)] = &[
     ("agents.run", "agents"),
     ("agents.merge", "agents"),
     ("agents.manage", "agents"),
+    ("bots.read", "bots"),
+    ("bots.manage", "bots"),
+    ("bots.run", "bots"),
+    ("bots.approve", "bots"),
+    ("connections.read", "connections"),
+    ("connections.manage", "connections"),
     ("ftp.read", "ftp"),
     ("ftp.manage", "ftp"),
     ("backups.read", "backup"),
@@ -669,6 +681,43 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
             Permission("mail.manage")
         };
     }
+    if path == "/health-center" || path.starts_with("/health-center/") {
+        return Permission("system.read");
+    }
+    if path == "/connections" || path.starts_with("/connections/") {
+        return Permission(if read {
+            "connections.read"
+        } else {
+            "connections.manage"
+        });
+    }
+    if path == "/events" || path.starts_with("/events/") {
+        return Permission("bots.read");
+    }
+    if path == "/triggers" || path.starts_with("/triggers/") {
+        if !read && path.ends_with("/run") {
+            return Permission("bots.run");
+        }
+        return Permission(if read { "bots.read" } else { "bots.manage" });
+    }
+    if path == "/approvals" || path.starts_with("/approvals/") {
+        return Permission(if read { "bots.read" } else { "bots.approve" });
+    }
+    if path == "/bots"
+        || path.starts_with("/bots/")
+        || path.starts_with("/bot-sessions/")
+        || path.starts_with("/bot-runs/")
+        || path == "/connectors"
+        || path.starts_with("/connectors/")
+    {
+        return Permission(if read {
+            "bots.read"
+        } else if path.starts_with("/bot-") || path.ends_with("/sessions") {
+            "bots.run"
+        } else {
+            "bots.manage"
+        });
+    }
     if path == "/agents" || path.starts_with("/agents/") {
         if !read
             && (path.contains("/merge") || path.ends_with("/approve") || path.ends_with("/reject"))
@@ -753,20 +802,21 @@ pub async fn rbac_guard(
         RouteAccess::Permission(permission) => {
             let auth = authenticate(&state, request.headers(), &method).await?;
             crate::resource_scope::guard_request(&state, &auth, &path, &method).await?;
-            let allowed = if auth.api_key_id.is_some() {
-                let role_perms = resolve_role_permissions(&state.db, &auth.role)
-                    .await?
-                    .unwrap_or_default();
-                scoped_permission(&role_perms, &auth.scopes, permission)
-            } else {
-                has_role_permission(&state.db, &auth.role, permission).await?
-            };
-            if !allowed {
+            let role_perms = resolve_role_permissions(&state.db, &auth.role)
+                .await?
+                .unwrap_or_default();
+            if !scoped_permission(&role_perms, &auth.scopes, permission) {
                 return Err(AppError::api(
                     StatusCode::FORBIDDEN,
                     "forbidden",
                     rust_i18n::t!("errors.forbidden").to_string(),
                 ));
+            }
+            // A session has a personal resource owner. Standalone API keys do not.
+            if auth.api_key_id.is_none() {
+                let mut request = request;
+                request.extensions_mut().insert((auth, role_perms));
+                return Ok(next.run(request).await);
             }
             let ip = client_ip(request.headers());
             let started = std::time::Instant::now();

@@ -10,7 +10,10 @@ pub mod history;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -693,6 +696,8 @@ pub struct MetricsHub {
     state: Arc<Mutex<HubState>>,
     config_write: Arc<Mutex<()>>,
     tx: broadcast::Sender<MetricsEvent>,
+    // 实时采集始终运行；monitor 模块仅控制历史持久化与告警触发。
+    monitor_enabled: Arc<AtomicBool>,
 }
 
 impl MetricsHub {
@@ -709,7 +714,17 @@ impl MetricsHub {
             })),
             config_write: Arc::new(Mutex::new(())),
             tx,
+            monitor_enabled: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// 切换历史持久化与告警触发开关；实时样本缓冲与广播不受影响。
+    pub fn set_monitor_enabled(&self, enabled: bool) {
+        self.monitor_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn monitor_enabled(&self) -> bool {
+        self.monitor_enabled.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HubState> {
@@ -717,14 +732,17 @@ impl MetricsHub {
     }
 
     pub fn push_sample(&self, sample: Sample) {
+        let monitor = self.monitor_enabled();
         {
             let mut st = self.lock();
             if st.system.logical_cores == 0 {
                 st.system.logical_cores = sample.cpu.logical_cores;
             }
             st.last_error = None;
-            st.alerts.observe(&sample);
-            st.rules.observe(&sample);
+            if monitor {
+                st.alerts.observe(&sample);
+                st.rules.observe(&sample);
+            }
             st.samples.push_back(sample.clone());
             while st.samples.len() > HISTORY_CAPACITY {
                 st.samples.pop_front();
@@ -753,6 +771,9 @@ impl MetricsHub {
     }
 
     fn pending_record(&self) -> Option<PendingRecord> {
+        if !self.monitor_enabled() {
+            return None;
+        }
         let mut st = self.lock();
         let (ts, point) = {
             let latest = st.samples.back()?;
@@ -805,6 +826,10 @@ impl MetricsHub {
 
     pub fn set_process_cpu(&self, ts: i64, cpu: Option<f64>) {
         self.lock().rules.set_process_cpu(ts, cpu);
+    }
+
+    pub(crate) fn latest_sample(&self) -> Option<Sample> {
+        self.lock().samples.back().cloned()
     }
 
     pub fn latest_ts(&self) -> Option<i64> {
@@ -901,9 +926,13 @@ pub fn spawn_collector_managed(
 ) -> tokio::task::JoinHandle<()> {
     // 单写者保证告警按采样顺序处理；SQLite 忙时不阻塞广播，也不无限积压。
     let (tx, mut rx) = mpsc::channel::<PendingRecord>(1);
+    let writer_hub = hub.clone();
     tokio::spawn(async move {
         let mut cooldowns = Cooldowns::default();
         while let Some(record) = rx.recv().await {
+            if !writer_hub.monitor_enabled() {
+                continue;
+            }
             record.persist(&db, &mut cooldowns).await;
         }
     });
@@ -923,6 +952,9 @@ pub fn spawn_collector_managed(
                     match collector.collect(now_ms()) {
                         Ok(s) => {
                             hub.push_sample(s);
+                            if !hub.monitor_enabled() {
+                                continue;
+                            }
                             let interval = hub.history_config().persist_interval();
                             if tick.saturating_duration_since(last_write) >= interval {
                                 last_write = tick;
@@ -1364,6 +1396,35 @@ mod tests {
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].resolved_at, Some(110));
         assert!(db.latest_open_rule_event(rule.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn monitor_disabled_keeps_realtime_samples_but_skips_alerts_and_persistence() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        db.set_setting(
+            alerts::CONFIG_KEY,
+            r#"{"enabled":true,"cpu_percent":90,"memory_percent":90,"disk_percent":90}"#,
+        )
+        .await
+        .unwrap();
+        let hub = MetricsHub::new();
+        hub.load_alerts(&db).await;
+
+        hub.set_monitor_enabled(false);
+        hub.push_sample(sample(100, Some(95.0)));
+        assert_eq!(hub.snapshot().samples.len(), 1);
+        assert!(hub.pending_record().is_none());
+        assert_eq!(json!(hub.alerts(&db).await.unwrap())["active"], json!([]));
+        assert!(db.list_alert_events(10).await.unwrap().is_empty());
+
+        // 重新启用 monitor 后恢复告警与持久化。
+        hub.set_monitor_enabled(true);
+        hub.push_sample(sample(110, Some(95.0)));
+        assert!(hub.pending_record().is_some());
+        assert_eq!(
+            json!(hub.alerts(&db).await.unwrap())["active"][0]["kind"],
+            "cpu"
+        );
     }
 
     #[tokio::test]

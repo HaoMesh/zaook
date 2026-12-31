@@ -104,9 +104,8 @@ fn require_manage(access: &FileAccess) -> Result<(), AppError> {
     }
 }
 
-fn service(access: &FileAccess) -> Result<MailService, AppError> {
-    mailagg::ensure_worker(&access.state);
-    MailService::for_state(&access.state)
+fn service(access: &FileAccess) -> &MailService {
+    &access.state.mail_worker.service
 }
 
 async fn audited<T: Send + 'static>(
@@ -185,7 +184,6 @@ pub struct OkData {
 
 pub async fn providers_list(access: FileAccess) -> Reply<ProvidersData> {
     require_read(&access)?;
-    let _ = service(&access);
     Ok(Json(ApiResponse {
         data: ProvidersData {
             items: providers::PROVIDERS.to_vec(),
@@ -201,7 +199,7 @@ pub async fn reset_fixtures(access: FileAccess) -> Result<Json<ApiResponse<OkDat
     if !mailagg::fixtures_enabled() {
         return Err(mailagg::fixtures_forbidden());
     }
-    let svc = service(&access)?;
+    let svc = service(&access);
     let Some(backend) = mailagg::fixture_backend() else {
         return Err(mailagg::fixtures_forbidden());
     };
@@ -225,7 +223,7 @@ pub async fn reset_fixtures(access: FileAccess) -> Result<Json<ApiResponse<OkDat
 
 pub async fn list_accounts(access: FileAccess) -> Reply<AccountsData> {
     require_read(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let items = svc.store.account_dtos().await?;
     Ok(Json(ApiResponse {
         data: AccountsData {
@@ -248,12 +246,13 @@ pub async fn create_account(
             "创建账号必须填写授权码或密码",
         ));
     }
-    let svc = service(&access)?;
+    let svc = service(&access);
     let enc = svc.secrets.encrypt(&input.password)?;
     let email = input.email.clone();
     let name = input.name.clone();
     let provider = input.provider.clone();
     input.password.clear();
+    let worker = &access.state.mail_worker;
     audited(
         &access,
         "mail.account_create",
@@ -261,7 +260,7 @@ pub async fn create_account(
         json!({"name": name, "provider": provider}),
         async move {
             let row = svc.store.create_account(&input, &enc).await?;
-            sync::kick();
+            worker.kick();
             Ok(Json(ApiResponse { data: row.to_dto() }))
         },
     )
@@ -276,7 +275,7 @@ pub async fn update_account(
     require_manage(&access)?;
     let mut input = json_body(payload)?;
     input.validate()?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let enc = if input.password.is_empty() {
         None
     } else {
@@ -284,6 +283,7 @@ pub async fn update_account(
     };
     let email = input.email.clone();
     input.password.clear();
+    let worker = &access.state.mail_worker;
     audited(
         &access,
         "mail.account_update",
@@ -291,7 +291,7 @@ pub async fn update_account(
         json!({"email": email}),
         async move {
             let row = svc.store.update_account(id, &input, enc.as_deref()).await?;
-            sync::kick();
+            worker.kick();
             Ok(Json(ApiResponse { data: row.to_dto() }))
         },
     )
@@ -300,7 +300,7 @@ pub async fn update_account(
 
 pub async fn delete_account(access: FileAccess, Path(id): Path<i64>) -> Reply<OkData> {
     require_manage(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     audited(
         &access,
         "mail.account_delete",
@@ -326,7 +326,7 @@ pub async fn test_account(
     Path(id): Path<i64>,
 ) -> Result<Json<ApiResponse<TestResult>>, AppError> {
     require_manage(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     audited(
         &access,
         "mail.account_test",
@@ -347,7 +347,7 @@ pub async fn test_account(
 
 pub async fn sync_account(access: FileAccess, Path(id): Path<i64>) -> Reply<OkData> {
     require_manage(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let fixtures = svc.fixtures;
     audited(
         &access,
@@ -355,7 +355,7 @@ pub async fn sync_account(access: FileAccess, Path(id): Path<i64>) -> Reply<OkDa
         &id.to_string(),
         json!({}),
         async move {
-            sync::sync_account(&svc, id).await?;
+            sync::sync_account(svc, id).await?;
             Ok(Json(ApiResponse {
                 data: OkData { ok: true, fixtures },
             }))
@@ -369,7 +369,7 @@ pub async fn list_folders(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Reply<FoldersData> {
     require_read(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let account_id = query
         .get("account_id")
         .and_then(|v| v.parse::<i64>().ok())
@@ -385,7 +385,7 @@ pub async fn list_messages(
     Query(query): Query<MessageQuery>,
 ) -> Reply<Paged<MessageItem>> {
     require_read(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let data = svc.store.list_messages(&query).await?;
     Ok(Json(ApiResponse { data }))
 }
@@ -395,8 +395,8 @@ pub async fn get_message(
     Path(id): Path<i64>,
 ) -> Result<Json<ApiResponse<MessageDetail>>, AppError> {
     require_read(&access)?;
-    let svc = service(&access)?;
-    let detail = sync::message_detail(&svc, id).await?;
+    let svc = service(&access);
+    let detail = sync::message_detail(svc, id).await?;
     Ok(Json(ApiResponse { data: detail }))
 }
 
@@ -407,7 +407,7 @@ pub async fn set_message_flags(
 ) -> Reply<OkData> {
     require_write(&access)?;
     let input = json_body(payload)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let fixtures = svc.fixtures;
     audited(
         &access,
@@ -415,7 +415,7 @@ pub async fn set_message_flags(
         &id.to_string(),
         json!({"seen": input.seen, "flagged": input.flagged}),
         async move {
-            sync::update_message_flags(&svc, id, input.seen, input.flagged).await?;
+            sync::update_message_flags(svc, id, input.seen, input.flagged).await?;
             Ok(Json(ApiResponse {
                 data: OkData { ok: true, fixtures },
             }))
@@ -426,7 +426,7 @@ pub async fn set_message_flags(
 
 pub async fn delete_message(access: FileAccess, Path(id): Path<i64>) -> Reply<OkData> {
     require_write(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let fixtures = svc.fixtures;
     audited(
         &access,
@@ -434,7 +434,7 @@ pub async fn delete_message(access: FileAccess, Path(id): Path<i64>) -> Reply<Ok
         &id.to_string(),
         json!({}),
         async move {
-            sync::delete_message(&svc, id).await?;
+            sync::delete_message(svc, id).await?;
             Ok(Json(ApiResponse {
                 data: OkData { ok: true, fixtures },
             }))
@@ -448,7 +448,7 @@ pub async fn download_attachment(
     Path(id): Path<i64>,
 ) -> Result<Response, AppError> {
     require_read(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let Some((meta, data)) = svc.store.get_attachment(id).await? else {
         return Err(not_found("mail_attachment_not_found", "附件不存在"));
     };
@@ -501,7 +501,7 @@ pub async fn upload_attachments(
             "一次最多上传 10 个附件",
         ));
     }
-    let svc = service(&access)?;
+    let svc = service(&access);
     audited(
         &access,
         "mail.attachment_upload",
@@ -542,7 +542,7 @@ pub async fn download_upload(
     Path(token): Path<String>,
 ) -> Result<Response, AppError> {
     require_read(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let Some((meta, data)) = svc.store.get_upload(&token).await? else {
         return Err(not_found("mail_upload_not_found", "附件不存在或已过期"));
     };
@@ -588,7 +588,7 @@ pub async fn list_drafts(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Reply<DraftsData> {
     require_read(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let account_id = query
         .get("account_id")
         .and_then(|v| v.parse::<i64>().ok())
@@ -606,7 +606,7 @@ pub async fn create_draft(
     require_write(&access)?;
     let mut input = json_body(payload)?;
     input.validate()?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     input.attachments_json = svc
         .store
         .canonicalize_attachment_refs(&input.attachments_json)
@@ -633,7 +633,7 @@ pub async fn update_draft(
     require_write(&access)?;
     let mut input = json_body(payload)?;
     input.validate()?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     input.attachments_json = svc
         .store
         .canonicalize_attachment_refs(&input.attachments_json)
@@ -653,7 +653,7 @@ pub async fn update_draft(
 
 pub async fn delete_draft(access: FileAccess, Path(id): Path<i64>) -> Reply<OkData> {
     require_write(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let fixtures = svc.fixtures;
     audited(
         &access,
@@ -679,17 +679,18 @@ pub async fn send_message(
     require_send(&access)?;
     let input = json_body(payload)?;
     input.validate()?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let account_id = input.account_id;
     let key = input.idempotency_key.clone();
+    let worker = &access.state.mail_worker;
     audited(
         &access,
         "mail.send",
         &account_id.to_string(),
         json!({"idempotency_key": key}),
         async move {
-            let item = outbox::enqueue(&svc, &input).await?;
-            sync::kick();
+            let item = outbox::enqueue(svc, &input).await?;
+            worker.kick();
             Ok(Json(ApiResponse { data: item }))
         },
     )
@@ -701,7 +702,7 @@ pub async fn list_outbox(
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Reply<OutboxData> {
     require_read(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     let account_id = query
         .get("account_id")
         .and_then(|v| v.parse::<i64>().ok())
@@ -717,14 +718,14 @@ pub async fn cancel_outbox(
     Path(id): Path<i64>,
 ) -> Result<Json<ApiResponse<OutboxItem>>, AppError> {
     require_send(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
     audited(
         &access,
         "mail.outbox_cancel",
         &id.to_string(),
         json!({}),
         async move {
-            let item = outbox::cancel(&svc, id).await?;
+            let item = outbox::cancel(svc, id).await?;
             Ok(Json(ApiResponse { data: item }))
         },
     )
@@ -736,15 +737,16 @@ pub async fn retry_outbox(
     Path(id): Path<i64>,
 ) -> Result<Json<ApiResponse<OutboxItem>>, AppError> {
     require_send(&access)?;
-    let svc = service(&access)?;
+    let svc = service(&access);
+    let worker = &access.state.mail_worker;
     audited(
         &access,
         "mail.outbox_retry",
         &id.to_string(),
         json!({}),
         async move {
-            let item = outbox::retry(&svc, id).await?;
-            sync::kick();
+            let item = outbox::retry(svc, id).await?;
+            worker.kick();
             Ok(Json(ApiResponse { data: item }))
         },
     )

@@ -26,43 +26,33 @@ mod attachment_picker;
 
 const API: &str = "/api/v1/mail";
 
-#[derive(Clone, Copy, PartialEq)]
-enum MailTab {
-    Aggregated,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailSubpage {
+    Inbox,
+    Drafts,
+    Outbox,
+    Sent,
+    Trash,
+    Accounts,
     Local,
 }
 
-fn tabbed_page() -> impl IntoElement {
-    let tab = signal(MailTab::Aggregated);
-    let local = MailState::new();
-    local.load();
-    let agg = aggregator::AggState::new();
-    agg.load();
-    view()
-        .flex_1()
-        .w_full()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .overflow_hidden()
-        .flex_col()
-        .child(toolbar(
-            chip_group()
-                .child(filter_chip(
-                    nsh_core::t!("mailagg_ui.tab_aggregated"),
-                    move || tab.get() == MailTab::Aggregated,
-                    move || tab.set(MailTab::Aggregated),
-                ))
-                .child(filter_chip(
-                    nsh_core::t!("mailagg_ui.tab_local"),
-                    move || tab.get() == MailTab::Local,
-                    move || tab.set(MailTab::Local),
-                )),
-            view(),
-        ))
-        .child(dynamic(move || match tab.get() {
-            MailTab::Aggregated => aggregator::aggregator_view(agg).into_element(),
-            MailTab::Local => body_view(local).into_element(),
-        }))
+pub fn mail_subpage(sub: MailSubpage) -> impl IntoElement {
+    match sub {
+        MailSubpage::Inbox => aggregator::mailbox_page("inbox"),
+        MailSubpage::Drafts => aggregator::drafts_page(),
+        MailSubpage::Outbox => aggregator::outbox_page(),
+        MailSubpage::Sent => aggregator::mailbox_page("sent"),
+        MailSubpage::Trash => aggregator::mailbox_page("trash"),
+        MailSubpage::Accounts => aggregator::accounts_page(),
+        MailSubpage::Local => local_page(),
+    }
+}
+
+fn local_page() -> View {
+    let state = MailState::new();
+    state.load();
+    page_view(state)
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
@@ -421,7 +411,7 @@ impl MailState {
 }
 
 pub fn mail_page() -> impl IntoElement {
-    tabbed_page()
+    mail_subpage(MailSubpage::Inbox)
 }
 
 fn page_view(state: MailState) -> View {

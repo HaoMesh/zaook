@@ -635,7 +635,7 @@ mod tests {
             for app in &AppId::ALL[..MAX_WINDOWS] {
                 assert!(desk.open(*app));
             }
-            assert!(!desk.open(AppId::Network));
+            assert!(!desk.open(AppId::Mail));
             assert!(desk.notice.get().is_some());
             assert!(desk.open(AppId::Files));
             assert!(desk.notice.get().is_none());
@@ -709,7 +709,37 @@ mod tests {
                 }
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("missing button: {key}"))
+            .unwrap_or_else(|| {
+                let labels: Vec<&str> = items
+                    .iter()
+                    .filter_map(|item| match item {
+                        MountItem::ViewProps { props, .. } => props.accessibility.label.as_deref(),
+                        _ => None,
+                    })
+                    .filter(|label| label.contains("title") || label.contains("launchpad"))
+                    .collect();
+                panic!("missing button: {key}; labels: {labels:?}")
+            })
+    }
+
+    fn button_id_in_batches(batches: &[Vec<MountItem>], key: &str) -> NodeId {
+        for items in batches.iter().rev() {
+            if let Some(id) = items.iter().find_map(|item| match item {
+                MountItem::ViewProps { id, props }
+                    if props
+                        .accessibility
+                        .label
+                        .as_deref()
+                        .is_some_and(|s| s.ends_with(key)) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            }) {
+                return id;
+            }
+        }
+        panic!("missing button in rendered batches: {key}");
     }
 
     fn signed_in_desktop() -> (Core<ApproxTextEngine>, Vec<MountItem>) {
@@ -1034,16 +1064,17 @@ mod tests {
         assert_eq!(resized.page, moved.page);
         assert_eq!(resized.frame.size, Size::new(Points(560.), Points(380.)));
 
-        let launcher = button_id(&items, "desktop_ui.launchpad_title");
+        let mut batches = vec![items];
         for app in AppId::ALL.into_iter().filter(|app| *app != AppId::Overview) {
+            let launcher = button_id_in_batches(&batches, "desktop_ui.launchpad_title");
             core.component_event(launcher, EventKind::Press, &EventPayload::None);
-            let grid = render(&mut core);
-            let icon = button_id(&grid, app.to_page().title_key());
+            batches.push(render(&mut core));
+            let icon = button_id_in_batches(&batches, app.to_page().title_key());
             core.component_event(icon, EventKind::Press, &EventPayload::None);
-            let opened = render(&mut core);
-            let close = button_id(&opened, "desktop_ui.window_close");
+            batches.push(render(&mut core));
+            let close = button_id_in_batches(&batches, "desktop_ui.window_close");
             core.component_event(close, EventKind::Press, &EventPayload::None);
-            render(&mut core);
+            batches.push(render(&mut core));
             assert_eq!(core.measure(frame), Some(resized));
         }
     }

@@ -983,7 +983,12 @@ impl MailStore {
                 let Some((meta, storage_path)) = row else {
                     return Ok(None);
                 };
-                let data = fs::read(store.upload_dir().join(super::model::sanitize_filename(&storage_path)))?;
+                let path = store.upload_dir().join(super::model::sanitize_filename(&storage_path));
+                let data = match fs::read(path) {
+                    Ok(data) => data,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                };
                 Ok(Some((meta, data)))
             })
             .await
@@ -1013,15 +1018,19 @@ impl MailStore {
         let refs = super::model::parse_attachment_refs(raw)?;
         let mut out = Vec::with_capacity(refs.len());
         for r in refs {
-            if let Some((meta, data)) = self.get_upload(&r.token).await? {
-                out.push(super::model::ParsedAttachment {
-                    filename: meta.filename,
-                    mime: meta.mime,
-                    size: meta.size,
-                    cid: String::new(),
-                    data,
-                });
-            }
+            let Some((meta, data)) = self.get_upload(&r.token).await? else {
+                return Err(super::model::invalid(
+                    "mail_upload_not_found",
+                    "附件不存在或已过期，请重新上传",
+                ));
+            };
+            out.push(super::model::ParsedAttachment {
+                filename: meta.filename,
+                mime: meta.mime,
+                size: meta.size,
+                cid: String::new(),
+                data,
+            });
         }
         Ok(out)
     }
@@ -1185,6 +1194,19 @@ impl MailStore {
                     ));
                 }
                 Ok(())
+            })
+            .await
+    }
+
+    /// 重启后无法判断 SMTP 是否已投递，保留尝试次数并转为人工确认。
+    pub async fn recover_sending_outbox(&self) -> Result<usize, AppError> {
+        self.db
+            .with_conn(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE mail_outbox SET status='unknown', last_error='发送过程在服务重启时中断，请人工确认是否已投递' WHERE status='sending'",
+                    [],
+                )?;
+                Ok(changed)
             })
             .await
     }

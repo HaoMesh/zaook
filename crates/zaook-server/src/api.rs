@@ -59,6 +59,8 @@ pub struct AppState {
     pub config_path: Arc<PathBuf>,
     pub db: Db,
     pub modules: Arc<ModuleRegistry>,
+    pub(crate) mail_worker: Arc<crate::mailagg::sync::MailWorker>,
+    pub(crate) bot_tasks: Arc<crate::bots::Tasks>,
     pub started_at: Instant,
     pub login_limiter: LoginLimiter,
     pub(crate) panel_access: Arc<crate::panel_access::PanelAccess>,
@@ -88,7 +90,11 @@ impl AppState {
         encrypt_legacy_totp(&db, &secrets).await?;
         crate::alert::encrypt_legacy_channel_passwords(&db, &secrets).await?;
         crate::notify::encrypt_legacy_notify_config(&db, &secrets).await?;
+        crate::bots::recover(&db).await?;
         let modules = Arc::new(ModuleRegistry::new(&db).await?);
+        let mail_worker = Arc::new(crate::mailagg::sync::MailWorker::new(
+            crate::mailagg::MailService::new(db.clone(), data_dir.to_path_buf(), secrets),
+        ));
         let panel_access =
             Arc::new(crate::panel_access::PanelAccess::load(&db, &config.security).await?);
         metrics.load_alerts(&db).await;
@@ -99,11 +105,13 @@ impl AppState {
             .unwrap_or_else(|| std::path::Path::new("."))
             .join("recordings");
         let terminal = crate::terminal::TerminalManager::new(recordings_dir, config.terminal);
-        Ok(Self {
+        let state = Self {
             config: Arc::new(config),
             config_path: Arc::new(config_path),
             db,
             modules,
+            mail_worker,
+            bot_tasks: Arc::default(),
             started_at: Instant::now(),
             login_limiter: LoginLimiter::new(),
             panel_access,
@@ -113,7 +121,9 @@ impl AppState {
             tasks: crate::tasks::TaskManager::new(),
             supervisor: crate::apps::supervisor::ModuleSupervisor::new(),
             apps: crate::apps::service::AppService::new(),
-        })
+        };
+        crate::triggers::spawn_scheduler(state.clone());
+        Ok(state)
     }
 }
 

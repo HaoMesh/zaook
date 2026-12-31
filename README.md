@@ -4,15 +4,15 @@
 
 ## 项目状态
 
-当前版本 **`0.1.3`**（见 `Cargo.toml`）。支持 Debian 12/13 与 Ubuntu 24.04，目标环境为 1C1G 低配 VPS；后端 Rust（tokio + axum + rusqlite），前端 NSH 0.11.1 纯 Rust WASM，前端资源经 `rust-embed` 内嵌为单二进制交付。常驻内存基线见 [性能与稳定性基线](docs/performance.md)。
+当前版本 **`0.1.3`**（见 `Cargo.toml`）。支持 Debian 12/13 与 Ubuntu 24.04，目标环境为 1C1G 低配 VPS；后端 Rust（tokio + axum + rusqlite），前端 NSH 0.11.1 纯 Rust WASM，前端资源经 `rust-embed` 内嵌为单二进制交付。历史实测见 [性能与稳定性基线](docs/performance.md)。
 
 ## 功能一览
 
 ### 应用中心（统一入口）
 
 - **三类应用 + 插件**：内置面板应用（`panel.*`）、系统软件（`sys.*`，受控 APT 配方 + systemd）、Docker 应用（`docker.*`，含与系统配方共存的双模应用）与第三方插件（`plugin.*`）统一在同一目录，支持搜索、分类与部署方式筛选。
-- **Plan → Apply**：所有启停、安装、部署、卸载均先生成带摘要与有效期的执行计划，确认后提交后台任务并持久化步骤与审计记录；支持幂等键与外部软件只读保护。
-- **内置应用默认启用**：新装默认启用核心与全部内置应用（示例模块 `sample` 除外）；可按需停用，停用会真实停止后台采集与连接。提供极简、基础运维、网站服务器、容器主机等场景预设。
+- **Plan → Apply**：内置应用启停、系统软件安装与容器部署等操作先生成执行计划，确认后提交后台任务并记录步骤与审计信息。
+- **模块开关**：文件管理和系统运维属于不可停用的核心。新装时 `agents` 和 `sample` 默认关闭，其余内置模块默认启用。可通过场景预设调整可选应用。
 - **系统软件配方**：Nginx、Caddy、Redis、MariaDB、PostgreSQL、Fail2ban、Docker Engine；`apt-get install --no-install-recommends` + `systemctl enable --now`，卸载保留配置与数据。
 - **Docker 应用模板**：Uptime Kuma、ntfy、Gitea、FreshRSS、MySQL 及双模的 Nginx / Caddy / Redis / MariaDB / PostgreSQL；固定镜像 tag、默认仅绑定 `127.0.0.1`、实例目录持久化、内存上限与 `io.zaook.*` 归属标签。
 - **第三方插件运行时**：`manifest.toml` + 独立子进程 + stdin/stdout JSON-RPC（`health` / `ui` / `action`），能力白名单默认拒绝；插件 UI 由宿主按声明式 Schema 渲染，不注入插件前端代码。参见 [插件规范](docs/plugin-spec.md)。
@@ -45,7 +45,7 @@
 ### 网页终端
 
 - 多标签 / 左右分屏 PTY 终端，支持广播输入与 Docker 容器终端
-- 工作区多标签、左右分屏与底部终端
+- 经典工作区支持多标签拖动排序与左右分屏；从「系统 → 终端」打开终端页
 - 命令历史模糊过滤、代码片段、录制与回放
 - 终端设置（字号 12–20px、回滚缓冲 1000–20000 行、光标闪烁）并本地持久化
 - 查找历史、可读性抽屉（关键词计数与匹配行、URL / IP / 压缩包提取）、大输出分批写入保护
@@ -80,22 +80,31 @@
 
 - 后台任务中心：磁盘扫描、备份、上传、打包解压、镜像拉取、应用部署等统一展示进度 / 取消 / 清理
 - 全局命令面板（Ctrl/⌘+K）与 Toast 提示
-- 默认经典侧栏面板；保留实验性 WebOS 桌面模式（顶栏「桌面实验模式」显式开启）
+- 默认经典侧栏面板；保留实验性 WebOS 桌面模式（顶栏账户菜单中的「桌面实验模式」显式开启）
 - 浅色 / 深色 / 跟随系统主题；全局简约统一的紧凑界面风格
 
 ### 网站、数据与安全服务模块
 
-- **网站与证书**：Nginx 站点管理、TLS 证书扫描、自签管理与内置 ACME 自动申请（HTTP-01 / DNS-01，支持 Cloudflare 与 Webhook DNS 凭据，侧栏「网站服务」分组）。
-- **数据服务**：数据库（MySQL / PostgreSQL / SQLite）、FTP 与邮局管理；邮局页提供「聚合邮箱」与「本机邮局」双 Tab（Postfix / Dovecot 虚拟域名管理保留在本机邮局，侧栏「数据服务」分组）。
+- **应用与数据**：网站管理、证书管理（自签、ACME HTTP-01 / DNS-01，支持 Cloudflare 与 Webhook DNS 凭据）、数据库管理（MySQL / PostgreSQL / SQLite）、FTP / SFTP 和 Docker。
+- **工作区 → 邮局**：展开后可直接进入收件箱、草稿箱、发件队列、已发送、垃圾箱、账号管理或本机邮局（Postfix / Dovecot 虚拟域名管理）。
 - **聚合邮箱**：多账号 IMAP / SMTP 接入、常用邮箱供应商预设、文件夹与邮件列表、全文搜索、已读/星标/删除、纯文本读信、附件下载与发送、草稿自动保存、10 秒撤销发送与发件队列重试；调试构建可通过 `ZAOOK_MAIL_FIXTURES=1` 启用确定性虚拟数据。
-- **安全与运维聚合**：侧栏「安全」分组统一聚合网络、防火墙、终端、SSH（`sshd_config` 校验回滚与授权公钥）、系统日志（`journald` / `/var/log`）与审计日志；「运维」分组聚合文件、服务、计划任务、工具箱与备份中心。
+- **安全与维护**：「安全 → 网络与防火墙」合并网络概览与防火墙管理，SSH 管理单列；「维护 → 日志」在系统日志与审计日志之间切换。
+- **备份与恢复**：按系统、网站或数据库分别备份。系统快照不包含主密钥和站点文件；请[单独保管原主密钥并演练恢复](docs/deployment.md#7-备份恢复与自检)。
+
+### 枢纽中心：服务账号与运维 Bot
+
+- **健康中心**：按权限汇总服务器、磁盘、服务、备份、证书、应用与账号状态。
+- **服务账号**：按用户管理多个 Cloudflare、邮箱、Muse、其他 Bot 和模型账号，支持额度周期、到期时间、资源范围与检查历史；凭据加密且永不回显。
+- **连接器与工具清单**：统一声明只读、写入、敏感写入工具及所需权限和审批策略。
+- **运维 Bot**：独立身份、会话、记忆、触发器、运行时间线与工具证据；默认本机只读巡检。
+- **审批中心**：模型分享与受控写操作逐次审批、参数绑定、过期失效与审计。
 
 ### 多 Agent 协作工作台
 
-- **入口与开关**：侧栏「Agent」分组 →「多 Agent 协作」；`agents.enabled` 默认关闭，需在页面显式开启后才允许执行 Agent 任务。
+- **入口与开关**：先在「平台 → 应用中心」启用 `panel.agents`，再展开「工作区 → Agent」，在「Agent 设置」开启 `agents.enabled`。两个开关默认均关闭。
 - **房间与隔离**：每个 Room 对应独立 Git worktree 与分支，支持仓库白名单、Room 成员与模型配置、文件所有权声明、工作树状态/差异查看与清理。
 - **协作机制**：消息流（WebSocket）、`@mention` 接力、`#` 并行委派、`@!` 插话、`[[NO_REPLY]]` 静默、共享记忆与交接上下文打包。
-- **供应商适配**：内置 Antigravity（`agy`）与 OMP（`omp`）适配器，按固定参数启动并解析流式输出。
+- **供应商适配**：Antigravity、OMP 与 Codex CLI，部署前需在服务运行环境中配置并验证所选 CLI。
 - **合并门禁**：按目标分支串行合并队列，运行仓库门禁命令（默认 `bash scripts/check.sh`）；通过后自动 `--no-ff` 合并，失败自动回滚并通知，可切换人工审批、驳回或重试。
 
 ## 技术栈
@@ -103,7 +112,7 @@
 **后端**
 
 - Rust `1.101.0`（Edition 2024）+ `tokio` + `axum`
-- `rusqlite`（bundled SQLite，WAL 模式，迁移版本 25）
+- `rusqlite`（bundled SQLite，WAL 模式；当前开发分支使用单一 schema 快照 `SCHEMA_EPOCH=1`，不为旧版本追加兼容迁移）
 - `tracing` / `rust-i18n` / `portable-pty` / `argon2` / `ureq` / `libc`
 
 **前端**
@@ -164,7 +173,7 @@ scripts/                 安装/升级/卸载、发布打包与 WSL 开发辅助
 
 ## 安装与部署
 
-zaook 以单个可执行文件交付，前端静态资源在编译期由 `rust-embed` 内嵌，部署时只需一个二进制文件、一份配置文件以及可选的 SQLite 数据文件。
+zaook 以单个可执行文件交付，前端静态资源由 `rust-embed` 内嵌。当前开发分支改为直接修改 schema 快照，不再维护旧版本迁移链；启动遇到旧库会提示 `schema_reset_required` 而不会自动修改或删除数据。开发期可用 `zaook-server db reset --yes` 将原库与 WAL 文件归档后重建。
 
 支持两种安装方式：
 
@@ -244,7 +253,7 @@ cargo clippy --locked -p zaook-server --all-targets -- -D warnings
 ### 发布打包
 
 ```bash
-bash scripts/build-release.sh
+bash scripts/build-release.sh --portable  # 与 CI 一致，需 Docker；本机开发可省略 --portable
 ```
 
 ## 文档

@@ -148,8 +148,18 @@ pub async fn retry(service: &MailService, id: i64) -> Result<OutboxItem, AppErro
 
 /// 后台任务：处理到期发送与失败重试。
 pub async fn drain_due(service: &MailService) -> Result<(), AppError> {
+    drain_while_enabled(service, || true).await
+}
+
+pub(super) async fn drain_while_enabled(
+    service: &MailService,
+    enabled: impl Fn() -> bool,
+) -> Result<(), AppError> {
     let due = service.store.due_outbox(now_unix()).await?;
     for id in due {
+        if !enabled() {
+            break;
+        }
         let _ = process_item(service, id).await;
     }
     Ok(())
@@ -182,6 +192,20 @@ async fn process_item(service: &MailService, id: i64) -> Result<(), AppError> {
             .await?;
         return Ok(());
     };
+    let attachments = match service
+        .store
+        .load_upload_attachments(&item.attachments_json)
+        .await
+    {
+        Ok(attachments) => attachments,
+        Err(e) => {
+            service
+                .store
+                .update_outbox(id, "failed", item.attempts + 1, &e.public_message(), None)
+                .await?;
+            return Err(e);
+        }
+    };
     service
         .store
         .update_outbox(id, "sending", item.attempts + 1, "", None)
@@ -198,10 +222,7 @@ async fn process_item(service: &MailService, id: i64) -> Result<(), AppError> {
         bcc_addrs: draft.bcc_addrs.clone(),
         subject: draft.subject.clone(),
         body_text: draft.body_text.clone(),
-        attachments: service
-            .store
-            .load_upload_attachments(&item.attachments_json)
-            .await?,
+        attachments,
         idempotency_key: item.idempotency_key.clone(),
     };
     let outcome = match service.backend.send(&account, &outgoing).await {
@@ -274,6 +295,91 @@ mod tests {
             fixtures: true,
         };
         (service, dir)
+    }
+
+    #[tokio::test]
+    async fn interrupted_send_requires_confirmation_even_after_repeated_recovery() {
+        let (service, dir) = temp_service("restart");
+        let (account, _) = fixtures::fixture_account_inputs().remove(0);
+        let input = SendInput {
+            account_id: service.store.create_account(&account, "").await.unwrap().id,
+            idempotency_key: "interrupted".into(),
+            to_addrs: "team@example.com".into(),
+            subject: "重启".into(),
+            body_text: "正文".into(),
+            undo_window_sec: Some(0),
+            ..Default::default()
+        };
+        let id = enqueue(&service, &input).await.unwrap().id;
+        service
+            .store
+            .update_outbox(id, "sending", 1, "", None)
+            .await
+            .unwrap();
+        assert_eq!(service.store.recover_sending_outbox().await.unwrap(), 1);
+        assert_eq!(service.store.recover_sending_outbox().await.unwrap(), 0);
+        assert!(
+            service
+                .store
+                .due_outbox(now_unix())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drain_due(&service).await.unwrap();
+        assert!(retry(&service, id).await.is_err());
+        let item = enqueue(&service, &input).await.unwrap();
+        assert_eq!(item.id, id);
+        assert_eq!(item.status, "unknown");
+        assert_eq!(item.attempts, 1);
+        assert!(item.last_error.contains("人工确认"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn queued_upload_disappearing_fails_before_smtp() {
+        let (service, dir) = temp_service("upload");
+        let store = &service.store;
+        let (account, _) = fixtures::fixture_account_inputs().remove(0);
+        let upload = store
+            .save_upload("file.txt", "text/plain", b"data")
+            .await
+            .unwrap();
+        let input = SendInput {
+            account_id: store.create_account(&account, "").await.unwrap().id,
+            to_addrs: "team@example.com".into(),
+            subject: "附件".into(),
+            body_text: "正文".into(),
+            attachments_json: serde_json::to_string(&[&upload]).unwrap(),
+            undo_window_sec: Some(0),
+            ..Default::default()
+        };
+        let item = enqueue(&service, &input).await.unwrap();
+        fs::remove_file(
+            dir.join("mail/uploads")
+                .join(format!("{}.bin", upload.token)),
+        )
+        .unwrap();
+        let err = process_once(&service, item.id).await.unwrap_err();
+        assert_eq!(err.code(), "mail_upload_not_found");
+        let failed = store.get_outbox_item(item.id).await.unwrap().unwrap();
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.last_error, "附件不存在或已过期，请重新上传");
+        assert!(failed.sent_at.is_none());
+        service
+            .db
+            .with_conn(|conn| {
+                conn.execute("DELETE FROM mail_uploads", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let err = store
+            .load_upload_attachments(&item.attachments_json)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "mail_upload_not_found");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

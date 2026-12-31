@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # zaook 发布包构建脚本（在开发机 / WSL 上运行，无需 root）
-# 用法: scripts/build-release.sh [--skip-frontend] [--help]
+# 用法: scripts/build-release.sh [--skip-frontend] [--portable] [--help]
 set -euo pipefail
 
 readonly LOG_PREFIX="[zaook-build]"
@@ -159,26 +159,33 @@ else
   log "已指定 --skip-frontend，跳过前端构建"
 fi
 
+SERVER_BIN="target/release/zaook-server"
 if (( PORTABLE == 1 )); then
   require_tool "docker" "请安装 Docker 以使用 --portable 构建模式"
   PORTABLE_IMAGE="${ZAOOK_BUILD_IMAGE:-zaook-builder:debian12}"
   if ! docker image inspect "$PORTABLE_IMAGE" >/dev/null 2>&1; then
-    die "缺少可移植构建镜像 ${PORTABLE_IMAGE}（基于 debian:12 安装 gcc/libc6-dev/binutils 后 docker commit）"
+    [[ -z "${ZAOOK_BUILD_IMAGE:-}" ]] || die "指定的构建镜像不存在：${PORTABLE_IMAGE}"
+    docker build -t "$PORTABLE_IMAGE" - <<'DOCKERFILE'
+FROM debian:12
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev binutils && rm -rf /var/lib/apt/lists/*
+DOCKERFILE
   fi
   log "开始在 ${PORTABLE_IMAGE} 中编译后端（Debian 12 基线）"
-  if ! docker run --rm -e CARGO_FORK_AUTO_UPDATE=0 \
-    -v "$ROOT_DIR":/src \
-    -v "${CARGO_HOME:-$HOME/.cargo}":/root/.cargo \
-    -v "${RUSTUP_HOME:-$HOME/.rustup}":/root/.rustup \
+  # Pre-fetch on the host. Never reuse host-linked objects for portable artifacts.
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+  # huacnlee/cargo ignores --target-dir. A nested bind keeps both Cargo variants isolated.
+  mkdir -p "$ROOT_DIR/target/portable"
+  docker run --rm --network=none --user "$(id -u):$(id -g)" \
+    -e HOME=/tmp -e CARGO_HOME=/cargo -e RUSTUP_HOME=/toolchains -e CARGO_FORK_AUTO_UPDATE=0 \
+    -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(nproc)}" \
+    -v "$ROOT_DIR":/src:ro -v "$ROOT_DIR/target/portable":/src/target \
+    -v "${CARGO_HOME:-$HOME/.cargo}":/cargo -v "${RUSTUP_HOME:-$HOME/.rustup}":/toolchains:ro \
     -w /src "$PORTABLE_IMAGE" \
-    bash -lc 'export PATH=/root/.cargo/bin:$PATH; cargo build --release -p zaook-server'; then
-    die "后端编译失败（可移植模式）"
-  fi
+    bash -ec 'export PATH=/cargo/bin:$PATH; test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.36"; cargo build --offline --release --locked -p zaook-server'
+  SERVER_BIN="target/portable/release/zaook-server"
 else
-  log "开始编译后端: cargo build --release -p zaook-server"
-  if ! cargo build --release -p zaook-server; then
-    die "后端编译失败（cargo build --release -p zaook-server）"
-  fi
+  log "开始编译后端: cargo build --release --locked -p zaook-server"
+  cargo build --release --locked -p zaook-server
 fi
 log "后端编译完成"
 
@@ -191,7 +198,7 @@ SHA_FILE="${TARBALL}.sha256"
 
 # 打包前校验必需文件
 REQUIRED_FILES=(
-  "target/release/zaook-server"
+  "$SERVER_BIN"
   "packaging/zaook.service"
   "packaging/config.example.toml"
   "README.md"
@@ -230,7 +237,7 @@ log "创建发布目录: ${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}"
 
 log "复制发布文件到 ${STAGE_DIR}"
-install -m 0755 "target/release/zaook-server"      "${STAGE_DIR}/zaook-server"
+install -m 0755 "$SERVER_BIN"                      "${STAGE_DIR}/zaook-server"
 install -m 0644 "packaging/zaook.service"          "${STAGE_DIR}/zaook.service"
 install -m 0644 "packaging/config.example.toml"    "${STAGE_DIR}/config.example.toml"
 install -m 0644 "README.md"                        "${STAGE_DIR}/README.md"

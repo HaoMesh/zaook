@@ -91,28 +91,24 @@ pub fn validate_repo_root(root: &str) -> Result<PathBuf, AgentError> {
             "invalid repo root `{root}`"
         )));
     }
-    let git_dir = Path::new(root).join(".git");
-    if !git_dir.exists() {
+    let root =
+        canonical_no_symlink(Path::new(root)).map_err(|e| AgentError::Validation(e.to_string()))?;
+    let git_dir = root.join(".git");
+    if !std::fs::symlink_metadata(git_dir).is_ok_and(|m| m.is_file() || m.is_dir()) {
         return Err(AgentError::Validation(format!(
-            "repo root `{root}` does not contain .git"
+            "repo root `{}` does not contain .git",
+            root.display()
         )));
     }
-    canonical_no_symlink(Path::new(root)).map_err(|e| AgentError::Validation(e.to_string()))
+    Ok(root)
 }
 
 /// 逐段检查路径不含符号链接并解析为规范路径。
 pub fn canonical_no_symlink(path: &Path) -> std::io::Result<PathBuf> {
-    let mut out = PathBuf::new();
     let mut current = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::Prefix(p) => {
-                out.push(p.as_os_str());
-            }
-            Component::RootDir => {
-                out.push("/");
-                current = PathBuf::from("/");
-            }
+            Component::Prefix(_) | Component::RootDir => current.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::Normal(part) => {
                 current.push(part);
@@ -123,7 +119,6 @@ pub fn canonical_no_symlink(path: &Path) -> std::io::Result<PathBuf> {
                         format!("symlink component rejected: {}", current.display()),
                     ));
                 }
-                out.push(part);
             }
             Component::ParentDir => {
                 return Err(std::io::Error::new(
@@ -133,7 +128,7 @@ pub fn canonical_no_symlink(path: &Path) -> std::io::Result<PathBuf> {
             }
         }
     }
-    Ok(out)
+    Ok(current)
 }
 
 /// 校验根路径：绝对路径、无 `..`/`.`；存在时逐段拒绝符号链接，不存在时保留词法路径。
@@ -142,7 +137,7 @@ pub fn normalize_root(root: &Path) -> Result<PathBuf, AgentError> {
         || root
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-        || root.to_string_lossy().contains('\0')
+        || has_traversal(&root.to_string_lossy())
     {
         return Err(AgentError::Validation(format!(
             "invalid root `{}`",
@@ -168,7 +163,9 @@ pub fn validate_worktree_path(path: &Path, root: &Path) -> Result<PathBuf, Agent
             canonical_root.display()
         ))
     })?;
-    let mut rel_str = String::new();
+    if rel.as_os_str().is_empty() {
+        return Err(AgentError::Validation("worktree must be below root".into()));
+    }
     for part in rel.components() {
         match part {
             Component::Normal(name) => {
@@ -181,10 +178,6 @@ pub fn validate_worktree_path(path: &Path, root: &Path) -> Result<PathBuf, Agent
                         "invalid worktree segment `{s}`"
                     )));
                 }
-                if !rel_str.is_empty() {
-                    rel_str.push('/');
-                }
-                rel_str.push_str(&s);
             }
             _ => {
                 return Err(AgentError::Validation(format!(
@@ -194,13 +187,8 @@ pub fn validate_worktree_path(path: &Path, root: &Path) -> Result<PathBuf, Agent
             }
         }
     }
-    let candidate = canonical_root.join(&rel_str);
-    if let Ok(actual) = canonical_no_symlink(&candidate)
-        && actual != candidate
-    {
-        return Err(AgentError::Validation("worktree symlink escape".into()));
-    }
-    Ok(candidate)
+    // 只允许尚未创建的目录缺失；符号链接和权限错误必须向上传递。
+    normalize_root(path)
 }
 
 /// 通用固定 argv 进程执行器：不经 shell，带统一超时与输出上限。
@@ -342,9 +330,8 @@ pub async fn create_worktree(
 ) -> Result<PathBuf, AgentError> {
     validate_branch_name(branch)?;
     validate_branch_name(base)?;
-    let root = Path::new(worktree_root);
-    std::fs::create_dir_all(root).map_err(|e| AgentError::Io(e.to_string()))?;
     let path = room_worktree_path(worktree_root, room_id)?;
+    std::fs::create_dir_all(worktree_root).map_err(|e| AgentError::Io(e.to_string()))?;
     if path.exists() {
         return Err(AgentError::Validation(format!(
             "worktree path `{}` already exists",
@@ -378,9 +365,8 @@ pub async fn create_isolated_worktree(
     base: &str,
 ) -> Result<(PathBuf, String), AgentError> {
     validate_branch_name(base)?;
-    let root = Path::new(worktree_root);
-    std::fs::create_dir_all(root).map_err(|e| AgentError::Io(e.to_string()))?;
     let path = isolated_worktree_path(worktree_root, room_id, member_id)?;
+    std::fs::create_dir_all(worktree_root).map_err(|e| AgentError::Io(e.to_string()))?;
     let branch = isolated_branch_name(room_id, member_id);
     if path.exists() {
         return Ok((path, branch));
@@ -735,6 +721,26 @@ pub async fn read_lines<R: AsyncBufReadExt + Unpin>(reader: &mut R, limit: usize
 }
 
 #[cfg(test)]
+pub(super) struct TempRoot(pub PathBuf);
+
+#[cfg(test)]
+impl TempRoot {
+    pub fn new() -> Self {
+        let name = format!("zaook-worktree-{}", crate::auth::random_hex(12));
+        let path = std::env::temp_dir().canonicalize().unwrap().join(name);
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -760,12 +766,30 @@ mod tests {
 
     #[test]
     fn path_validation_rejects_traversal_and_symlink() {
-        let root = Path::new("/root/zaook-worktrees");
-        assert!(validate_worktree_path(&root.join("room-1"), root).is_ok());
-        assert!(validate_worktree_path(&root.join("../zaook"), root).is_err());
-        assert!(validate_worktree_path(Path::new("/etc/passwd"), root).is_err());
-        assert!(validate_repo_root("/root/zaook-not-a-repo").is_err());
-        assert!(validate_repo_root("/root/../etc").is_err());
+        let temp = TempRoot::new();
+        let root = &temp.0.join("worktrees");
+        let outside = temp.0.join("outside");
+        std::fs::create_dir(root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let room = root.join("room-1");
+        assert_eq!(validate_worktree_path(&room, root).unwrap(), room);
+        assert!(validate_worktree_path(root, root).is_err());
+        assert!(validate_worktree_path(&root.join("../outside"), root).is_err());
+        assert!(validate_worktree_path(&outside, root).is_err());
+        assert!(validate_repo_root(root.to_str().unwrap()).is_err());
+        std::fs::create_dir(outside.join(".git")).unwrap();
+        assert!(validate_repo_root(outside.to_str().unwrap()).is_ok());
+        let traversal = root.join("../outside");
+        assert!(validate_repo_root(traversal.to_str().unwrap()).is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &room).unwrap();
+            assert!(validate_worktree_path(&room, root).is_err());
+            assert!(validate_worktree_path(&room.join("missing"), root).is_err());
+            assert!(validate_repo_root(room.to_str().unwrap()).is_err());
+            assert!(normalize_root(&room.join("new-root")).is_err());
+        }
     }
 
     #[test]
