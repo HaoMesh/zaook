@@ -101,6 +101,7 @@
 - **连接器与工具清单**：统一声明只读、写入、敏感写入工具及所需权限和审批策略。
 - **运维 Bot**：独立身份、会话、记忆、内部 Webhook、运行时间线与工具证据；固定流程包括日常巡检、服务诊断和备份检查。
 - **外部渠道**：审核后向 Telegram、飞书、Slack 发送单条通知摘要；查看 GitHub 仓库摘要或导入 MCP 工具目录。
+- **内置只读 MCP Server**：通过 `POST /api/v1/mcp` 与 scope 化 API Key 向 Claude / Cursor / VS Code 等客户端开放只读诊断工具并记录全量审计，详见 [MCP Server 指南](docs/mcp-server.md)。
 - **审批中心**：模型分享与受控写操作逐次审批、参数绑定、过期失效与审计。
 
 ### 多 Agent 协作工作台
@@ -263,6 +264,7 @@ bash scripts/build-release.sh --portable  # 与 CI 一致，需 Docker；本机�
 ## 文档
 
 - [使用指南](docs/usage.md)
+- [MCP Server 指南](docs/mcp-server.md)
 - [部署与运维指南](docs/deployment.md)
 - [应用中心设计](docs/app-center-design.md)
 - [插件规范](docs/plugin-spec.md)

@@ -495,6 +495,7 @@ pub fn route_access(path: &str, method: &Method) -> RouteAccess {
         || path.starts_with("/auth/totp/")
         || path.starts_with("/auth/sessions")
         || path == "/auth/scopes"
+        || path == "/mcp"
     {
         return Authenticated;
     }
@@ -815,6 +816,8 @@ pub async fn rbac_guard(
             let auth = authenticate(&state, request.headers(), &method).await?;
             let ip = client_ip(request.headers());
             let started = std::time::Instant::now();
+            let mut request = request;
+            request.extensions_mut().insert(auth.clone());
             let response = next.run(request).await;
             Ok(audit_api_key_use(&state, &auth, &ip, &path, &method, started, response).await)
         }
@@ -1223,7 +1226,7 @@ pub struct SessionAuth {
     pub scopes: Vec<String>,
 }
 
-fn extract_token(headers: &HeaderMap) -> Option<(String, bool)> {
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
     if let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -1233,8 +1236,24 @@ fn extract_token(headers: &HeaderMap) -> Option<(String, bool)> {
     {
         let token = token.trim();
         if !token.is_empty() {
-            return Some((token.to_string(), false));
+            return Some(token.to_string());
         }
+    }
+    None
+}
+
+fn extract_api_key_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn extract_token(headers: &HeaderMap) -> Option<(String, bool)> {
+    if let Some(token) = extract_bearer_token(headers) {
+        return Some((token, false));
     }
     if let Some(token) = cookie_value(headers, "zaook_session")
         && !token.is_empty()
@@ -1244,16 +1263,62 @@ fn extract_token(headers: &HeaderMap) -> Option<(String, bool)> {
     None
 }
 
-/// Validate the current request's session (Cookie or Bearer), refresh its
-/// activity timestamp, and enforce the CSRF header for cookie-authenticated
-/// unsafe methods.
+async fn authenticate_api_key(
+    state: &AppState,
+    token_hash: String,
+) -> Result<Option<SessionAuth>, AppError> {
+    let Some(key) = state.db.find_api_key_by_hash(token_hash).await? else {
+        return Ok(None);
+    };
+    let now = now_unix();
+    if key.revoked_at.is_some() || key.expires_at.is_some_and(|exp| exp <= now) {
+        return Err(AppError::unauthorized());
+    }
+    if resolve_role_permissions(&state.db, &key.role)
+        .await?
+        .is_none()
+    {
+        return Err(AppError::unauthorized());
+    }
+    state.db.touch_api_key(key.id, now).await?;
+    Ok(Some(SessionAuth {
+        user_id: 0,
+        username: format!("api-key:{}", key.name),
+        role: key.role,
+        session_id: format!("api-key-{}", key.id),
+        csrf_token: String::new(),
+        via_cookie: false,
+        expires_at: key.expires_at.unwrap_or(i64::MAX),
+        auth_method: "api_key",
+        api_key_id: Some(key.id),
+        api_key_prefix: Some(key.key_prefix),
+        scopes: parse_permissions_json(&key.scopes_json),
+    }))
+}
+
+/// Validate the current request's session (Cookie or Bearer) or API key
+/// (`Authorization: Bearer` or `X-API-Key`), refresh its activity timestamp,
+/// and enforce the CSRF header for cookie-authenticated unsafe methods.
 pub async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
     method: &Method,
 ) -> Result<SessionAuth, AppError> {
-    let (token, via_cookie) = extract_token(headers).ok_or_else(AppError::unauthorized)?;
+    let (token, via_cookie, api_key_only) = if let Some(token) = extract_bearer_token(headers) {
+        (token, false, false)
+    } else if let Some(token) = extract_api_key_header(headers) {
+        (token, false, true)
+    } else if let Some(token) = cookie_value(headers, "zaook_session").filter(|t| !t.is_empty()) {
+        (token, true, false)
+    } else {
+        return Err(AppError::unauthorized());
+    };
     let token_hash = sha256_hex(&token);
+    if api_key_only {
+        return authenticate_api_key(state, token_hash)
+            .await?
+            .ok_or_else(AppError::unauthorized);
+    }
     if let Some(session) = state
         .db
         .find_session_by_token_hash(token_hash.clone())
@@ -1299,31 +1364,8 @@ pub async fn authenticate(
     }
 
     // Bearer tokens may also be API keys; cookies only ever carry sessions.
-    if !via_cookie && let Some(key) = state.db.find_api_key_by_hash(token_hash).await? {
-        let now = now_unix();
-        if key.revoked_at.is_some() || key.expires_at.is_some_and(|exp| exp <= now) {
-            return Err(AppError::unauthorized());
-        }
-        if resolve_role_permissions(&state.db, &key.role)
-            .await?
-            .is_none()
-        {
-            return Err(AppError::unauthorized());
-        }
-        state.db.touch_api_key(key.id, now).await?;
-        return Ok(SessionAuth {
-            user_id: 0,
-            username: format!("api-key:{}", key.name),
-            role: key.role,
-            session_id: format!("api-key-{}", key.id),
-            csrf_token: String::new(),
-            via_cookie: false,
-            expires_at: key.expires_at.unwrap_or(i64::MAX),
-            auth_method: "api_key",
-            api_key_id: Some(key.id),
-            api_key_prefix: Some(key.key_prefix),
-            scopes: parse_permissions_json(&key.scopes_json),
-        });
+    if !via_cookie && let Some(auth) = authenticate_api_key(state, token_hash).await? {
+        return Ok(auth);
     }
 
     Err(AppError::unauthorized())
@@ -1480,6 +1522,8 @@ mod tests {
         assert_eq!(route_access("/auth/login", &post), Public);
         assert_eq!(route_access("/auth/logout", &post), Authenticated);
         assert_eq!(route_access("/auth/password", &post), Authenticated);
+        assert_eq!(route_access("/mcp", &post), Authenticated);
+        assert_eq!(route_access("/mcp", &get), Authenticated);
         assert_eq!(route_access("/users", &get), Permission("users.manage"));
         assert_eq!(
             route_access("/users/3/password", &post),
