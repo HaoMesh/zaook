@@ -498,7 +498,7 @@ fn listening_badge(status: &ComponentStatus) -> impl IntoElement {
             || Tone::Success,
         )
     } else {
-        status_badge(nsh_core::t!("ftp.not_listening"), || Tone::Muted)
+        status_badge(nsh_core::t!("ftp.not_listening"), || Tone::Warning)
     }
 }
 
@@ -558,20 +558,40 @@ fn body_view(state: FtpState) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            status_badge(
-                move || {
-                    nsh_core::t!(
-                        "ftp.accounts_summary",
-                        total = state.accounts.with(|v| v.len().to_string()),
-                        enabled = state.accounts.with(|v| v
-                            .iter()
-                            .filter(|a| a.enabled)
-                            .count()
-                            .to_string())
+            dynamic(move || {
+                let (total, enabled) = state.accounts.with(|items| {
+                    (
+                        items.len(),
+                        items.iter().filter(|item| item.enabled).count(),
                     )
-                },
-                || Tone::Info,
-            ),
+                });
+                let disabled = total.saturating_sub(enabled);
+                action_group()
+                    .child(status_badge(
+                        format!("{} {total}", nsh_core::t!("ftp.accounts_title")),
+                        || Tone::Info,
+                    ))
+                    .child(status_badge(
+                        format!("{} {enabled}", nsh_core::t!("ftp.enabled")),
+                        move || {
+                            if enabled > 0 {
+                                Tone::Success
+                            } else {
+                                Tone::Muted
+                            }
+                        },
+                    ))
+                    .child(status_badge(
+                        format!("{} {disabled}", nsh_core::t!("ftp.disabled")),
+                        move || {
+                            if disabled > 0 {
+                                Tone::Danger
+                            } else {
+                                Tone::Muted
+                            }
+                        },
+                    ))
+            }),
             action_group()
                 .child(icon_button(
                     Icon::Refresh,
@@ -662,7 +682,7 @@ fn enabled_badge(enabled: bool) -> impl IntoElement {
     if enabled {
         status_badge(nsh_core::t!("ftp.enabled"), || Tone::Success)
     } else {
-        status_badge(nsh_core::t!("ftp.disabled"), || Tone::Info)
+        status_badge(nsh_core::t!("ftp.disabled"), || Tone::Danger)
     }
 }
 
@@ -671,6 +691,15 @@ fn permissions_label(permissions: &str) -> String {
         "write" => nsh_core::t!("ftp.write"),
         _ => nsh_core::t!("ftp.read"),
     }
+}
+
+fn permissions_badge(permissions: &str) -> View {
+    let tone = if permissions == "write" {
+        Tone::Warning
+    } else {
+        Tone::Info
+    };
+    status_badge(permissions_label(permissions), move || tone)
 }
 
 fn account_row(state: FtpState, item: &FtpAccount) -> View {
@@ -687,7 +716,7 @@ fn account_row(state: FtpState, item: &FtpAccount) -> View {
             view()
                 .w(px(80.0))
                 .flex_none()
-                .child(td(permissions_label(&item.permissions))),
+                .child(permissions_badge(&item.permissions)),
         )
         .child(
             view()
@@ -1057,7 +1086,7 @@ mod tests {
                 assert!(ed.payload().is_err(), "ip {ips}");
             }
             let many: Vec<String> = (0..33).map(|i| format!("10.0.0.{i}")).collect();
-            ed.allowed_ips.set(many.join(", ").into());
+            ed.allowed_ips.set(many.join(", "));
             assert!(ed.payload().is_err());
 
             ed.allowed_ips.set(String::new());

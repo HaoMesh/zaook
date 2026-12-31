@@ -151,7 +151,7 @@ pub(super) fn guard_view(state: State) -> View {
     } else if status.active {
         (t!("firewall.active"), Tone::Success)
     } else {
-        (t!("firewall.inactive"), Tone::Muted)
+        (t!("firewall.inactive"), Tone::Danger)
     };
     let mut actions = action_group();
     if status.available {

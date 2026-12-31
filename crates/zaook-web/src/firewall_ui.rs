@@ -105,7 +105,8 @@ impl IpBan {
         match self.state() {
             "pending" => (t!("firewall.ban_status_pending"), Tone::Warning),
             "active" => (t!("firewall.ban_status_active"), Tone::Danger),
-            _ => (t!("firewall.ban_status_expired"), Tone::Muted),
+            "expired" => (t!("firewall.ban_status_expired"), Tone::Danger),
+            _ => (t!("common.unknown"), Tone::Muted),
         }
     }
 
@@ -160,17 +161,8 @@ impl ScanItem {
         match self.status.as_str() {
             "pass" => (t!("firewall.scan_status_pass"), Tone::Success),
             "warning" => (t!("firewall.scan_status_warning"), Tone::Warning),
-            _ => (t!("firewall.scan_status_fail"), Tone::Danger),
-        }
-    }
-
-    fn severity(&self) -> String {
-        match self.severity.as_str() {
-            "critical" => t!("firewall.scan_severity_critical"),
-            "high" => t!("firewall.scan_severity_high"),
-            "medium" => t!("firewall.scan_severity_medium"),
-            "low" => t!("firewall.scan_severity_low"),
-            _ => t!("firewall.scan_severity_info"),
+            "fail" => (t!("firewall.scan_status_fail"), Tone::Danger),
+            _ => (t!("common.unknown"), Tone::Muted),
         }
     }
 }
@@ -1203,12 +1195,12 @@ fn badges(status: &Status) -> View {
         if status.active {
             (t!("firewall.nft_active"), Tone::Success)
         } else {
-            (t!("firewall.nft_inactive"), Tone::Muted)
+            (t!("firewall.nft_inactive"), Tone::Danger)
         }
     } else if status.active {
         (t!("firewall.active"), Tone::Success)
     } else {
-        (t!("firewall.inactive"), Tone::Muted)
+        (t!("firewall.inactive"), Tone::Danger)
     };
     action_group()
         .child(status_badge(name, || Tone::Info))
@@ -1223,13 +1215,62 @@ fn col() -> View {
     view().flex_1().min_w(px(0.0)).flex_col()
 }
 
+fn rules_summary(status: &Status) -> View {
+    let allow = status
+        .rules
+        .iter()
+        .filter(|rule| rule.action == "allow")
+        .count();
+    let deny = status
+        .rules
+        .iter()
+        .filter(|rule| matches!(rule.action.as_str(), "deny" | "reject"))
+        .count();
+    let limit = status
+        .rules
+        .iter()
+        .filter(|rule| rule.action == "limit")
+        .count();
+    action_group()
+        .child(status_badge(
+            format!("{} {allow}", t!("firewall.allow")),
+            move || {
+                if allow > 0 {
+                    Tone::Success
+                } else {
+                    Tone::Muted
+                }
+            },
+        ))
+        .child(status_badge(
+            format!("{} {deny}", t!("firewall.deny")),
+            move || if deny > 0 { Tone::Danger } else { Tone::Muted },
+        ))
+        .child(status_badge(
+            format!("{} {limit}", t!("firewall.limit")),
+            move || {
+                if limit > 0 {
+                    Tone::Warning
+                } else {
+                    Tone::Muted
+                }
+            },
+        ))
+}
+
 fn rules_view(state: State) -> View {
     view()
         .w_full()
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            dynamic(move || state.status.get().map(|status| badges(&status))),
+            dynamic(move || {
+                state.status.get().map(|status| {
+                    action_group()
+                        .child(badges(&status))
+                        .child(rules_summary(&status))
+                })
+            }),
             action_group()
                 .max_w_full()
                 .child(when(
@@ -1388,7 +1429,41 @@ fn bans_view(state: State) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            action_group().child(status_badge(t!("firewall.tab_bans"), || Tone::Info)),
+            dynamic(move || {
+                let (active, pending) = state.bans.with(|data| {
+                    data.as_ref().map_or((0usize, 0usize), |data| {
+                        data.items
+                            .iter()
+                            .fold((0, 0), |(active, pending), ban| match ban.state() {
+                                "active" => (active + 1, pending),
+                                "pending" => (active, pending + 1),
+                                _ => (active, pending),
+                            })
+                    })
+                });
+                action_group()
+                    .child(status_badge(t!("firewall.tab_bans"), || Tone::Info))
+                    .child(status_badge(
+                        format!("{} {active}", t!("firewall.ban_status_active")),
+                        move || {
+                            if active > 0 {
+                                Tone::Danger
+                            } else {
+                                Tone::Muted
+                            }
+                        },
+                    ))
+                    .child(status_badge(
+                        format!("{} {pending}", t!("firewall.ban_status_pending")),
+                        move || {
+                            if pending > 0 {
+                                Tone::Warning
+                            } else {
+                                Tone::Muted
+                            }
+                        },
+                    ))
+            }),
             action_group().child(button_primary_state(
                 t!("firewall.ban_add"),
                 move || state.write_disabled(),
@@ -1493,7 +1568,7 @@ fn ban_row(state: State, ban: &IpBan, narrow: bool) -> View {
                         action_group()
                             .child(td_mono(ip))
                             .child(badge)
-                            .child(td_muted(source)),
+                            .child(status_badge(source, || Tone::Info)),
                     )
                     .child(td_muted(reason))
                     .child(td_muted(format!("{failed} · {expires}"))),
@@ -1503,7 +1578,7 @@ fn ban_row(state: State, ban: &IpBan, narrow: bool) -> View {
     table_row()
         .child(fixed(140.0).child(td_mono(ip)))
         .child(col().child(td_muted(reason)))
-        .child(fixed(92.0).child(td(source)))
+        .child(fixed(92.0).child(status_badge(source, || Tone::Info)))
         .child(fixed(72.0).child(td_muted(failed)))
         .child(fixed(130.0).child(td_muted(expires)))
         .child(fixed(96.0).child(badge))
@@ -1525,7 +1600,41 @@ fn forwards_view(state: State) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            action_group().child(status_badge(t!("firewall.tab_forwards"), || Tone::Info)),
+            dynamic(move || {
+                let (applied, planned) = state.forwards.with(|data| {
+                    data.as_ref().map_or((0usize, 0usize), |data| {
+                        data.items.iter().fold((0, 0), |(applied, planned), item| {
+                            if item.applied {
+                                (applied + 1, planned)
+                            } else {
+                                (applied, planned + 1)
+                            }
+                        })
+                    })
+                });
+                action_group()
+                    .child(status_badge(t!("firewall.tab_forwards"), || Tone::Info))
+                    .child(status_badge(
+                        format!("{} {applied}", t!("firewall.fwd_applied")),
+                        move || {
+                            if applied > 0 {
+                                Tone::Success
+                            } else {
+                                Tone::Muted
+                            }
+                        },
+                    ))
+                    .child(status_badge(
+                        format!("{} {planned}", t!("firewall.fwd_planned")),
+                        move || {
+                            if planned > 0 {
+                                Tone::Warning
+                            } else {
+                                Tone::Muted
+                            }
+                        },
+                    ))
+            }),
             action_group().child(button_primary_state(
                 t!("firewall.fwd_add"),
                 move || state.write_disabled(),
@@ -1755,7 +1864,7 @@ fn report_section(report: ScanReport) -> View {
 
 fn scan_item_view(item: &ScanItem) -> View {
     let (label, tone) = item.badge();
-    let severity = item.severity();
+    let (sev_label, sev_tone) = findings::severity_badge(&item.severity);
     let title = item.title.clone();
     let detail = item.detail.clone();
     let advice = item.advice.clone();
@@ -1770,7 +1879,7 @@ fn scan_item_view(item: &ScanItem) -> View {
         .child(
             action_group()
                 .child(status_badge(label, move || tone))
-                .child(td_muted(severity))
+                .child(status_badge(sev_label, move || sev_tone))
                 .child(td(title)),
         )
         .child(td_muted(format!(
@@ -2406,11 +2515,24 @@ fn crowdsec_decision_header() -> View {
         .child(fixed(56.0).child(th(t!("firewall.crowdsec_col_country"))))
 }
 
+fn decision_kind_badge(kind: &str) -> View {
+    let (label, tone) = if kind.is_empty() {
+        (t!("common.unknown"), Tone::Muted)
+    } else {
+        match kind {
+            "ban" | "drop" => (kind.to_string(), Tone::Danger),
+            "captcha" | "throttle" => (kind.to_string(), Tone::Warning),
+            _ => (kind.to_string(), Tone::Info),
+        }
+    };
+    status_badge(label, move || tone)
+}
+
 fn crowdsec_decision_row(decision: &CrowdSecDecision) -> View {
     table_row()
         .child(fixed(64.0).child(td_mono(decision.id.to_string())))
         .child(fixed(120.0).child(td_mono(decision.value.clone())))
-        .child(fixed(68.0).child(td(decision.kind.clone())))
+        .child(fixed(68.0).child(decision_kind_badge(&decision.kind)))
         .child(fixed(70.0).child(td(decision.scope.clone())))
         .child(col().child(td(decision.reason.clone())))
         .child(fixed(150.0).child(td_muted(decision.until.clone())))

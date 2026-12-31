@@ -542,13 +542,18 @@ fn test_disabled(state: DatabaseState, id: i64) -> impl Fn() -> bool + Copy + 's
 fn body_view(state: DatabaseState) -> View {
     let disabled = move || state.loading.get() || state.busy.get() || read_only();
     let status = dynamic(move || {
-        state.drivers.get().map(|d| {
-            action_group()
-                .max_w_full()
+        let count = state.items.with(|items| items.len());
+        let mut row = action_group().max_w_full().child(status_badge(
+            nsh_core::t!("infra2_database_count", count = count),
+            || Tone::Info,
+        ));
+        if let Some(d) = state.drivers.get() {
+            row = row
                 .child(driver_badge(Driver::MySql, d.mysql))
                 .child(driver_badge(Driver::PostgreSql, d.postgresql))
-                .child(driver_badge(Driver::Sqlite, d.sqlite))
-        })
+                .child(driver_badge(Driver::Sqlite, d.sqlite));
+        }
+        row
     });
     let header = || {
         table_head()
@@ -801,13 +806,20 @@ fn databases_modal(state: DatabaseState, browser: Rc<Browser>) -> impl IntoEleme
     let enter = browser.clone();
     let add = browser.clone();
     let refresh = browser.clone();
+    let driver = browser.driver.label();
     let controls = toolbar(
-        view().flex_1().min_w(px(160.0)).child(
-            text_field(nsh_core::t!("database.database_hint"), name, move |v| {
-                name.set(v)
-            })
-            .on_submit(move |_: &str| enter.create(state.busy)),
-        ),
+        view()
+            .flex_1()
+            .min_w(px(160.0))
+            .flex_col()
+            .gap(px(6.0))
+            .child(status_badge(driver, || Tone::Info))
+            .child(
+                text_field(nsh_core::t!("database.database_hint"), name, move |v| {
+                    name.set(v)
+                })
+                .on_submit(move |_: &str| enter.create(state.busy)),
+            ),
         action_group()
             .child(icon_button(
                 Icon::Refresh,

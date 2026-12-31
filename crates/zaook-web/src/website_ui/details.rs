@@ -1378,6 +1378,19 @@ fn read_only() -> bool {
         .is_some_and(|auth| auth.role.with(|role| role.as_deref() == Some("viewer")))
 }
 
+fn status_code_tone(code: u16) -> Tone {
+    match code {
+        200..=299 => Tone::Success,
+        300..=399 => Tone::Info,
+        _ => Tone::Danger,
+    }
+}
+
+fn status_code_badge(code: u16) -> View {
+    let tone = status_code_tone(code);
+    status_badge(code.to_string(), move || tone)
+}
+
 fn blocked_ips_view(
     ips: &[BlockedIp],
     on_ban: impl Fn(String) + Copy + 'static,
@@ -1419,7 +1432,7 @@ fn blocked_ips_view(
                     view()
                         .flex_none()
                         .w(px(80.0))
-                        .child(td(item.last_status.to_string())),
+                        .child(status_code_badge(item.last_status)),
                 )
                 .child(view().flex_none().w(px(96.0)).child(button_secondary_state(
                     t!("website.blocked_ban"),
@@ -1474,9 +1487,9 @@ impl Logs {
 }
 
 fn traffic_table(data: &Logs) -> View {
-    let row = |code: String, hits: String, bytes: String| {
+    let row = |code: View, hits: String, bytes: String| {
         table_row()
-            .child(view().flex_1().child(td(code)))
+            .child(view().flex_1().child(code))
             .child(view().flex_1().child(td(hits)))
             .child(view().flex_1().child(td(bytes)))
     };
@@ -1492,13 +1505,13 @@ fn traffic_table(data: &Logs) -> View {
         total += group.requests;
         size = size.saturating_add(group.bytes);
         table = table.child(row(
-            code.to_string(),
+            status_code_badge(*code),
             group.requests.to_string(),
             group.bytes.to_string(),
         ));
     }
     table.child(row(
-        t!("website.total"),
+        view().child(td(t!("website.total"))),
         total.to_string(),
         size.to_string(),
     ))

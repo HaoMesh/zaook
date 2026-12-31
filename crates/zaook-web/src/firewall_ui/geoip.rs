@@ -266,7 +266,7 @@ fn geo_body(st: Geo, data: Rc<GeoStatus>, disabled: impl Fn() -> bool + Copy + '
     } else if data.active {
         (t!("firewall.active"), Tone::Success)
     } else {
-        (t!("firewall.inactive"), Tone::Muted)
+        (t!("firewall.inactive"), Tone::Danger)
     };
     let mut head = action_group()
         .child(status_badge(t!("firewall.geoip_title"), || Tone::Info))
@@ -306,7 +306,7 @@ fn geo_body(st: Geo, data: Rc<GeoStatus>, disabled: impl Fn() -> bool + Copy + '
             chip_group().children(
                 data.loaded_zones
                     .iter()
-                    .map(|z| status_badge(z.clone(), || Tone::Muted)),
+                    .map(|z| status_badge(z.clone(), || Tone::Info)),
             ),
         ));
     }

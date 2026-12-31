@@ -253,7 +253,7 @@ fn kind_label(kind: &str) -> String {
 fn status_tone(status: &str) -> Tone {
     match status {
         "completed" => Tone::Success,
-        "running" => Tone::Info,
+        "running" => Tone::Warning,
         "failed" => Tone::Danger,
         _ => Tone::Muted,
     }
@@ -619,16 +619,54 @@ fn body_view(state: BackupState) -> View {
         .child(alerts(state.error, state.notice))
         .child(
             card()
-                .child(
-                    text(move || {
-                        nsh_core::t!(
-                            "backups.summary",
-                            total = state.items.with(|v| v.len().to_string())
+                .child(dynamic(move || {
+                    let (total, completed, running, failed) = state.items.with(|items| {
+                        items.iter().fold(
+                            (items.len(), 0usize, 0usize, 0usize),
+                            |(total, completed, running, failed), job| match job.status.as_str() {
+                                "completed" => (total, completed + 1, running, failed),
+                                "running" => (total, completed, running + 1, failed),
+                                "failed" => (total, completed, running, failed + 1),
+                                _ => (total, completed, running, failed),
+                            },
                         )
-                    })
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground),
-                )
+                    });
+                    action_group()
+                        .child(status_badge(
+                            nsh_core::t!("backups.summary", total = total),
+                            || Tone::Info,
+                        ))
+                        .child(status_badge(
+                            format!("{} {completed}", nsh_core::t!("backups.status_completed")),
+                            move || {
+                                if completed > 0 {
+                                    Tone::Success
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        ))
+                        .child(status_badge(
+                            format!("{} {running}", nsh_core::t!("backups.status_running")),
+                            move || {
+                                if running > 0 {
+                                    Tone::Warning
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        ))
+                        .child(status_badge(
+                            format!("{} {failed}", nsh_core::t!("backups.status_failed")),
+                            move || {
+                                if failed > 0 {
+                                    Tone::Danger
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        ))
+                }))
                 .child(
                     text(SharedString::from(nsh_core::t!("backups.note_hint")))
                         .text_size(px(11.0))
@@ -944,12 +982,20 @@ fn inspect_modal(
     let count = detail.entries.len();
     let pages = count.div_ceil(PAGE_SIZE).max(1);
     let rows = detail.clone();
+    let job_kind_label = kind_label(&job.kind);
+    let job_status_label = status_label(&job.status);
+    let job_status_tone = status_tone(&job.status);
     let mut body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
-        .child(td(job.filename.clone()))
+        .child(toolbar(
+            td(job.filename.clone()),
+            action_group()
+                .child(status_badge(job_kind_label, || Tone::Info))
+                .child(status_badge(job_status_label, move || job_status_tone)),
+        ))
         .child(
             text(format!("SHA-256  {}", detail.sha256))
                 .text_size(px(11.0))
