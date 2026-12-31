@@ -7,7 +7,7 @@
 
 use std::{cell::Cell, ops::Deref, rc::Rc};
 
-use nsh_base::{button, dialog, theme};
+use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 
@@ -3290,119 +3290,103 @@ fn alerts_modal(state: MonitorState) -> impl IntoElement {
         )));
     }
 
-    dialog()
-        .on_cancel(move || open_state.close_alert_modal())
+    let on_close: Rc<dyn Fn()> = Rc::new(move || open_state.close_alert_modal());
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
         .child(
             view()
                 .w_full()
-                .h_full()
+                .flex_row()
+                .flex_wrap()
                 .items_center()
-                .justify_center()
-                .bg(move || theme().foreground.opacity(0.32))
+                .gap(px(10.0))
+                .child(filter_chip(
+                    t!("monitor.alerts_enabled").to_string(),
+                    move || enabled.get(),
+                    move || enabled.set(!enabled.get()),
+                ))
                 .child(
-                    card()
-                        .w(move || px(480.0_f32.min((window().width.0 - 32.0).max(240.0))))
-                        .max_h(move || px((window().height.0 - 48.0).max(240.0)))
-                        .child(
-                            text(t!("monitor.alerts_title"))
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().card_foreground),
-                        )
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(filter_chip(
-                                    t!("monitor.alerts_enabled").to_string(),
-                                    move || enabled.get(),
-                                    move || enabled.set(!enabled.get()),
-                                ))
-                                .child(
-                                    text(move || {
-                                        if enabled.get() {
-                                            t!("monitor.alerts_state_on").to_string()
-                                        } else {
-                                            t!("monitor.alerts_state_off").to_string()
-                                        }
-                                    })
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground),
-                                ),
-                        )
-                        .child(field_group(
-                            t!("monitor.alerts_cpu").to_string(),
-                            text_field("90".to_string(), cpu, move |value| cpu.set(value)),
-                            None,
-                        ))
-                        .child(field_group(
-                            t!("monitor.alerts_memory").to_string(),
-                            text_field("90".to_string(), mem, move |value| mem.set(value)),
-                            None,
-                        ))
-                        .child(field_group(
-                            t!("monitor.alerts_disk").to_string(),
-                            text_field("90".to_string(), disk, move |value| disk.set(value)),
-                            None,
-                        ))
-                        .child(
-                            text(t!("monitor.alerts_hint"))
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child(when(
-                            move || error.get().is_some(),
-                            move || {
-                                inline_alert(
-                                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
-                                    || Tone::Danger,
-                                )
-                            },
-                        ))
-                        .child(
-                            text(t!("monitor.alerts_recent_title"))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().card_foreground),
-                        )
-                        .child(when(
-                            move || alerts.get().map(|a| a.recent.is_empty()).unwrap_or(true),
-                            move || {
-                                text(t!("monitor.alerts_recent_empty"))
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground)
-                            },
-                        ))
-                        .children(recent_rows)
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .child(button_secondary_state(
-                                    t!("monitor.notify_button"),
-                                    move || saving.get(),
-                                    move || notify_state.open_notify_modal(),
-                                ))
-                                .child(button_secondary_state(
-                                    t!("monitor.alerts_cancel"),
-                                    move || saving.get(),
-                                    move || cancel_state.close_alert_modal(),
-                                ))
-                                .child(button_primary_state(
-                                    t!("monitor.alerts_save"),
-                                    move || saving.get(),
-                                    move || save_state.save_alerts(),
-                                )),
-                        ),
+                    text(move || {
+                        if enabled.get() {
+                            t!("monitor.alerts_state_on").to_string()
+                        } else {
+                            t!("monitor.alerts_state_off").to_string()
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
                 ),
         )
+        .child(field_group(
+            t!("monitor.alerts_cpu").to_string(),
+            text_field("90".to_string(), cpu, move |value| cpu.set(value)),
+            None,
+        ))
+        .child(field_group(
+            t!("monitor.alerts_memory").to_string(),
+            text_field("90".to_string(), mem, move |value| mem.set(value)),
+            None,
+        ))
+        .child(field_group(
+            t!("monitor.alerts_disk").to_string(),
+            text_field("90".to_string(), disk, move |value| disk.set(value)),
+            None,
+        ))
+        .child(
+            text(t!("monitor.alerts_hint"))
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                inline_alert(
+                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Danger,
+                )
+            },
+        ))
+        .child(
+            text(t!("monitor.alerts_recent_title"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+        )
+        .child(when(
+            move || alerts.get().map(|a| a.recent.is_empty()).unwrap_or(true),
+            move || {
+                text(t!("monitor.alerts_recent_empty"))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
+        .children(recent_rows);
+    let footer = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .child(button_secondary_state(
+            t!("monitor.notify_button"),
+            move || saving.get(),
+            move || notify_state.open_notify_modal(),
+        ))
+        .child(button_secondary_state(
+            t!("monitor.alerts_cancel"),
+            move || saving.get(),
+            move || cancel_state.close_alert_modal(),
+        ))
+        .child(button_primary_state(
+            t!("monitor.alerts_save"),
+            move || saving.get(),
+            move || save_state.save_alerts(),
+        ));
+    modal_frame(ModalFrame::new(t!("monitor.alerts_title"), 480.0, on_close, body).footer(footer))
 }
 
 fn parse_u32_range(raw: &str, min: u32, max: u32) -> Option<u32> {
@@ -3421,72 +3405,59 @@ fn history_cfg_modal(state: MonitorState) -> impl IntoElement {
     let error = state.history_cfg_error;
     let saving = state.history_cfg_saving;
 
-    dialog()
-        .on_cancel(move || open_state.close_history_cfg_modal())
+    let on_close: Rc<dyn Fn()> = Rc::new(move || open_state.close_history_cfg_modal());
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(field_group(
+            t!("monitor.history_cfg_interval").to_string(),
+            text_field("5".to_string(), interval, move |value| interval.set(value)),
+            None,
+        ))
+        .child(field_group(
+            t!("monitor.history_cfg_retention").to_string(),
+            text_field("1".to_string(), retention, move |value| {
+                retention.set(value)
+            }),
+            None,
+        ))
         .child(
-            view()
-                .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .bg(move || theme().foreground.opacity(0.32))
-                .child(
-                    card()
-                        .w(move || px(440.0_f32.min((window().width.0 - 32.0).max(240.0))))
-                        .child(
-                            text(t!("monitor.history_cfg_title"))
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().card_foreground),
-                        )
-                        .child(field_group(
-                            t!("monitor.history_cfg_interval").to_string(),
-                            text_field("5".to_string(), interval, move |value| interval.set(value)),
-                            None,
-                        ))
-                        .child(field_group(
-                            t!("monitor.history_cfg_retention").to_string(),
-                            text_field("1".to_string(), retention, move |value| {
-                                retention.set(value)
-                            }),
-                            None,
-                        ))
-                        .child(
-                            text(t!("monitor.history_cfg_hint"))
-                                .text_size(px(11.0))
-                                .line_height(px(16.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child(when(
-                            move || error.get().is_some(),
-                            move || {
-                                inline_alert(
-                                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
-                                    || Tone::Danger,
-                                )
-                            },
-                        ))
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .child(button_secondary_state(
-                                    t!("monitor.alerts_cancel"),
-                                    move || saving.get(),
-                                    move || cancel_state.close_history_cfg_modal(),
-                                ))
-                                .child(button_primary_state(
-                                    t!("monitor.alerts_save"),
-                                    move || saving.get(),
-                                    move || save_state.save_history_config(),
-                                )),
-                        ),
-                ),
+            text(t!("monitor.history_cfg_hint"))
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .text_color(move || theme().muted_foreground),
         )
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                inline_alert(
+                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Danger,
+                )
+            },
+        ));
+    let footer = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .child(button_secondary_state(
+            t!("monitor.alerts_cancel"),
+            move || saving.get(),
+            move || cancel_state.close_history_cfg_modal(),
+        ))
+        .child(button_primary_state(
+            t!("monitor.alerts_save"),
+            move || saving.get(),
+            move || save_state.save_history_config(),
+        ));
+    modal_frame(
+        ModalFrame::new(t!("monitor.history_cfg_title"), 440.0, on_close, body).footer(footer),
+    )
 }
 
 fn parse_hhmm(raw: &str) -> Option<u16> {
@@ -3549,382 +3520,305 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
         ));
     }
 
-    dialog()
-        .on_cancel(move || open_state.close_notify_modal())
+    let on_close: Rc<dyn Fn()> = Rc::new(move || open_state.close_notify_modal());
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
         .child(
             view()
                 .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .bg(move || theme().foreground.opacity(0.32))
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(10.0))
                 .child(
-                    card()
-                        .w(move || px(620.0_f32.min((window().width.0 - 32.0).max(260.0))))
-                        .max_h(move || px((window().height.0 - 48.0).max(260.0)))
-                        .child(
-                            text(t!("monitor.notify_title"))
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().card_foreground),
-                        )
-                        .child(
-                            scroll()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .max_h(move || px((window().height.0 - 210.0).max(180.0)))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .flex_col()
-                                        .gap(px(10.0))
-                                        .child(
-                                            view()
-                                                .w_full()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(10.0))
-                                                .child(filter_chip(
-                                                    t!("monitor.notify_recovery").to_string(),
-                                                    move || recovery.get(),
-                                                    move || recovery.set(!recovery.get()),
-                                                ))
-                                                .child(
-                                                    text(move || {
-                                                        if recovery.get() {
-                                                            t!("monitor.notify_recovery_on")
-                                                                .to_string()
-                                                        } else {
-                                                            t!("monitor.notify_recovery_off")
-                                                                .to_string()
-                                                        }
-                                                    })
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground),
-                                                ),
-                                        )
-                                        .child(
-                                            view()
-                                                .w_full()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_start()
-                                                .gap(px(10.0))
-                                                .child(view().flex_1().min_w(px(0.0)).child(
-                                                    field_group(
-                                                        t!("monitor.notify_duration").to_string(),
-                                                        text_field(
-                                                            "60".to_string(),
-                                                            duration,
-                                                            move |value| duration.set(value),
-                                                        ),
-                                                        None,
-                                                    ),
-                                                ))
-                                                .child(view().flex_1().min_w(px(0.0)).child(
-                                                    field_group(
-                                                        t!("monitor.notify_repeat").to_string(),
-                                                        text_field(
-                                                            "1800".to_string(),
-                                                            repeat,
-                                                            move |value| repeat.set(value),
-                                                        ),
-                                                        None,
-                                                    ),
-                                                )),
-                                        )
-                                        .child(
-                                            view()
-                                                .w_full()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(10.0))
-                                                .child(filter_chip(
-                                                    t!("monitor.notify_quiet").to_string(),
-                                                    move || quiet_enabled.get(),
-                                                    move || quiet_enabled.set(!quiet_enabled.get()),
-                                                ))
-                                                .child(
-                                                    text(move || {
-                                                        if quiet_enabled.get() {
-                                                            t!("monitor.notify_quiet_on")
-                                                                .to_string()
-                                                        } else {
-                                                            t!("monitor.notify_quiet_off")
-                                                                .to_string()
-                                                        }
-                                                    })
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground),
-                                                ),
-                                        )
-                                        .child(
-                                            view()
-                                                .w_full()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_start()
-                                                .gap(px(10.0))
-                                                .child(
-                                                    view().flex_1().min_w(px(0.0)).child(
-                                                        field_group(
-                                                            t!("monitor.notify_quiet_start")
-                                                                .to_string(),
-                                                            text_field(
-                                                                "23:00".to_string(),
-                                                                quiet_start,
-                                                                move |value| quiet_start.set(value),
-                                                            ),
-                                                            None,
-                                                        ),
-                                                    ),
-                                                )
-                                                .child(view().flex_1().min_w(px(0.0)).child(
-                                                    field_group(
-                                                        t!("monitor.notify_quiet_end").to_string(),
-                                                        text_field(
-                                                            "07:00".to_string(),
-                                                            quiet_end,
-                                                            move |value| quiet_end.set(value),
-                                                        ),
-                                                        None,
-                                                    ),
-                                                ))
-                                                .child(
-                                                    view().flex_1().min_w(px(0.0)).child(
-                                                        field_group(
-                                                            t!("monitor.notify_daily_limit")
-                                                                .to_string(),
-                                                            text_field(
-                                                                "0".to_string(),
-                                                                daily_limit,
-                                                                move |value| daily_limit.set(value),
-                                                            ),
-                                                            None,
-                                                        ),
-                                                    ),
-                                                ),
-                                        )
-                                        .child(
-                                            text(t!("monitor.notify_rules_hint"))
-                                                .text_size(px(11.0))
-                                                .text_color(move || theme().muted_foreground),
-                                        )
-                                        .child(
-                                            text(t!("monitor.notify_channels_title"))
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(move || theme().card_foreground),
-                                        )
-                                        .child(
-                                            view()
-                                                .w_full()
-                                                .flex_col()
-                                                .gap(px(6.0))
-                                                .child(when(
-                                                    move || channels.get().is_empty(),
-                                                    move || {
-                                                        text(t!("monitor.notify_channels_empty"))
-                                                            .text_size(px(12.0))
-                                                            .text_color(move || {
-                                                                theme().muted_foreground
-                                                            })
-                                                    },
-                                                ))
-                                                .child(dynamic(move || {
-                                                    let list = channels.get();
-                                                    let mut col =
-                                                        view().w_full().flex_col().gap(px(6.0));
-                                                    for index in 0..list.len() {
-                                                        col = col.child(channel_row(
-                                                            channel_rows_state.clone(),
-                                                            index,
-                                                        ));
-                                                    }
-                                                    col
-                                                })),
-                                        )
-                                        .child(
-                                            view()
-                                                .w_full()
-                                                .min_w(px(0.0))
-                                                .flex_col()
-                                                .gap(px(8.0))
-                                                .px(px(12.0))
-                                                .py(px(12.0))
-                                                .rounded(px(10.0))
-                                                .border_1()
-                                                .border_color(move || theme().border)
-                                                .child(
-                                                    view()
-                                                        .w_full()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(8.0))
-                                                        .child(
-                                                            text(t!("monitor.notify_form_title"))
-                                                                .text_size(px(12.0))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(move || {
-                                                                    theme().foreground
-                                                                }),
-                                                        )
-                                                        .child(when(
-                                                            move || editing.get() >= 0,
-                                                            move || {
-                                                                status_badge(
-                                                                    t!("monitor.notify_editing")
-                                                                        .to_string(),
-                                                                    || Tone::Info,
-                                                                )
-                                                            },
-                                                        )),
-                                                )
-                                                .child(field_group(
-                                                    t!("monitor.notify_channel_name").to_string(),
-                                                    text_field(
-                                                        "Telegram 运维群".to_string(),
-                                                        form_name,
-                                                        move |value| form_name.set(value),
-                                                    ),
-                                                    None,
-                                                ))
-                                                .child(field_group(
-                                                    t!("monitor.notify_channel_kind").to_string(),
-                                                    kind_row,
-                                                    None,
-                                                ))
-                                                .child(field_group(
-                                                    t!("monitor.notify_channel_url").to_string(),
-                                                    text_field(
-                                                        "https://...".to_string(),
-                                                        form_url,
-                                                        move |value| form_url.set(value),
-                                                    ),
-                                                    Some(
-                                                        t!("monitor.notify_channel_url_hint")
-                                                            .to_string(),
-                                                    ),
-                                                ))
-                                                .child(field_group(
-                                                    t!("monitor.notify_channel_token").to_string(),
-                                                    text_field(
-                                                        "token / key".to_string(),
-                                                        form_token,
-                                                        move |value| form_token.set(value),
-                                                    ),
-                                                    None,
-                                                ))
-                                                .child(field_group(
-                                                    t!("monitor.notify_channel_target").to_string(),
-                                                    text_field(
-                                                        "-100123456 / topic".to_string(),
-                                                        form_target,
-                                                        move |value| form_target.set(value),
-                                                    ),
-                                                    None,
-                                                ))
-                                                .child(
-                                                    view()
-                                                        .w_full()
-                                                        .flex_row()
-                                                        .flex_wrap()
-                                                        .items_center()
-                                                        .gap(px(8.0))
-                                                        .child(button_primary_state(
-                                                            t!("monitor.notify_save_channel"),
-                                                            move || saving.get(),
-                                                            move || {
-                                                                save_form_state
-                                                                    .notify_save_channel()
-                                                            },
-                                                        ))
-                                                        .child(button_secondary_state(
-                                                            t!("monitor.notify_test_draft"),
-                                                            move || testing.get(),
-                                                            move || {
-                                                                draft_test_state.notify_test_draft()
-                                                            },
-                                                        ))
-                                                        .child(button_secondary_state(
-                                                            t!("monitor.notify_reset_form"),
-                                                            move || saving.get(),
-                                                            move || reset_state.notify_reset_form(),
-                                                        )),
-                                                ),
-                                        ),
-                                ),
-                        )
-                        .child(when(
-                            move || error.get().is_some(),
-                            move || {
-                                inline_alert(
-                                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
-                                    || Tone::Danger,
-                                )
-                            },
-                        ))
-                        .child(when(
-                            move || result.get().is_some(),
-                            move || {
-                                inline_alert(
-                                    move || result.get().map(|e| e.to_string()).unwrap_or_default(),
-                                    move || {
-                                        if result_ok.get() {
-                                            Tone::Success
-                                        } else {
-                                            Tone::Danger
-                                        }
-                                    },
-                                )
-                            },
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(filter_chip(
+                            t!("monitor.notify_recovery").to_string(),
+                            move || recovery.get(),
+                            move || recovery.set(!recovery.get()),
                         ))
                         .child(
-                            text(t!("monitor.notify_events_title"))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().card_foreground),
-                        )
+                            text(move || {
+                                if recovery.get() {
+                                    t!("monitor.notify_recovery_on").to_string()
+                                } else {
+                                    t!("monitor.notify_recovery_off").to_string()
+                                }
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                            t!("monitor.notify_duration").to_string(),
+                            text_field("60".to_string(), duration, move |value| {
+                                duration.set(value)
+                            }),
+                            None,
+                        )))
+                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                            t!("monitor.notify_repeat").to_string(),
+                            text_field("1800".to_string(), repeat, move |value| repeat.set(value)),
+                            None,
+                        ))),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(filter_chip(
+                            t!("monitor.notify_quiet").to_string(),
+                            move || quiet_enabled.get(),
+                            move || quiet_enabled.set(!quiet_enabled.get()),
+                        ))
+                        .child(
+                            text(move || {
+                                if quiet_enabled.get() {
+                                    t!("monitor.notify_quiet_on").to_string()
+                                } else {
+                                    t!("monitor.notify_quiet_off").to_string()
+                                }
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                            t!("monitor.notify_quiet_start").to_string(),
+                            text_field("23:00".to_string(), quiet_start, move |value| {
+                                quiet_start.set(value)
+                            }),
+                            None,
+                        )))
+                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                            t!("monitor.notify_quiet_end").to_string(),
+                            text_field("07:00".to_string(), quiet_end, move |value| {
+                                quiet_end.set(value)
+                            }),
+                            None,
+                        )))
+                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                            t!("monitor.notify_daily_limit").to_string(),
+                            text_field("0".to_string(), daily_limit, move |value| {
+                                daily_limit.set(value)
+                            }),
+                            None,
+                        ))),
+                )
+                .child(
+                    text(t!("monitor.notify_rules_hint"))
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    text(t!("monitor.notify_channels_title"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(6.0))
                         .child(when(
-                            move || events.get().is_empty(),
+                            move || channels.get().is_empty(),
                             move || {
-                                text(t!("monitor.notify_events_empty"))
+                                text(t!("monitor.notify_channels_empty"))
                                     .text_size(px(12.0))
                                     .text_color(move || theme().muted_foreground)
                             },
                         ))
                         .child(dynamic(move || {
-                            let list = events.get();
-                            let mut col = view().w_full().flex_col().gap(px(4.0));
-                            for event in list.iter().take(8) {
-                                col = col.child(event_row(event.clone()));
+                            let list = channels.get();
+                            let mut col = view().w_full().flex_col().gap(px(6.0));
+                            for index in 0..list.len() {
+                                col = col.child(channel_row(channel_rows_state.clone(), index));
                             }
                             col
-                        }))
+                        })),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(12.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    text(t!("monitor.notify_form_title"))
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(when(
+                                    move || editing.get() >= 0,
+                                    move || {
+                                        status_badge(
+                                            t!("monitor.notify_editing").to_string(),
+                                            || Tone::Info,
+                                        )
+                                    },
+                                )),
+                        )
+                        .child(field_group(
+                            t!("monitor.notify_channel_name").to_string(),
+                            text_field("Telegram 运维群".to_string(), form_name, move |value| {
+                                form_name.set(value)
+                            }),
+                            None,
+                        ))
+                        .child(field_group(
+                            t!("monitor.notify_channel_kind").to_string(),
+                            kind_row,
+                            None,
+                        ))
+                        .child(field_group(
+                            t!("monitor.notify_channel_url").to_string(),
+                            text_field("https://...".to_string(), form_url, move |value| {
+                                form_url.set(value)
+                            }),
+                            Some(t!("monitor.notify_channel_url_hint").to_string()),
+                        ))
+                        .child(field_group(
+                            t!("monitor.notify_channel_token").to_string(),
+                            text_field("token / key".to_string(), form_token, move |value| {
+                                form_token.set(value)
+                            }),
+                            None,
+                        ))
+                        .child(field_group(
+                            t!("monitor.notify_channel_target").to_string(),
+                            text_field(
+                                "-100123456 / topic".to_string(),
+                                form_target,
+                                move |value| form_target.set(value),
+                            ),
+                            None,
+                        ))
                         .child(
                             view()
                                 .w_full()
                                 .flex_row()
                                 .flex_wrap()
                                 .items_center()
-                                .justify_end()
                                 .gap(px(8.0))
-                                .child(button_secondary_state(
-                                    t!("monitor.notify_cancel"),
-                                    move || saving.get(),
-                                    move || close_state.close_notify_modal(),
-                                ))
                                 .child(button_primary_state(
-                                    t!("monitor.notify_save"),
+                                    t!("monitor.notify_save_channel"),
                                     move || saving.get(),
-                                    move || final_save_state.notify_save(),
+                                    move || save_form_state.notify_save_channel(),
+                                ))
+                                .child(button_secondary_state(
+                                    t!("monitor.notify_test_draft"),
+                                    move || testing.get(),
+                                    move || draft_test_state.notify_test_draft(),
+                                ))
+                                .child(button_secondary_state(
+                                    t!("monitor.notify_reset_form"),
+                                    move || saving.get(),
+                                    move || reset_state.notify_reset_form(),
                                 )),
                         ),
                 ),
         )
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                inline_alert(
+                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Danger,
+                )
+            },
+        ))
+        .child(when(
+            move || result.get().is_some(),
+            move || {
+                inline_alert(
+                    move || result.get().map(|e| e.to_string()).unwrap_or_default(),
+                    move || {
+                        if result_ok.get() {
+                            Tone::Success
+                        } else {
+                            Tone::Danger
+                        }
+                    },
+                )
+            },
+        ))
+        .child(
+            text(t!("monitor.notify_events_title"))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+        )
+        .child(when(
+            move || events.get().is_empty(),
+            move || {
+                text(t!("monitor.notify_events_empty"))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(dynamic(move || {
+            let list = events.get();
+            let mut col = view().w_full().flex_col().gap(px(4.0));
+            for event in list.iter().take(8) {
+                col = col.child(event_row(event.clone()));
+            }
+            col
+        }));
+    let footer = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .child(button_secondary_state(
+            t!("monitor.notify_cancel"),
+            move || saving.get(),
+            move || close_state.close_notify_modal(),
+        ))
+        .child(button_primary_state(
+            t!("monitor.notify_save"),
+            move || saving.get(),
+            move || final_save_state.notify_save(),
+        ));
+    modal_frame(ModalFrame::new(t!("monitor.notify_title"), 620.0, on_close, body).footer(footer))
 }
 
 const NOTIFY_KINDS: [&str; 9] = [
@@ -5050,208 +4944,160 @@ fn rule_modal(state: MonitorState) -> impl IntoElement {
         ));
     }
 
-    dialog()
-        .on_cancel(move || open_state.close_rule_modal())
+    let on_close: Rc<dyn Fn()> = Rc::new(move || open_state.close_rule_modal());
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
         .child(
             view()
                 .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .bg(move || theme().foreground.opacity(0.32))
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(10.0))
+                .child(field_group(
+                    t!("monitor.rules_field_name").to_string(),
+                    text_field(
+                        t!("monitor.rules_name_placeholder").to_string(),
+                        name,
+                        move |value| name.set(value),
+                    ),
+                    None,
+                ))
+                .child(field_group(
+                    t!("monitor.rules_field_metric").to_string(),
+                    metric_row,
+                    Some(t!("monitor.rules_metric_hint").to_string()),
+                ))
+                .child(field_group(
+                    t!("monitor.rules_field_operator").to_string(),
+                    operator_row,
+                    None,
+                ))
                 .child(
-                    card()
-                        .w(move || px(560.0_f32.min((window().width.0 - 32.0).max(260.0))))
-                        .max_h(move || px((window().height.0 - 48.0).max(260.0)))
-                        .child(
-                            text(t!("monitor.rule_modal_title"))
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().card_foreground),
-                        )
-                        .child(
-                            scroll()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .max_h(move || px((window().height.0 - 210.0).max(180.0)))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .flex_col()
-                                        .gap(px(10.0))
-                                        .child(field_group(
-                                            t!("monitor.rules_field_name").to_string(),
-                                            text_field(
-                                                t!("monitor.rules_name_placeholder").to_string(),
-                                                name,
-                                                move |value| name.set(value),
-                                            ),
-                                            None,
-                                        ))
-                                        .child(field_group(
-                                            t!("monitor.rules_field_metric").to_string(),
-                                            metric_row,
-                                            Some(t!("monitor.rules_metric_hint").to_string()),
-                                        ))
-                                        .child(field_group(
-                                            t!("monitor.rules_field_operator").to_string(),
-                                            operator_row,
-                                            None,
-                                        ))
-                                        .child(
-                                            view()
-                                                .w_full()
-                                                .min_w(px(0.0))
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_start()
-                                                .gap(px(10.0))
-                                                .child(
-                                                    view().flex_1().min_w(px(0.0)).child(
-                                                        field_group(
-                                                            t!("monitor.rules_field_threshold")
-                                                                .to_string(),
-                                                            text_field(
-                                                                "90".to_string(),
-                                                                threshold,
-                                                                move |value| threshold.set(value),
-                                                            ),
-                                                            None,
-                                                        ),
-                                                    ),
-                                                )
-                                                .child(
-                                                    view().flex_1().min_w(px(0.0)).child(
-                                                        field_group(
-                                                            t!("monitor.rules_field_duration")
-                                                                .to_string(),
-                                                            text_field(
-                                                                "60".to_string(),
-                                                                duration,
-                                                                move |value| duration.set(value),
-                                                            ),
-                                                            Some(
-                                                                t!("monitor.rules_duration_hint")
-                                                                    .to_string(),
-                                                            ),
-                                                        ),
-                                                    ),
-                                                ),
-                                        )
-                                        .child(field_group(
-                                            t!("monitor.rules_field_level").to_string(),
-                                            level_row,
-                                            None,
-                                        ))
-                                        .child(
-                                            view()
-                                                .w_full()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(10.0))
-                                                .child(filter_chip(
-                                                    t!("monitor.rules_enabled").to_string(),
-                                                    move || enabled.get(),
-                                                    move || enabled.set(!enabled.get()),
-                                                ))
-                                                .child(
-                                                    text(move || {
-                                                        if enabled.get() {
-                                                            t!("monitor.alerts_state_on")
-                                                                .to_string()
-                                                        } else {
-                                                            t!("monitor.alerts_state_off")
-                                                                .to_string()
-                                                        }
-                                                    })
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground),
-                                                ),
-                                        )
-                                        .child(field_group(
-                                            t!("monitor.rules_field_channels").to_string(),
-                                            dynamic(move || {
-                                                let list = channels.get();
-                                                let mut row = view()
-                                                    .w_full()
-                                                    .min_w(px(0.0))
-                                                    .flex_row()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap(px(6.0));
-                                                if list.is_empty() {
-                                                    row = row.child(
-                                                        text(t!(
-                                                            "monitor.rules_no_channel_options"
-                                                        ))
-                                                        .text_size(px(12.0))
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        }),
-                                                    );
-                                                } else {
-                                                    for channel in list {
-                                                        let id = channel.id;
-                                                        let label = format!(
-                                                            "{} · {}",
-                                                            channel.name,
-                                                            channel_kind_label(&channel.kind)
-                                                        );
-                                                        let st = chip_state.clone();
-                                                        row = row.child(filter_chip(
-                                                            label,
-                                                            move || selected.get().contains(&id),
-                                                            move || st.rule_toggle_channel(id),
-                                                        ));
-                                                    }
-                                                }
-                                                row
-                                            }),
-                                            Some(t!("monitor.rules_channels_hint").to_string()),
-                                        )),
-                                ),
-                        )
-                        .child(when(
-                            move || error.get().is_some(),
-                            move || {
-                                inline_alert(
-                                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
-                                    || Tone::Danger,
-                                )
-                            },
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                            t!("monitor.rules_field_threshold").to_string(),
+                            text_field("90".to_string(), threshold, move |value| {
+                                threshold.set(value)
+                            }),
+                            None,
+                        )))
+                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                            t!("monitor.rules_field_duration").to_string(),
+                            text_field("60".to_string(), duration, move |value| {
+                                duration.set(value)
+                            }),
+                            Some(t!("monitor.rules_duration_hint").to_string()),
+                        ))),
+                )
+                .child(field_group(
+                    t!("monitor.rules_field_level").to_string(),
+                    level_row,
+                    None,
+                ))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(filter_chip(
+                            t!("monitor.rules_enabled").to_string(),
+                            move || enabled.get(),
+                            move || enabled.set(!enabled.get()),
                         ))
                         .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .child(when(
-                                    move || editing.get() > 0,
-                                    move || {
-                                        status_badge(
-                                            t!("monitor.notify_editing").to_string(),
-                                            || Tone::Info,
-                                        )
-                                    },
-                                ))
-                                .child(button_secondary_state(
-                                    t!("monitor.alerts_cancel").to_string(),
-                                    move || saving.get(),
-                                    move || cancel_state.close_rule_modal(),
-                                ))
-                                .child(button_primary_state(
-                                    t!("monitor.alerts_save").to_string(),
-                                    move || saving.get(),
-                                    move || save_state.save_rule(),
-                                )),
+                            text(move || {
+                                if enabled.get() {
+                                    t!("monitor.alerts_state_on").to_string()
+                                } else {
+                                    t!("monitor.alerts_state_off").to_string()
+                                }
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
                         ),
-                ),
+                )
+                .child(field_group(
+                    t!("monitor.rules_field_channels").to_string(),
+                    dynamic(move || {
+                        let list = channels.get();
+                        let mut row = view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0));
+                        if list.is_empty() {
+                            row = row.child(
+                                text(t!("monitor.rules_no_channel_options"))
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().muted_foreground),
+                            );
+                        } else {
+                            for channel in list {
+                                let id = channel.id;
+                                let label = format!(
+                                    "{} · {}",
+                                    channel.name,
+                                    channel_kind_label(&channel.kind)
+                                );
+                                let st = chip_state.clone();
+                                row = row.child(filter_chip(
+                                    label,
+                                    move || selected.get().contains(&id),
+                                    move || st.rule_toggle_channel(id),
+                                ));
+                            }
+                        }
+                        row
+                    }),
+                    Some(t!("monitor.rules_channels_hint").to_string()),
+                )),
         )
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                inline_alert(
+                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Danger,
+                )
+            },
+        ));
+    let footer = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .child(when(
+            move || editing.get() > 0,
+            move || status_badge(t!("monitor.notify_editing").to_string(), || Tone::Info),
+        ))
+        .child(button_secondary_state(
+            t!("monitor.alerts_cancel").to_string(),
+            move || saving.get(),
+            move || cancel_state.close_rule_modal(),
+        ))
+        .child(button_primary_state(
+            t!("monitor.alerts_save").to_string(),
+            move || saving.get(),
+            move || save_state.save_rule(),
+        ));
+    modal_frame(
+        ModalFrame::new(t!("monitor.rule_modal_title"), 560.0, on_close, body).footer(footer),
+    )
 }
 
 fn channel_modal(state: MonitorState) -> impl IntoElement {
@@ -5297,235 +5143,175 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
         ));
     }
 
-    dialog()
-        .on_cancel(move || open_state.close_channel_modal())
+    let on_close: Rc<dyn Fn()> = Rc::new(move || open_state.close_channel_modal());
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
         .child(
             view()
                 .w_full()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .bg(move || theme().foreground.opacity(0.32))
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(10.0))
+                .child(field_group(
+                    t!("monitor.channels_field_name").to_string(),
+                    text_field(
+                        t!("monitor.channels_name_placeholder").to_string(),
+                        name,
+                        move |value| name.set(value),
+                    ),
+                    None,
+                ))
+                .child(field_group(
+                    t!("monitor.channels_field_kind").to_string(),
+                    kind_row,
+                    None,
+                ))
                 .child(
-                    card()
-                        .w(move || px(560.0_f32.min((window().width.0 - 32.0).max(260.0))))
-                        .max_h(move || px((window().height.0 - 48.0).max(260.0)))
-                        .child(
-                            text(t!("monitor.channel_modal_title"))
-                                .text_size(px(15.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || theme().card_foreground),
-                        )
-                        .child(
-                            scroll()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .max_h(move || px((window().height.0 - 210.0).max(180.0)))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .flex_col()
-                                        .gap(px(10.0))
-                                        .child(field_group(
-                                            t!("monitor.channels_field_name").to_string(),
-                                            text_field(
-                                                t!("monitor.channels_name_placeholder").to_string(),
-                                                name,
-                                                move |value| name.set(value),
-                                            ),
-                                            None,
-                                        ))
-                                        .child(field_group(
-                                            t!("monitor.channels_field_kind").to_string(),
-                                            kind_row,
-                                            None,
-                                        ))
-                                        .child(
-                                            view()
-                                                .w_full()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(10.0))
-                                                .child(filter_chip(
-                                                    t!("monitor.rules_enabled").to_string(),
-                                                    move || enabled.get(),
-                                                    move || enabled.set(!enabled.get()),
-                                                ))
-                                                .child(
-                                                    text(move || {
-                                                        if enabled.get() {
-                                                            t!("monitor.alerts_state_on")
-                                                                .to_string()
-                                                        } else {
-                                                            t!("monitor.alerts_state_off")
-                                                                .to_string()
-                                                        }
-                                                    })
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || {
-                                                        theme().muted_foreground
-                                                    }),
-                                                ),
-                                        )
-                                        .child(when(
-                                            move || kind.get() == "smtp",
-                                            move || {
-                                                view()
-                                                    .w_full()
-                                                    .min_w(px(0.0))
-                                                    .flex_col()
-                                                    .gap(px(10.0))
-                                                    .child(
-                                                        view()
-                                                            .w_full()
-                                                            .min_w(px(0.0))
-                                                            .flex_row()
-                                                            .flex_wrap()
-                                                            .items_start()
-                                                            .gap(px(10.0))
-                                                            .child(view().flex_1().min_w(px(0.0)).child(
-                                                                field_group(
-                                                                    t!("monitor.channels_field_host")
-                                                                        .to_string(),
-                                                                    text_field(
-                                                                        "smtp.example.com".to_string(),
-                                                                        host,
-                                                                        move |value| host.set(value),
-                                                                    ),
-                                                                    None,
-                                                                ),
-                                                            ))
-                                                            .child(view().flex_1().min_w(px(0.0)).child(
-                                                                field_group(
-                                                                    t!("monitor.channels_field_port")
-                                                                        .to_string(),
-                                                                    text_field(
-                                                                        "25".to_string(),
-                                                                        port,
-                                                                        move |value| port.set(value),
-                                                                    ),
-                                                                    None,
-                                                                ),
-                                                            )),
-                                                    )
-                                                    .child(field_group(
-                                                        t!("monitor.channels_field_user")
-                                                            .to_string(),
-                                                        text_field(
-                                                            "ops@example.com".to_string(),
-                                                            user,
-                                                            move |value| user.set(value),
-                                                        ),
-                                                        None,
-                                                    ))
-                                                    .child(field_group(
-                                                        t!("monitor.channels_field_password")
-                                                            .to_string(),
-                                                        password_field(
-                                                            password_placeholder.clone(),
-                                                            password,
-                                                            move |value| password.set(value),
-                                                        ),
-                                                        Some(
-                                                            t!("monitor.channels_password_hint")
-                                                                .to_string(),
-                                                        ),
-                                                    ))
-                                                    .child(field_group(
-                                                        t!("monitor.channels_field_from")
-                                                            .to_string(),
-                                                        text_field(
-                                                            "ops@example.com".to_string(),
-                                                            from,
-                                                            move |value| from.set(value),
-                                                        ),
-                                                        None,
-                                                    ))
-                                                    .child(field_group(
-                                                        t!("monitor.channels_field_to")
-                                                            .to_string(),
-                                                        text_field(
-                                                            "a@example.com,b@example.com"
-                                                                .to_string(),
-                                                            to,
-                                                            move |value| to.set(value),
-                                                        ),
-                                                        Some(
-                                                            t!("monitor.channels_to_hint")
-                                                                .to_string(),
-                                                        ),
-                                                    ))
-                                            },
-                                        ))
-                                        .child(when(
-                                            move || kind.get() == "webhook",
-                                            move || {
-                                                field_group(
-                                                    t!("monitor.channels_field_url").to_string(),
-                                                    text_field(
-                                                        "https://...".to_string(),
-                                                        url,
-                                                        move |value| url.set(value),
-                                                    ),
-                                                    Some(
-                                                        t!("monitor.channels_url_hint")
-                                                            .to_string(),
-                                                    ),
-                                                )
-                                            },
-                                        ))
-                                        .child(when(
-                                            move || {
-                                                kind.get() != "smtp" && kind.get() != "webhook"
-                                            },
-                                            move || {
-                                                text(t!("monitor.channels_dashboard_hint"))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || {
-                                                        theme().muted_foreground
-                                                    })
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(when(
-                            move || error.get().is_some(),
-                            move || {
-                                inline_alert(
-                                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
-                                    || Tone::Danger,
-                                )
-                            },
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(filter_chip(
+                            t!("monitor.rules_enabled").to_string(),
+                            move || enabled.get(),
+                            move || enabled.set(!enabled.get()),
                         ))
                         .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(8.0))
-                                .child(when(move || editing.get() > 0, move || {
-                                    status_badge(
-                                        t!("monitor.notify_editing").to_string(),
-                                        || Tone::Info,
-                                    )
-                                }))
-                                .child(button_secondary_state(
-                                    t!("monitor.alerts_cancel").to_string(),
-                                    move || saving.get(),
-                                    move || cancel_state.close_channel_modal(),
-                                ))
-                                .child(button_primary_state(
-                                    t!("monitor.alerts_save").to_string(),
-                                    move || saving.get(),
-                                    move || save_state.save_channel(),
-                                )),
+                            text(move || {
+                                if enabled.get() {
+                                    t!("monitor.alerts_state_on").to_string()
+                                } else {
+                                    t!("monitor.alerts_state_off").to_string()
+                                }
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
                         ),
-                ),
+                )
+                .child(when(
+                    move || kind.get() == "smtp",
+                    move || {
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_start()
+                                    .gap(px(10.0))
+                                    .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                                        t!("monitor.channels_field_host").to_string(),
+                                        text_field(
+                                            "smtp.example.com".to_string(),
+                                            host,
+                                            move |value| host.set(value),
+                                        ),
+                                        None,
+                                    )))
+                                    .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                                        t!("monitor.channels_field_port").to_string(),
+                                        text_field("25".to_string(), port, move |value| {
+                                            port.set(value)
+                                        }),
+                                        None,
+                                    ))),
+                            )
+                            .child(field_group(
+                                t!("monitor.channels_field_user").to_string(),
+                                text_field("ops@example.com".to_string(), user, move |value| {
+                                    user.set(value)
+                                }),
+                                None,
+                            ))
+                            .child(field_group(
+                                t!("monitor.channels_field_password").to_string(),
+                                password_field(
+                                    password_placeholder.clone(),
+                                    password,
+                                    move |value| password.set(value),
+                                ),
+                                Some(t!("monitor.channels_password_hint").to_string()),
+                            ))
+                            .child(field_group(
+                                t!("monitor.channels_field_from").to_string(),
+                                text_field("ops@example.com".to_string(), from, move |value| {
+                                    from.set(value)
+                                }),
+                                None,
+                            ))
+                            .child(field_group(
+                                t!("monitor.channels_field_to").to_string(),
+                                text_field(
+                                    "a@example.com,b@example.com".to_string(),
+                                    to,
+                                    move |value| to.set(value),
+                                ),
+                                Some(t!("monitor.channels_to_hint").to_string()),
+                            ))
+                    },
+                ))
+                .child(when(
+                    move || kind.get() == "webhook",
+                    move || {
+                        field_group(
+                            t!("monitor.channels_field_url").to_string(),
+                            text_field("https://...".to_string(), url, move |value| url.set(value)),
+                            Some(t!("monitor.channels_url_hint").to_string()),
+                        )
+                    },
+                ))
+                .child(when(
+                    move || kind.get() != "smtp" && kind.get() != "webhook",
+                    move || {
+                        text(t!("monitor.channels_dashboard_hint"))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground)
+                    },
+                )),
         )
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                inline_alert(
+                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Danger,
+                )
+            },
+        ));
+    let footer = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .child(when(
+            move || editing.get() > 0,
+            move || status_badge(t!("monitor.notify_editing").to_string(), || Tone::Info),
+        ))
+        .child(button_secondary_state(
+            t!("monitor.alerts_cancel").to_string(),
+            move || saving.get(),
+            move || cancel_state.close_channel_modal(),
+        ))
+        .child(button_primary_state(
+            t!("monitor.alerts_save").to_string(),
+            move || saving.get(),
+            move || save_state.save_channel(),
+        ));
+    modal_frame(
+        ModalFrame::new(t!("monitor.channel_modal_title"), 560.0, on_close, body).footer(footer),
+    )
 }
 
 pub fn monitor_page_with_history(

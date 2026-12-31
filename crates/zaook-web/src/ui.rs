@@ -682,11 +682,23 @@ pub fn label_button(
         )
 }
 
-/// 统一弹窗几何与关闭规则：
-/// - 遮罩 `foreground @ 0.32`，内容居中；
-/// - 宽度按调用方给定宽度与视口宽度取小（左右至少 16px 留白）；
-/// - 高度随内容自适应，最大为视口高度 - 32px（四周至少 16px 留白），超出时由内容区内部滚动；
-/// - Esc、点击遮罩、头部「关闭」、底部关闭 / 取消全部走同一个 `cancel` 入口。
+/// 弹窗宽度：桌面不超过 `width` 且左右至少留 16px；窄屏（<640px）铺满并左右留 8px。
+fn modal_width(width: f32) -> f32 {
+    let w = window().width.0;
+    if w < 640.0 {
+        (w - 16.0).max(0.0)
+    } else {
+        width.min((w - 32.0).max(0.0))
+    }
+}
+
+/// 弹窗在视口内的最大高度：桌面留 16px 上下边距，窄屏留 8px。
+fn modal_viewport_height() -> f32 {
+    let pad = if window().width.0 < 640.0 { 16.0 } else { 32.0 };
+    (window().height.0 - pad).max(240.0)
+}
+
+/// 旧弹窗入口，保留以兼容存量调用方；新代码统一使用 [`modal_frame`]。
 pub fn modal(width: f32, content: View, cancel: impl Fn() + 'static) -> impl IntoElement {
     let cancel = Rc::new(cancel);
     let on_cancel = cancel.clone();
@@ -699,7 +711,7 @@ pub fn modal(width: f32, content: View, cancel: impl Fn() + 'static) -> impl Int
             .flex_row()
             .items_center()
             .justify_center()
-            .bg(move || theme().foreground.opacity(0.32))
+            .bg(move || theme().foreground.opacity(0.40))
             .child(
                 view()
                     .absolute()
@@ -711,12 +723,15 @@ pub fn modal(width: f32, content: View, cancel: impl Fn() + 'static) -> impl Int
             )
             .child(
                 view()
-                    .w(move || px(width.min((window().width.0 - 32.0).max(0.0))))
+                    .w(move || px(modal_width(width)))
                     .max_w_full()
-                    .max_h(move || px((window().height.0 - 32.0).max(240.0)))
+                    .max_h(move || px(modal_viewport_height()))
                     .flex_col()
                     .overflow_hidden()
-                    .rounded(px(10.0))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().card)
                     .child(
                         view()
                             .w_full()
@@ -778,9 +793,10 @@ impl ModalFrame {
     }
 }
 
-/// 标准弹窗组件：统一遮罩、卡片（10px 圆角 + 描边 + 卡片底色）、
-/// 头部（标题 / 副标题 + 关闭）、正文与可选的底部操作区。
-/// 默认随内容增高并滚动正文；指定高度时只分配剩余空间，不嵌套滚动容器。
+/// 标准弹窗组件：统一遮罩、卡片（12px 圆角 + 描边 + 卡片底色）、
+/// 固定的头部与底部操作区，以及唯一的正文滚动区。
+/// 默认模式整卡 `max_h(视口 − 留白)`，只有正文滚动；指定高度时保持固定高度合同，
+/// 正文由调用方安排内部滚动，不嵌套滚动容器。
 pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
     let ModalFrame {
         title,
@@ -794,6 +810,7 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
     let esc_close = on_close.clone();
     let backdrop_close = on_close.clone();
     let header_close = on_close;
+    let close_label = nsh_core::t!("common.close");
 
     let mut title_col = view()
         .flex_1()
@@ -801,8 +818,8 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
         .flex_col()
         .gap(px(2.0))
         .child(
-            text(title)
-                .text_size(px(15.0))
+            text(title.clone())
+                .text_size(px(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
         );
@@ -818,64 +835,80 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
 
     let header = view()
         .w_full()
-        .when(height.is_some(), |v| v.flex_none())
+        .flex_none()
         .flex_row()
-        .items_start()
+        .items_center()
         .justify_between()
         .gap(px(12.0))
-        .px(px(16.0))
+        .px(px(20.0))
         .py(px(12.0))
         .border_b_1()
         .border_color(move || theme().border)
         .child(title_col)
-        .child(button_secondary_state(
-            SharedString::from(nsh_core::t!("common.close")),
-            || false,
-            move || header_close(),
-        ));
+        .child(
+            button()
+                .w(px(28.0))
+                .h(px(28.0))
+                .flex_none()
+                .rounded(px(7.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(move || theme().accent))
+                .accessibility_label(close_label.clone())
+                .on_press(move || header_close())
+                .child(
+                    text("✕")
+                        .text_size(px(14.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                // 隐藏的无障碍文案：供读屏与现有测试定位同一关闭入口。
+                .child(text(close_label).hidden()),
+        );
 
     let content = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(10.0))
-        .px(px(16.0))
+        .px(px(20.0))
         .py(px(14.0))
         .child(body);
     let card = view()
-        .w(move || px(width.min((window().width.0 - 32.0).max(0.0))))
+        .w(move || px(modal_width(width)))
         .max_w_full()
         .flex_col()
         .overflow_hidden()
-        .rounded(px(10.0))
+        .rounded(px(12.0))
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().card)
         .child(header);
     let mut card = if let Some(height) = height {
-        card.h(move || px(height.min(window().height.0 - 32.0).max(240.0)))
+        card.h(move || px(height.min(modal_viewport_height())))
             .child(content.flex_1().min_h(px(0.0)).overflow_hidden())
     } else {
-        card.max_h(move || px((window().height.0 - 32.0).max(240.0)))
-            .child(
-                scroll()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .max_h(move || px((window().height.0 - 152.0).max(120.0)))
-                    .child(content),
-            )
+        card.max_h(move || px(modal_viewport_height())).child(
+            scroll()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_auto()
+                .min_h(px(0.0))
+                .child(content),
+        )
     };
 
     if let Some(footer) = footer {
         card = card.child(
             view()
                 .w_full()
-                .when(height.is_some(), |v| v.flex_none())
+                .flex_none()
                 .flex_row()
                 .items_center()
                 .justify_end()
+                .flex_wrap()
                 .gap(px(8.0))
-                .px(px(16.0))
+                .px(px(20.0))
                 .py(px(12.0))
                 .border_t_1()
                 .border_color(move || theme().border)
@@ -883,7 +916,7 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
         );
     }
 
-    dialog().on_cancel(move || esc_close()).child(
+    dialog().label(title).on_cancel(move || esc_close()).child(
         view()
             .w_full()
             .h_full()
@@ -891,7 +924,7 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
             .flex_row()
             .items_center()
             .justify_center()
-            .bg(move || theme().foreground.opacity(0.32))
+            .bg(move || theme().foreground.opacity(0.40))
             .child(
                 view()
                     .absolute()
@@ -903,4 +936,212 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
             )
             .child(card),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::element::{Environment, Root};
+    use nsh_core::platform::Os;
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, Size, geometry::Points,
+    };
+    use std::cell::Cell;
+
+    thread_local! {
+        static CLOSES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    fn close_count() -> u32 {
+        CLOSES.with(|c| c.get())
+    }
+
+    fn new_core(width: f32, height: f32) -> Core<ApproxTextEngine> {
+        let size = Size::new(Points(width), Points(height));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core
+    }
+
+    fn has_text(items: &[MountItem], label: &str) -> bool {
+        items
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == label))
+    }
+
+    fn node_for(items: &[MountItem], label: &str) -> NodeId {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. }
+                    if text.text == label
+                        || text
+                            .text
+                            .split_once('.')
+                            .is_some_and(|(_, key)| key == label) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text: {label}"))
+    }
+
+    fn press(core: &mut Core<ApproxTextEngine>, items: &[MountItem], label: &str) {
+        let mut target = node_for(items, label);
+        while !core.listens(target, EventKind::Press) {
+            target = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == target => Some(*parent),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing press target: {label}"));
+        }
+        core.component_event(target, EventKind::Press, &EventPayload::None);
+        core.commit();
+    }
+
+    #[test]
+    fn modal_frame_mounts_title_body_footer_and_closes_via_shared_entries() {
+        CLOSES.with(|c| c.set(0));
+        let mut core = new_core(1366.0, 800.0);
+        #[component]
+        fn Surface() -> impl IntoElement {
+            let on_close: Rc<dyn Fn()> = Rc::new(|| {
+                CLOSES.with(|c| c.set(c.get() + 1));
+            });
+            modal_frame(
+                ModalFrame::new(
+                    "MODAL TITLE",
+                    520.0,
+                    on_close,
+                    view().child(text("MODAL BODY")),
+                )
+                .subtitle("MODAL SUBTITLE")
+                .footer(view().child(text("MODAL FOOTER"))),
+            )
+        }
+        core.mount_root(&Root::new::<Surface>(|| ()));
+        let items = core.commit().unwrap().items;
+        for label in [
+            "MODAL TITLE",
+            "MODAL SUBTITLE",
+            "MODAL BODY",
+            "MODAL FOOTER",
+        ] {
+            assert!(has_text(&items, label), "missing {label}");
+        }
+        let cancel = items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Events { id, events } if events.contains(EventKind::RequestClose) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("dialog listens to cancel (RequestClose)");
+        let backdrop = items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Frame { id, frame }
+                    if frame.size == Size::new(Points(1366.0), Points(800.0))
+                        && core.listens(*id, EventKind::Press) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("backdrop press listener");
+        assert_eq!(close_count(), 0);
+        // Escape / 返回键在 Core 中作为 dialog 的 RequestClose 送达。
+        core.component_event(cancel, EventKind::RequestClose, &EventPayload::None);
+        core.commit();
+        assert_eq!(close_count(), 1);
+        core.component_event(backdrop, EventKind::Press, &EventPayload::None);
+        core.commit();
+        assert_eq!(close_count(), 2);
+        press(&mut core, &items, "common.close");
+        assert_eq!(close_count(), 3);
+    }
+
+    #[test]
+    fn modal_frame_renders_on_narrow_and_desktop_viewports() {
+        for (width, height, card_width) in [(390.0, 640.0, 374.0), (1366.0, 800.0, 520.0)] {
+            CLOSES.with(|c| c.set(0));
+            let mut core = new_core(width, height);
+            #[component]
+            fn Surface() -> impl IntoElement {
+                let on_close: Rc<dyn Fn()> = Rc::new(|| {
+                    CLOSES.with(|c| c.set(c.get() + 1));
+                });
+                let body = view()
+                    .w_full()
+                    .flex_col()
+                    .children((0..120).map(|i| text(format!("LINE {i}"))));
+                modal_frame(
+                    ModalFrame::new("MODAL TITLE", 520.0, on_close, body)
+                        .footer(view().child(text("MODAL FOOTER"))),
+                )
+            }
+            core.mount_root(&Root::new::<Surface>(|| ()));
+            let items = core.commit().unwrap().items;
+            assert!(has_text(&items, "MODAL TITLE"), "{width}x{height}");
+            assert!(has_text(&items, "MODAL FOOTER"), "{width}x{height}");
+            assert!(
+                items.iter().any(|item| matches!(item,
+                    MountItem::Frame { frame, .. }
+                        if frame.size.width.0 == card_width
+                            && frame.size.height.0 <= height - if width < 640.0 { 16.0 } else { 32.0 }
+                )),
+                "card width {card_width} within viewport at {width}x{height}"
+            );
+            assert!(
+                items.iter().any(|item| matches!(item,
+                    MountItem::ScrollContent { id, size }
+                        if size.height.0 > core.measure(*id).unwrap().frame.size.height.0
+                )),
+                "body scrolls at {width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn modal_frame_fixed_height_mode_still_renders() {
+        CLOSES.with(|c| c.set(0));
+        let mut core = new_core(1280.0, 800.0);
+        #[component]
+        fn Surface() -> impl IntoElement {
+            let on_close: Rc<dyn Fn()> = Rc::new(|| {
+                CLOSES.with(|c| c.set(c.get() + 1));
+            });
+            modal_frame(
+                ModalFrame::new(
+                    "MODAL TITLE",
+                    600.0,
+                    on_close,
+                    view().child(text("MODAL BODY")),
+                )
+                .height(420.0)
+                .footer(view().child(text("MODAL FOOTER"))),
+            )
+        }
+        core.mount_root(&Root::new::<Surface>(|| ()));
+        let items = core.commit().unwrap().items;
+        assert!(has_text(&items, "MODAL TITLE"));
+        assert!(has_text(&items, "MODAL BODY"));
+        assert!(has_text(&items, "MODAL FOOTER"));
+        assert!(
+            items.iter().any(|item| matches!(item,
+                MountItem::Frame { frame, .. } if frame.size == Size::new(Points(600.0), Points(420.0))
+            )),
+            "fixed 600x420 card"
+        );
+    }
 }
