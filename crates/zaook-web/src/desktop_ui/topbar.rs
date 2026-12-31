@@ -9,6 +9,7 @@ use crate::{
     icons::{Icon, ui_icon},
     monitor::{MonitorState, Sample, fmt_bytes},
     now_ms,
+    ui::{metrics_tone, status_badge},
 };
 
 fn rate(values: impl Iterator<Item = f64>) -> String {
@@ -144,27 +145,30 @@ pub(super) fn topbar(
                     |app| app.to_page().title(),
                 )
             })
+            .max_w(move || px(if compact.get() { 96.0 } else { 180.0 }))
             .truncate()
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(move || theme().foreground),
         )
-        .child(
+        .child({
+            let switch_label = SharedString::from(switch.clone());
             tool(switch.clone(), move || desk.switch_mode(false))
                 .child(ui_icon(Icon::PanelRight, 14.0).text_color(move || theme().primary))
-                .child(
-                    text(switch)
-                        .text_size(px(11.0))
-                        .text_color(move || theme().primary),
-                ),
-        )
+                .child(when(
+                    move || !compact.get(),
+                    move || {
+                        text(switch_label.clone())
+                            .text_size(px(11.0))
+                            .text_color(move || theme().primary)
+                    },
+                ))
+        })
         .child(view().flex_1())
-        .child(
-            text(move || latest.with(|sample| metrics(sample.as_ref(), compact.get())))
-                .truncate()
-                .text_size(px(11.0))
-                .text_color(move || theme().foreground),
-        )
+        .child(view().flex_none().child(status_badge(
+            move || latest.with(|sample| metrics_label(sample.as_ref(), compact.get())),
+            move || latest.with(|sample| metrics_tone(sample.as_ref())),
+        )))
         .child(
             tool(t!("common.toggle_theme"), on_cycle_theme)
                 .child(crate::theme_icon(theme_mode))
@@ -185,13 +189,16 @@ pub(super) fn topbar(
         )
         .child(inbox.button())
         .child(clock())
-        .child(
-            text(move || username.get().unwrap_or_default())
-                .max_w(move || px(if compact.get() { 54.0 } else { 110.0 }))
-                .truncate()
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
-        )
+        .child(when(
+            move || !compact.get(),
+            move || {
+                text(move || username.get().unwrap_or_default())
+                    .max_w(px(110.0))
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
         .child(
             tool(t!("auth.logout"), on_logout)
                 .disabled(move || logout_busy.get())

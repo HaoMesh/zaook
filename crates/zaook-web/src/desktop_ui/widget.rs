@@ -2,7 +2,21 @@ use nsh_base::theme;
 use nsh_core::{prelude::*, t};
 
 use super::{CHROME_Z, Desktop, TOPBAR_HEIGHT, topbar};
-use crate::{icons::Icon, monitor::MonitorState, ui::icon_button};
+use crate::{
+    icons::Icon,
+    monitor::MonitorState,
+    ui::{Tone, icon_button, metrics_tone, status_badge, tone_fg},
+};
+
+fn ratio_tone(ratio: f32) -> Tone {
+    if ratio >= 0.90 {
+        Tone::Danger
+    } else if ratio >= 0.75 {
+        Tone::Warning
+    } else {
+        Tone::Success
+    }
+}
 
 fn row(label: String, value: impl Fn() -> String + 'static) -> View {
     view()
@@ -20,7 +34,8 @@ fn row(label: String, value: impl Fn() -> String + 'static) -> View {
         .child(
             text(value)
                 .max_w_full()
-                .text_size(px(11.0))
+                .truncate()
+                .text_size(px(12.0))
                 .text_color(move || theme().foreground),
         )
 }
@@ -28,7 +43,7 @@ fn row(label: String, value: impl Fn() -> String + 'static) -> View {
 fn usage(
     label: String,
     value: impl Fn() -> String + 'static,
-    ratio: impl Fn() -> f32 + 'static,
+    ratio: impl Fn() -> f32 + Copy + 'static,
 ) -> View {
     view()
         .w_full()
@@ -46,13 +61,21 @@ fn usage(
                         .w(move || relative(ratio().clamp(0.0, 1.0)))
                         .h_full()
                         .rounded_full()
-                        .bg(move || theme().primary),
+                        .bg(move || tone_fg(ratio_tone(ratio()))),
                 ),
         )
 }
 
 pub(super) fn widget(desk: Desktop, monitor: MonitorState) -> View {
     let latest = monitor.latest;
+    let state_tone = move || latest.with(|sample| metrics_tone(sample.as_ref()));
+    let state_label = move || {
+        if latest.with(Option::is_some) {
+            t!("chrome3_desktop_widget_live")
+        } else {
+            t!("chrome3_desktop_widget_waiting")
+        }
+    };
     view()
         .absolute()
         .right(px(12.0))
@@ -73,10 +96,17 @@ pub(super) fn widget(desk: Desktop, monitor: MonitorState) -> View {
                 .items_center()
                 .justify_between()
                 .child(
-                    text(t!("desktop_ui.widget_title"))
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(t!("desktop_ui.widget_title"))
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(status_badge(state_label, state_tone).flex_none()),
                 )
                 .child(
                     icon_button(

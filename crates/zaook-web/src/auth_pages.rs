@@ -317,6 +317,7 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                             .child(
                                                 view()
                                                     .flex_row()
+                                                    .flex_wrap()
                                                     .w_full()
                                                     .items_center()
                                                     .justify_between()

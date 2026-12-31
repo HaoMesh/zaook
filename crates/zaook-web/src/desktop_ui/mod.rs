@@ -16,6 +16,7 @@ use crate::{
     Page, ThemeMode,
     icons::{Icon, ui_icon},
     monitor::MonitorState,
+    ui::{Tone, status_badge, tone_fg},
 };
 
 pub(crate) use state::{AppId, DesktopState};
@@ -149,7 +150,7 @@ pub(crate) struct Desktop {
     // 状态机只记录堆叠顺序。点击壁纸时保留顺序，但不把输入交给最上层。
     blurred: Signal<bool>,
     launchpad: Signal<bool>,
-    notice: Signal<Option<String>>,
+    notice: Signal<Option<(String, Tone)>>,
     pub(super) snap: Signal<Option<SnapPreview>>,
 }
 
@@ -248,7 +249,8 @@ impl Desktop {
         self.state.update(|st| st.reset_layout());
         self.snap.set(None);
         save_flag(WINDOWS_KEY, "{}");
-        self.notice.set(Some(t!("desktop_ui.layout_reset")));
+        self.notice
+            .set(Some((t!("desktop_ui.layout_reset"), Tone::Success)));
     }
 
     fn set_widget_visible(self, visible: bool) {
@@ -297,8 +299,10 @@ impl Desktop {
             .err();
         });
         if let Some(DesktopError::WindowLimitReached { max }) = error {
-            self.notice
-                .set(Some(nsh_core::t!("desktop_ui.window_limit", max = max)));
+            self.notice.set(Some((
+                nsh_core::t!("desktop_ui.window_limit", max = max),
+                Tone::Danger,
+            )));
             return false;
         }
         self.notice.set(None);
@@ -373,6 +377,27 @@ fn desktop_menu(desk: Desktop) -> impl IntoElement {
     let items = view()
         .w_full()
         .flex_col()
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(9.0))
+                .pt(px(4.0))
+                .pb(px(6.0))
+                .child(
+                    text(t!("desktop_ui.desktop_title"))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    status_badge(t!("desktop_ui.experimental_badge"), || Tone::Warning).flex_none(),
+                ),
+        )
+        .child(menu_separator())
         .child(menu_item(
             desk,
             Icon::LayoutGrid,
@@ -566,6 +591,9 @@ pub(crate) fn desktop_page(
         .child(when(
             move || notice.with(Option::is_some),
             move || {
+                let notice_tone = move || {
+                    notice.with(|n| n.as_ref().map(|(_, tone)| *tone).unwrap_or(Tone::Muted))
+                };
                 view()
                     .absolute()
                     .top(px(TOPBAR_HEIGHT + 10.0))
@@ -577,17 +605,41 @@ pub(crate) fn desktop_page(
                         view()
                             .flex_row()
                             .items_center()
-                            .gap(px(12.0))
-                            .pl(px(14.0))
+                            .gap(px(10.0))
+                            .max_w(move || px((window().width.0 - 32.0).max(200.0)))
+                            .pl(px(12.0))
                             .pr(px(4.0))
-                            .py(px(4.0))
+                            .py(px(5.0))
                             .rounded(px(10.0))
+                            .border_1()
+                            .border_color(move || tone_fg(notice_tone()).opacity(0.35))
                             .shadow_md()
                             .bg(move || theme().card)
                             .child(
-                                text(move || notice.get().unwrap_or_default())
-                                    .text_size(px(13.0))
-                                    .text_color(move || theme().destructive),
+                                status_badge(
+                                    move || match notice_tone() {
+                                        Tone::Danger => nsh_core::t!("chrome2_error"),
+                                        Tone::Success => {
+                                            nsh_core::t!("chrome3_desktop_notice_done")
+                                        }
+                                        _ => nsh_core::t!("chrome3_desktop_notice_title"),
+                                    },
+                                    notice_tone,
+                                )
+                                .flex_none(),
+                            )
+                            .child(
+                                text(move || {
+                                    notice.with(|n| {
+                                        n.as_ref()
+                                            .map(|(message, _)| message.clone())
+                                            .unwrap_or_default()
+                                    })
+                                })
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
                             )
                             .child(window::close_button(move || notice.set(None))),
                     )

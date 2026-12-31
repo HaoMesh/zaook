@@ -1,13 +1,16 @@
+use std::rc::Rc;
+
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
-use super::{AppId, CHROME_Z, Desktop, TOPBAR_HEIGHT, state::DOCK_RESERVE, window::close_button};
+use super::{AppId, CHROME_Z, Desktop, TOPBAR_HEIGHT, state::DOCK_RESERVE};
 use crate::{
     icons::{Icon, ui_icon},
-    ui::modal,
+    ui::{ModalFrame, Tone, button_secondary_state, modal_frame, status_badge},
+    ui_layout::empty_state,
 };
 
-fn tile(app: AppId) -> View {
+fn tile(app: AppId, label_max_w: f32) -> View {
     let page = app.to_page();
     view()
         .flex_col()
@@ -32,6 +35,8 @@ fn tile(app: AppId) -> View {
                 .bg(move || theme().background.opacity(0.78))
                 .child(
                     text(page.title())
+                        .max_w(px(label_max_w))
+                        .truncate()
                         .text_size(px(12.0))
                         .text_color(move || theme().foreground),
                 ),
@@ -67,7 +72,7 @@ pub(super) fn shortcuts(desk: Desktop) -> View {
                         desk.blurred.set(true);
                     }
                 })
-                .child(tile(app))
+                .child(tile(app, 68.0))
         }))
 }
 
@@ -183,61 +188,82 @@ pub(super) fn dock(desk: Desktop) -> View {
 
 pub(super) fn launchpad(desk: Desktop) -> impl IntoElement {
     let close = move || desk.launchpad.set(false);
-    let panel = view()
-        .flex_col()
-        .gap(px(14.0))
-        .p(px(20.0))
-        .rounded(px(22.0))
-        .shadow_xl()
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().card.opacity(0.94))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(nsh_core::t!("desktop_ui.launchpad_all"))
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
+    let visible: Vec<AppId> = AppId::ALL
+        .into_iter()
+        .filter(|app| crate::hub_ui::visible(app.to_page().slug()))
+        .collect();
+    let body = if visible.is_empty() {
+        empty_state(
+            nsh_core::t!("chrome3_desktop_launchpad_empty"),
+            Some(nsh_core::t!("chrome3_desktop_launchpad_empty_desc")),
+            Some(
+                button_secondary_state(
+                    nsh_core::t!("desktop_ui.mode_switch_classic"),
+                    || false,
+                    move || {
+                        close();
+                        desk.switch_mode(false);
+                    },
                 )
-                .child(close_button(close)),
+                .into_element(),
+            ),
         )
-        .child(
-            scroll()
-                .w_full()
-                .h(move || {
-                    let rows = AppId::ALL
-                        .iter()
-                        .filter(|app| crate::hub_ui::visible(app.to_page().slug()))
-                        .count()
-                        .div_ceil(4);
-                    let height = rows as f32 * 98.0 - 6.0;
-                    px(height.min((desk.viewport.get().1 - 128.0).max(80.0)))
-                })
-                .child(
-                    view().grid().grid_cols(4).gap(px(6.0)).w_full().children(
-                        AppId::ALL
-                            .into_iter()
-                            .filter(|app| crate::hub_ui::visible(app.to_page().slug()))
-                            .map(move |app| {
-                                button()
-                                    .h(px(92.0))
-                                    .rounded(px(14.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(move || theme().primary.opacity(0.12)))
-                                    .accessibility_label(app.to_page().title())
-                                    .on_press(move || {
-                                        close();
-                                        desk.open(app);
-                                    })
-                                    .child(tile(app))
-                            }),
+    } else {
+        let count = visible.len();
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        status_badge(
+                            move || {
+                                nsh_core::t!("chrome3_desktop_launchpad_available", count = count)
+                            },
+                            || Tone::Info,
+                        )
+                        .flex_none(),
+                    )
+                    .child(
+                        status_badge(nsh_core::t!("desktop_ui.experimental_badge"), || {
+                            Tone::Warning
+                        })
+                        .flex_none(),
                     ),
-                ),
-        );
-    modal(570.0, panel, close)
+            )
+            .child(view().grid().grid_cols(4).gap(px(6.0)).w_full().children(
+                visible.into_iter().map(move |app| {
+                    button()
+                        .w_full()
+                        .h(px(92.0))
+                        .px(px(4.0))
+                        .rounded(px(12.0))
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(move || theme().primary.opacity(0.12)))
+                        .accessibility_label(app.to_page().title())
+                        .on_press(move || {
+                            close();
+                            desk.open(app);
+                        })
+                        .child(tile(app, 104.0))
+                }),
+            ))
+    };
+    modal_frame(
+        ModalFrame::new(
+            nsh_core::t!("desktop_ui.launchpad_all"),
+            570.0,
+            Rc::new(close),
+            body,
+        )
+        .subtitle(nsh_core::t!("chrome3_desktop_launchpad_subtitle")),
+    )
 }

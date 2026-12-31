@@ -43,7 +43,8 @@ use crate::{
     Page,
     desktop_ui::{load_flag, save_flag},
     icons::{Icon, icon, icon_sized},
-    ui::{Tone, status_badge, tone_fg},
+    ui::{Tone, filter_chip, status_badge, tone_fg},
+    ui_layout::chip_group,
 };
 
 const SPLIT_KEY: &str = "zaook.workspace.split";
@@ -562,6 +563,8 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                             move || state.active.get() == tab_id,
                             move || {
                                 text(move || SharedString::from(tab_sig.get().page.title()))
+                                    .max_w(px(140.0))
+                                    .truncate()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(move || theme().foreground)
@@ -569,6 +572,8 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                         )
                         .otherwise(move || {
                             text(move || SharedString::from(tab_sig.get().page.title()))
+                                .max_w(px(140.0))
+                                .truncate()
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || theme().muted_foreground)
@@ -683,7 +688,14 @@ pub(super) fn split_toggle(state: WorkspaceState) -> impl IntoElement {
 
 fn secondary_bar(state: WorkspaceState) -> View {
     let current = state.secondary.get();
-    let mut row = view()
+    let chips = chip_group().children(SECONDARY_CHOICES.into_iter().map(move |page| {
+        filter_chip(
+            page.title(),
+            move || current == page,
+            move || state.set_secondary(page),
+        )
+    }));
+    view()
         .h(px(32.0))
         .flex_none()
         .flex_row()
@@ -691,50 +703,24 @@ fn secondary_bar(state: WorkspaceState) -> View {
         .gap(px(6.0))
         .px(px(12.0))
         .border_b_1()
-        .border_color(move || theme().border);
-    for page in SECONDARY_CHOICES {
-        let active = current == page;
-        let set = state;
-        row = row.child(
+        .border_color(move || theme().border)
+        .child(chips)
+        .child(view().flex_1().min_w(px(0.0)))
+        .child(
             button()
                 .h(px(24.0))
                 .px(px(9.0))
-                .rounded(px(5.0))
-                .bg(move || {
-                    if active {
-                        tone_fg(Tone::Info).opacity(0.16)
-                    } else {
-                        theme().muted.opacity(0.0)
-                    }
-                })
+                .rounded(px(6.0))
                 .hover(move |s| s.bg(move || theme().accent.opacity(0.6)))
-                .on_press(move || set.set_secondary(page))
-                .child(text(page.title()).text_size(px(11.0)).text_color(move || {
-                    if active {
-                        tone_fg(Tone::Info)
-                    } else {
-                        theme().muted_foreground
-                    }
-                })),
-        );
-    }
-    row.child(view().flex_1().min_w(px(0.0))).child(
-        button()
-            .h(px(24.0))
-            .px(px(9.0))
-            .rounded(px(5.0))
-            .hover(move |s| s.bg(move || theme().accent.opacity(0.6)))
-            .accessibility_label(nsh_core::t!("workspace_ui.close_split"))
-            .on_press(move || {
-                let st = state;
-                st.toggle_split();
-            })
-            .child(
-                text("×")
-                    .text_size(px(13.0))
-                    .text_color(move || theme().muted_foreground),
-            ),
-    )
+                .active(|s| s.opacity(0.85))
+                .accessibility_label(nsh_core::t!("workspace_ui.close_split"))
+                .on_press(move || state.toggle_split())
+                .child(
+                    text("×")
+                        .text_size(px(13.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
+        )
 }
 
 /// 经典面板主内容区域：合并顶栏下方的页面内容 + 可选左右分屏。
