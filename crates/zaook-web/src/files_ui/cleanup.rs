@@ -529,11 +529,11 @@ async fn refresh_bin(state: &Files) {
     }
 }
 
-pub(super) fn submit(state: Files, op: &Operation) {
+pub(super) fn submit(state: Files, op: &Operation, error: Signal<Option<String>>) {
     if !state.start() {
         return;
     }
-    state.action.set(None);
+    error.set(None);
     let (endpoint, body) = match op {
         Operation::Put(plan, _) => (
             "quarantine",
@@ -566,9 +566,13 @@ pub(super) fn submit(state: Files, op: &Operation) {
                         })
                     });
                 }
+                state.action.set(None);
                 state.notice.set(Some((Tone::Success, message)));
             }
-            Err(err) => state.error(format!("{err} 请核对隔离区清单。")),
+            Err(reason) => error.set(Some(nsh_core::t!(
+                "system5_files_quarantine_failed",
+                reason = reason
+            ))),
         }
         refresh_bin(&state).await;
         state.busy.set(false);

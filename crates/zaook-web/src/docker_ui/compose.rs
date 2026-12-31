@@ -451,11 +451,12 @@ impl ComposeEditorState {
         });
     }
 
-    pub(super) fn execute_rollback(&self, path: String, backup: String) {
+    pub(super) fn execute_rollback(&self, state: DockerState, path: String, backup: String) {
         let i = &self.inner;
-        if i.saving.get_untracked() {
+        if i.saving.get_untracked() || i.loading.get_untracked() {
             return;
         }
+        state.busy.set(true);
         i.saving.set(true);
         i.error.set(None);
         i.notice.set(None);
@@ -465,10 +466,13 @@ impl ComposeEditorState {
         crate::spawn_root(i.owner, async move {
             let res =
                 api_req::<ComposeRollbackResult>("POST", "compose/rollback", Some(&body)).await;
-            if ed.inner.generation.get() != generation || !ed.inner.opened.get_untracked() {
+            if !state.alive.get() {
                 return;
             }
-            ed.inner.saving.set(false);
+            if ed.inner.generation.get() != generation || !ed.inner.opened.get_untracked() {
+                state.busy.set(false);
+                return;
+            }
             match res {
                 Ok(rb) => {
                     let restored = if rb.restored_from.trim().is_empty() {
@@ -477,7 +481,16 @@ impl ComposeEditorState {
                         rb.restored_from
                     };
                     let endpoint = format!("compose/file?path={}", encode_segment(&path));
-                    match api_req::<ComposeFileData>("GET", &endpoint, None).await {
+                    let file = api_req::<ComposeFileData>("GET", &endpoint, None).await;
+                    if !state.alive.get() {
+                        return;
+                    }
+                    state.confirm.set(None);
+                    ed.inner.notice.set(Some(SharedString::from(t!(
+                        "docker_ui.editor_rollback_ok",
+                        backup = restored
+                    ))));
+                    match file {
                         Ok(file) => {
                             let content = SharedString::from(file.content);
                             ed.inner.original.set(content.clone());
@@ -487,10 +500,6 @@ impl ComposeEditorState {
                             ed.inner.conflict.set(false);
                             ed.inner.diff_open.set(false);
                             ed.inner.diff_data.set(None);
-                            ed.inner.notice.set(Some(SharedString::from(t!(
-                                "docker_ui.editor_rollback_ok",
-                                backup = restored
-                            ))));
                             if ed.inner.backups_open.get_untracked() {
                                 ed.load_backups();
                             }
@@ -498,8 +507,10 @@ impl ComposeEditorState {
                         Err(e) => ed.inner.error.set(Some(SharedString::from(e.message))),
                     }
                 }
-                Err(e) => ed.inner.error.set(Some(SharedString::from(e.message))),
+                Err(e) => state.confirm_error.set(Some(SharedString::from(e.message))),
             }
+            ed.inner.saving.set(false);
+            state.busy.set(false);
         });
     }
 }
@@ -549,24 +560,26 @@ fn project_card(state: DockerState, p: ComposeProject) -> View {
     }
 
     if !is_stopped {
-        let st_restart = state.clone();
-        let name_restart = p.name.clone();
-        let st_stop = state.clone();
-        let name_stop = p.name.clone();
+        let disrupt = |action: Disruption| {
+            let st = state.clone();
+            let project = p.name.clone();
+            small_danger_btn(
+                action.label(),
+                move || busy.get(),
+                move || {
+                    st.open_confirm(ConfirmModal::ComposeDisruption {
+                        project: project.clone(),
+                        action: action.clone(),
+                    });
+                },
+            )
+        };
         let st_down = state.clone();
         let name_down = p.name.clone();
 
         actions = actions
-            .child(small_btn(
-                t!("docker_ui.btn_restart"),
-                move || busy.get(),
-                move || st_restart.run_compose_action(name_restart.clone(), "restart", false),
-            ))
-            .child(small_btn(
-                t!("docker_ui.btn_stop"),
-                move || busy.get(),
-                move || st_stop.run_compose_action(name_stop.clone(), "stop", false),
-            ))
+            .child(disrupt(Disruption::Restart))
+            .child(disrupt(Disruption::Stop))
             .child(small_danger_btn(
                 t!("docker_ui.btn_down"),
                 move || busy.get(),
@@ -612,13 +625,23 @@ fn project_card(state: DockerState, p: ComposeProject) -> View {
     } else {
         for f in &p.config_files {
             files_col = files_col.child(
-                text(f.clone())
-                    .text_size(px(12.0))
-                    .font_family(mono_font)
-                    .max_w_full()
-                    .truncate()
-                    .text_color(move || theme().foreground)
-                    .tooltip(text_tooltip(f.clone())),
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        text(f.clone())
+                            .text_size(px(12.0))
+                            .font_family(mono_font)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .tooltip(text_tooltip(f.clone()))
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(state.copy_resource(t!("files_ui.copy_path"), f.clone())),
             );
         }
     }
@@ -686,16 +709,25 @@ fn project_card(state: DockerState, p: ComposeProject) -> View {
                 )
                 .child(actions),
         )
-        .child({
-            let workdir = t!("docker_ui.compose_workdir", dir = p.working_dir.clone());
-            text(workdir.clone())
-                .text_size(px(12.0))
-                .font_family(mono_font)
-                .max_w_full()
-                .truncate()
-                .text_color(move || theme().muted_foreground)
-                .tooltip(text_tooltip(workdir))
-        })
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(t!("docker_ui.compose_workdir", dir = p.working_dir.clone()))
+                        .text_size(px(12.0))
+                        .font_family(mono_font)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .tooltip(text_tooltip(p.working_dir.clone()))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(state.copy_resource(t!("files_ui.copy_path"), p.working_dir)),
+        )
         .child(files_col)
         .child(services_row)
 }

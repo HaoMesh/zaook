@@ -8,16 +8,18 @@ use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::files_ui::{copy_button, inline_feedback};
 use crate::icons::{Icon, ui_icon};
 use crate::pages::format_datetime_utc8;
+use crate::process_ui::danger_confirm_button;
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_primary, button_primary_state, button_secondary,
+    ModalFrame, Tone, button_primary, button_primary_state, button_secondary,
     button_secondary_state, card, field_group, filter_chip, icon_button, icon_button_danger,
     inline_alert, modal_frame, status_badge, text_field, tone_fg,
 };
 use crate::ui_layout::{
-    SECTION_GAP, chip_group, empty_state, form_cell, form_grid, page_shell, table_head, table_row,
-    td, td_mono, td_muted, text_tooltip, th,
+    SECTION_GAP, chip_group, empty_state, form_cell, form_grid, loading_state, page_shell,
+    table_head, table_row, td, td_mono, td_muted, text_tooltip, th,
 };
 
 const API: &str = "/api/v1/cron";
@@ -384,16 +386,22 @@ pub enum CronDialog {
         selected: Signal<Option<i64>>,
         loading: Signal<bool>,
         error: Signal<Option<SharedString>>,
+        outcome: Option<(Tone, String)>,
     },
     Delete(ManagedJob),
+    Run(ManagedJob),
+    SaveCrontab,
 }
 
 pub struct CronInner {
+    owner: Owner,
     pub jobs: Signal<Vec<ManagedJob>>,
     pub loaded: Signal<bool>,
     pub busy: Signal<bool>,
     pub error: Signal<Option<SharedString>>,
-    pub toast: Signal<Option<SharedString>>,
+    pub toast: Signal<Option<(Tone, String)>>,
+    confirm_error: Signal<Option<SharedString>>,
+    loading: Signal<bool>,
     pub filter: Signal<String>,
     pub dialog: Signal<Option<CronDialog>>,
     pub targets: Signal<Targets>,
@@ -403,7 +411,7 @@ pub struct CronInner {
     pub crontab_jobs: Signal<Vec<CrontabJob>>,
     pub crontab_note: Signal<Option<SharedString>>,
     pub crontab_editor: Signal<bool>,
-    pub crontab_validation: Signal<Option<SharedString>>,
+    crontab_validation: Signal<Option<(Tone, String)>>,
     pub crontab_busy: Signal<bool>,
 }
 
@@ -423,11 +431,14 @@ impl CronState {
     pub fn new() -> Self {
         Self {
             inner: Rc::new(CronInner {
+                owner: Owner::current(),
                 jobs: signal(Vec::new()),
                 loaded: signal(false),
                 busy: signal(false),
                 error: signal(None),
                 toast: signal(None),
+                confirm_error: signal(None),
+                loading: signal(false),
                 filter: signal("all".into()),
                 dialog: signal(None),
                 targets: signal(Targets::default()),
@@ -444,7 +455,7 @@ impl CronState {
     }
 
     fn load_targets(self) {
-        spawn(async move {
+        crate::spawn_root(self.owner, async move {
             let sites =
                 crate::api_get_authed::<crate::website_ui::WebsiteListData>("/api/v1/websites")
                     .await
@@ -485,7 +496,9 @@ impl CronState {
 
     fn open_form(self, job: Option<ManagedJob>) {
         self.clone().load_targets();
-        let form = FormState::new(job.as_ref().map(|j| j.id), job.as_ref());
+        let form = self
+            .owner
+            .run(|| FormState::new(job.as_ref().map(|j| j.id), job.as_ref()));
         self.dialog.set(Some(CronDialog::Form(form)));
     }
 }
@@ -501,6 +514,7 @@ impl Default for CronState {
 // ---------------------------------------------------------------------------
 
 async fn load_cron(st: CronState) {
+    st.loading.set(true);
     match crate::api_get_authed::<CronData>(API).await {
         Ok(data) => {
             st.crontab_available.set(data.available);
@@ -515,96 +529,108 @@ async fn load_cron(st: CronState) {
         }
         Err(e) => st.error.set(Some(SharedString::from(e))),
     }
+    st.loading.set(false);
 }
 
-async fn load_logs(st: CronState, job_id: i64, job_name: SharedString) {
+async fn load_logs(
+    st: CronState,
+    job_id: i64,
+    job_name: SharedString,
+    outcome: Option<(Tone, String)>,
+) {
     let path = format!("{API}/jobs/{job_id}/logs");
-    let dialog = CronDialog::Logs {
+    let items = signal(Vec::new());
+    let selected = signal(None);
+    let loading = signal(true);
+    let error = signal(None);
+    st.dialog.set(Some(CronDialog::Logs {
         job_id,
         job_name,
-        items: signal(Vec::new()),
-        selected: signal(None),
-        loading: signal(true),
-        error: signal(None),
-    };
-    st.dialog.set(Some(dialog));
-    match crate::api_get_authed::<LogList>(&path).await {
-        Ok(data) => {
-            if let Some(CronDialog::Logs {
-                items,
-                selected,
-                loading,
-                ..
-            }) = st.dialog.get_untracked()
-            {
-                let first = data.items.first().map(|l| l.id);
-                items.set(data.items);
-                selected.set(first);
-                loading.set(false);
-            }
-        }
-        Err(e) => {
-            if let Some(CronDialog::Logs { loading, error, .. }) = st.dialog.get_untracked() {
-                loading.set(false);
-                error.set(Some(SharedString::from(e)));
-            }
-        }
+        items,
+        selected,
+        loading,
+        error,
+        outcome,
+    }));
+    let result = crate::api_get_authed::<LogList>(&path).await;
+    if !st.dialog.with_untracked(|open| matches!(open, Some(CronDialog::Logs { loading: current, .. }) if *current == loading)) {
+        return;
     }
+    match result {
+        Ok(data) => {
+            selected.set(data.items.first().map(|log| log.id));
+            items.set(data.items);
+        }
+        Err(reason) => error.set(Some(SharedString::from(reason))),
+    }
+    loading.set(false);
 }
 
 async fn toggle_job(st: CronState, job: ManagedJob) {
+    if st.busy.get_untracked() {
+        return;
+    }
     st.busy.set(true);
+    st.toast.set(None);
     let path = format!("{API}/jobs/{}/toggle", job.id);
     let body = json!({"enabled": !job.enabled});
-    let result = crate::api_post_authed::<ManagedJob>(&path, &body).await;
-    st.busy.set(false);
-    match result {
-        Ok(_) => st
-            .toast
-            .set(Some(SharedString::from(nsh_core::t!("cron.toast_toggled")))),
-        Err(e) => st.toast.set(Some(SharedString::from(format!(
-            "{}: {e}",
-            nsh_core::t!("cron.failed")
-        )))),
+    match crate::api_post_authed::<ManagedJob>(&path, &body).await {
+        Ok(_) => {
+            st.toast
+                .set(Some((Tone::Success, nsh_core::t!("cron.toast_toggled"))));
+            load_cron(st.clone()).await;
+        }
+        Err(reason) => st.toast.set(Some((Tone::Danger, reason))),
     }
-    load_cron(st).await;
+    st.busy.set(false);
 }
 
 async fn run_now(st: CronState, job: ManagedJob) {
+    if st.busy.get_untracked() {
+        return;
+    }
     st.busy.set(true);
+    st.confirm_error.set(None);
+    st.toast.set(None);
     let path = format!("{API}/jobs/{}/run", job.id);
-    let result = crate::api_post_authed::<CronRunLog>(&path, &json!({})).await;
-    st.busy.set(false);
-    match result {
+    match crate::api_post_authed::<CronRunLog>(&path, &json!({})).await {
         Ok(log) => {
-            let msg = if log.status == "success" {
-                nsh_core::t!(
-                    "cron.run_result_success",
-                    name = job.name,
-                    duration = duration_label(log.duration_ms)
+            let outcome = if log.status == "success" {
+                (
+                    Tone::Success,
+                    nsh_core::t!(
+                        "cron.run_result_success",
+                        name = job.name,
+                        duration = duration_label(log.duration_ms)
+                    ),
                 )
-                .to_string()
             } else {
                 let reason = if log.stderr.trim().is_empty() {
-                    log.status.clone()
+                    log.status
                 } else {
                     log.stderr.trim().chars().take(160).collect()
                 };
-                nsh_core::t!("cron.run_result_failed", name = job.name, reason = reason).to_string()
+                (
+                    Tone::Danger,
+                    nsh_core::t!("cron.run_result_failed", name = job.name, reason = reason),
+                )
             };
-            st.toast.set(Some(SharedString::from(msg)));
+            st.toast.set(Some(outcome.clone()));
+            load_cron(st.clone()).await;
+            st.busy.set(false);
+            load_logs(st, job.id, SharedString::from(job.name), Some(outcome)).await;
         }
-        Err(e) => st.toast.set(Some(SharedString::from(format!(
-            "{}: {e}",
-            nsh_core::t!("cron.failed")
-        )))),
+        Err(reason) => {
+            st.confirm_error.set(Some(SharedString::from(reason)));
+            st.busy.set(false);
+        }
     }
-    load_cron(st.clone()).await;
-    let name = SharedString::from(job.name);
-    load_logs(st, job.id, name).await;
 }
 
 async fn save_form(st: CronState, form: FormState) {
+    if form.busy.get_untracked() {
+        return;
+    }
     if let Some(message) = form_error(&form) {
         form.error.set(Some(SharedString::from(message)));
         return;
@@ -623,7 +649,7 @@ async fn save_form(st: CronState, form: FormState) {
         Ok(_) => {
             st.dialog.set(None);
             st.toast
-                .set(Some(SharedString::from(nsh_core::t!("cron.toast_saved"))));
+                .set(Some((Tone::Success, nsh_core::t!("cron.toast_saved"))));
             load_cron(st).await;
         }
         Err(e) => form.error.set(Some(SharedString::from(e))),
@@ -631,65 +657,76 @@ async fn save_form(st: CronState, form: FormState) {
 }
 
 async fn delete_job(st: CronState, job: ManagedJob) {
-    st.busy.set(true);
-    let result = crate::api_delete_ok_authed(&format!("{API}/jobs/{}", job.id)).await;
-    st.busy.set(false);
-    st.dialog.set(None);
-    match result {
-        Ok(_) => st
-            .toast
-            .set(Some(SharedString::from(nsh_core::t!("cron.toast_deleted")))),
-        Err(e) => st.toast.set(Some(SharedString::from(format!(
-            "{}: {e}",
-            nsh_core::t!("cron.failed")
-        )))),
+    if st.busy.get_untracked() {
+        return;
     }
-    load_cron(st).await;
+    st.busy.set(true);
+    st.confirm_error.set(None);
+    st.toast.set(None);
+    match crate::api_delete_ok_authed(&format!("{API}/jobs/{}", job.id)).await {
+        Ok(()) => {
+            st.dialog.set(None);
+            st.toast
+                .set(Some((Tone::Success, nsh_core::t!("cron.toast_deleted"))));
+            load_cron(st.clone()).await;
+        }
+        Err(reason) => st.confirm_error.set(Some(SharedString::from(reason))),
+    }
+    st.busy.set(false);
+}
+
+async fn check_crontab(content: &str) -> Result<(), String> {
+    let data = crate::api_post_authed::<CronValidateData>(
+        &format!("{API}/validate"),
+        &json!({"content": content}),
+    )
+    .await?;
+    match validation_message(&data) {
+        Some(message) => Err(message.to_string()),
+        None => Ok(()),
+    }
 }
 
 async fn validate_crontab(st: CronState) {
-    let content = st.crontab_draft.get_untracked();
-    match crate::api_post_authed::<CronValidateData>(
-        &format!("{API}/validate"),
-        &json!({"content": content}),
-    )
-    .await
-    {
-        Ok(data) => st.crontab_validation.set(validation_message(&data)),
-        Err(e) => st.error.set(Some(SharedString::from(e))),
+    if st.crontab_busy.get_untracked() {
+        return;
     }
+    let content = st.crontab_draft.get_untracked();
+    st.crontab_busy.set(true);
+    st.crontab_validation.set(None);
+    let feedback = match check_crontab(&content).await {
+        Ok(()) => (Tone::Success, nsh_core::t!("system5_cron_validated")),
+        Err(reason) => (Tone::Danger, reason),
+    };
+    st.crontab_validation.set(Some(feedback));
+    st.crontab_busy.set(false);
 }
 
 async fn save_crontab(st: CronState) {
+    if st.crontab_busy.get_untracked() {
+        return;
+    }
     let content = st.crontab_draft.get_untracked();
     st.crontab_busy.set(true);
-    match crate::api_post_authed::<CronValidateData>(
-        &format!("{API}/validate"),
-        &json!({"content": content}),
-    )
-    .await
-    {
-        Ok(data) => match validation_message(&data) {
-            Some(msg) => st.crontab_validation.set(Some(msg)),
-            None => {
-                st.crontab_validation.set(None);
-                match crate::api_put_authed::<serde_json::Value>(
-                    API,
-                    &json!({"content": content, "confirm": true}),
-                )
-                .await
-                {
-                    Ok(_) => st
-                        .toast
-                        .set(Some(SharedString::from(nsh_core::t!("cron.raw_saved")))),
-                    Err(e) => st.error.set(Some(SharedString::from(e))),
-                }
-                st.crontab_busy.set(false);
-                load_cron(st).await;
-                return;
-            }
-        },
-        Err(e) => st.error.set(Some(SharedString::from(e))),
+    st.confirm_error.set(None);
+    st.crontab_validation.set(None);
+    let result = async {
+        check_crontab(&content).await?;
+        crate::api_put_authed::<serde_json::Value>(
+            API,
+            &json!({"content": content, "confirm": true}),
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(_) => {
+            st.dialog.set(None);
+            st.toast
+                .set(Some((Tone::Success, nsh_core::t!("cron.raw_saved"))));
+            load_cron(st.clone()).await;
+        }
+        Err(reason) => st.confirm_error.set(Some(SharedString::from(reason))),
     }
     st.crontab_busy.set(false);
 }
@@ -774,8 +811,12 @@ fn cron_row(st: CronState, job: ManagedJob) -> View {
     let st_logs = st.clone();
     let st_toggle = st.clone();
     let st_form = st.clone();
+    let st_busy = st.busy;
+    let loading = st.loading;
+    let confirm_error = st.confirm_error;
+    let toast = st.toast;
     let st_del = st.clone();
-    let row_busy = st.busy;
+    let row_busy = move || st_busy.get() || loading.get();
     let id = job.id;
     let name = job.name.clone();
     let kind = job.kind.clone();
@@ -813,20 +854,18 @@ fn cron_row(st: CronState, job: ManagedJob) -> View {
                 .flex_col()
                 .gap(px(2.0))
                 .child(
-                    text(name.clone())
-                        .max_w_full()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(move || theme().card_foreground)
-                        .tooltip(text_tooltip(name.clone())),
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .tooltip(text_tooltip(name.clone()))
+                        .child(td(name.clone())),
                 )
                 .child(
-                    text(summary.clone())
-                        .max_w_full()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground)
-                        .tooltip(text_tooltip(summary)),
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .tooltip(text_tooltip(summary.clone()))
+                        .child(td_muted(summary)),
                 ),
         )
         .child(
@@ -863,21 +902,20 @@ fn cron_row(st: CronState, job: ManagedJob) -> View {
             actions()
                 .child(button_secondary_state(
                     nsh_core::t!("cron.action_run").to_string(),
-                    move || row_busy.get(),
+                    row_busy,
                     move || {
-                        let st = st_run.clone();
-                        spawn(run_now(st, action_job.clone()));
+                        confirm_error.set(None);
+                        st_run.dialog.set(Some(CronDialog::Run(action_job.clone())));
                     },
                 ))
                 .child(button_secondary_state(
                     nsh_core::t!("cron.action_logs").to_string(),
-                    || false,
+                    row_busy,
                     move || {
-                        spawn(load_logs(
-                            st_logs.clone(),
-                            id,
-                            SharedString::from(name.clone()),
-                        ));
+                        crate::spawn_root(
+                            st_logs.owner,
+                            load_logs(st_logs.clone(), id, SharedString::from(name.clone()), None),
+                        );
                     },
                 ))
                 .child(button_secondary_state(
@@ -888,29 +926,44 @@ fn cron_row(st: CronState, job: ManagedJob) -> View {
                             nsh_core::t!("cron.action_enable").to_string()
                         }
                     },
-                    move || row_busy.get(),
+                    row_busy,
                     move || {
-                        spawn(toggle_job(st_toggle.clone(), toggle_job_data.clone()));
+                        crate::spawn_root(
+                            st_toggle.owner,
+                            toggle_job(st_toggle.clone(), toggle_job_data.clone()),
+                        );
                     },
                 ))
-                .child(icon_button(
-                    Icon::Pencil,
-                    nsh_core::t!("cron.action_edit").to_string(),
-                    || false,
-                    || false,
-                    move || {
-                        st_form.clone().open_form(Some(edit_job.clone()));
-                    },
-                ))
-                .child(icon_button_danger(
-                    Icon::Trash2,
-                    nsh_core::t!("cron.action_delete").to_string(),
-                    || false,
-                    move || {
-                        st_del
-                            .dialog
-                            .set(Some(CronDialog::Delete(delete_job_data.clone())));
-                    },
+                .child(
+                    icon_button(
+                        Icon::Pencil,
+                        nsh_core::t!("cron.action_edit"),
+                        || false,
+                        row_busy,
+                        move || {
+                            st_form.clone().open_form(Some(edit_job.clone()));
+                        },
+                    )
+                    .tooltip(text_tooltip(nsh_core::t!("cron.action_edit"))),
+                )
+                .child(
+                    icon_button_danger(
+                        Icon::Trash2,
+                        nsh_core::t!("cron.action_delete"),
+                        row_busy,
+                        move || {
+                            confirm_error.set(None);
+                            st_del
+                                .dialog
+                                .set(Some(CronDialog::Delete(delete_job_data.clone())));
+                        },
+                    )
+                    .tooltip(text_tooltip(nsh_core::t!("cron.action_delete"))),
+                )
+                .child(copy_button(
+                    nsh_core::t!("system5_copy_id"),
+                    move || id.to_string(),
+                    move |tone, msg| toast.set(Some((tone, msg))),
                 )),
         )
 }
@@ -1039,15 +1092,7 @@ fn crontab_card(st: CronState) -> View {
                                     }),
                             ),
                     )
-                    .child(when(
-                        move || validation.get().is_some(),
-                        move || {
-                            inline_alert(
-                                move || validation.get().map(|v| v.to_string()).unwrap_or_default(),
-                                || Tone::Warning,
-                            )
-                        },
-                    ))
+                    .child(inline_feedback(validation))
                     .child(when(
                         move || draft.get() != orig.get(),
                         move || td_muted(nsh_core::t!("cron.raw_unsaved")),
@@ -1060,13 +1105,19 @@ fn crontab_card(st: CronState) -> View {
                             .items_center()
                             .gap(px(8.0))
                             .child(button_secondary_state(
-                                nsh_core::t!("cron.raw_validate").to_string(),
+                                move || {
+                                    if busy.get() {
+                                        nsh_core::t!("infra4_firewall_bulk_previewing")
+                                    } else {
+                                        nsh_core::t!("cron.raw_validate")
+                                    }
+                                },
                                 move || busy.get(),
                                 move || {
                                     let s = CronState {
                                         inner: inner_check.clone(),
                                     };
-                                    spawn(validate_crontab(s));
+                                    crate::spawn_root(s.owner, validate_crontab(s));
                                 },
                             ))
                             .child(button_secondary_state(
@@ -1080,12 +1131,13 @@ fn crontab_card(st: CronState) -> View {
                             ))
                             .child(button_primary_state(
                                 nsh_core::t!("cron.raw_save").to_string(),
-                                move || busy.get(),
+                                move || busy.get() || draft.get() == orig.get(),
                                 move || {
                                     let s = CronState {
                                         inner: inner_save.clone(),
                                     };
-                                    spawn(save_crontab(s));
+                                    s.confirm_error.set(None);
+                                    s.dialog.set(Some(CronDialog::SaveCrontab));
                                 },
                             )),
                     )
@@ -1105,8 +1157,8 @@ fn actions() -> View {
 }
 
 pub fn cron_page(state: CronState) -> impl IntoElement {
-    if !state.loaded.get_untracked() {
-        spawn(load_cron(state.clone()));
+    if !state.loaded.get_untracked() && !state.loading.get_untracked() {
+        crate::spawn_root(state.owner, load_cron(state.clone()));
     }
     let st_new = state.clone();
     let st_refresh = state.clone();
@@ -1147,6 +1199,7 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
         })
     };
     let busy = state.busy;
+    let loading = state.loading;
     let toast = state.toast;
     let st_empty = state.clone();
 
@@ -1165,6 +1218,20 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
                     )
                 },
             ))
+            .child(when(
+                move || toast.with(Option::is_some),
+                move || {
+                    actions()
+                        .w_full()
+                        .child(view().flex_1().min_w(px(0.0)).child(inline_feedback(toast)))
+                        .child(button_secondary(nsh_core::t!("common.close"), move || {
+                            toast.set(None)
+                        }))
+                },
+            ))
+            .child(when(loading, || {
+                loading_state(nsh_core::t!("cron.loading"))
+            }))
             .child(
                 card()
                     .child(
@@ -1300,16 +1367,7 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
                         },
                     )),
             )
-            .child(crontab)
-            .child(when(
-                move || toast.get().is_some(),
-                move || {
-                    inline_alert(
-                        move || toast.get().map(|t| t.to_string()).unwrap_or_default(),
-                        || Tone::Success,
-                    )
-                },
-            )),
+            .child(crontab),
     )
 }
 
@@ -1326,6 +1384,7 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
     });
     let cancel = on_close.clone();
     let st_save = state.clone();
+    let st_enter = state.clone();
     let st_targets = state.targets;
     let busy = move || form.busy.get();
     let kind = form.kind;
@@ -1362,17 +1421,22 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
             busy,
             set_kind,
         ))))
-        .child(form_grid().child(form_cell(field_group(
-            nsh_core::t!("cron.field_name").to_string(),
-            text_field(
+        .child(
+            form_grid().child(form_cell(field_group(
                 nsh_core::t!("cron.field_name").to_string(),
-                form.name,
-                move |v| {
-                    form.name.set(v);
-                },
-            ),
-            None,
-        ))))
+                text_field(
+                    nsh_core::t!("cron.field_name").to_string(),
+                    form.name,
+                    move |v| {
+                        form.name.set(v);
+                    },
+                )
+                .on_submit(move |_: &str| {
+                    crate::spawn_root(st_enter.owner, save_form(st_enter.clone(), form));
+                }),
+                None,
+            ))),
+        )
         .child(form_grid().child(form_cell(field_group(
             nsh_core::t!("cron.field_schedule").to_string(),
             text_field(
@@ -1520,30 +1584,41 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
         None => nsh_core::t!("cron.dialog_new"),
     };
     let footer = actions()
-        .child(button_secondary(
-            nsh_core::t!("cron.form_cancel").to_string(),
+        .child(button_secondary_state(
+            nsh_core::t!("cron.form_cancel"),
+            busy,
             move || cancel(),
         ))
         .child(button_primary_state(
-            nsh_core::t!("cron.form_save").to_string(),
+            move || {
+                if form.busy.get() {
+                    nsh_core::t!("common.saving")
+                } else {
+                    nsh_core::t!("cron.form_save")
+                }
+            },
             busy,
             move || {
-                spawn(save_form(st_save.clone(), form));
+                crate::spawn_root(st_save.owner, save_form(st_save.clone(), form));
             },
         ));
 
     modal_frame(ModalFrame::new(title, 560.0, on_close, body).footer(footer))
 }
 
-fn logs_dialog(
-    state: CronState,
-    job_id: i64,
-    job_name: SharedString,
-    items: Signal<Vec<CronRunLog>>,
-    selected: Signal<Option<i64>>,
-    loading: Signal<bool>,
-    error: Signal<Option<SharedString>>,
-) -> impl IntoElement {
+fn logs_dialog(state: CronState, dialog: CronDialog) -> impl IntoElement {
+    let CronDialog::Logs {
+        job_id,
+        job_name,
+        items,
+        selected,
+        loading,
+        error,
+        outcome,
+    } = dialog
+    else {
+        unreachable!();
+    };
     let st_closer = state.clone();
     let on_close = Rc::new(move || st_closer.dialog.set(None));
     let st_close = on_close.clone();
@@ -1551,6 +1626,7 @@ fn logs_dialog(
     let st_refresh = state.clone();
     let name_refresh = job_name.clone();
     let name_run = job_name.clone();
+    let refresh_outcome = outcome.clone();
     let selected_log = computed(move || {
         let cur = selected.get();
         items.get().into_iter().find(|log| Some(log.id) == cur)
@@ -1560,6 +1636,7 @@ fn logs_dialog(
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
+        .child(outcome.map(|(tone, message)| inline_alert(message, move || tone)))
         .child(when(
             move || error.get().is_some(),
             move || {
@@ -1577,16 +1654,18 @@ fn logs_dialog(
                 .justify_between()
                 .flex_wrap()
                 .gap(px(8.0))
-                .child(td_muted(nsh_core::t!(
-                    "cron.log_run_count",
-                    n = items.get().len()
-                )))
+                .child(td_muted(move || {
+                    nsh_core::t!("cron.log_run_count", n = items.with(Vec::len))
+                }))
                 .child(button_secondary_state(
                     nsh_core::t!("cron.button_refresh").to_string(),
                     move || loading.get(),
                     move || {
                         let name = name_refresh.clone();
-                        spawn(load_logs(st_refresh.clone(), job_id, name));
+                        crate::spawn_root(
+                            st_refresh.owner,
+                            load_logs(st_refresh.clone(), job_id, name, refresh_outcome.clone()),
+                        );
                     },
                 )),
         )
@@ -1629,12 +1708,11 @@ fn logs_dialog(
                     },
                 ))),
         )
+        .child(when(loading, || {
+            loading_state(nsh_core::t!("cron.loading"))
+        }))
         .child(when(
-            move || loading.get(),
-            move || td_muted(nsh_core::t!("cron.loading")),
-        ))
-        .child(when(
-            move || !loading.get() && items.get().is_empty(),
+            move || !loading.get() && error.with(Option::is_none) && items.with(Vec::is_empty),
             move || {
                 empty_state(
                     nsh_core::t!("cron.no_logs"),
@@ -1727,15 +1805,12 @@ fn logs_dialog(
         .child(button_secondary(
             nsh_core::t!("cron.action_run").to_string(),
             move || {
-                let s = st_reload.clone();
-                spawn(run_now(
-                    s,
-                    ManagedJob {
-                        id: job_id,
-                        name: name_run.to_string(),
-                        ..Default::default()
-                    },
-                ));
+                st_reload.confirm_error.set(None);
+                st_reload.dialog.set(Some(CronDialog::Run(ManagedJob {
+                    id: job_id,
+                    name: name_run.to_string(),
+                    ..Default::default()
+                })));
             },
         ))
         .child(button_secondary(
@@ -1753,83 +1828,79 @@ fn logs_dialog(
     )
 }
 
-fn delete_dialog(state: CronState, job: ManagedJob) -> impl IntoElement {
-    let st_closer = state.clone();
-    let on_close = Rc::new(move || st_closer.dialog.set(None));
-    let cancel = on_close.clone();
-    let st_del = state.clone();
-    let body = view().w_full().flex_col().gap(px(SECTION_GAP)).child(
-        text(nsh_core::t!("cron.delete_detail", name = job.name.clone()))
-            .max_w_full()
-            .text_size(px(13.0))
-            .line_height(px(20.0))
-            .text_color(move || theme().foreground),
-    );
+fn confirm_dialog(
+    state: &CronState,
+    title: String,
+    detail: String,
+    label: String,
+    busy: Signal<bool>,
+    submit: impl Fn() + Clone + 'static,
+) -> AnyElement {
+    let dialog = state.dialog;
+    let error = state.confirm_error;
+    let close = move || {
+        if !busy.get_untracked() {
+            dialog.set(None);
+        }
+    };
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(
+            text(detail)
+                .text_size(px(13.0))
+                .text_color(move || theme().foreground),
+        )
+        .child(dynamic(move || {
+            error
+                .get()
+                .map(|reason| inline_alert(reason, || Tone::Danger))
+        }));
     let footer = actions()
-        .child(button_secondary(
-            nsh_core::t!("cron.form_cancel").to_string(),
-            move || cancel(),
+        .child(button_secondary_state(
+            nsh_core::t!("cron.form_cancel"),
+            move || busy.get(),
+            close,
         ))
-        .child(button_danger(
-            nsh_core::t!("cron.action_delete").to_string(),
-            move || {
-                spawn(delete_job(st_del.clone(), job.clone()));
-            },
-        ));
-    modal_frame(
-        ModalFrame::new(nsh_core::t!("cron.dialog_delete"), 440.0, on_close, body).footer(footer),
-    )
+        .child(danger_confirm_button(label, busy, submit));
+    modal_frame(ModalFrame::new(title, 460.0, Rc::new(close), body).footer(footer)).into_element()
 }
 
 pub fn cron_overlays(state: CronState) -> View {
     let dialog = state.dialog;
-    let toast = state.toast;
-    let toast_box = when(
-        move || toast.get().is_some(),
-        move || {
-            view().w_full().flex_row().justify_end().child(
-                button()
-                    .max_w(move || px(520.0_f32.min((window().width.0 - 32.0).max(200.0))))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(move || theme().card)
-                    .border_1()
-                    .border_color(move || theme().border)
-                    .on_press(move || toast.set(None))
-                    .child(
-                        text(move || toast.get().map(|t| t.to_string()).unwrap_or_default())
-                            .text_size(px(12.0))
-                            .text_color(move || theme().foreground),
-                    ),
-            )
-        },
-    );
-    let dialog_box = dynamic(move || match dialog.get() {
-        Some(CronDialog::Form(form)) => Some(form_dialog(state.clone(), form).into_element()),
-        Some(CronDialog::Logs {
-            job_id,
-            job_name,
-            items,
-            selected,
-            loading,
-            error,
-        }) => Some(
-            logs_dialog(
-                state.clone(),
-                job_id,
-                job_name,
-                items,
-                selected,
-                loading,
-                error,
-            )
-            .into_element(),
-        ),
-        Some(CronDialog::Delete(job)) => Some(delete_dialog(state.clone(), job).into_element()),
-        None => None,
-    });
-    view().flex_col().child(toast_box).child(dialog_box)
+    view().flex_col().child(dynamic(move || {
+        let submit = state.clone();
+        match dialog.get()? {
+            CronDialog::Form(form) => Some(form_dialog(state.clone(), form).into_element()),
+            logs @ CronDialog::Logs { .. } => Some(logs_dialog(state.clone(), logs).into_element()),
+            CronDialog::Delete(job) => Some(confirm_dialog(
+                &state,
+                nsh_core::t!("cron.dialog_delete"),
+                nsh_core::t!("cron.delete_detail", name = job.name),
+                nsh_core::t!("cron.action_delete"),
+                state.busy,
+                move || crate::spawn_root(submit.owner, delete_job(submit.clone(), job.clone())),
+            )),
+            CronDialog::Run(job) => Some(confirm_dialog(
+                &state,
+                nsh_core::t!("cron.action_run"),
+                nsh_core::t!("system5_cron_run_impact", name = job.name),
+                nsh_core::t!("cron.action_run"),
+                state.busy,
+                move || crate::spawn_root(submit.owner, run_now(submit.clone(), job.clone())),
+            )),
+            CronDialog::SaveCrontab => Some(confirm_dialog(
+                &state,
+                nsh_core::t!("cron.raw_save"),
+                nsh_core::t!("system5_cron_save_impact"),
+                nsh_core::t!("cron.raw_save"),
+                state.crontab_busy,
+                move || crate::spawn_root(submit.owner, save_crontab(submit.clone())),
+            )),
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -1921,6 +1992,28 @@ mod tests {
         let restored = core.commit().unwrap().items;
         known.extend(restored.iter().cloned());
         assert!(has(&restored, "cleanup-cache"));
+        press(&mut core, &known, "cron.action_run");
+        let confirmation = core.commit().unwrap().items;
+        assert!(has(&confirmation, "system5_cron_run_impact"));
+        let dialog = confirmation
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Events { id, events }
+                    if events.contains(nsh_core::EventKind::RequestClose) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("run confirmation can be cancelled");
+        core.component_event(
+            dialog,
+            nsh_core::EventKind::RequestClose,
+            &nsh_core::EventPayload::None,
+        );
+        core.commit();
+        assert!(!core.listens(dialog, nsh_core::EventKind::RequestClose));
+
         press(&mut core, &known, "cron.button_new");
         let changes = core.commit().unwrap().items;
         assert!(has(&changes, "cron.dialog_new"));

@@ -34,6 +34,10 @@ pub(super) struct SearchState {
 }
 
 impl SearchState {
+    pub(super) fn is_open(self) -> bool {
+        self.open.get_untracked()
+    }
+
     pub(super) fn new() -> Self {
         Self {
             open: signal(false),

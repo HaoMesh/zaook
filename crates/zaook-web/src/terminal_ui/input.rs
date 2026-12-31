@@ -1,8 +1,13 @@
 use super::*;
+use crate::process_ui::danger_confirm_button;
+use crate::ui::{ModalFrame, modal_frame};
 
 #[derive(PartialEq)]
 pub(super) enum Confirm {
-    Close(Id, usize),
+    Close {
+        tab: Id,
+        pane: Option<Id>,
+    },
     Paste {
         targets: Vec<(Id, String)>,
         data: String,
@@ -115,34 +120,34 @@ impl TerminalState {
         if targets.is_empty() {
             self.error(t!("terminal_ui.no_target"));
         } else if multiline(data) {
+            self.confirm_error.set(None);
             self.confirm.set(Some(Rc::new(Confirm::Paste {
                 targets: ids(&targets),
                 data: data.to_owned(),
             })));
-        } else {
-            self.deliver(&targets, data);
+        } else if self.deliver(&targets, data) < targets.len() {
+            self.error(t!("terminal_ui.disconnected"));
         }
     }
 
-    fn deliver(&self, targets: &[Rc<Pane>], data: &str) {
+    fn deliver(&self, targets: &[Rc<Pane>], data: &str) -> usize {
         // 广播时全局历史只记录一份；各窗格可以有各自尚未提交的行前缀。
-        let mut first = true;
+        let mut sent = 0;
         for p in targets {
             if p.send(data.as_bytes()) {
                 capture(&mut p.typed.borrow_mut(), data, |line| {
                     if !super::text::rememberable(&line) {
                         return;
                     }
-                    if first {
+                    if sent == 0 {
                         self.history.update(|v| remember(v, line.clone(), 100));
                     }
                     p.history.update(|v| remember(v, line, 200));
                 });
-                first = false;
-            } else {
-                self.error(t!("terminal_ui.disconnected"));
+                sent += 1;
             }
         }
+        sent
     }
 
     pub(super) fn command(&self, command: &str, run: bool) {
@@ -172,51 +177,64 @@ fn ids(targets: &[Rc<Pane>]) -> Vec<(Id, String)> {
 
 pub(super) fn dialogs(state: State) -> AnyElement {
     let confirm = state.confirm;
+    let busy = state.confirm_busy;
+    let error = state.confirm_error;
     dynamic(move || {
         let question = confirm.get()?;
         let accept = state.clone();
-        let on_close: Rc<dyn Fn()> = Rc::new(move || confirm.set(None));
-        match question.as_ref() {
-            Confirm::Close(id, count) => {
-                let id = *id;
-                let count = *count;
-                let body = view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        text(t!("terminal_ui.close_warning", count = count))
-                            .text_size(px(13.0))
-                            .line_height(px(20.0))
-                            .text_color(move || theme().muted_foreground),
-                    );
-                let cancel_close = on_close.clone();
-                let danger_close = on_close.clone();
-                let footer = view()
-                    .w_full()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(action(t!("terminal_ui.cancel"), move || cancel_close()))
-                    .child(button_danger(t!("terminal_ui.close_tab"), move || {
-                        danger_close();
-                        accept.close_tab(id);
-                    }));
-                Some(
-                    modal_frame(
-                        ModalFrame::new(t!("terminal_ui.close_tab"), 560.0, on_close, body)
-                            .footer(footer),
-                    )
-                    .into_element(),
-                )
+        let cancel = move || {
+            if !busy.get_untracked() {
+                confirm.set(None);
+            }
+        };
+        let buttons = row()
+            .w_full()
+            .flex_wrap()
+            .justify_end()
+            .child(button_secondary_state(
+                t!("terminal_ui.cancel"),
+                move || busy.get(),
+                cancel,
+            ));
+        let (title, body, footer) = match question.as_ref() {
+            &Confirm::Close { tab, pane } => {
+                let title = if pane.is_some() {
+                    t!("terminal_ui.close_pane")
+                } else {
+                    t!("terminal_ui.close_tab")
+                };
+                let count_state = state.clone();
+                let body = view().flex_col().gap(px(8.0)).child(
+                    text(move || {
+                        if let Some(id) = pane {
+                            t!("system5_terminal_close_pane_impact", id = id)
+                        } else {
+                            count_state.revision.get();
+                            let count = count_state
+                                .tabs
+                                .borrow()
+                                .iter()
+                                .find(|item| item.id == tab)
+                                .map_or(0, |item| item.panes.len());
+                            t!("terminal_ui.close_warning", count = count)
+                        }
+                    })
+                    .text_size(px(13.0)),
+                );
+                let footer = buttons.child(danger_confirm_button(title.clone(), busy, move || {
+                    accept.close_sessions(tab, pane)
+                }));
+                (title, body, footer)
             }
             Confirm::Paste { targets, data } => {
                 let (preview, clipped) = preview(data);
                 let send = question.clone();
-                let mut details = view().flex_col().gap(px(5.0));
+                let mut details = view()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(inline_alert(t!("system5_terminal_paste_impact"), || {
+                        Tone::Warning
+                    }));
                 for pane in state.targets() {
                     details = details.child(hint(format!(
                         "#{} · {} · {}",
@@ -241,48 +259,63 @@ pub(super) fn dialogs(state: State) -> AnyElement {
                     .w_full()
                     .min_w(px(0.0))
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .child(status_badge(
                         t!("terminal_ui.targets", count = targets.len()),
                         || Tone::Warning,
                     ))
-                    .child(details);
-                let cancel_paste = on_close.clone();
-                let close_send = on_close.clone();
-                let footer = view()
-                    .w_full()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(action(t!("terminal_ui.cancel"), move || cancel_paste()))
-                    .child(button_primary(t!("terminal_ui.send"), move || {
-                        if !accept.keyboard_enabled.get_untracked() {
-                            return;
-                        }
-                        close_send();
-                        if let Confirm::Paste { targets, data } = send.as_ref() {
-                            let ready = accept.targets();
-                            if ids(&ready) != *targets {
-                                accept.error(t!("terminal_ui.targets_changed"));
-                                return;
+                    .child(
+                        scroll()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .h(move || px((window().height.0 * 0.5).min(390.0)))
+                            .child(details),
+                    );
+                let keyboard_enabled = state.keyboard_enabled;
+                let footer = buttons.child(when(
+                    move || error.with(Option::is_none) && keyboard_enabled.get(),
+                    move || {
+                        let accept = accept.clone();
+                        let send = send.clone();
+                        button_danger(t!("terminal_ui.send"), move || {
+                            if let Confirm::Paste { targets, data } = send.as_ref() {
+                                let ready = accept.targets();
+                                if ids(&ready) != *targets {
+                                    error.set(Some(t!("terminal_ui.targets_changed")));
+                                    return;
+                                }
+                                let sent = accept.deliver(&ready, data);
+                                if sent != ready.len() {
+                                    error.set(Some(t!(
+                                        "system5_terminal_paste_failed",
+                                        sent = sent,
+                                        count = ready.len()
+                                    )));
+                                    return;
+                                }
+                                cancel();
+                                accept.notice.set(Some((
+                                    Tone::Success,
+                                    t!("system5_terminal_paste_sent", count = sent),
+                                )));
+                                if let Some(pane) = accept.current() {
+                                    pane.focus();
+                                }
                             }
-                            accept.deliver(&ready, data);
-                            if let Some(pane) = accept.current() {
-                                pane.focus();
-                            }
-                        }
-                    }));
-                Some(
-                    modal_frame(
-                        ModalFrame::new(t!("terminal_ui.paste_title"), 560.0, on_close, body)
-                            .footer(footer),
-                    )
-                    .into_element(),
-                )
+                        })
+                    },
+                ));
+                (t!("terminal_ui.paste_title"), body, footer)
             }
-        }
+        };
+        let body = body.child(dynamic(move || {
+            error
+                .get()
+                .map(|reason| inline_alert(reason, || Tone::Danger))
+        }));
+        Some(modal_frame(
+            ModalFrame::new(title, 560.0, Rc::new(cancel), body).footer(footer),
+        ))
     })
 }
 
