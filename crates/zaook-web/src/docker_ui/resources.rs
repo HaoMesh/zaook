@@ -179,16 +179,23 @@ pub(super) fn images_view(state: DockerState) -> View {
         .child(dynamic(move || {
             let list = images.get();
             if !loaded.get() && loading.get() {
-                return text(t!("docker_ui.loading"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
-                    .into_element();
+                return crate::ui_layout::loading_state(t!("docker_ui.loading")).into_element();
             }
             if list.is_empty() {
-                return text(t!("docker_ui.images_empty"))
-                    .text_size(px(13.0))
-                    .text_color(move || theme().muted_foreground)
-                    .into_element();
+                let st = st_list.clone();
+                return crate::ui_layout::empty_state(
+                    t!("docker_ui.images_empty"),
+                    Some(t!("system3_docker_images_empty").to_string()),
+                    Some(
+                        small_btn(
+                            t!("docker_ui.refresh"),
+                            move || loading.get() || busy.get(),
+                            move || st.load_tab(DockerTab::Images, false),
+                        )
+                        .into_element(),
+                    ),
+                )
+                .into_element();
             }
             let mut col = view().w_full().flex_col();
             for img in list {
@@ -363,16 +370,23 @@ pub(super) fn networks_view(state: DockerState) -> View {
         .child(dynamic(move || {
             let list = networks.get();
             if !loaded.get() && loading.get() {
-                return text(t!("docker_ui.loading"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
-                    .into_element();
+                return crate::ui_layout::loading_state(t!("docker_ui.loading")).into_element();
             }
             if list.is_empty() {
-                return text(t!("docker_ui.networks_empty"))
-                    .text_size(px(13.0))
-                    .text_color(move || theme().muted_foreground)
-                    .into_element();
+                let st = st_list.clone();
+                return crate::ui_layout::empty_state(
+                    t!("docker_ui.networks_empty"),
+                    Some(t!("system3_docker_networks_empty").to_string()),
+                    Some(
+                        small_btn(
+                            t!("docker_ui.refresh"),
+                            move || loading.get() || busy.get(),
+                            move || st.load_tab(DockerTab::Networks, false),
+                        )
+                        .into_element(),
+                    ),
+                )
+                .into_element();
             }
             let mut col = view().w_full().flex_col();
             for net in list {
@@ -542,16 +556,23 @@ pub(super) fn volumes_view(state: DockerState) -> View {
         .child(dynamic(move || {
             let list = volumes.get();
             if !loaded.get() && loading.get() {
-                return text(t!("docker_ui.loading"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
-                    .into_element();
+                return crate::ui_layout::loading_state(t!("docker_ui.loading")).into_element();
             }
             if list.is_empty() {
-                return text(t!("docker_ui.volumes_empty"))
-                    .text_size(px(13.0))
-                    .text_color(move || theme().muted_foreground)
-                    .into_element();
+                let st = st_list.clone();
+                return crate::ui_layout::empty_state(
+                    t!("docker_ui.volumes_empty"),
+                    Some(t!("system3_docker_volumes_empty").to_string()),
+                    Some(
+                        small_btn(
+                            t!("docker_ui.refresh"),
+                            move || loading.get() || busy.get(),
+                            move || st.load_tab(DockerTab::Volumes, false),
+                        )
+                        .into_element(),
+                    ),
+                )
+                .into_element();
             }
             let mut col = view().w_full().flex_col();
             for vol in list {

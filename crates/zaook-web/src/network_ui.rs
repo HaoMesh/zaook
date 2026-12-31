@@ -13,8 +13,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::ui::{
-    Tone, button_primary_state, button_secondary_state, card, filter_chip, inline_alert, modal,
-    status_badge, text_field, tone_fg,
+    ModalFrame, Tone, button_danger, button_primary_state, button_secondary_state, card,
+    filter_chip, inline_alert, modal_frame, status_badge, text_field, tone_fg,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -1051,6 +1051,7 @@ fn interfaces_view(state: NetState) -> View {
     let interfaces = state.interfaces;
     let traffic = state.traffic;
     let loading = state.tab_loading;
+    let st_empty = state.clone();
     view()
         .w_full()
         .min_w(px(0.0))
@@ -1058,11 +1059,19 @@ fn interfaces_view(state: NetState) -> View {
         .gap(px(10.0))
         .child(when(
             move || interfaces.with(Vec::is_empty) && !loading.get(),
-            || {
-                view().py(px(14.0)).child(
-                    text(t!("network_ui.empty_interfaces"))
-                        .text_size(px(13.0))
-                        .text_color(move || theme().muted_foreground),
+            move || {
+                let st = st_empty.clone();
+                crate::ui_layout::empty_state(
+                    t!("network_ui.empty_interfaces"),
+                    Some(t!("system3_net_ifaces_empty").to_string()),
+                    Some(
+                        button_secondary_state(
+                            t!("network_ui.refresh"),
+                            || false,
+                            move || st.load_tab(NetTab::Interfaces, false),
+                        )
+                        .into_element(),
+                    ),
                 )
             },
         ))
@@ -1196,6 +1205,7 @@ fn interfaces_view(state: NetState) -> View {
 fn routes_view(state: NetState) -> View {
     let routes = state.routes;
     let loading = state.tab_loading;
+    let st_empty = state.clone();
     view()
         .w_full()
         .min_w(px(0.0))
@@ -1330,11 +1340,19 @@ fn routes_view(state: NetState) -> View {
         )
         .child(when(
             move || routes.with(Vec::is_empty) && !loading.get(),
-            || {
-                view().py(px(14.0)).child(
-                    text(t!("network_ui.empty_routes"))
-                        .text_size(px(13.0))
-                        .text_color(move || theme().muted_foreground),
+            move || {
+                let st = st_empty.clone();
+                crate::ui_layout::empty_state(
+                    t!("network_ui.empty_routes"),
+                    Some(t!("system3_net_routes_empty").to_string()),
+                    Some(
+                        button_secondary_state(
+                            t!("network_ui.refresh"),
+                            || false,
+                            move || st.load_tab(NetTab::Routes, false),
+                        )
+                        .into_element(),
+                    ),
                 )
             },
         ))
@@ -1388,6 +1406,7 @@ fn connections_view(state: NetState) -> View {
     let conn_query = state.conn_query;
     let connections = state.connections;
     let loading = state.tab_loading;
+    let st_empty = state.clone();
 
     let filtered_connections = move || {
         let q = conn_query.get().trim().to_lowercase();
@@ -1667,16 +1686,37 @@ fn connections_view(state: NetState) -> View {
         .child(when(
             move || !loading.get() && filtered_connections().is_empty(),
             move || {
-                view().py(px(14.0)).child(
-                    text(move || {
-                        if conn_query.with(|q| !q.trim().is_empty()) {
-                            t!("network_ui.conn_filter_empty")
-                        } else {
-                            t!("network_ui.empty_connections")
-                        }
-                    })
-                    .text_size(px(13.0))
-                    .text_color(move || theme().muted_foreground),
+                let filtered = conn_query.with(|q| !q.trim().is_empty());
+                let st = st_empty.clone();
+                crate::ui_layout::empty_state(
+                    if filtered {
+                        t!("network_ui.conn_filter_empty")
+                    } else {
+                        t!("network_ui.empty_connections")
+                    },
+                    Some(if filtered {
+                        t!("system3_net_conn_filter_empty").to_string()
+                    } else {
+                        t!("system3_net_conn_empty").to_string()
+                    }),
+                    Some(
+                        button_secondary_state(
+                            if filtered {
+                                t!("network_ui.conn_filter_clear")
+                            } else {
+                                t!("network_ui.refresh")
+                            },
+                            || false,
+                            move || {
+                                if filtered {
+                                    st.conn_query.set(String::new());
+                                } else {
+                                    st.load_tab(NetTab::Connections, false);
+                                }
+                            },
+                        )
+                        .into_element(),
+                    ),
                 )
             },
         ))
@@ -1844,6 +1884,7 @@ fn firewall_view(state: NetState) -> View {
     let loading = state.tab_loading;
     let rule_query = state.rule_query;
     let rule_chain = state.rule_chain;
+    let st_fw_empty = state.clone();
     let st_oc = state.clone();
     let st_del = state.clone();
     let st_disable = state.clone();
@@ -2192,18 +2233,12 @@ fn firewall_view(state: NetState) -> View {
                         rows.push(row.into_element());
                     }
                     if rows.is_empty() {
-                        view()
-                            .w_full()
-                            .py(px(14.0))
-                            .px(px(12.0))
-                            .rounded(px(8.0))
-                            .bg(move || theme().muted)
-                            .child(
-                                text(t!("network_ui.fw_filter_empty"))
-                                    .text_size(px(13.0))
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                            .into_element()
+                        crate::ui_layout::empty_state(
+                            t!("network_ui.fw_filter_empty"),
+                            Some(t!("system3_net_fw_filter_empty").to_string()),
+                            None,
+                        )
+                        .into_element()
                     } else {
                         view().w_full().flex_col().children(rows).into_element()
                     }
@@ -2211,13 +2246,11 @@ fn firewall_view(state: NetState) -> View {
 
                 col = col.child(rules_card);
             } else if active {
-                col = col.child(
-                    card().w_full().child(
-                        text(t!("network_ui.fw_no_rules"))
-                            .text_size(px(13.0))
-                            .text_color(move || theme().muted_foreground),
-                    ),
-                );
+                col = col.child(card().w_full().child(crate::ui_layout::empty_state(
+                    t!("network_ui.fw_no_rules"),
+                    Some(t!("system3_net_fw_no_rules").to_string()),
+                    None,
+                )));
             }
 
             if let Some(raw) = raw
@@ -2249,12 +2282,23 @@ fn firewall_view(state: NetState) -> View {
             col.into_element()
         }))
         .child(when(
-            move || firewall.with(Option::is_none) && !loading.get(),
-            || {
-                view().py(px(14.0)).child(
-                    text(t!("network_ui.loading"))
-                        .text_size(px(13.0))
-                        .text_color(move || theme().muted_foreground),
+            move || firewall.with(Option::is_none),
+            move || {
+                if loading.get() {
+                    return crate::ui_layout::loading_state(t!("network_ui.loading"));
+                }
+                let st = st_fw_empty.clone();
+                crate::ui_layout::empty_state(
+                    t!("system3_net_fw_empty"),
+                    Some(t!("system3_net_fw_empty_desc").to_string()),
+                    Some(
+                        button_secondary_state(
+                            t!("network_ui.refresh"),
+                            || false,
+                            move || st.load_tab(NetTab::Firewall, false),
+                        )
+                        .into_element(),
+                    ),
                 )
             },
         ))
@@ -2292,15 +2336,11 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                 let st_p = st_proto.clone();
                 let st_port = rule_port;
                 let port_bind = st_port;
-                let content = card()
+                let content = view()
                     .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
                     .gap(px(10.0))
-                    .child(
-                        text(t!("network_ui.rule_title"))
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().card_foreground),
-                    )
                     .child(
                         view()
                             .w_full()
@@ -2452,20 +2492,25 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                                 },
                             )),
                     );
-                modal(520.0, content, {
+                let on_close: Rc<dyn Fn()> = {
                     let st = st_cancel.clone();
-                    move || {
-                        if !busy.get() {
+                    Rc::new(move || {
+                        if !busy.get_untracked() {
                             st.close_modal();
                         }
-                    }
-                })
+                    })
+                };
+                modal_frame(
+                    ModalFrame::new(t!("network_ui.rule_title"), 520.0, on_close, content)
+                        .subtitle(t!("system3_net_fw_form_subtitle")),
+                )
                 .into_element()
             } else {
                 let is_service = kind.as_ref() == "service";
                 let is_enable = kind.as_ref() == "enable";
                 let is_disable = kind.as_ref() == "disable";
                 let del_id = kind.strip_prefix("delete:").map(str::to_string);
+                let danger = is_disable || del_id.is_some();
                 let title = if is_service {
                     t!("network_ui.fw_add_service").to_string()
                 } else if is_enable {
@@ -2492,16 +2537,15 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                     )
                     .to_string()
                 };
-                let st_confirm_btn = st_confirm.clone();
-                let content = card()
+                let st_danger_btn = st_confirm.clone();
+                let content = view()
                     .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
                     .gap(px(10.0))
-                    .child(
-                        text(title)
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().card_foreground),
-                    )
+                    .child(when(danger, || {
+                        status_badge(t!("chrome2_command_danger"), || Tone::Danger)
+                    }))
                     .child(
                         text(body)
                             .text_size(px(13.0))
@@ -2556,30 +2600,46 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                                     move || st.close_modal()
                                 },
                             ))
-                            .child(button_primary_state(
-                                t!("network_ui.confirm"),
-                                move || busy.get() || (is_service && invalid_service()),
-                                move || {
-                                    if is_service {
-                                        st_confirm_btn.submit_service();
-                                    } else if is_enable {
-                                        st_confirm_btn.submit_simple("enable", None);
-                                    } else if is_disable {
-                                        st_confirm_btn.submit_simple("disable", None);
-                                    } else if let Some(id) = del_id.clone() {
-                                        st_confirm_btn.submit_simple("delete", Some(id));
+                            .child({
+                                let submit = {
+                                    let st = st_danger_btn.clone();
+                                    let del_id = del_id.clone();
+                                    move || {
+                                        if is_service {
+                                            st.submit_service();
+                                        } else if is_enable {
+                                            st.submit_simple("enable", None);
+                                        } else if is_disable {
+                                            st.submit_simple("disable", None);
+                                        } else if let Some(id) = del_id.clone() {
+                                            st.submit_simple("delete", Some(id));
+                                        }
                                     }
-                                },
-                            )),
+                                };
+                                if danger {
+                                    button_danger(t!("network_ui.confirm"), submit).into_element()
+                                } else {
+                                    button_primary_state(
+                                        t!("network_ui.confirm"),
+                                        move || busy.get() || (is_service && invalid_service()),
+                                        submit,
+                                    )
+                                    .into_element()
+                                }
+                            }),
                     );
-                modal(460.0, content, {
+                let on_close: Rc<dyn Fn()> = {
                     let st = st_cancel.clone();
-                    move || {
-                        if !busy.get() {
+                    Rc::new(move || {
+                        if !busy.get_untracked() {
                             st.close_modal();
                         }
-                    }
-                })
+                    })
+                };
+                modal_frame(
+                    ModalFrame::new(title, 460.0, on_close, content)
+                        .subtitle(t!("system3_net_fw_confirm_subtitle")),
+                )
                 .into_element()
             }
         },

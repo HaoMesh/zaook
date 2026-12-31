@@ -22,8 +22,8 @@ use serde_json::json;
 use crate::icons::{Icon, icon};
 use crate::monitor::fmt_bytes;
 use crate::ui::{
-    Tone, button_secondary, button_secondary_state, card, inline_alert, modal, status_badge,
-    text_field,
+    ModalFrame, Tone, button_secondary, button_secondary_state, card, inline_alert, modal_frame,
+    status_badge, text_field,
 };
 
 /// 自动轮询间隔。
@@ -1150,12 +1150,6 @@ fn th_flex(label: &'static str) -> impl IntoElement {
         .text_color(move || theme().muted_foreground)
 }
 
-fn empty_hint(message: &'static str) -> impl IntoElement {
-    text(message)
-        .text_size(px(12.0))
-        .text_color(move || theme().muted_foreground)
-}
-
 fn small_button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
     button()
         .h(px(26.0))
@@ -1221,12 +1215,13 @@ fn row_signal_button(
 }
 
 fn danger_confirm_button(
+    label: &'static str,
     disabled: impl Fn() -> bool + Copy + 'static,
     press: impl Fn() + 'static,
 ) -> impl IntoElement {
     button()
-        .h(px(34.0))
-        .px(px(14.0))
+        .h(px(30.0))
+        .px(px(12.0))
         .flex_row()
         .items_center()
         .justify_center()
@@ -1238,8 +1233,8 @@ fn danger_confirm_button(
         .disabled_style(|s| s.opacity(0.5))
         .on_press(press)
         .child(
-            text("确认终止")
-                .text_size(px(13.0))
+            text(label)
+                .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     theme()
@@ -1724,21 +1719,13 @@ fn process_row(state: ProcessState, item: ReadSignal<ProcessRow>) -> impl IntoEl
 
 fn processes_panel(state: ProcessState) -> impl IntoElement {
     let st_rows = state.clone();
+    let st_refresh = state.clone();
+    let st_clear = state.clone();
     let procs = state.procs;
     let search = state.search;
     let sort = state.sort;
     let error = state.proc_error;
     let loaded = state.procs_loaded;
-
-    let rows = each(
-        move || {
-            let query = search.get();
-            let key = sort.get();
-            procs.with(|list| process_rows(list, &query, key))
-        },
-        |row: &ProcessRow| row.info.pid,
-        move |item, _index| process_row(st_rows.clone(), item),
-    );
 
     card()
         .child(processes_toolbar(state))
@@ -1756,25 +1743,76 @@ fn processes_panel(state: ProcessState) -> impl IntoElement {
                 )
             },
         ))
-        .child(
-            scroll().horizontal().w_full().min_w(px(0.0)).child(
-                view()
-                    .w_full()
-                    .min_w(px(PROCESS_MIN_WIDTH))
-                    .flex_col()
-                    .child(process_table_header())
-                    .child(
-                        scroll()
-                            .w_full()
-                            .h(px(430.0))
-                            .child(view().w_full().flex_col().child(rows)),
-                    ),
-            ),
-        )
-        .child(when(
-            move || loaded.get() && error.with(Option::is_none) && procs.with(Vec::is_empty),
-            move || empty_hint("没有符合条件的进程"),
-        ))
+        .child(dynamic(move || {
+            if !loaded.get() && error.with(Option::is_none) {
+                return crate::ui_layout::loading_state("正在加载进程列表…").into_element();
+            }
+            if loaded.get() && error.with(Option::is_none) {
+                let query = search.get();
+                let empty = procs.with(|list| process_rows(list, &query, sort.get()).is_empty());
+                if empty {
+                    let filtered = !query.trim().is_empty();
+                    let title = if filtered {
+                        "没有符合条件的进程"
+                    } else {
+                        "未读取到进程"
+                    };
+                    let desc = if filtered {
+                        format!(
+                            "没有匹配「{}」的进程，请调整或清除过滤条件后重试。",
+                            query.trim()
+                        )
+                    } else {
+                        "系统当前没有可显示的进程，可稍后刷新重试。".to_string()
+                    };
+                    let action = if filtered {
+                        let st = st_clear.clone();
+                        button_secondary("清除过滤".to_string(), move || {
+                            st.search.set(String::new());
+                            st.highlight.set(None);
+                            st.load_processes(false);
+                        })
+                        .into_element()
+                    } else {
+                        let st = st_refresh.clone();
+                        button_secondary("刷新进程".to_string(), move || {
+                            st.load_processes(false);
+                        })
+                        .into_element()
+                    };
+                    return crate::ui_layout::empty_state(
+                        SharedString::from(title),
+                        Some(desc),
+                        Some(action),
+                    )
+                    .into_element();
+                }
+            }
+            let st_rows = st_rows.clone();
+            scroll()
+                .horizontal()
+                .w_full()
+                .min_w(px(0.0))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(PROCESS_MIN_WIDTH))
+                        .flex_col()
+                        .child(process_table_header())
+                        .child(scroll().w_full().h(px(430.0)).child(
+                            view().w_full().flex_col().child(each(
+                                move || {
+                                    let query = search.get();
+                                    let key = sort.get();
+                                    procs.with(|list| process_rows(list, &query, key))
+                                },
+                                |row: &ProcessRow| row.info.pid,
+                                move |item, _index| process_row(st_rows.clone(), item),
+                            )),
+                        )),
+                )
+                .into_element()
+        }))
 }
 
 fn ports_toolbar(state: ProcessState) -> impl IntoElement {
@@ -1956,26 +1994,12 @@ fn port_row(state: ProcessState, item: ReadSignal<Rc<PortInfo>>) -> impl IntoEle
 
 fn ports_panel(state: ProcessState) -> impl IntoElement {
     let st_rows = state.clone();
+    let st_refresh = state.clone();
+    let st_clear = state.clone();
     let ports = state.ports;
     let filter = state.port_filter;
     let error = state.port_error;
     let loaded = state.ports_loaded;
-
-    let rows = each(
-        move || {
-            let query = filter.get();
-            ports.with(|list| filter_ports(list, &query))
-        },
-        |port: &Rc<PortInfo>| {
-            (
-                port.proto.clone(),
-                port.address.clone(),
-                port.port,
-                port.inode,
-            )
-        },
-        move |item, _index| port_row(st_rows.clone(), item),
-    );
 
     card()
         .child(ports_toolbar(state))
@@ -1993,25 +2017,76 @@ fn ports_panel(state: ProcessState) -> impl IntoElement {
                 )
             },
         ))
-        .child(
-            scroll().horizontal().w_full().min_w(px(0.0)).child(
-                view()
-                    .w_full()
-                    .min_w(px(PORT_MIN_WIDTH))
-                    .flex_col()
-                    .child(port_table_header())
-                    .child(
-                        scroll()
-                            .w_full()
-                            .h(px(430.0))
-                            .child(view().w_full().flex_col().child(rows)),
+        .child(dynamic(move || {
+            if !loaded.get() && error.with(Option::is_none) {
+                return crate::ui_layout::loading_state("正在加载端口占用…").into_element();
+            }
+            if loaded.get() && error.with(Option::is_none) && ports.with(Vec::is_empty) {
+                let st_refresh = st_refresh.clone();
+                return crate::ui_layout::empty_state(
+                    SharedString::from("暂无端口占用记录"),
+                    Some("当前系统没有可读取的监听或已建立端口；可刷新重新检测。".to_string()),
+                    Some(
+                        button_secondary("刷新端口".to_string(), move || {
+                            st_refresh.load_ports(false);
+                        })
+                        .into_element(),
                     ),
-            ),
-        )
-        .child(when(
-            move || loaded.get() && error.with(Option::is_none) && ports.with(Vec::is_empty),
-            move || empty_hint("暂无端口占用记录"),
-        ))
+                )
+                .into_element();
+            }
+            if loaded.get() && error.with(Option::is_none) {
+                let query = filter.get();
+                let empty = ports.with(|list| filter_ports(list, &query).is_empty());
+                if empty {
+                    let st_clear = st_clear.clone();
+                    return crate::ui_layout::empty_state(
+                        SharedString::from("没有符合条件的端口"),
+                        Some(format!(
+                            "没有匹配「{}」的端口记录，请调整或清除过滤条件后重试。",
+                            query.trim()
+                        )),
+                        Some(
+                            button_secondary("清除过滤".to_string(), move || {
+                                st_clear.port_filter.set(String::new());
+                            })
+                            .into_element(),
+                        ),
+                    )
+                    .into_element();
+                }
+            }
+            let st_rows = st_rows.clone();
+            scroll()
+                .horizontal()
+                .w_full()
+                .min_w(px(0.0))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(PORT_MIN_WIDTH))
+                        .flex_col()
+                        .child(port_table_header())
+                        .child(scroll().w_full().h(px(430.0)).child(
+                            view().w_full().flex_col().child(each(
+                                move || {
+                                    let query = filter.get();
+                                    ports.with(|list| filter_ports(list, &query))
+                                },
+                                |port: &Rc<PortInfo>| {
+                                    (
+                                        port.proto.clone(),
+                                        port.address.clone(),
+                                        port.port,
+                                        port.inode,
+                                    )
+                                },
+                                move |item, _index| port_row(st_rows.clone(), item),
+                            )),
+                        )),
+                )
+                .into_element()
+        }))
 }
 
 fn confirm_modal(state: ProcessState) -> impl IntoElement {
@@ -2020,28 +2095,49 @@ fn confirm_modal(state: ProcessState) -> impl IntoElement {
     let busy = state.busy;
     let st_cancel = state.clone();
     let st_confirm = state.clone();
-    let st_backdrop = state.clone();
+    let st_close = state.clone();
 
     when(
         move || target.get().is_some(),
         move || {
-            let cancel_backdrop = {
-                let st = st_backdrop.clone();
-                move || st.close_confirm()
+            let signal = target.with(|item| item.as_ref().map(|item| item.signal));
+            let is_kill = signal == Some(SignalKind::Kill);
+            let title = match signal {
+                Some(kind) => format!("终止进程（SIG{}）", kind.api_value()),
+                None => "终止进程".to_string(),
             };
+            let signal_label = if is_kill { "SIGKILL" } else { "SIGTERM" };
+            let signal_tone = if is_kill { Tone::Danger } else { Tone::Warning };
+            let on_close_state = st_close.clone();
+            let on_close: Rc<dyn Fn()> = Rc::new(move || {
+                if !busy.get_untracked() {
+                    on_close_state.close_confirm();
+                }
+            });
             let st_cancel_button = st_cancel.clone();
             let st_confirm_button = st_confirm.clone();
-            let content = card()
+            let body = view()
                 .w_full()
+                .min_w(px(0.0))
+                .flex_col()
                 .gap(px(10.0))
                 .child(
-                    text(move || match target.get() {
-                        Some(item) => format!("终止进程（SIG{}）", item.signal.api_value()),
-                        None => String::new(),
-                    })
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().card_foreground),
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(status_badge(signal_label, move || signal_tone))
+                        .child(
+                            text(if is_kill {
+                                "强制结束进程，未保存的数据会丢失。"
+                            } else {
+                                "请求进程正常退出并释放资源。"
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
+                        ),
                 )
                 .child(detail_row("PID", move || {
                     target
@@ -2090,98 +2186,43 @@ fn confirm_modal(state: ProcessState) -> impl IntoElement {
                             || Tone::Danger,
                         )
                     },
+                ));
+            let footer = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(button_secondary_state(
+                    "取消",
+                    move || busy.get(),
+                    move || st_cancel_button.close_confirm(),
                 ))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .child(button_secondary_state(
-                            "取消",
-                            move || busy.get(),
-                            move || st_cancel_button.close_confirm(),
-                        ))
-                        .child(danger_confirm_button(
-                            move || busy.get(),
-                            move || st_confirm_button.submit_signal(),
-                        )),
-                );
-            modal(480.0, content, cancel_backdrop)
+                .child(danger_confirm_button(
+                    "确认终止",
+                    move || busy.get(),
+                    move || st_confirm_button.submit_signal(),
+                ));
+            modal_frame(
+                ModalFrame::new(title, 480.0, on_close, body)
+                    .subtitle("向目标进程发送终止信号，请核对 PID、名称与命令行。")
+                    .footer(footer),
+            )
         },
     )
 }
 
 fn occupancy_panel(state: ProcessState) -> impl IntoElement {
+    let st_rows = state.clone();
     let st_input = state.clone();
     let st_search = state.clone();
-    let st_row_state = state.clone();
+    let st_requery = state.clone();
     let path = state.occ_path;
     let items_sig = state.occ_items;
     let loaded = state.occ_loaded;
     let error = state.occ_error;
     let busy = state.occ_busy;
-
-    let rows = each(
-        move || items_sig.get(),
-        |item: &Occupant| (item.pid, item.kind.clone(), item.detail.clone()),
-        move |item, _index| {
-            let st = st_row_state.clone();
-            dynamic(move || {
-                let st_click = st.clone();
-                let occ = item.get();
-                let pid = occ.pid;
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .border_b_1()
-                    .border_color(move || theme().border)
-                    .child(
-                        text(occ.pid.to_string())
-                            .w(px(64.0))
-                            .text_size(px(12.0))
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        text(occ.name)
-                            .w(px(150.0))
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(
-                        text(occ.user)
-                            .w(px(80.0))
-                            .truncate()
-                            .text_size(px(11.0))
-                            .text_color(move || theme().muted_foreground),
-                    )
-                    .child(status_badge(occupant_kind_label(&occ.kind), || Tone::Info))
-                    .child(
-                        text(occ.detail)
-                            .flex_1()
-                            .min_w(px(120.0))
-                            .truncate()
-                            .text_size(px(11.0))
-                            .text_color(move || theme().muted_foreground),
-                    )
-                    .child(row_signal_button(
-                        "查看进程",
-                        false,
-                        || false,
-                        move || {
-                            st_click.jump_to_process(pid);
-                        },
-                    ))
-                    .into_element()
-            })
-        },
-    );
 
     card()
         .child(
@@ -2232,16 +2273,101 @@ fn occupancy_panel(state: ProcessState) -> impl IntoElement {
                 )
             },
         ))
-        .child(
+        .child(dynamic(move || {
+            if error.with(Option::is_some) {
+                return view().into_element();
+            }
+            if !loaded.get() {
+                return crate::ui_layout::empty_state(
+                    SharedString::from("等待查询文件占用"),
+                    Some(
+                        "在上方输入文件或目录的绝对路径并点击「查询」，即可列出占用该路径的进程。"
+                            .to_string(),
+                    ),
+                    None,
+                )
+                .into_element();
+            }
+            if items_sig.with(Vec::is_empty) {
+                let st = st_requery.clone();
+                return crate::ui_layout::empty_state(
+                    SharedString::from("没有进程占用该路径"),
+                    Some("确认路径存在且服务有权限读取 /proc；可检查路径后重新查询。".to_string()),
+                    Some(
+                        button_secondary("重新查询".to_string(), move || {
+                            st.search_occupancy();
+                        })
+                        .into_element(),
+                    ),
+                )
+                .into_element();
+            }
+            let st_row_state = st_rows.clone();
+            let rows = each(
+                move || items_sig.get(),
+                |item: &Occupant| (item.pid, item.kind.clone(), item.detail.clone()),
+                move |item, _index| {
+                    let st = st_row_state.clone();
+                    dynamic(move || {
+                        let st_click = st.clone();
+                        let occ = item.get();
+                        let pid = occ.pid;
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .border_b_1()
+                            .border_color(move || theme().border)
+                            .child(
+                                text(occ.pid.to_string())
+                                    .w(px(64.0))
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(occ.name)
+                                    .w(px(150.0))
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(occ.user)
+                                    .w(px(80.0))
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(status_badge(occupant_kind_label(&occ.kind), || Tone::Info))
+                            .child(
+                                text(occ.detail)
+                                    .flex_1()
+                                    .min_w(px(120.0))
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(row_signal_button(
+                                "查看进程",
+                                false,
+                                || false,
+                                move || {
+                                    st_click.jump_to_process(pid);
+                                },
+                            ))
+                            .into_element()
+                    })
+                },
+            );
             scroll()
                 .w_full()
                 .min_w(px(0.0))
-                .child(view().w_full().flex_col().child(rows)),
-        )
-        .child(when(
-            move || loaded.get() && error.with(Option::is_none) && items_sig.with(Vec::is_empty),
-            || empty_hint("没有进程占用该路径"),
-        ))
+                .child(view().w_full().flex_col().child(rows))
+                .into_element()
+        }))
 }
 
 fn batch_modal(state: ProcessState) -> impl IntoElement {
@@ -2249,27 +2375,46 @@ fn batch_modal(state: ProcessState) -> impl IntoElement {
     let error = state.batch_error;
     let busy = state.batch_busy;
     let selected = state.selected;
-    let st_backdrop = state.clone();
     let st_cancel = state.clone();
     let st_confirm = state.clone();
+    let st_close = state.clone();
 
     when(
         move || kind.get().is_some(),
         move || {
+            let current = kind.get();
+            let is_kill = current == Some(SignalKind::Kill);
+            let signal_label = if is_kill { "SIGKILL" } else { "SIGTERM" };
+            let signal_tone = if is_kill { Tone::Danger } else { Tone::Warning };
+            let title = match current {
+                Some(item) => format!("批量终止进程（SIG{}）", item.api_value()),
+                None => "批量终止进程".to_string(),
+            };
             let cancel = st_cancel.clone();
             let confirm = st_confirm.clone();
-            let back = st_backdrop.clone();
-            let content = card()
+            let close_state = st_close.clone();
+            let on_close: Rc<dyn Fn()> = Rc::new(move || {
+                if !busy.get_untracked() {
+                    close_state.close_batch_confirm();
+                }
+            });
+            let body = view()
                 .w_full()
+                .min_w(px(0.0))
+                .flex_col()
                 .gap(px(10.0))
                 .child(
-                    text(move || match kind.get() {
-                        Some(item) => format!("批量终止进程（SIG{}）", item.api_value()),
-                        None => String::new(),
-                    })
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().card_foreground),
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(status_badge(signal_label, move || signal_tone))
+                        .child(status_badge(
+                            move || format!("已选 {} 个进程", selected.with(Vec::len)),
+                            || Tone::Info,
+                        )),
                 )
                 .child(
                     text(move || {
@@ -2296,25 +2441,29 @@ fn batch_modal(state: ProcessState) -> impl IntoElement {
                             || Tone::Danger,
                         )
                     },
+                ));
+            let footer = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(button_secondary_state(
+                    "取消",
+                    move || busy.get(),
+                    move || cancel.close_batch_confirm(),
                 ))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .child(button_secondary_state(
-                            "取消",
-                            move || busy.get(),
-                            move || cancel.close_batch_confirm(),
-                        ))
-                        .child(danger_confirm_button(
-                            move || busy.get(),
-                            move || confirm.submit_batch(),
-                        )),
-                );
-            modal(460.0, content, move || back.close_batch_confirm())
+                .child(danger_confirm_button(
+                    "确认终止",
+                    move || busy.get(),
+                    move || confirm.submit_batch(),
+                ));
+            modal_frame(
+                ModalFrame::new(title, 460.0, on_close, body)
+                    .subtitle("对所选进程批量发送同一终止信号，请确认数量与信号强度。")
+                    .footer(footer),
+            )
         },
     )
 }
@@ -2343,7 +2492,6 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
     let busy = state.detail_busy;
     let nice = state.nice_input;
     let affinity = state.affinity_input;
-    let st_backdrop = state.clone();
     let st_close = state.clone();
     let st_refresh = state.clone();
     let st_nice = state.clone();
@@ -2356,50 +2504,39 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
             let refresh = st_refresh.clone();
             let apply_nice = st_nice.clone();
             let apply_aff = st_aff.clone();
-            let back = st_backdrop.clone();
-            let content = card()
+            let close_state = st_close.clone();
+            let on_close: Rc<dyn Fn()> = Rc::new(move || {
+                if !busy.get_untracked() {
+                    close_state.close_detail();
+                }
+            });
+            let title = format!("进程详情 #{}", pid_sig.get().unwrap_or_default());
+            let body = view()
                 .w_full()
+                .min_w(px(0.0))
+                .flex_col()
                 .gap(px(8.0))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text(move || {
-                                format!(
-                                    "进程详情 #{}",
-                                    pid_sig.get().unwrap_or_default()
-                                )
-                            })
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().card_foreground),
-                        )
-                        .child(when(
-                            move || detail.with(|d| d.is_some()),
+                .child(when(
+                    move || detail.with(|d| d.is_some()),
+                    move || {
+                        status_badge(
                             move || {
-                                status_badge(
-                                    move || {
-                                        detail.with(|d| {
-                                            d.as_ref()
-                                                .map(|d| state_label(&d.info.state))
-                                                .unwrap_or_default()
-                                        })
-                                    },
-                                    move || {
-                                        detail.with(|d| {
-                                            d.as_ref()
-                                                .map(|d| state_tone(&d.info.state))
-                                                .unwrap_or(Tone::Muted)
-                                        })
-                                    },
-                                )
+                                detail.with(|d| {
+                                    d.as_ref()
+                                        .map(|d| state_label(&d.info.state))
+                                        .unwrap_or_default()
+                                })
                             },
-                        )),
-                )
+                            move || {
+                                detail.with(|d| {
+                                    d.as_ref()
+                                        .map(|d| state_tone(&d.info.state))
+                                        .unwrap_or(Tone::Muted)
+                                })
+                            },
+                        )
+                    },
+                ))
                 .child(when(
                     move || error.with(Option::is_some),
                     move || {
@@ -2429,8 +2566,21 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                     },
                 ))
                 .child(when(
-                    move || detail.get().is_none(),
-                    || empty_hint("正在加载进程详情…"),
+                    move || detail.get().is_none() && error.with(Option::is_none),
+                    || crate::ui_layout::loading_state("正在加载进程详情…"),
+                ))
+                .child(when(
+                    move || detail.get().is_none() && error.with(Option::is_some),
+                    || {
+                        crate::ui_layout::empty_state(
+                            SharedString::from("无法加载进程详情"),
+                            Some(
+                                "请确认进程仍在运行且服务有权限读取，然后点击底部「刷新」重试。"
+                                    .to_string(),
+                            ),
+                            None,
+                        )
+                    },
                 ))
                 .child(when(
                     move || detail.get().is_some(),
@@ -2553,26 +2703,29 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                                     ),
                             )
                     },
+                ));
+            let footer = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(button_secondary_state(
+                    "刷新",
+                    move || busy.get(),
+                    move || refresh.load_detail(),
                 ))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap(px(8.0))
-                        .child(button_secondary_state(
-                            "刷新",
-                            move || busy.get(),
-                            move || refresh.load_detail(),
-                        ))
-                        .child(button_secondary_state(
-                            "关闭",
-                            move || busy.get(),
-                            move || close.close_detail(),
-                        )),
-                );
-            modal(660.0, content, move || back.close_detail())
+                .child(button_secondary_state(
+                    "关闭",
+                    move || busy.get(),
+                    move || close.close_detail(),
+                ));
+            modal_frame(
+                ModalFrame::new(title, 660.0, on_close, body)
+                    .subtitle("查看进程属性、资源占用与句柄信息，并调整 nice / CPU 亲和。")
+                    .footer(footer),
+            )
         },
     )
 }
@@ -2584,8 +2737,9 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
     let notice = state.conn_notice;
     let busy = state.conn_busy;
     let confirming = state.conn_confirm;
-    let st_backdrop = state.clone();
     let st_close = state.clone();
+    let st_close_owner = state.clone();
+    let st_empty = state.clone();
     let st_refresh = state.clone();
     let st_toggle = state.clone();
     let st_disconnect = state.clone();
@@ -2597,7 +2751,13 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
             let refresh = st_refresh.clone();
             let toggle = st_toggle.clone();
             let disconnect = st_disconnect.clone();
-            let back = st_backdrop.clone();
+            let close_owner = st_close_owner.clone();
+            let st_empty = st_empty.clone();
+            let on_close: Rc<dyn Fn()> = Rc::new(move || {
+                if !busy.get_untracked() {
+                    close_owner.close_connections();
+                }
+            });
             let rows = each(
                 move || items.get(),
                 |item: &ConnInfo| {
@@ -2653,16 +2813,33 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                     })
                 },
             );
-            let content = card()
+            let content = view()
                 .w_full()
+                .min_w(px(0.0))
+                .flex_col()
                 .gap(px(8.0))
                 .child(
-                    text(move || {
-                        format!("端口 {} 的连接", port.get().unwrap_or_default())
-                    })
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().card_foreground),
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(status_badge(
+                            move || format!("连接 {} 条", items.with(Vec::len)),
+                            move || {
+                                if items.with(Vec::len) > 0 {
+                                    Tone::Info
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        ))
+                        .child(
+                            text(move || format!("端口 {}", port.get().unwrap_or_default()))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
                 )
                 .child(when(
                     move || error.with(Option::is_some),
@@ -2693,8 +2870,29 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                     },
                 ))
                 .child(when(
-                    move || items.with(Vec::is_empty),
-                    || empty_hint("该端口当前没有连接记录"),
+                    move || busy.get() && items.with(Vec::is_empty) && error.with(Option::is_none),
+                    || crate::ui_layout::loading_state("正在读取端口连接…"),
+                ))
+                .child(when(
+                    move || {
+                        !busy.get() && error.with(Option::is_none) && items.with(Vec::is_empty)
+                    },
+                    move || {
+                        let st = st_empty.clone();
+                        crate::ui_layout::empty_state(
+                            SharedString::from("该端口当前没有连接记录"),
+                            Some(
+                                "可先刷新查看最新连接，或确认端口仍在监听且具有读取权限。"
+                                    .to_string(),
+                            ),
+                            Some(
+                                button_secondary("刷新连接".to_string(), move || {
+                                    st.load_connections();
+                                })
+                                .into_element(),
+                            ),
+                        )
+                    },
                 ))
                 .child(
                     scroll()
@@ -2730,6 +2928,7 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                             move || {
                                 let disconnect = disconnect.clone();
                                 danger_confirm_button(
+                                    "确认断开",
                                     move || busy.get(),
                                     move || disconnect.disconnect_connections(),
                                 )
@@ -2753,7 +2952,11 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                             move || close.close_connections(),
                         )),
                 );
-            modal(620.0, content, move || back.close_connections())
+            let title = format!("端口 {} 的连接", port.get().unwrap_or_default());
+            modal_frame(
+                ModalFrame::new(title, 620.0, on_close, content)
+                    .subtitle("查看该端口连接，并在确认后一次断开已建立的 TCP 连接。"),
+            )
         },
     )
 }

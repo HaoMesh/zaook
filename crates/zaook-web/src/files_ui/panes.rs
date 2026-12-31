@@ -1819,7 +1819,9 @@ fn pane(state: Files, p: Pane) -> View {
                 view()
                     .px(px(10.0))
                     .py(px(6.0))
-                    .child(hint(nsh_core::t!("files_ui.loading")))
+                    .child(crate::ui_layout::loading_state(nsh_core::t!(
+                        "files_ui.loading"
+                    )))
             },
         ))
         .child(when(
@@ -1829,12 +1831,32 @@ fn pane(state: Files, p: Pane) -> View {
                     && p.error.with(Option::is_none)
                     && p.total.get() == 0
             },
-            || {
-                view()
-                    .w_full()
-                    .items_center()
-                    .py(px(36.0))
-                    .child(hint(nsh_core::t!("files_ui.empty")))
+            move || {
+                let filtered = p.search.with(|s| !s.trim().is_empty())
+                    || p.extension.with(|s| !s.trim().is_empty());
+                let (title, desc) = if filtered {
+                    (
+                        nsh_core::t!("files_ui.empty"),
+                        nsh_core::t!("system3_files_empty_filtered"),
+                    )
+                } else {
+                    (
+                        nsh_core::t!("system3_files_empty_title"),
+                        nsh_core::t!("system3_files_empty_dir"),
+                    )
+                };
+                let action = if filtered {
+                    button_secondary(nsh_core::t!("files_ui.clear"), move || {
+                        p.search.set(String::new());
+                        p.extension.set(String::new());
+                        p.submit();
+                    })
+                    .into_element()
+                } else {
+                    button_secondary(nsh_core::t!("files_ui.refresh"), move || p.load())
+                        .into_element()
+                };
+                crate::ui_layout::empty_state(title, Some(desc), Some(action))
             },
         ))
         .child(

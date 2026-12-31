@@ -429,18 +429,25 @@ pub(super) fn tab_view(state: DockerState) -> View {
         .child(dynamic(move || {
             let list = containers.get();
             if !loaded.get() && loading.get() {
-                return text(t!("docker_ui.loading"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
-                    .into_element();
+                return crate::ui_layout::loading_state(t!("docker_ui.loading")).into_element();
             }
             if list.is_empty() {
-                return card()
-                    .child(
-                        text(t!("docker_ui.containers_empty"))
-                            .text_size(px(13.0))
-                            .text_color(move || theme().muted_foreground),
-                    )
+                let st_empty = st.clone();
+                let busy = state.busy;
+                return view()
+                    .w_full()
+                    .child(crate::ui_layout::empty_state(
+                        t!("docker_ui.containers_empty"),
+                        Some(t!("system3_docker_containers_empty").to_string()),
+                        Some(
+                            crate::ui::button_secondary_state(
+                                t!("docker_ui.refresh"),
+                                move || loading.get() || busy.get(),
+                                move || st_empty.load_tab(DockerTab::Containers, false),
+                            )
+                            .into_element(),
+                        ),
+                    ))
                     .into_element();
             }
 
