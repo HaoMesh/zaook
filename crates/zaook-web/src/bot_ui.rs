@@ -1354,10 +1354,7 @@ fn memory_kind_label(kind: &str) -> &'static str {
 
 fn memory_kind_tone(kind: &str) -> Tone {
     match kind {
-        "fact" => Tone::Info,
-        "preference" => Tone::Success,
-        "summary" => Tone::Muted,
-        "instruction" => Tone::Warning,
+        "fact" | "preference" | "summary" | "instruction" => Tone::Info,
         _ => Tone::Muted,
     }
 }
@@ -1395,7 +1392,7 @@ fn call_status(status: &str) -> (&'static str, Tone) {
         "needs_approval" => ("待审批", Tone::Warning),
         "denied" => ("已拒绝", Tone::Danger),
         "cancelled" => ("已取消", Tone::Muted),
-        "running" => ("运行中", Tone::Success),
+        "running" => ("运行中", Tone::Info),
         _ => ("未知", Tone::Muted),
     }
 }
@@ -1642,7 +1639,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                     }))
                     .child(status_badge(
                         format!("已停用 {}", count.saturating_sub(enabled)),
-                        || Tone::Muted,
+                        || Tone::Danger,
                     ))
                     .into_element(),
             )
@@ -1759,7 +1756,7 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
         .child(button_danger_outline("删除 Bot", busy, move || {
             st.show(Dialog::BotDelete(id, name.clone()))
         }));
-    let tone = if enabled { Tone::Success } else { Tone::Muted };
+    let tone = if enabled { Tone::Success } else { Tone::Danger };
     let mut body = column().gap(px(SECTION_GAP));
     body = body.child(
         form_grid().child(form_cell(choice_field(
@@ -2536,9 +2533,12 @@ fn tool_calls_view(run: &Run) -> View {
             .gap(px(6.0))
             .child(
                 text(format!("第 {} 步 · {}", index + 1, call.tool_id))
+                    .max_w_full()
+                    .truncate()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().foreground),
+                    .text_color(move || theme().foreground)
+                    .tooltip(text(call.tool_id.clone())),
             )
             .child(status_badge(class_label, move || class_tone))
             .child(status_badge(label, move || tone));
@@ -3153,14 +3153,17 @@ fn trigger_row(st: Console, wide: Memo<bool>, trigger: &Trigger, catalog: &Catal
                 .max_w_full()
                 .child(
                     text(trigger.name.clone())
+                        .max_w_full()
+                        .truncate()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground),
+                        .text_color(move || theme().foreground)
+                        .tooltip(text(trigger.name.clone())),
                 )
                 .child(status_badge(kind_label, move || kind_tone))
                 .child(status_badge(
                     if enabled { "已启用" } else { "已停用" },
-                    move || if enabled { Tone::Success } else { Tone::Muted },
+                    move || if enabled { Tone::Success } else { Tone::Danger },
                 )),
         )
         .child(paragraph(summary))

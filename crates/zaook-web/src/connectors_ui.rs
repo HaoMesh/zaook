@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use crate::{
     api_get_authed,
-    hub_ui::{Connector, Param, Tool, classification_view},
+    hub_ui::{Connector, Param, Tool, classification_view, muted_text},
     icons::Icon,
     ui::{Tone, button_secondary_state, icon_button, mono_font, status_badge},
     ui_layout::{
@@ -215,16 +215,22 @@ fn tool_row(tool: &Tool, last: bool) -> View {
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    text(title)
+                    text(title.clone())
+                        .max_w_full()
+                        .truncate()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
+                        .text_color(move || theme().foreground)
+                        .tooltip(text(title)),
                 )
                 .child(
                     text(tool.id.clone())
+                        .max_w_full()
+                        .truncate()
                         .font_family(mono_font)
                         .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
+                        .text_color(move || theme().muted_foreground)
+                        .tooltip(text(tool.id.clone())),
                 ),
         )
         .child(badges);
@@ -254,9 +260,12 @@ fn tool_row(tool: &Tool, last: bool) -> View {
                 )
                 .child(
                     text(tool.permission.clone())
+                        .max_w_full()
+                        .truncate()
                         .font_family(mono_font)
                         .text_size(px(11.0))
-                        .text_color(move || theme().foreground),
+                        .text_color(move || theme().foreground)
+                        .tooltip(text(tool.permission.clone())),
                 ),
         );
     }
@@ -310,10 +319,13 @@ fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> View {
         .items_center()
         .gap(px(6.0))
         .child(
-            text(name)
+            text(name.clone())
+                .max_w_full()
+                .truncate()
                 .text_size(px(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
+                .text_color(move || theme().card_foreground)
+                .tooltip(text(name)),
         );
     if !category.trim().is_empty() {
         title_row = title_row.child(status_badge(category, || Tone::Info));
@@ -528,6 +540,9 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                 move || st.loading.get(),
                 move || st.refresh(),
             )),
+        ))
+        .child(muted_text(
+            "按当前账号权限展示连接器与工具；展开可查看参数、风险分类与审批策略。",
         ))
         .child(dynamic(move || st.error.get().map(error_state)))
         .child(dynamic(move || content(st, wide)));

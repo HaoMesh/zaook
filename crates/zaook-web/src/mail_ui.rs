@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 use crate::icons::Icon;
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_primary_state, button_secondary_state, field_group,
-    filter_chip, icon_button, icon_button_danger, inline_alert, modal_frame, password_field,
-    status_badge, text_field,
+    ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
+    field_group, filter_chip, icon_button, icon_button_danger, inline_alert, modal_frame,
+    password_field, status_badge, text_field,
 };
 use crate::ui_layout::{
     SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
@@ -679,7 +679,7 @@ fn enabled_badge(enabled: bool) -> impl IntoElement {
     if enabled {
         status_badge(nsh_core::t!("mail.enabled"), || Tone::Success)
     } else {
-        status_badge(nsh_core::t!("mail.disabled"), || Tone::Muted)
+        status_badge(nsh_core::t!("mail.disabled"), || Tone::Danger)
     }
 }
 
@@ -689,7 +689,17 @@ fn domain_row(state: MailState, item: &MailDomain, count: i64) -> View {
     let data = Rc::new(item.clone());
     let edit = data.clone();
     table_row()
-        .child(col().child(td(item.domain.clone())))
+        .child(
+            col().child(
+                text(SharedString::from(name.clone()))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(move || theme().foreground)
+                    .tooltip(text(SharedString::from(name.clone()))),
+            ),
+        )
         .child(
             view()
                 .w(px(84.0))
@@ -727,7 +737,17 @@ fn mailbox_row(state: MailState, item: &Mailbox) -> View {
     let data = Rc::new(item.clone());
     let edit = data.clone();
     table_row()
-        .child(col().child(td(item.address())))
+        .child(
+            col().child(
+                text(SharedString::from(name.clone()))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(move || theme().foreground)
+                    .tooltip(text(SharedString::from(name.clone()))),
+            ),
+        )
         .child(col().child(td_muted(item.domain.clone())))
         .child(
             view()
@@ -1006,13 +1026,20 @@ fn delete_modal(state: MailState, target: DeleteTarget) -> impl IntoElement {
             move || state.busy.get(),
             move || cancel(),
         ))
-        .child(
-            view()
-                .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
-                .child(button_danger(title.clone(), move || {
-                    state.confirm_delete(target.clone())
-                })),
-        );
+        .child(button_danger_outline(
+            {
+                let label = title.clone();
+                move || {
+                    if state.busy.get() {
+                        "删除中…".to_string()
+                    } else {
+                        label.clone()
+                    }
+                }
+            },
+            move || state.busy.get(),
+            move || state.confirm_delete(target.clone()),
+        ));
     modal_frame(
         ModalFrame::new(title, 440.0, on_close, body)
             .subtitle(nsh_core::t!("platform3_mail_delete_subtitle"))

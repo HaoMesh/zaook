@@ -123,7 +123,7 @@ pub(crate) fn classification_view(class: &str) -> (&'static str, Tone) {
 pub(crate) fn run_status(status: &str) -> (&'static str, Tone) {
     match status {
         "queued" => ("排队中", Tone::Info),
-        "running" => ("运行中", Tone::Success),
+        "running" => ("运行中", Tone::Info),
         "waiting_approval" => ("待授权", Tone::Warning),
         "succeeded" => ("已完成", Tone::Success),
         "failed" => ("失败", Tone::Danger),

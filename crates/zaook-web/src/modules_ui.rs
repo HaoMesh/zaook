@@ -491,7 +491,7 @@ fn health_tone(status: &str) -> Tone {
     match status {
         "healthy" => Tone::Success,
         "degraded" => Tone::Warning,
-        "unavailable" => Tone::Danger,
+        "unavailable" | "disabled" => Tone::Danger,
         _ => Tone::Muted,
     }
 }
@@ -1014,7 +1014,7 @@ fn module_card(state: ModulesState, item: ReadSignal<ModuleView>) -> impl IntoEl
                                 if item.get().enabled {
                                     Tone::Success
                                 } else {
-                                    Tone::Muted
+                                    Tone::Danger
                                 }
                             },
                         ))
@@ -1026,6 +1026,8 @@ fn module_card(state: ModulesState, item: ReadSignal<ModuleView>) -> impl IntoEl
         )
         .child(
             text(move || item.get().description)
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(13.0))
                 .text_color(move || theme().muted_foreground),
         )
@@ -1066,6 +1068,8 @@ fn module_card(state: ModulesState, item: ReadSignal<ModuleView>) -> impl IntoEl
                         format!("{}{checked}", h.message)
                     }
                 })
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(12.0))
                 .text_color(move || theme().muted_foreground)
             },
@@ -1486,7 +1490,7 @@ pub fn modules_page(state: ModulesState) -> impl IntoElement {
             ))
             .child(status_badge(
                 format!("{} {}", t!("modules_ui.badge_disabled"), disabled),
-                || Tone::Muted,
+                || Tone::Danger,
             ));
         if degraded > 0 {
             row = row.child(status_badge(

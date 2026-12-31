@@ -745,9 +745,12 @@ fn pending_card(st: State, approval: Approval, now: i64) -> View {
         )
         .child(
             text(bot_name(&approval))
+                .max_w_full()
+                .truncate()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
+                .text_color(move || theme().card_foreground)
+                .tooltip(text(bot_name(&approval))),
         );
 
     if approval.kind == "model_share" {
