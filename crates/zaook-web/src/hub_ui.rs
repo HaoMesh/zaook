@@ -199,6 +199,7 @@ pub(crate) fn copyable_value(value: impl Into<SharedString>, label: &str) -> Vie
     if value.trim().is_empty() {
         return view().child(td_muted("—"));
     }
+    let owner = Owner::current();
     let result = signal(None::<Result<(), String>>);
     let label = t!("platform5_copy_value", label = label);
     let copy = value.clone();
@@ -227,7 +228,13 @@ pub(crate) fn copyable_value(value: impl Into<SharedString>, label: &str) -> Vie
                         || false,
                         || false,
                         move || {
-                            result.set(Some(crate::files_ui::copy_text(&copy)));
+                            crate::files_ui::copy_text(owner, &copy, move |tone, msg| {
+                                result.set(Some(if tone == Tone::Success {
+                                    Ok(())
+                                } else {
+                                    Err(msg)
+                                }));
+                            });
                         },
                     )
                     .tooltip(text_tooltip(label)),
@@ -239,10 +246,7 @@ pub(crate) fn copyable_value(value: impl Into<SharedString>, label: &str) -> Vie
                 Some(Ok(())) => Some(inline_alert(t!("platform5_copy_requested"), || {
                     Tone::Success
                 })),
-                Some(Err(reason)) => Some(inline_alert(
-                    t!("platform5_copy_failed", reason = reason.as_str()),
-                    || Tone::Danger,
-                )),
+                Some(Err(reason)) => Some(inline_alert(reason.clone(), || Tone::Danger)),
             })
         }))
 }

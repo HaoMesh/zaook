@@ -144,7 +144,8 @@ pub(crate) fn copy_button(label: String, value: impl Fn() -> SharedString + 'sta
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_clipboard(value: &str) -> std::future::Ready<Result<(), String>> {
-    std::future::ready(crate::files_ui::copy_text(value))
+    let _ = value;
+    std::future::ready(Err(t!("core5_clipboard_unavailable")))
 }
 
 #[cfg(target_arch = "wasm32")]
