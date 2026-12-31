@@ -9,13 +9,13 @@
 use std::rc::Rc;
 
 use nsh_base::{button, collapsible, theme};
-use nsh_core::prelude::*;
+use nsh_core::{AccessibilityCurrent, prelude::*};
 
 use crate::Page;
 use crate::icons::{Icon, icon, icon_sized};
 use crate::modules_ui::ModulesState;
 use crate::ui::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, Tone, status_badge};
-use crate::ui_layout::text_tooltip;
+use crate::ui_layout::{CopyAction, text_tooltip};
 
 // ---------------------------------------------------------------------------
 // 菜单声明模型（单一数据源）
@@ -193,8 +193,8 @@ impl SidebarState {
     }
 
     /// 手动切换分组展开态；若侧栏处于图标栏折叠态，则先展开侧栏再打开该分组。
-    pub(crate) fn toggle_group(self, group: NavGroupId) {
-        if self.collapsed.get_untracked() {
+    pub(crate) fn toggle_group(self, group: NavGroupId, drawer_mode: bool) {
+        if !drawer_mode && self.collapsed.get_untracked() {
             self.collapsed.set(false);
             self.open_group.set(Some(group));
             return;
@@ -323,6 +323,11 @@ fn leaf_item(
             .active(|s| s.opacity(0.85))
             .accessibility_label(label)
             .tooltip(text_tooltip(tooltip_label))
+            .focus_visible(|s| s.bg(move || theme().sidebar_accent))
+            .accessibility_state(move || AccessibilityState {
+                current: active().then_some(AccessibilityCurrent::Page),
+                ..Default::default()
+            })
             .on_press(on_press)
             .child(when(active, move || {
                 view()
@@ -419,6 +424,7 @@ fn group_trigger(
             .active(|s| s.opacity(0.85))
             .accessibility_label(label)
             .tooltip(text_tooltip(tooltip_label))
+            .focus_visible(|s| s.bg(move || theme().sidebar_accent))
             .accessibility_state(move || AccessibilityState {
                 expanded: Some(expanded()),
                 ..AccessibilityState::default()
@@ -528,6 +534,11 @@ fn sub_item(
             .active(|s| s.opacity(0.85))
             .accessibility_label(label)
             .tooltip(text_tooltip(tooltip_label))
+            .focus_visible(|s| s.bg(move || theme().sidebar_accent))
+            .accessibility_state(move || AccessibilityState {
+                current: active().then_some(AccessibilityCurrent::Page),
+                ..Default::default()
+            })
             .on_press(on_press)
             .child(when(active, move || {
                 view()
@@ -578,6 +589,7 @@ fn brand_header(
                 .hover(move |s| s.bg(move || theme().sidebar_accent))
                 .active(|s| s.opacity(0.85))
                 .accessibility_label(nsh_core::t!("nav.expand"))
+                .tooltip(text_tooltip(nsh_core::t!("nav.expand")))
                 .on_press(move || state.set_collapsed(false))
                 .child(brand_logo())
         }))
@@ -618,6 +630,7 @@ fn brand_header(
                         .hover(move |s| s.bg(move || theme().sidebar_accent))
                         .active(|s| s.opacity(0.85))
                         .accessibility_label(nsh_core::t!("nav.collapse"))
+                        .tooltip(text_tooltip(nsh_core::t!("nav.collapse")))
                         .on_press(move || state.set_collapsed(true))
                         .child(content)
                         .into_element()
@@ -718,7 +731,7 @@ pub(crate) fn sidebar_panel(
                                     is_active,
                                     is_open,
                                     is_rail,
-                                    move || state.toggle_group(group_id),
+                                    move || state.toggle_group(group_id, drawer_mode),
                                 ))
                                 .into_element(),
                         );
@@ -727,6 +740,8 @@ pub(crate) fn sidebar_panel(
             }
         }
         view()
+            .role(AccessibilityRole::Navigation)
+            .label(nsh_core::t!("chrome5_sidebar_navigation"))
             .flex_col()
             .gap(px(2.0))
             .py(px(6.0))
@@ -754,18 +769,33 @@ pub(crate) fn sidebar_panel(
         .child(when(
             move || !is_rail(),
             move || {
+                let copy = CopyAction::new();
+                let version = env!("CARGO_PKG_VERSION");
+                let label = SharedString::from(nsh_core::t!("nav.footer", version = version));
                 view()
                     .px(px(16.0))
-                    .py(px(12.0))
+                    .py(px(8.0))
                     .border_t_1()
                     .border_color(move || theme().sidebar_border)
                     .child(
-                        text(move || {
-                            nsh_core::t!("nav.footer", version = env!("CARGO_PKG_VERSION"))
-                        })
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                text(label.clone())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .tooltip(text_tooltip(label))
+                                    .text_size(px(11.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(copy.button(nsh_core::t!("chrome5_copy_version"), move || {
+                                Some(version.to_owned())
+                            })),
                     )
+                    .child(copy.feedback())
             },
         ))
 }
@@ -860,16 +890,19 @@ mod tests {
             assert!(!state.is_group_open(NavGroupId::Mail, false));
 
             // 手动折叠当前活跃分组，再手动重新展开。
-            state.toggle_group(NavGroupId::Agents);
+            state.toggle_group(NavGroupId::Agents, false);
             assert_eq!(state.open_group.get_untracked(), None);
-            state.toggle_group(NavGroupId::Agents);
+            state.toggle_group(NavGroupId::Agents, false);
             assert_eq!(state.open_group.get_untracked(), Some(NavGroupId::Agents));
 
             // 图标栏折叠态隐藏子项；点击分组图标自动展开侧栏并打开该分组。
             state.set_collapsed(true);
             assert!(!state.is_group_open(NavGroupId::Agents, false));
             assert!(state.is_group_open(NavGroupId::Agents, true));
-            state.toggle_group(NavGroupId::Mail);
+            state.toggle_group(NavGroupId::Agents, true);
+            assert!(collapsed.get_untracked());
+            assert!(!state.is_group_open(NavGroupId::Agents, true));
+            state.toggle_group(NavGroupId::Mail, false);
             assert!(!collapsed.get_untracked());
             assert_eq!(state.open_group.get_untracked(), Some(NavGroupId::Mail));
         });

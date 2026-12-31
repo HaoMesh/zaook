@@ -7,7 +7,7 @@ use super::{AppId, CHROME_Z, Desktop, TOPBAR_HEIGHT, state::DOCK_RESERVE};
 use crate::{
     icons::{Icon, ui_icon},
     ui::{ModalFrame, Tone, button_secondary_state, modal_frame, status_badge},
-    ui_layout::{empty_state, text_tooltip},
+    ui_layout::{empty_state, error_state, text_tooltip},
 };
 
 fn tile(app: AppId, label_max_w: f32) -> View {
@@ -76,6 +76,7 @@ pub(super) fn shortcuts(desk: Desktop) -> View {
                 .hover(|s| s.bg(move || theme().primary.opacity(0.12)))
                 .active(|s| s.bg(move || theme().primary.opacity(0.2)))
                 .role(AccessibilityRole::Button)
+                .focus_visible(|s| s.bg(move || theme().primary.opacity(0.12)))
                 .label(page.title())
                 .tooltip(text_tooltip(page.title()))
                 .on_press(move |event: &PressEvent| {
@@ -115,6 +116,8 @@ fn dock_button(desk: Desktop, app: AppId) -> nsh_base::ButtonElement {
         .rounded(px(12.0))
         .accessibility_label(move || Some(SharedString::from(status_label())))
         .tooltip(text_tooltip(status_label))
+        .selected(focused)
+        .focus_visible(|s| s.bg(move || theme().primary.opacity(0.22)))
         .style_when(focused, |s| s.bg(move || theme().primary.opacity(0.15)))
         .hover(|s| s.bg(move || theme().primary.opacity(0.22)))
         .on_press(move || {
@@ -176,7 +179,7 @@ pub(super) fn dock(desk: Desktop) -> View {
                         .hover(|s| s.bg(move || theme().accent))
                         .accessibility_label(nsh_core::t!("desktop_ui.launchpad_title"))
                         .tooltip(text_tooltip(nsh_core::t!("desktop_ui.launchpad_title")))
-                        .on_press(move || desk.launchpad.set(true))
+                        .on_press(move || desk.show_launchpad())
                         .child(ui_icon(Icon::LayoutGrid, 23.0).text_color(move || theme().primary)),
                 )
                 .child(
@@ -214,7 +217,10 @@ fn launchpad_cols() -> u16 {
 }
 
 pub(super) fn launchpad(desk: Desktop) -> impl IntoElement {
-    let close = move || desk.launchpad.set(false);
+    let close = move || {
+        desk.notice.set(None);
+        desk.launchpad.set(false);
+    };
     let visible: Vec<AppId> = AppId::ALL
         .into_iter()
         .filter(|app| crate::hub_ui::visible(app.to_page().slug()))
@@ -285,13 +291,29 @@ pub(super) fn launchpad(desk: Desktop) -> impl IntoElement {
                             .accessibility_label(page.title())
                             .tooltip(text_tooltip(page.title()))
                             .on_press(move || {
-                                close();
-                                desk.open(app);
+                                if desk.open(app) {
+                                    close();
+                                }
                             })
                             .child(tile(app, 104.0))
                     })),
             )
     };
+    let footer = view().w_full().child(when(
+        move || {
+            desk.notice
+                .with(|notice| matches!(notice, Some((_, Tone::Danger))))
+        },
+        move || {
+            error_state(move || {
+                desk.notice.with(|notice| {
+                    notice
+                        .as_ref()
+                        .map_or_else(String::new, |(message, _)| message.clone())
+                })
+            })
+        },
+    ));
     modal_frame(
         ModalFrame::new(
             nsh_core::t!("desktop_ui.launchpad_all"),
@@ -299,6 +321,7 @@ pub(super) fn launchpad(desk: Desktop) -> impl IntoElement {
             Rc::new(close),
             body,
         )
-        .subtitle(nsh_core::t!("chrome3_desktop_launchpad_subtitle")),
+        .subtitle(nsh_core::t!("chrome3_desktop_launchpad_subtitle"))
+        .footer(footer),
     )
 }

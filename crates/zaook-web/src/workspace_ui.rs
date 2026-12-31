@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use nsh_base::{button, theme};
 use nsh_core::element::ImageSrc;
-use nsh_core::{LayoutAnimation, LayoutCurve, LayoutTransition, prelude::*};
+use nsh_core::{
+    AccessibilityCurrent, Checked, LayoutAnimation, LayoutCurve, LayoutTransition, prelude::*,
+};
 
 const TAB_REORDER_ANIM_DURATION_MS: f32 = 150.0;
 const TAB_REORDER_ANIM_BEZIER: [f32; 4] = [0.25, 1.0, 0.5, 1.0];
@@ -41,6 +43,7 @@ fn tab_drag_id(event: &DragEvent) -> Option<u64> {
 
 use crate::{
     Page,
+    command_ui::ToastState,
     desktop_ui::{load_flag, save_flag},
     icons::{Icon, icon, icon_sized},
     ui::{Tone, filter_chip, status_badge, tone_fg},
@@ -395,6 +398,21 @@ fn tab_drag_preview(tab: Tab) -> View {
 
 /// 工作区顶部标签栏：标签切换、拖动排序与新建标签（外框由合并顶栏提供）。
 pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 'static) -> View {
+    let toasts = use_context::<ToastState>();
+    let full = move || state.tabs.with(|tabs| tabs.len() >= MAX_TABS);
+    let new_tab_label = computed(move || {
+        SharedString::from(state.tabs.with(|tabs| {
+            if tabs.len() >= MAX_TABS {
+                nsh_core::t!(
+                    "chrome5_workspace_new_tab_at_limit",
+                    page = tabs[0].page.title(),
+                    max = MAX_TABS
+                )
+            } else {
+                nsh_core::t!("workspace_ui.new_tab")
+            }
+        }))
+    });
     let tabs_row = view()
         .flex_none()
         .flex_row()
@@ -513,11 +531,6 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                         }
                         drop_state.clear_tab_drag();
                     })
-                    .on_press(move || {
-                        if let Some(page) = sel.select(tab_id) {
-                            open(page);
-                        }
-                    })
                     .child(when(
                         move || state.tabs.with(|list| list.len()) > 1,
                         move || {
@@ -552,42 +565,70 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                         },
                     ))
                     .child(
-                        svg(move || ImageSrc::svg_markup(tab_sig.get().page.icon().markup()))
-                            .w(px(13.0))
-                            .h(px(13.0))
-                            .text_color(move || {
-                                if state.active.get() == tab_id {
-                                    tone_fg(Tone::Info)
-                                } else {
-                                    theme().muted_foreground
+                        button()
+                            .h_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .rounded(px(4.0))
+                            .focus_visible(|s| s.bg(move || theme().accent))
+                            .accessibility_label(move || {
+                                Some(SharedString::from(tab_sig.get().page.title()))
+                            })
+                            .accessibility_state(move || AccessibilityState {
+                                current: (state.active.get() == tab_id)
+                                    .then_some(AccessibilityCurrent::Page),
+                                ..Default::default()
+                            })
+                            .on_press(move || {
+                                if let Some(page) = sel.select(tab_id) {
+                                    open(page);
                                 }
-                            }),
-                    )
-                    .child(
-                        when(
-                            move || state.active.get() == tab_id,
-                            move || {
+                            })
+                            .child(
+                                svg(move || {
+                                    ImageSrc::svg_markup(tab_sig.get().page.icon().markup())
+                                })
+                                .w(px(13.0))
+                                .h(px(13.0))
+                                .text_color(move || {
+                                    if state.active.get() == tab_id {
+                                        tone_fg(Tone::Info)
+                                    } else {
+                                        theme().muted_foreground
+                                    }
+                                }),
+                            )
+                            .child(
                                 text(move || SharedString::from(tab_sig.get().page.title()))
                                     .max_w(px(140.0))
                                     .truncate()
                                     .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().foreground)
-                            },
-                        )
-                        .otherwise(move || {
-                            text(move || SharedString::from(tab_sig.get().page.title()))
-                                .max_w(px(140.0))
-                                .truncate()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().muted_foreground)
-                        }),
+                                    .style_with(move |s| {
+                                        s.font_weight(if state.active.get() == tab_id {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                    })
+                                    .text_color(move || {
+                                        if state.active.get() == tab_id {
+                                            theme().foreground
+                                        } else {
+                                            theme().muted_foreground
+                                        }
+                                    }),
+                            ),
                     )
                     .child(when(
                         move || close.tabs.with(|list| list.len()) > 1,
                         move || {
-                            let close_id = tab_id;
+                            let close_label = move || {
+                                SharedString::from(nsh_core::t!(
+                                    "chrome5_workspace_close_tab",
+                                    page = tab_sig.get().page.title()
+                                ))
+                            };
                             button()
                                 .w(px(16.0))
                                 .h(px(16.0))
@@ -597,10 +638,11 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                                 .rounded(px(4.0))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(move || theme().accent))
-                                .accessibility_label(nsh_core::t!("workspace_ui.close_tab"))
-                                .tooltip(text_tooltip(nsh_core::t!("workspace_ui.close_tab")))
+                                .focus_visible(|s| s.bg(move || theme().accent))
+                                .accessibility_label(move || Some(close_label()))
+                                .tooltip(text_tooltip(close_label))
                                 .on_press(move || {
-                                    if let Some(page) = close.close(close_id) {
+                                    if let Some(page) = close.close(tab_id) {
                                         open(page);
                                     }
                                 })
@@ -638,9 +680,19 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                 .justify_center()
                 .rounded(px(6.0))
                 .hover(|s| s.bg(move || theme().accent))
-                .accessibility_label(nsh_core::t!("workspace_ui.new_tab"))
-                .tooltip(text_tooltip(nsh_core::t!("workspace_ui.new_tab")))
+                .focus_visible(|s| s.bg(move || theme().accent))
+                .accessibility_label(move || Some(new_tab_label.get()))
+                .tooltip(text_tooltip(new_tab_label))
                 .on_press(move || {
+                    if let Some(toasts) = toasts
+                        && untracked(full)
+                    {
+                        let previous = new_tab.tabs.with_untracked(|tabs| tabs[0].page);
+                        toasts.push(
+                            nsh_core::t!("chrome5_workspace_tab_replaced", page = previous.title()),
+                            Tone::Info,
+                        );
+                    }
                     new_tab.new_tab();
                     on_select(Page::Overview);
                 })
@@ -686,7 +738,22 @@ pub(super) fn split_toggle(state: WorkspaceState) -> impl IntoElement {
                 })
                 .hover(move |s| s.bg(move || theme().accent))
                 .accessibility_label(nsh_core::t!("workspace_ui.split"))
-                .tooltip(text_tooltip(nsh_core::t!("workspace_ui.split")))
+                .accessibility_state(move || AccessibilityState {
+                    pressed: Some(if split.get() {
+                        Checked::True
+                    } else {
+                        Checked::False
+                    }),
+                    ..Default::default()
+                })
+                .focus_visible(|s| s.bg(move || theme().accent))
+                .tooltip(text_tooltip(move || {
+                    if split.get() {
+                        nsh_core::t!("workspace_ui.close_split")
+                    } else {
+                        nsh_core::t!("workspace_ui.split")
+                    }
+                }))
                 .on_press(move || state.toggle_split())
                 .child(
                     icon(Icon::Columns)
@@ -1295,7 +1362,24 @@ mod tests {
 
         // 普通点击仍能切换标签（拖动释放不会误触发选中）。
         SELECTED_PAGE.with(|slot| slot.set(None));
-        core.component_event(tab_nodes[0], EventKind::Press, &EventPayload::None);
+        let overview_label = Page::Overview.title_key();
+        let select_overview = initial
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props }
+                    if props
+                        .accessibility
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label.ends_with(overview_label))
+                        && core.listens(*id, EventKind::Press) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("focusable overview tab control");
+        core.component_event(select_overview, EventKind::Press, &EventPayload::None);
         let _ = pump_events(&mut core);
         assert_eq!(SELECTED_PAGE.with(|slot| slot.get()), Some(Page::Overview));
 

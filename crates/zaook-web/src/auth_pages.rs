@@ -1,13 +1,14 @@
 //! 首次启动引导与登录页面。
 
 use nsh_base::theme;
-use nsh_core::prelude::*;
+use nsh_core::{AccessibilityCurrent, prelude::*};
 
+use crate::command_ui::{AuthSuccess, ToastState};
 use crate::ui::{
     Tone, button_primary_state, button_secondary_state, field_group, inline_alert, kv_row,
     password_field, status_badge, text_field, theme_option, tone_fg,
 };
-use crate::ui_layout::error_state;
+use crate::ui_layout::{CopyAction, error_state, loading_state, text_tooltip};
 use crate::{HealthData, ThemeMode};
 
 #[derive(Clone, Copy)]
@@ -60,9 +61,11 @@ pub fn auth_loading_view() -> impl IntoElement {
         .justify_center()
         .gap(px(12.0))
         .child(auth_logo(46.0))
-        .child(status_badge(nsh_core::t!("auth.checking"), || Tone::Info))
+        .child(loading_state(nsh_core::t!("auth.checking")).py(px(0.0)))
         .child(
             text(nsh_core::t!("auth.checking_hint"))
+                .max_w(px(320.0))
+                .text_center()
                 .text_size(px(12.0))
                 .text_color(move || theme().muted_foreground),
         )
@@ -91,12 +94,46 @@ fn is_local_dev() -> bool {
     is_local_hostname() || DEV_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn track_auth_submit(
+    busy: Signal<bool>,
+    error: Signal<SharedString>,
+    action: AuthSuccess,
+    on_submit: impl Fn() + Copy + 'static,
+) -> impl Fn() + Copy + 'static {
+    let toasts = use_context::<ToastState>();
+    if let Some(toasts) = toasts {
+        effect(move || {
+            if !error.get().is_empty() {
+                toasts.take_auth(action);
+            }
+        });
+    }
+    move || {
+        if busy.get_untracked() {
+            return;
+        }
+        if let Some(toasts) = toasts {
+            toasts.expect_auth(action);
+        }
+        on_submit();
+        if let Some(toasts) = toasts
+            && !busy.get_untracked()
+            && !error.get_untracked().is_empty()
+        {
+            toasts.take_auth(action);
+        }
+    }
+}
+
 /// Centered login card.
 pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> impl IntoElement {
     let username = ctx.username;
     let password = ctx.password;
     let error = ctx.error;
     let busy = ctx.busy;
+    let on_submit = track_auth_submit(busy, error, AuthSuccess::Login, on_submit);
+    let signed_out =
+        use_context::<ToastState>().is_some_and(|toasts| toasts.take_auth(AuthSuccess::Logout));
     let wall = signal(crate::desktop_ui::load_wallpaper());
     let dev = is_local_dev();
 
@@ -195,6 +232,15 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                 .text_color(move || theme().muted_foreground),
                                         ),
                                 )
+                                .child(when(
+                                    move || signed_out,
+                                    || {
+                                        inline_alert(nsh_core::t!("chrome5_logout_done"), || {
+                                            Tone::Success
+                                        })
+                                        .role(AccessibilityRole::Status)
+                                    },
+                                ))
                                 .child(
                                     view()
                                         .w_full()
@@ -212,6 +258,7 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                     username.set(value);
                                                 },
                                             )
+                                            .label(nsh_core::t!("auth.login.username"))
                                             .disabled(move || busy.get())
                                             .disabled_style(|s| s.opacity(0.6))
                                             .on_submit(move |_: &str| on_submit()),
@@ -229,6 +276,7 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                     password.set(value);
                                                 },
                                             )
+                                            .label(nsh_core::t!("auth.login.password"))
                                             .disabled(move || busy.get())
                                             .disabled_style(|s| s.opacity(0.6))
                                             .on_submit(move |_: &str| on_submit()),
@@ -251,6 +299,8 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                             ctx.totp_code.set(value);
                                                         },
                                                     )
+                                                    .label(nsh_core::t!("auth.login.totp"))
+                                                    .auto_focus(true)
                                                     .disabled(move || busy.get())
                                                     .disabled_style(|s| s.opacity(0.6))
                                                     .on_submit(move |_: &str| on_submit()),
@@ -274,6 +324,7 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                 move || busy.get(),
                                                 on_submit,
                                             )
+                                            .busy(move || busy.get())
                                             .w_full(),
                                         ),
                                 )
@@ -328,9 +379,17 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                     )
                                                     .child(
                                                         button_secondary_state(
-                                                            nsh_core::t!(
-                                                                "auth.login.dev_one_click"
-                                                            ),
+                                                            move || {
+                                                                if busy.get() {
+                                                                    nsh_core::t!(
+                                                                        "auth.login.submitting"
+                                                                    )
+                                                                } else {
+                                                                    nsh_core::t!(
+                                                                        "auth.login.dev_one_click"
+                                                                    )
+                                                                }
+                                                            },
                                                             move || busy.get(),
                                                             move || {
                                                                 username.set("admin".to_string());
@@ -340,6 +399,7 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                                 on_submit();
                                                             },
                                                         )
+                                                        .busy(move || busy.get())
                                                         .h(px(30.0))
                                                         .flex_none(),
                                                     ),
@@ -377,6 +437,7 @@ pub fn onboarding_page(
     let health = ctx.health;
     let health_error = ctx.health_error;
     let checking = ctx.checking;
+    let on_submit = track_auth_submit(busy, error, AuthSuccess::Onboarding, on_submit);
 
     scroll().flex_1().w_full().min_w(px(0.0)).child(
         view()
@@ -478,6 +539,10 @@ fn step_indicator(step: Signal<u8>) -> View {
                 } else {
                     Tone::Muted
                 }
+            })
+            .accessibility_state(move || AccessibilityState {
+                current: (step.get() == n).then_some(AccessibilityCurrent::Step),
+                ..Default::default()
             })
             .flex_none(),
         );
@@ -598,13 +663,9 @@ fn step_check(
             }
         }
     };
-    let version = move || {
-        health
-            .get()
-            .map(|h| h.version)
-            .unwrap_or_else(|| nsh_core::t!("common.unknown"))
-    };
-    let ready = move || health.get().is_some();
+    let version = computed(move || health.with(|data| data.as_ref().map(|h| h.version.clone())));
+    let copy = CopyAction::new();
+    let ready = move || health.with(Option::is_some);
     let degraded = move || {
         health
             .get()
@@ -660,10 +721,36 @@ fn step_check(
                         )
                         .child(status_badge(db_label, db_tone)),
                 )
-                .child(kv_row(
-                    nsh_core::t!("auth.onboarding.check.version"),
-                    version,
-                )),
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            kv_row(nsh_core::t!("auth.onboarding.check.version"), move || {
+                                version
+                                    .get()
+                                    .unwrap_or_else(|| nsh_core::t!("common.unknown"))
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .tooltip(text_tooltip(move || version.get().unwrap_or_default())),
+                        )
+                        .child(when(
+                            move || {
+                                !checking.get()
+                                    && version
+                                        .with(|v| v.as_ref().is_some_and(|text| !text.is_empty()))
+                            },
+                            move || {
+                                copy.button(nsh_core::t!("chrome5_copy_version"), move || {
+                                    version.get_untracked()
+                                })
+                            },
+                        )),
+                )
+                .child(copy.feedback()),
         )
         .child(when(
             move || health_error.get().is_some(),
@@ -703,11 +790,20 @@ fn step_check(
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
-                .child(button_secondary_state(
-                    nsh_core::t!("auth.onboarding.check.retry"),
-                    move || checking.get(),
-                    on_check_health,
-                ))
+                .child(
+                    button_secondary_state(
+                        move || {
+                            if checking.get() {
+                                nsh_core::t!("auth.onboarding.check.checking")
+                            } else {
+                                nsh_core::t!("auth.onboarding.check.retry")
+                            }
+                        },
+                        move || checking.get(),
+                        on_check_health,
+                    )
+                    .busy(move || checking.get()),
+                )
                 .child(button_primary_state(
                     nsh_core::t!("common.next"),
                     move || checking.get() || !ready(),
@@ -736,6 +832,29 @@ fn step_admin(
             error.set(SharedString::from(""));
         }
     };
+    let next = move || {
+        if !valid_onboarding_username(username.get_untracked().trim()) {
+            error.set(SharedString::from(nsh_core::t!(
+                "settings.users_error_username"
+            )));
+            return;
+        }
+        let pwd = password.get_untracked();
+        if pwd.chars().count() < 8 {
+            error.set(SharedString::from(nsh_core::t!(
+                "auth.onboarding.admin.error_password"
+            )));
+            return;
+        }
+        if pwd != confirm.get_untracked() {
+            error.set(SharedString::from(nsh_core::t!(
+                "auth.onboarding.admin.error_password_mismatch"
+            )));
+            return;
+        }
+        clear_error();
+        step.set(3);
+    };
 
     view()
         .w_full()
@@ -754,7 +873,9 @@ fn step_admin(
                     clear_error();
                     username.set(value);
                 },
-            ),
+            )
+            .label(nsh_core::t!("auth.onboarding.admin.username"))
+            .on_submit(move |_: &str| next()),
             Some(nsh_core::t!("auth.onboarding.admin.username_hint")),
         ))
         .child(field_group(
@@ -766,7 +887,9 @@ fn step_admin(
                     clear_error();
                     password.set(value);
                 },
-            ),
+            )
+            .label(nsh_core::t!("auth.onboarding.admin.password"))
+            .on_submit(move |_: &str| next()),
             Some(nsh_core::t!("auth.onboarding.admin.password_hint")),
         ))
         .child(field_group(
@@ -778,7 +901,9 @@ fn step_admin(
                     clear_error();
                     confirm.set(value);
                 },
-            ),
+            )
+            .label(nsh_core::t!("auth.onboarding.admin.confirm"))
+            .on_submit(move |_: &str| next()),
             None,
         ))
         .child(when(
@@ -804,30 +929,7 @@ fn step_admin(
                 .child(button_primary_state(
                     nsh_core::t!("common.next"),
                     || false,
-                    move || {
-                        let name = username.get_untracked();
-                        if !valid_onboarding_username(name.trim()) {
-                            error.set(SharedString::from(nsh_core::t!(
-                                "settings.users_error_username"
-                            )));
-                            return;
-                        }
-                        let pwd = password.get_untracked();
-                        if pwd.chars().count() < 8 {
-                            error.set(SharedString::from(nsh_core::t!(
-                                "auth.onboarding.admin.error_password"
-                            )));
-                            return;
-                        }
-                        if pwd != confirm.get_untracked() {
-                            error.set(SharedString::from(nsh_core::t!(
-                                "auth.onboarding.admin.error_password_mismatch"
-                            )));
-                            return;
-                        }
-                        error.set(SharedString::from(""));
-                        step.set(3);
-                    },
+                    next,
                 )),
         )
 }
@@ -1002,17 +1104,20 @@ fn step_confirm(
                         }
                     },
                 ))
-                .child(button_primary_state(
-                    move || {
-                        if busy.get() {
-                            nsh_core::t!("auth.onboarding.confirm.submitting")
-                        } else {
-                            nsh_core::t!("auth.onboarding.confirm.submit")
-                        }
-                    },
-                    move || busy.get(),
-                    on_submit,
-                )),
+                .child(
+                    button_primary_state(
+                        move || {
+                            if busy.get() {
+                                nsh_core::t!("auth.onboarding.confirm.submitting")
+                            } else {
+                                nsh_core::t!("auth.onboarding.confirm.submit")
+                            }
+                        },
+                        move || busy.get(),
+                        on_submit,
+                    )
+                    .busy(move || busy.get()),
+                ),
         )
 }
 
@@ -1052,7 +1157,9 @@ mod tests {
                 nsh_core::t!("settings.users_error_username").to_string(),
             ))
         });
-        step_admin(username, password, confirm, error, step)
+        view()
+            .child(step_admin(username, password, confirm, error, step))
+            .child(when(move || step.get() == 3, || text("Theme step")))
     }
 
     fn node_for(items: &[MountItem], label: &str) -> nsh_core::NodeId {
@@ -1127,9 +1234,16 @@ mod tests {
                 count: 1,
             },
         );
-        let mut mounted = init.clone();
-        mounted.extend(after_invalid.clone());
-        let after_valid = press(&mut core, &mounted, &next_label);
+        core.component_event(
+            username_input,
+            EventKind::SubmitEditing,
+            &EventPayload::Text {
+                text: "admin".into(),
+                count: 1,
+            },
+        );
+        let after_valid = core.commit().unwrap().items;
+        assert!(has_text(&after_valid, "Theme step"));
         assert!(!has_text(&after_valid, &error_label));
     }
 }
