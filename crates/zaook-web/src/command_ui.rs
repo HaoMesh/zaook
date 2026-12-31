@@ -1,16 +1,15 @@
 //! 全局命令面板（nsh-base `Command`）与轻量通知（nsh-base `Toast`）。
 //! 纯 Rust 实现，与官方 gallery 使用同一套底层组件。
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
-use nsh_base::{
-    CommandEntry, CommandItem, ToastTransitionStatus, button, command, dialog, theme, toast,
-};
-use nsh_core::PointerEvents;
+use nsh_base::{CommandEntry, CommandItem, ToastTransitionStatus, button, command, theme, toast};
 use nsh_core::prelude::*;
 
-use crate::ui::{Tone, status_badge, tone_fg};
-use crate::ui_layout::text_tooltip;
+use crate::ui::{ModalFrame, Tone, button_secondary, modal_frame, status_badge, tone_fg};
+#[cfg(target_arch = "wasm32")]
+use crate::ui_layout::CopyAction;
+use crate::ui_layout::{empty_state, text_tooltip};
 
 #[derive(Clone, Copy)]
 pub(super) struct PaletteState {
@@ -40,17 +39,41 @@ impl PaletteState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthSuccess {
+    Login,
+    Onboarding,
+    Logout,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ToastState {
     entries: Signal<Vec<(u64, SharedString, Tone)>>,
     seq: Signal<u64>,
+    pending_auth: Signal<Option<AuthSuccess>>,
 }
 
 impl ToastState {
     pub(super) fn new() -> Self {
-        Self {
+        let state = Self {
             entries: signal(Vec::new()),
             seq: signal(0),
+            pending_auth: signal(None),
+        };
+        provide_context(state);
+        state
+    }
+
+    pub(super) fn expect_auth(self, action: AuthSuccess) {
+        self.pending_auth.set(Some(action));
+    }
+
+    pub(super) fn take_auth(self, action: AuthSuccess) -> bool {
+        if self.pending_auth.get_untracked() == Some(action) {
+            self.pending_auth.set(None);
+            true
+        } else {
+            false
         }
     }
 
@@ -211,235 +234,158 @@ pub(super) fn overlay(
     when(
         move || state.open.get(),
         move || {
-            let close_click = state;
-            let close_cancel = state;
-            let close_select = state;
             let items = state.items.get_untracked();
-            let count = items.len();
-            dialog().on_cancel(move || close_cancel.close()).child(
-            view()
-                .w_full()
-                .h_full()
-                .relative()
-                .bg(move || theme().foreground.opacity(0.42))
-                .child(
-                    view()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(0.0))
-                        .w_full()
-                        .h_full()
-                        .on_press(move || close_click.close()),
-                )
-                .child(
-                    view()
-                        .absolute()
-                        .top(px(96.0))
-                        .left(px(0.0))
-                        .right(px(0.0))
-                        .flex_col()
-                        .items_center()
-                        .px(px(16.0))
-                        .child(
-                            view()
-                                .w(move || {
-                                    px(600.0_f32.min((window().width.0 - 32.0).max(0.0)))
-                                })
-                                .max_w_full()
-                                .rounded(px(14.0))
-                                .bg(move || theme().card)
-                                .border_1()
-                                .border_color(move || theme().border)
-                                .shadow_lg()
-                                .overflow_hidden()
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .px(px(14.0))
-                                        .pt(px(10.0))
-                                        .child(
-                                            view()
-                                                .w_full()
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    text(nsh_core::t!("chrome3_command_title"))
-                                                        .text_size(px(13.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(move || theme().foreground),
-                                                )
-                                                .child(
-                                                    status_badge(
-                                                        move || {
-                                                            nsh_core::t!(
-                                                                "chrome3_command_count",
-                                                                count = count
-                                                            )
-                                                        },
-                                                        || Tone::Info,
-                                                    )
-                                                    .flex_none(),
-                                                ),
-                                        )
-                                        .child(
-                                            text(nsh_core::t!("chrome3_command_desc"))
-                                                .text_size(px(11.0))
-                                                .text_color(move || theme().muted_foreground),
-                                        ),
-                                )
-                                .child(
-                                    command()
-                                        .items(items)
-                                        .placeholder(Some(SharedString::from(nsh_core::t!(
-                                            "command_palette.placeholder"
-                                        ))))
-                                        .auto_focus(true)
-                                        .search_bar_class(Some(SharedString::from(
-                                            "flex-row items-center gap-2 border-b border-border px-3",
-                                        )))
-                                        .search_class(Some(SharedString::from(
-                                            "flex-1 h-11 text-sm text-foreground placeholder:text-muted-foreground",
-                                        )))
-                                        .list_class(Some(SharedString::from(
-                                            "p-1.5 max-h-80 overflow-y-auto",
-                                        )))
-                                        .group_class(Some(SharedString::from(
-                                            "px-2 pt-2.5 pb-1 text-xs font-medium text-muted-foreground",
-                                        )))
-                                        .separator_class(Some(SharedString::from(
-                                            "-mx-1.5 my-1 h-px bg-border",
-                                        )))
-                                        .item_class(Some(SharedString::from(
-                                            "group rounded-md border border-transparent px-2 py-1.5 transition-colors duration-100 hover:bg-muted focus:bg-accent active:opacity-70 disabled:opacity-50",
-                                        )))
-                                        .render_item(command_row)
-                                        .empty(
-                                            view()
-                                                .w_full()
-                                                .flex_col()
-                                                .items_center()
-                                                .justify_center()
-                                                .gap(px(6.0))
-                                                .px(px(16.0))
-                                                .py(px(20.0))
-                                                .child(status_badge(
-                                                    nsh_core::t!("chrome2_command_empty"),
-                                                    || Tone::Muted,
-                                                ))
-                                                .child(
-                                                    text(nsh_core::t!(
-                                                        "chrome3_command_empty_hint"
-                                                    ))
-                                                    .text_size(px(11.0))
-                                                    .text_color(move || theme().muted_foreground),
-                                                ),
-                                        )
-                                        .on_select(move |id: &SharedString| {
-                                            let raw = id.to_string();
-                                            close_select.close();
-                                            if let Some(slug) = raw.strip_prefix("page:") {
-                                                on_page(slug);
-                                            } else {
-                                                match raw.as_str() {
-                                                    "action:theme" => on_theme(),
-                                                    "action:refresh" => on_refresh(),
-                                                    "action:desktop" => on_desktop(),
-                                                    _ => {}
-                                                }
-                                            }
-                                        })
-                                        .on_cancel(move || close_cancel.close()),
-                                ),
-                        ),
-                ),
-        )
+            let query = signal(SharedString::from(""));
+            let search_label = SharedString::from(nsh_core::t!("command_palette.placeholder"));
+            #[cfg(target_arch = "wasm32")]
+            let copy = CopyAction::new();
+            let palette = command()
+            .flex_1()
+            .min_h(px(0.0))
+            .items(items)
+            .placeholder(Some(search_label.clone()))
+            .search_accessibility_label(Some(search_label))
+            .auto_focus(true)
+            .query(move || Some(query.get()))
+            .on_query_change(move |value: &SharedString| query.set(value.clone()))
+            .search_bar_class(Some(SharedString::from(
+                "flex-row items-center gap-2 border-b border-border px-3",
+            )))
+            .search_class(Some(SharedString::from(
+                "flex-1 h-11 text-sm text-foreground placeholder:text-muted-foreground",
+            )))
+            .list_class(Some(SharedString::from("p-1.5 min-h-0 flex-1 overflow-y-auto")))
+            .group_class(Some(SharedString::from(
+                "px-2 pt-2.5 pb-1 text-xs font-medium text-muted-foreground",
+            )))
+            .separator_class(Some(SharedString::from("-mx-1.5 my-1 h-px bg-border")))
+            .item_class(Some(SharedString::from(
+                "group rounded-md border border-transparent px-2 py-1.5 transition-colors duration-100 hover:bg-muted focus:bg-accent active:opacity-70 disabled:opacity-50",
+            )))
+            .render_item(command_row)
+            .empty(empty_state(
+                nsh_core::t!("chrome2_command_empty"),
+                Some(nsh_core::t!("chrome3_command_empty_hint")),
+                Some(button_secondary(nsh_core::t!("chrome5_command_clear_query"), move || {
+                    query.set(SharedString::from(""));
+                }).into_element()),
+            ))
+            .on_select(move |id: &SharedString| {
+                state.close();
+                if let Some(slug) = id.strip_prefix("page:") {
+                    on_page(slug);
+                } else {
+                    match id.as_ref() {
+                        "action:theme" => on_theme(),
+                        "action:refresh" => on_refresh(),
+                        "action:desktop" => on_desktop(),
+                        _ => {}
+                    }
+                }
+            })
+            // Command handles Escape while the search field owns focus.
+            .on_cancel(move || state.close());
+            let frame = ModalFrame::new(
+                nsh_core::t!("chrome3_command_title"),
+                600.0,
+                Rc::new(move || state.close()),
+                {
+                    #[cfg(target_arch = "wasm32")]
+                    let palette = palette.search_suffix(
+                        copy.button(nsh_core::t!("chrome5_copy_page_link"), || {
+                            web_sys::window()?.location().href().ok()
+                        }),
+                    );
+                    let body = view().flex_1().min_h(px(0.0)).flex_col().child(palette);
+                    #[cfg(target_arch = "wasm32")]
+                    let body = body.child(copy.feedback());
+                    body
+                },
+            )
+            .subtitle(nsh_core::t!("chrome3_command_desc"))
+            .height(488.0);
+            modal_frame(frame)
         },
     )
 }
 
 pub(super) fn stack(state: ToastState) -> impl IntoElement {
+    if state.take_auth(AuthSuccess::Login) {
+        state.push(nsh_core::t!("chrome5_login_done"), Tone::Success);
+    } else if state.take_auth(AuthSuccess::Onboarding) {
+        state.push(nsh_core::t!("chrome5_onboarding_done"), Tone::Success);
+    }
+
     when(
         move || !state.entries.with(|list| list.is_empty()),
         move || {
-            let entries = state.entries.get();
-            let mut column = view()
-                .flex_col()
-                .gap(px(8.0))
-                .w(move || px(320.0_f32.min((window().width.0 - 40.0).max(160.0))))
-                .max_w_full();
-            for (id, message, tone) in entries {
-                let dismiss = state;
-                column = column.child(
-                    toast()
-                        .transition_status(ToastTransitionStatus::Present)
-                        .on_dismiss_request(move || dismiss.dismiss(id))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .px(px(12.0))
-                                .py(px(10.0))
-                                .rounded(px(10.0))
-                                .bg(move || theme().card)
-                                .border_1()
-                                .border_color(move || theme().border)
-                                .shadow_md()
-                                .child(
-                                    view()
-                                        .flex_none()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded(px(999.0))
-                                        .bg(move || tone_fg(tone)),
-                                )
-                                .child(
-                                    text(message)
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .text_size(px(12.0))
-                                        .text_color(move || theme().foreground),
-                                )
-                                .child(
-                                    button()
-                                        .flex_none()
-                                        .w(px(20.0))
-                                        .h(px(20.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(6.0))
-                                        .hover(|s| s.bg(move || theme().accent))
-                                        .accessibility_label(nsh_core::t!("common.close"))
-                                        .tooltip(text_tooltip(nsh_core::t!("common.close")))
-                                        .on_press(move || dismiss.dismiss(id))
-                                        .child(
-                                            text("×")
-                                                .text_size(px(14.0))
-                                                .text_color(move || theme().muted_foreground),
-                                        ),
-                                ),
-                        ),
-                );
-            }
-            dialog().child(
-                view()
-                    .w_full()
-                    .h_full()
-                    .relative()
-                    .pointer_events(PointerEvents::BoxNone)
-                    .child(
-                        view()
-                            .absolute()
-                            .right(px(20.0))
-                            .bottom(px(20.0))
-                            .child(column),
-                    ),
-            )
+            nsh_core::prelude::overlay()
+                .anchor_point(move || point(window().width, window().height))
+                .placement(Placement::Top)
+                .align(Align::End)
+                .margin(px(20.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .w(move || px(320.0_f32.min((window().width.0 - 40.0).max(0.0))))
+                        .child(each(
+                            move || state.entries.get(),
+                            |(id, _, _)| *id,
+                            move |entry, _| {
+                                let (id, message, tone) = entry.get_untracked();
+                                toast()
+                                    .role(Some(if tone == Tone::Danger {
+                                        AccessibilityRole::Alert
+                                    } else {
+                                        AccessibilityRole::Status
+                                    }))
+                                    .accessibility_label(message.clone())
+                                    .transition_status(ToastTransitionStatus::Present)
+                                    .on_dismiss_request(move || state.dismiss(id))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .px(px(12.0))
+                                            .py(px(10.0))
+                                            .rounded(px(10.0))
+                                            .bg(move || theme().card)
+                                            .border_1()
+                                            .border_color(move || theme().border)
+                                            .shadow_md()
+                                            .child(
+                                                text(message)
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || tone_fg(tone)),
+                                            )
+                                            .child(
+                                                button()
+                                                    .flex_none()
+                                                    .w(px(24.0))
+                                                    .h(px(24.0))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(px(6.0))
+                                                    .hover(|s| s.bg(move || theme().accent))
+                                                    .accessibility_label(nsh_core::t!(
+                                                        "common.close"
+                                                    ))
+                                                    .tooltip(text_tooltip(nsh_core::t!(
+                                                        "common.close"
+                                                    )))
+                                                    .on_press(move || state.dismiss(id))
+                                                    .child(text("×").text_color(move || {
+                                                        theme().muted_foreground
+                                                    })),
+                                            ),
+                                    )
+                            },
+                        )),
+                )
         },
     )
 }

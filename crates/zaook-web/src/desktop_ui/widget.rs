@@ -6,7 +6,7 @@ use crate::{
     icons::Icon,
     monitor::MonitorState,
     ui::{Tone, icon_button, metrics_tone, status_badge, tone_fg},
-    ui_layout::text_tooltip,
+    ui_layout::{loading_state, text_tooltip},
 };
 
 fn ratio_tone(ratio: f32) -> Tone {
@@ -19,7 +19,7 @@ fn ratio_tone(ratio: f32) -> Tone {
     }
 }
 
-fn row(label: String, value: impl Fn() -> String + 'static) -> View {
+fn row(label: String, value: impl Fn() -> String + Copy + 'static) -> View {
     view()
         .w_full()
         .flex_row()
@@ -34,8 +34,10 @@ fn row(label: String, value: impl Fn() -> String + 'static) -> View {
         )
         .child(
             text(value)
+                .min_w(px(0.0))
                 .max_w_full()
                 .truncate()
+                .tooltip(text_tooltip(value))
                 .text_size(px(12.0))
                 .text_color(move || theme().foreground),
         )
@@ -43,7 +45,7 @@ fn row(label: String, value: impl Fn() -> String + 'static) -> View {
 
 fn usage(
     label: String,
-    value: impl Fn() -> String + 'static,
+    value: impl Fn() -> String + Copy + 'static,
     ratio: impl Fn() -> f32 + Copy + 'static,
 ) -> View {
     view()
@@ -70,13 +72,7 @@ fn usage(
 pub(super) fn widget(desk: Desktop, monitor: MonitorState) -> View {
     let latest = monitor.latest;
     let state_tone = move || latest.with(|sample| metrics_tone(sample.as_ref()));
-    let state_label = move || {
-        if latest.with(Option::is_some) {
-            t!("chrome3_desktop_widget_live")
-        } else {
-            t!("chrome3_desktop_widget_waiting")
-        }
-    };
+    let has_sample = move || latest.with(Option::is_some);
     view()
         .absolute()
         .right(px(12.0))
@@ -107,7 +103,9 @@ pub(super) fn widget(desk: Desktop, monitor: MonitorState) -> View {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(move || theme().foreground),
                         )
-                        .child(status_badge(state_label, state_tone).flex_none()),
+                        .child(when(has_sample, move || {
+                            status_badge(t!("chrome3_desktop_widget_live"), state_tone).flex_none()
+                        })),
                 )
                 .child(
                     icon_button(
@@ -122,38 +120,53 @@ pub(super) fn widget(desk: Desktop, monitor: MonitorState) -> View {
                     .tooltip(text_tooltip(t!("desktop_ui.widget_hide"))),
                 ),
         )
-        .child(usage(
-            t!("desktop_ui.widget_cpu"),
-            move || latest.with(|s| topbar::cpu_label(s.as_ref())),
-            move || {
-                latest.with(|s| {
-                    s.as_ref().and_then(|s| s.cpu.usage_pct).unwrap_or_default() as f32 / 100.0
-                })
-            },
-        ))
-        .child(usage(
-            t!("desktop_ui.widget_memory"),
-            move || latest.with(|s| topbar::memory_label(s.as_ref(), false)),
-            move || {
-                latest.with(|s| match s.as_ref().map(|s| &s.memory) {
-                    Some(m) if m.total_bytes > 0 => m.used_bytes as f32 / m.total_bytes as f32,
-                    _ => 0.0,
-                })
-            },
-        ))
-        .child(row(t!("desktop_ui.widget_network"), move || {
-            latest.with(|s| {
-                let (rx, tx) = topbar::network_rates(s.as_ref());
-                format!("↓ {rx}  ↑ {tx}")
-            })
-        }))
-        .child(row(t!("desktop_ui.widget_load"), move || {
-            latest.with(|s| match s {
-                Some(s) => format!(
-                    "{:.2}  {:.2}  {:.2}",
-                    s.load.one, s.load.five, s.load.fifteen
-                ),
-                None => t!("common.unknown"),
-            })
-        }))
+        .child(
+            when(
+                move || !has_sample(),
+                || loading_state(t!("chrome3_desktop_widget_waiting")).py(px(12.0)),
+            )
+            .otherwise(move || {
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(usage(
+                        t!("desktop_ui.widget_cpu"),
+                        move || latest.with(|s| topbar::cpu_label(s.as_ref())),
+                        move || {
+                            latest.with(|s| {
+                                s.as_ref().and_then(|s| s.cpu.usage_pct).unwrap_or_default() as f32
+                                    / 100.0
+                            })
+                        },
+                    ))
+                    .child(usage(
+                        t!("desktop_ui.widget_memory"),
+                        move || latest.with(|s| topbar::memory_label(s.as_ref(), false)),
+                        move || {
+                            latest.with(|s| match s.as_ref().map(|s| &s.memory) {
+                                Some(m) if m.total_bytes > 0 => {
+                                    m.used_bytes as f32 / m.total_bytes as f32
+                                }
+                                _ => 0.0,
+                            })
+                        },
+                    ))
+                    .child(row(t!("desktop_ui.widget_network"), move || {
+                        latest.with(|s| {
+                            let (rx, tx) = topbar::network_rates(s.as_ref());
+                            format!("↓ {rx}  ↑ {tx}")
+                        })
+                    }))
+                    .child(row(t!("desktop_ui.widget_load"), move || {
+                        latest.with(|s| match s {
+                            Some(s) => format!(
+                                "{:.2}  {:.2}  {:.2}",
+                                s.load.one, s.load.five, s.load.fifteen
+                            ),
+                            None => t!("common.unknown"),
+                        })
+                    }))
+            }),
+        )
 }

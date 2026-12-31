@@ -4,11 +4,13 @@ use std::rc::Rc;
 use nsh_base::{button, theme};
 use nsh_core::{prelude::*, t};
 
-use super::{Desktop, WALLPAPER_KEY, save_flag};
+use super::Desktop;
+#[cfg(target_arch = "wasm32")]
+use super::{WALLPAPER_KEY, try_save_flag};
 use crate::{
     icons::{Icon, ui_icon},
-    ui::{ModalFrame, Tone, button_primary_state, modal_frame, status_badge},
-    ui_layout::text_tooltip,
+    ui::{ModalFrame, Tone, button_primary_state, inline_alert, modal_frame, status_badge},
+    ui_layout::{error_state, text_tooltip},
 };
 
 pub(crate) const COUNT: u8 = 6;
@@ -126,7 +128,7 @@ pub(crate) fn swatch(kind: u8) -> View {
     }
 }
 
-fn card(desk: Desktop, kind: u8) -> impl IntoElement {
+fn card(desk: Desktop, kind: u8, feedback: Signal<Option<Result<(), String>>>) -> impl IntoElement {
     let selected = move || desk.wallpaper.get() == kind;
     let label = SharedString::from(name(kind));
     button()
@@ -149,7 +151,15 @@ fn card(desk: Desktop, kind: u8) -> impl IntoElement {
         .selected(selected)
         .on_press(move || {
             desk.wallpaper.set(kind);
-            save_flag(WALLPAPER_KEY, &kind.to_string());
+            #[cfg(target_arch = "wasm32")]
+            if let Err(detail) = try_save_flag(WALLPAPER_KEY, &kind.to_string()) {
+                feedback.set(Some(Err(t!(
+                    "chrome5_wallpaper_save_failed",
+                    detail = detail
+                ))));
+                return;
+            }
+            feedback.set(Some(Ok(())));
         })
         .child(swatch(kind))
         .child(
@@ -180,6 +190,7 @@ fn picker_cols() -> u16 {
 pub(crate) fn picker(desk: Desktop) -> impl IntoElement {
     let close = move || desk.wallpaper_open.set(false);
     let done = SharedString::from(t!("desktop_ui.wallpaper_done"));
+    let feedback = signal(None);
     let body = view()
         .w_full()
         .min_w(px(0.0))
@@ -206,6 +217,7 @@ pub(crate) fn picker(desk: Desktop) -> impl IntoElement {
                 )
                 .child(
                     text(t!("chrome3_desktop_wallpaper_hint"))
+                        .max_w(px(420.0))
                         .text_size(px(12.0))
                         .text_color(move || theme().muted_foreground),
                 ),
@@ -216,10 +228,37 @@ pub(crate) fn picker(desk: Desktop) -> impl IntoElement {
                 .grid()
                 .grid_cols(picker_cols())
                 .gap(px(14.0))
-                .children((0..COUNT).map(move |kind| card(desk, kind))),
+                .children((0..COUNT).map(move |kind| card(desk, kind, feedback))),
         );
     let footer =
-        view().child(button_primary_state(done.clone(), || false, close).accessibility_label(done));
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(8.0))
+            .child(when(
+                move || feedback.with(|feedback| matches!(feedback, Some(Err(_)))),
+                move || {
+                    error_state(move || {
+                        feedback.with(|feedback| {
+                            feedback
+                                .as_ref()
+                                .and_then(|result| result.as_ref().err())
+                                .cloned()
+                                .unwrap_or_default()
+                        })
+                    })
+                },
+            ))
+            .child(when(
+                move || feedback.with(|feedback| matches!(feedback, Some(Ok(())))),
+                || {
+                    inline_alert(t!("chrome5_wallpaper_applied"), || Tone::Success)
+                        .role(AccessibilityRole::Status)
+                },
+            ))
+            .child(view().flex_row().justify_end().child(
+                button_primary_state(done.clone(), || false, close).accessibility_label(done),
+            ));
     modal_frame(
         ModalFrame::new(
             t!("desktop_ui.wallpaper_picker"),

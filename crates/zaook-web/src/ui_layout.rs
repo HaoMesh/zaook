@@ -9,7 +9,8 @@ use std::cell::RefCell;
 use nsh_base::{TooltipElement, button, theme, tooltip};
 use nsh_core::prelude::*;
 
-use crate::ui::{Tone, inline_alert, status_badge, tone_dot, tone_fg};
+use crate::icons::Icon;
+use crate::ui::{Tone, icon_button, inline_alert, status_badge, tone_dot, tone_fg};
 
 thread_local! {
     /// 当前正在渲染的页面标题/副标题，由 [`with_page_heading`] 设置、[`page_shell`] 消费。
@@ -47,6 +48,93 @@ pub fn text_tooltip(label: impl IntoReactive<SharedString> + 'static) -> Tooltip
                     .text_color(move || theme().foreground),
             ),
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyStatus {
+    Idle,
+    Writing,
+    Done(ClipboardWrite),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CopyAction {
+    status: Signal<CopyStatus>,
+    owner: Owner,
+}
+
+impl CopyAction {
+    pub(crate) fn new() -> Self {
+        Self {
+            status: signal(CopyStatus::Idle),
+            owner: Owner::current(),
+        }
+    }
+
+    pub(crate) fn button(
+        self,
+        label: String,
+        value: impl Fn() -> Option<String> + 'static,
+    ) -> impl IntoElement {
+        let state = self.status;
+        let writing = move || state.get() == CopyStatus::Writing;
+        icon_button(
+            Icon::Copy,
+            label.clone(),
+            || false,
+            writing,
+            move || {
+                let Some(value) = value().filter(|text| !text.is_empty()) else {
+                    state.set(CopyStatus::Done(ClipboardWrite::Failed));
+                    return;
+                };
+                state.set(CopyStatus::Writing);
+                let write = set_clipboard_text(value);
+                self.owner.run(move || {
+                    spawn(async move {
+                        state.set(CopyStatus::Done(write.await));
+                    });
+                });
+            },
+        )
+        .disabled(writing)
+        .busy(writing)
+        .tooltip(text_tooltip(label))
+    }
+
+    pub(crate) fn feedback(self) -> impl IntoElement {
+        when(
+            move || self.status.get() != CopyStatus::Idle,
+            move || {
+                let failed = move || self.status.get() == CopyStatus::Done(ClipboardWrite::Failed);
+                inline_alert(
+                    move || match self.status.get() {
+                        CopyStatus::Idle => String::new(),
+                        CopyStatus::Writing => nsh_core::t!("chrome5_copying"),
+                        CopyStatus::Done(ClipboardWrite::Written) => nsh_core::t!("chrome5_copied"),
+                        CopyStatus::Done(ClipboardWrite::Requested) => {
+                            nsh_core::t!("chrome5_copy_requested")
+                        }
+                        CopyStatus::Done(ClipboardWrite::Failed) => {
+                            nsh_core::t!("chrome5_copy_failed")
+                        }
+                    },
+                    move || match self.status.get() {
+                        CopyStatus::Done(ClipboardWrite::Written) => Tone::Success,
+                        CopyStatus::Done(ClipboardWrite::Failed) => Tone::Danger,
+                        _ => Tone::Info,
+                    },
+                )
+                .role(move || {
+                    if failed() {
+                        AccessibilityRole::Alert
+                    } else {
+                        AccessibilityRole::Status
+                    }
+                })
+            },
+        )
+    }
 }
 
 fn page_heading(title: String, subtitle: String) -> View {
@@ -548,6 +636,7 @@ pub fn empty_state(
 /// 加载态：语义化进行中标签。
 pub fn loading_state(label: impl IntoReactive<SharedString> + 'static) -> View {
     view()
+        .role(AccessibilityRole::Status)
         .w_full()
         .min_w(px(0.0))
         .flex_row()
@@ -560,6 +649,7 @@ pub fn loading_state(label: impl IntoReactive<SharedString> + 'static) -> View {
 /// 错误态：语义标签 + 危险色提示条。
 pub fn error_state(message: impl IntoReactive<SharedString> + 'static) -> View {
     view()
+        .role(AccessibilityRole::Alert)
         .w_full()
         .min_w(px(0.0))
         .flex_col()
@@ -659,6 +749,82 @@ mod tests {
             .into_iter()
             .filter_map(|id| core.measure(id).map(|m| m.frame.size))
             .collect()
+    }
+
+    #[component]
+    fn CopySurface() -> impl IntoElement {
+        let copy = CopyAction::new();
+        view()
+            .flex_col()
+            .child(copy.button("Copy path".into(), || Some("/var/lib/zaook/files".into())))
+            .child(copy.feedback())
+    }
+
+    #[test]
+    fn copy_waits_for_the_platform_and_allows_a_retry_after_refusal() {
+        use nsh_core::{Command, PayloadValue, ROOT_ID};
+
+        let mut core = new_core();
+        core.set_environment(Environment {
+            os: Os::Web,
+            clipboard_write_result: true,
+            window: Size::new(Points(1280.0), Points(800.0)),
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<CopySurface>(|| ()));
+        let items = core.commit().unwrap().items;
+        let copy = items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.label.as_deref() == Some("Copy path") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("copy control");
+
+        let has_feedback = |items: &[MountItem], key: &str| {
+            items.iter().any(|item| {
+                matches!(item,
+                    MountItem::Text { text, .. } if text.text.ends_with(key)
+                )
+            })
+        };
+        for (written, feedback) in [(false, "chrome5_copy_failed"), (true, "chrome5_copied")] {
+            core.component_event(copy, EventKind::Press, &EventPayload::None);
+            let writing = core.commit().unwrap().items;
+            assert!(writing.iter().any(|item| matches!(item,
+                MountItem::Command { command: Command::SetClipboard(text), .. }
+                    if text == "/var/lib/zaook/files"
+            )));
+            assert!(has_feedback(&writing, "chrome5_copying"));
+            assert!(writing.iter().any(|item| matches!(item,
+                MountItem::ViewProps { id, props } if *id == copy && props.accessibility.state.disabled
+            )));
+            core.component_event(copy, EventKind::Press, &EventPayload::None);
+            assert!(
+                !core
+                    .commit()
+                    .is_some_and(|batch| batch.items.iter().any(|item| matches!(
+                        item,
+                        MountItem::Command {
+                            command: Command::SetClipboard(_),
+                            ..
+                        }
+                    )))
+            );
+
+            assert!(core.component_event(
+                ROOT_ID,
+                EventKind::ClipboardWrite,
+                &EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+            ));
+            core.run_component_tasks();
+            let result = core.commit().unwrap().items;
+            assert!(has_feedback(&result, feedback));
+        }
     }
 
     #[component]

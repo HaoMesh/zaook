@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use nsh_base::{button, theme};
 use nsh_core::{prelude::*, t};
@@ -6,10 +6,14 @@ use nsh_core::{prelude::*, t};
 use super::{CHROME_Z, Desktop, TOPBAR_HEIGHT};
 use crate::{
     ThemeMode,
+    command_ui::{AuthSuccess, ToastState},
     icons::{Icon, ui_icon},
     monitor::{MonitorState, Sample, fmt_bytes},
     now_ms,
-    ui::{metrics_tone, status_badge},
+    ui::{
+        ModalFrame, Tone, button_danger, button_secondary_state, inline_alert, metrics_tone,
+        modal_frame, status_badge,
+    },
     ui_layout::text_tooltip,
 };
 
@@ -88,6 +92,7 @@ fn tool(label: String, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
         .gap(px(4.0))
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.bg(move || theme().accent))
         .accessibility_label(label)
         .tooltip(text_tooltip(tooltip_label))
         .on_press(press)
@@ -96,6 +101,46 @@ fn tool(label: String, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
 pub(super) struct Account {
     pub username: Signal<Option<SharedString>>,
     pub logout_busy: Signal<bool>,
+}
+
+fn logout_dialog(open: Signal<bool>, busy: Signal<bool>, logout: Rc<dyn Fn()>) -> impl IntoElement {
+    let toasts = use_context::<ToastState>();
+    let close = move || {
+        if !busy.get_untracked() {
+            open.set(false);
+        }
+    };
+    let body = inline_alert(t!("chrome5_logout_impact"), || Tone::Warning);
+    let footer = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(button_secondary_state(
+            t!("common.cancel"),
+            move || busy.get(),
+            close,
+        ))
+        .child(
+            when(
+                move || busy.get(),
+                || {
+                    status_badge(t!("auth.logout_busy"), || Tone::Info)
+                        .role(AccessibilityRole::Status)
+                },
+            )
+            .otherwise(move || {
+                let logout = logout.clone();
+                button_danger(t!("auth.logout"), move || {
+                    if !busy.get_untracked() {
+                        if let Some(toasts) = toasts {
+                            toasts.expect_auth(AuthSuccess::Logout);
+                        }
+                        logout();
+                    }
+                })
+            }),
+        );
+    modal_frame(ModalFrame::new(t!("auth.logout"), 400.0, Rc::new(close), body).footer(footer))
 }
 
 pub(super) fn topbar(
@@ -114,6 +159,8 @@ pub(super) fn topbar(
     let latest = monitor.latest;
     let compact = computed(move || desk.viewport.get().0 < 1000.0);
     let switch = t!("desktop_ui.mode_switch_classic");
+    let logout_open = signal(false);
+    let logout = Rc::new(on_logout);
     view()
         .absolute()
         .left(px(0.0))
@@ -214,8 +261,9 @@ pub(super) fn topbar(
             },
         ))
         .child(
-            tool(t!("auth.logout"), on_logout)
+            tool(t!("auth.logout"), move || logout_open.set(true))
                 .disabled(move || logout_busy.get())
+                .busy(move || logout_busy.get())
                 .disabled_style(|s| s.opacity(0.6))
                 .child(
                     text(move || {
@@ -229,4 +277,7 @@ pub(super) fn topbar(
                     .text_color(move || theme().destructive),
                 ),
         )
+        .child(when(logout_open, move || {
+            logout_dialog(logout_open, logout_busy, logout.clone())
+        }))
 }

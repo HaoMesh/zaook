@@ -16,8 +16,11 @@ use crate::{
     Page, ThemeMode,
     icons::{Icon, ui_icon},
     monitor::MonitorState,
-    ui::{Tone, status_badge, tone_fg},
-    ui_layout::text_tooltip,
+    ui::{
+        ModalFrame, Tone, button_danger, button_secondary_state, inline_alert, modal_frame,
+        status_badge, tone_fg,
+    },
+    ui_layout::{error_state, text_tooltip},
 };
 
 pub(crate) use state::{AppId, DesktopState};
@@ -96,8 +99,25 @@ mod storage {
             let _ = store.set_item(key, value);
         }
     }
+
+    pub(super) fn try_save_flag(key: &str, value: &str) -> Result<(), String> {
+        let window =
+            web_sys::window().ok_or_else(|| nsh_core::t!("chrome5_storage_unavailable"))?;
+        window
+            .unchecked_ref::<Browser>()
+            .local_storage()
+            .and_then(|store| store.set_item(key, value))
+            .map_err(|error| {
+                js_sys::Reflect::get(&error, &JsValue::from_str("message"))
+                    .ok()
+                    .and_then(|message| message.as_string())
+                    .unwrap_or_else(|| nsh_core::t!("chrome5_storage_unavailable"))
+            })
+    }
 }
 
+#[cfg(target_arch = "wasm32")]
+use storage::try_save_flag;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use storage::{load_flag, save_flag};
 
@@ -151,6 +171,7 @@ pub(crate) struct Desktop {
     // 状态机只记录堆叠顺序。点击壁纸时保留顺序，但不把输入交给最上层。
     blurred: Signal<bool>,
     launchpad: Signal<bool>,
+    reset_open: Signal<bool>,
     notice: Signal<Option<(String, Tone)>>,
     pub(super) snap: Signal<Option<SnapPreview>>,
 }
@@ -168,12 +189,14 @@ impl Desktop {
         }
         let blurred = signal(false);
         let launchpad = signal(false);
+        let reset_open = signal(false);
         let wallpaper_open = signal(false);
         let menu = signal(None);
         let enabled = computed(move || desktop.get() && mode.get());
         let active = computed(move || {
             if blurred.get()
                 || launchpad.get()
+                || reset_open.get()
                 || wallpaper_open.get()
                 || menu.with(Option::is_some)
             {
@@ -195,6 +218,7 @@ impl Desktop {
             started: nsh_core::element::stored(false),
             blurred,
             launchpad,
+            reset_open,
             notice: signal(None),
             snap: signal(None),
         }
@@ -215,6 +239,7 @@ impl Desktop {
 
     fn close_overlays(self) {
         self.launchpad.set(false);
+        self.reset_open.set(false);
         self.wallpaper_open.set(false);
         self.menu.set(None);
         self.notice.set(None);
@@ -246,12 +271,19 @@ impl Desktop {
         }
     }
 
-    fn reset_layout(self) {
+    fn show_launchpad(self) {
+        self.notice.set(None);
+        self.launchpad.set(true);
+    }
+
+    fn reset_layout(self) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        try_save_flag(WINDOWS_KEY, "{}")?;
         self.state.update(|st| st.reset_layout());
         self.snap.set(None);
-        save_flag(WINDOWS_KEY, "{}");
         self.notice
             .set(Some((t!("desktop_ui.layout_reset"), Tone::Success)));
+        Ok(())
     }
 
     fn set_widget_visible(self, visible: bool) {
@@ -404,9 +436,7 @@ fn desktop_menu(desk: Desktop) -> impl IntoElement {
             desk,
             Icon::LayoutGrid,
             t!("desktop_ui.menu_launchpad"),
-            move || {
-                desk.launchpad.set(true);
-            },
+            move || desk.show_launchpad(),
         ))
         .child(menu_item(
             desk,
@@ -446,9 +476,7 @@ fn desktop_menu(desk: Desktop) -> impl IntoElement {
             desk,
             Icon::Refresh,
             t!("desktop_ui.menu_reset_layout"),
-            move || {
-                desk.reset_layout();
-            },
+            move || desk.reset_open.set(true),
         ))
         .child(menu_separator())
         .child(menu_item(
@@ -490,6 +518,46 @@ fn desktop_menu(desk: Desktop) -> impl IntoElement {
                         .child(items),
                 ),
         )
+}
+
+fn reset_layout_dialog(desk: Desktop) -> impl IntoElement {
+    let error = signal(None::<SharedString>);
+    let close = move || desk.reset_open.set(false);
+    let body = view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(inline_alert(t!("chrome5_desktop_reset_impact"), || {
+            Tone::Warning
+        }))
+        .child(when(
+            move || error.with(Option::is_some),
+            move || error_state(move || error.get().unwrap_or_default()),
+        ));
+    let footer = view()
+        .flex_row()
+        .gap(px(8.0))
+        .child(
+            button_secondary_state(t!("common.cancel"), || false, close)
+                .accessibility_label(t!("common.cancel")),
+        )
+        .child(button_danger(
+            t!("chrome5_desktop_reset_confirm"),
+            move || match desk.reset_layout() {
+                Ok(()) => close(),
+                Err(detail) => error.set(Some(
+                    t!("chrome5_desktop_reset_failed", detail = detail).into(),
+                )),
+            },
+        ));
+    modal_frame(
+        ModalFrame::new(
+            t!("desktop_ui.menu_reset_layout"),
+            440.0,
+            Rc::new(close),
+            body,
+        )
+        .footer(footer),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -591,7 +659,7 @@ pub(crate) fn desktop_page(
         .child(topbar)
         .child(dock::dock(desk))
         .child(when(
-            move || notice.with(Option::is_some),
+            move || !desk.launchpad.get() && notice.with(Option::is_some),
             move || {
                 let notice_tone = move || {
                     notice.with(|n| n.as_ref().map(|(_, tone)| *tone).unwrap_or(Tone::Muted))
@@ -605,10 +673,17 @@ pub(crate) fn desktop_page(
                     .justify_center()
                     .child(
                         view()
+                            .role(move || {
+                                if notice_tone() == Tone::Danger {
+                                    AccessibilityRole::Alert
+                                } else {
+                                    AccessibilityRole::Status
+                                }
+                            })
                             .flex_row()
                             .items_center()
                             .gap(px(10.0))
-                            .max_w(move || px((window().width.0 - 32.0).max(200.0)))
+                            .max_w(move || px((window().width.0 - 32.0).max(0.0)))
                             .pl(px(12.0))
                             .pr(px(4.0))
                             .py(px(5.0))
@@ -662,6 +737,7 @@ pub(crate) fn desktop_page(
         ))
         .child(when(desk.wallpaper_open, move || wallpaper::picker(desk)))
         .child(when(desk.launchpad, move || dock::launchpad(desk)))
+        .child(when(desk.reset_open, move || reset_layout_dialog(desk)))
 }
 
 #[cfg(test)]
@@ -890,6 +966,9 @@ mod tests {
                 })
                 .unwrap()
         };
+        assert!(init.iter().any(|item| matches!(item,
+            MountItem::Text { text, .. } if text.text.ends_with("chrome3_desktop_widget_waiting")
+        )));
         let updated = press(&mut core, trigger("sample"));
         for expected in [
             "63%",
@@ -904,7 +983,7 @@ mod tests {
                 "missing reading: {expected}"
             );
         }
-        let fills: Vec<_> = init
+        let fills: Vec<_> = updated
             .iter()
             .filter_map(|item| {
                 let MountItem::Create { id, .. } = item else {
@@ -919,6 +998,33 @@ mod tests {
         for id in fills {
             assert_eq!(core.measure(id).unwrap().frame.size.width.0, 0.);
         }
+    }
+
+    #[component]
+    fn FullLaunchpadSurface() -> impl IntoElement {
+        let mut windows = DesktopState::new();
+        for app in AppId::ALL.into_iter().take(MAX_WINDOWS) {
+            windows.open(app, (1280.0, 800.0)).unwrap();
+        }
+        let desk = Desktop::new(computed(|| true), signal(true), signal(windows), signal(0));
+        desk.show_launchpad();
+        when(desk.launchpad, move || dock::launchpad(desk))
+    }
+
+    #[test]
+    fn launchpad_keeps_the_limit_error_in_the_dialog_until_an_app_opens() {
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(1280.), Points(800.)));
+        core.mount_root(&Root::new::<FullLaunchpadSurface>(|| ()));
+        let initial = render(&mut core);
+        let new_app = button_id(&initial, AppId::Docker.to_page().title_key());
+        let feedback = press(&mut core, new_app);
+        assert!(feedback.iter().any(|item| matches!(item,
+            MountItem::Text { text, .. } if text.text.ends_with("desktop_ui.window_limit")
+        )));
+        assert!(core.measure(new_app).is_some());
+
+        press(&mut core, button_id(&initial, Page::Overview.title_key()));
+        assert!(core.measure(new_app).is_none());
     }
 
     #[test]
@@ -1023,6 +1129,57 @@ mod tests {
         let picker = press(&mut core, button_id(&menu, "desktop_ui.menu_wallpaper"));
         let done = button_id(&picker, "desktop_ui.wallpaper_done");
         assert!(core.measure(done).is_some());
+        press(&mut core, done);
+
+        let window = button_id(&desktop, "desktop_ui.window_close");
+        let menu = menu_at(&mut core, 120., 120.);
+        let confirmation = press(&mut core, button_id(&menu, "desktop_ui.menu_reset_layout"));
+        let dismiss = confirmation
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Events { id, events } if events.contains(EventKind::RequestClose) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("reset confirmation accepts Escape");
+        assert!(core.measure(window).is_some());
+        assert!(
+            core.measure(button_id(&confirmation, "common.cancel"))
+                .is_some()
+        );
+        core.component_event(dismiss, EventKind::RequestClose, &EventPayload::None);
+        render(&mut core);
+        assert!(core.measure(window).is_some());
+
+        let menu = menu_at(&mut core, 120., 120.);
+        let confirmation = press(&mut core, button_id(&menu, "desktop_ui.menu_reset_layout"));
+        let mut confirm = confirmation
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. }
+                    if text.text.ends_with("chrome5_desktop_reset_confirm") =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("reset confirmation button");
+        while !core.listens(confirm, EventKind::Press) {
+            confirm = confirmation
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == confirm => Some(*parent),
+                    _ => None,
+                })
+                .expect("reset press target");
+        }
+        let reset = press(&mut core, confirm);
+        assert!(core.measure(window).is_none());
+        assert!(reset.iter().any(|item| matches!(item,
+            MountItem::Text { text, .. } if text.text.ends_with("desktop_ui.layout_reset")
+        )));
     }
 
     #[test]
