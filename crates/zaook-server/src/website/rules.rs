@@ -1,6 +1,10 @@
-use std::{collections::HashSet, fmt::Write};
+use std::{
+    collections::HashSet,
+    fmt::Write,
+    path::{Path, PathBuf},
+};
 
-use super::{AppError, Website, invalid, valid_domain, valid_upstream};
+use super::{AppError, Website, WebsitePaths, invalid, valid_domain, valid_upstream};
 use serde::{Deserialize, Serialize};
 
 pub(super) const TEMPLATES: [(&str, &str); 6] = [
@@ -153,6 +157,18 @@ impl Default for Hotlink {
     }
 }
 
+/// Whole-site HTTP Basic Auth settings; only `password_hash` is ever persisted.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Auth {
+    pub enabled: bool,
+    pub username: String,
+    pub password_hash: String,
+    /// Write-only form field: consumed by `validate_input`, never serialized.
+    #[serde(default, skip_serializing)]
+    pub password: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
@@ -191,6 +207,8 @@ pub struct Settings {
     pub hsts: bool,
     #[serde(default)]
     pub app: App,
+    #[serde(default)]
+    pub auth: Auth,
 }
 
 impl Default for Settings {
@@ -214,6 +232,7 @@ impl Default for Settings {
             force_https: false,
             hsts: false,
             app: App::default(),
+            auth: Auth::default(),
         }
     }
 }
@@ -453,8 +472,18 @@ fn snippet(out: &mut String, code: &str, indent: &str) {
     }
 }
 
-pub(super) fn render(out: &mut String, site: &Website) {
+/// htpasswd directory used when rendering via the public `render_config` API.
+pub(super) fn htpasswd_dir() -> PathBuf {
+    WebsitePaths::from_env().htpasswd_dir
+}
+
+pub(super) fn render(out: &mut String, site: &Website, htpasswd_dir: &Path) {
     let s = &site.settings;
+    if s.auth.enabled {
+        let file = htpasswd_dir.join(format!("{}.htpasswd", site.name));
+        out.push_str("    auth_basic \"zaook protected\";\n");
+        writeln!(out, "    auth_basic_user_file {};", file.display()).unwrap();
+    }
     if s.access_log {
         writeln!(
             out,
