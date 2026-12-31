@@ -10,9 +10,9 @@ use crate::{
     ApiTime,
     pages::role_label,
     ui::{
-        ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
-        card, choice_field, field_group, filter_chip, inline_alert, kv_row, modal_frame,
-        status_badge, text_field,
+        ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
+        button_secondary_state, card, choice_field, field_group, filter_chip, inline_alert, kv_row,
+        modal_frame, status_badge, text_field,
     },
     ui_layout::{
         action_group, chip_group, empty_state, error_state, form_cell, form_grid, loading_state,
@@ -866,7 +866,11 @@ fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
             move || busy.get(),
             move || confirm.request_save(),
         ));
-    modal_frame(ModalFrame::new(title, 680.0, close_confirm, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 680.0, close_confirm, body)
+            .subtitle(nsh_core::t!("platform3_rbac_role_dialog_desc"))
+            .footer(footer),
+    )
 }
 
 fn role_delete_confirm_modal(
@@ -876,11 +880,44 @@ fn role_delete_confirm_modal(
     on_delete: Rc<dyn Fn(i64)>,
 ) -> impl IntoElement {
     let id = role.id;
+    let permissions = if role.permissions.iter().any(|p| p == "*") {
+        nsh_core::t!("rbac.roles_all_perms").to_string()
+    } else {
+        nsh_core::t!(
+            "rbac.roles_perm_count",
+            count = role.permissions.len() as u64
+        )
+        .to_string()
+    };
+    let users = nsh_core::t!("rbac.roles_user_count", count = role.user_count).to_string();
     let body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(SharedString::from(role.name.clone()))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(status_badge(
+                    nsh_core::t!("platform3_rbac_custom_role"),
+                    || Tone::Info,
+                ))
+                .child(status_badge(SharedString::from(permissions), || {
+                    Tone::Muted
+                }))
+                .child(status_badge(SharedString::from(users), || Tone::Muted)),
+        )
         .child(inline_alert(
             SharedString::from(format!(
                 "{}：{}",
@@ -905,7 +942,7 @@ fn role_delete_confirm_modal(
             move || busy.get(),
             move || cancel_btn(),
         ))
-        .child(button_primary_state(
+        .child(button_danger_outline(
             nsh_core::t!("monitor.delete_confirm_btn"),
             move || busy.get(),
             confirm_btn,
@@ -917,6 +954,7 @@ fn role_delete_confirm_modal(
             cancel_close,
             body,
         )
+        .subtitle(nsh_core::t!("platform3_rbac_delete_role_subtitle"))
         .footer(footer),
     )
 }
@@ -956,7 +994,14 @@ fn role_save_confirm_modal(
             confirm_btn,
         ));
     modal_frame(
-        ModalFrame::new(nsh_core::t!("rbac.save"), 460.0, cancel_close, body).footer(footer),
+        ModalFrame::new(
+            nsh_core::t!("platform3_rbac_save_role_title"),
+            460.0,
+            cancel_close,
+            body,
+        )
+        .subtitle(nsh_core::t!("platform3_rbac_save_role_desc"))
+        .footer(footer),
     )
 }
 
@@ -969,6 +1014,7 @@ pub fn roles_card(state: &RolesCardState) -> View {
     let busy = state.busy;
     let on_load = state.on_load.clone();
     let on_open_create = state.on_open_create.clone();
+    let on_open_create_empty = state.on_open_create.clone();
     let on_save = state.on_save.clone();
     let on_delete = state.on_delete.clone();
     let rows_state = state.clone();
@@ -1028,10 +1074,18 @@ pub fn roles_card(state: &RolesCardState) -> View {
             }
             let list = items.get();
             if list.is_empty() {
+                let open = on_open_create_empty.clone();
                 return empty_state(
                     nsh_core::t!("rbac.roles_empty"),
                     Some(nsh_core::t!("rbac.roles_empty_desc").to_string()),
-                    None,
+                    Some(
+                        button_primary_state(
+                            nsh_core::t!("rbac.roles_new"),
+                            move || busy.get(),
+                            move || open(),
+                        )
+                        .into_element(),
+                    ),
                 );
             }
             let mut col = view().w_full().min_w(px(0.0)).flex_col();
@@ -1280,6 +1334,7 @@ fn api_key_create_modal(state: ApiKeysCardState) -> impl IntoElement {
             on_close,
             body,
         )
+        .subtitle(nsh_core::t!("platform3_rbac_apikey_create_desc"))
         .footer(footer),
     )
 }
@@ -1344,21 +1399,31 @@ fn api_key_created_modal(state: ApiKeysCardState) -> impl IntoElement {
             on_close,
             body,
         )
+        .subtitle(nsh_core::t!("platform3_rbac_apikey_created_desc"))
         .footer(footer),
     )
 }
 
 fn api_key_confirm_modal(state: ApiKeysCardState, action: ApiKeyConfirm) -> impl IntoElement {
-    let (title, desc, danger_label) = match &action {
+    let (title, desc, danger_label, subtitle, role_badge, status_label, status_tone) = match &action
+    {
         ApiKeyConfirm::Revoke(item) => (
             nsh_core::t!("rbac.api_key_revoke_title"),
             nsh_core::t!("rbac.api_key_revoke_desc", name = item.name.clone()),
             nsh_core::t!("rbac.api_key_revoke_confirm"),
+            nsh_core::t!("platform3_rbac_apikey_revoke_subtitle"),
+            role_label(&item.role),
+            api_key_status_label(&item.status),
+            api_key_status_tone(&item.status),
         ),
         ApiKeyConfirm::Delete(item) => (
             nsh_core::t!("rbac.api_key_delete_title"),
             nsh_core::t!("rbac.api_key_delete_desc", name = item.name.clone()),
             nsh_core::t!("rbac.api_key_delete_confirm"),
+            nsh_core::t!("platform3_rbac_apikey_delete_subtitle"),
+            role_label(&item.role),
+            api_key_status_label(&item.status),
+            api_key_status_tone(&item.status),
         ),
     };
     let on_close = state.on_cancel_confirm.clone();
@@ -1370,6 +1435,19 @@ fn api_key_confirm_modal(state: ApiKeysCardState, action: ApiKeyConfirm) -> impl
         .min_w(px(0.0))
         .flex_col()
         .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(status_badge(SharedString::from(role_badge), || Tone::Info))
+                .child(status_badge(SharedString::from(status_label), move || {
+                    status_tone
+                })),
+        )
         .child(inline_alert(SharedString::from(desc), || Tone::Danger));
     let footer = action_group()
         .w_full()
@@ -1379,7 +1457,7 @@ fn api_key_confirm_modal(state: ApiKeysCardState, action: ApiKeyConfirm) -> impl
             move || busy.get(),
             move || cancel(),
         ))
-        .child(button_primary_state(
+        .child(button_danger_outline(
             SharedString::from(danger_label),
             move || busy.get(),
             move || {
@@ -1387,7 +1465,11 @@ fn api_key_confirm_modal(state: ApiKeysCardState, action: ApiKeyConfirm) -> impl
                 f();
             },
         ));
-    modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 460.0, on_close, body)
+            .subtitle(subtitle)
+            .footer(footer),
+    )
 }
 
 pub fn api_keys_card(state: &ApiKeysCardState) -> View {
@@ -1399,6 +1481,7 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
     let busy = state.busy;
     let on_load = state.on_load.clone();
     let on_open_create = state.on_open_create.clone();
+    let on_open_create_empty = state.on_open_create.clone();
     let rows_state = state.clone();
     let modal_state = state.clone();
 
@@ -1453,10 +1536,18 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
             }
             let list = items.get();
             if list.is_empty() {
+                let open = on_open_create_empty.clone();
                 return empty_state(
                     nsh_core::t!("rbac.api_keys_empty"),
                     Some(nsh_core::t!("rbac.api_keys_empty_desc").to_string()),
-                    None,
+                    Some(
+                        button_primary_state(
+                            nsh_core::t!("rbac.api_keys_new"),
+                            move || busy.get(),
+                            move || open(),
+                        )
+                        .into_element(),
+                    ),
                 );
             }
             let mut col = view().w_full().min_w(px(0.0)).flex_col();
@@ -1563,6 +1654,7 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
     let range_loader = on_load.clone();
     let search_loader = on_load.clone();
     let refresh_loader = on_load.clone();
+    let empty_loader = on_load.clone();
     let prev_loader = on_page.clone();
     let next_loader = on_page.clone();
 
@@ -1661,10 +1753,26 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
         .child(when(
             move || !loading.get() && items.get().is_empty() && error.get().is_none(),
             move || {
+                let filtered = result.with(|v| !v.is_empty())
+                    || ip.with(|v| !v.trim().is_empty())
+                    || range.with(|v| !v.is_empty());
+                let action = if filtered {
+                    let reload = empty_loader.clone();
+                    button_secondary(t!("platform3_rbac_clear_filters"), move || {
+                        result.set(String::new());
+                        ip.set(String::new());
+                        range.set(String::new());
+                        reload();
+                    })
+                    .into_element()
+                } else {
+                    let reload = empty_loader.clone();
+                    button_secondary(t!("common.refresh"), move || reload()).into_element()
+                };
                 empty_state(
                     nsh_core::t!("rbac.login_logs_empty"),
                     Some(nsh_core::t!("rbac.login_logs_empty_desc").to_string()),
-                    None,
+                    Some(action),
                 )
             },
         ))

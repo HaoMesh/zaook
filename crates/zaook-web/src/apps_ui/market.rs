@@ -387,10 +387,16 @@ fn filters(inner: &Rc<AppsInner>) -> View {
 
 fn summary_badges(inner: &Rc<AppsInner>) -> AnyElement {
     let items = inner.items;
+    let loading = inner.loading;
     dynamic(move || {
         let list = items.get();
         if list.is_empty() {
-            return view();
+            let tone = if loading.get() {
+                Tone::Info
+            } else {
+                Tone::Muted
+            };
+            return view().child(status_badge(t!("platform3_apps_loading"), move || tone));
         }
         let total = list.len();
         let active = list.iter().filter(|app| app_active(app)).count();
@@ -499,12 +505,24 @@ pub(super) fn body(state: AppsState) -> View {
             i.items.with(|items| {
                 if items.is_empty() {
                     if loading.get() {
-                        return loading_state(t!("common.loading"));
+                        return loading_state(t!("platform3_apps_loading"));
                     }
                     if error.with(Option::is_some) {
                         return view();
                     }
-                    return empty_state(t!("apps_ui.no_catalog"), None, None);
+                    let reload = state.clone();
+                    return empty_state(
+                        t!("apps_ui.no_catalog"),
+                        Some(t!("platform3_apps_no_catalog_desc")),
+                        Some(
+                            button_secondary_state(
+                                t!("common.refresh"),
+                                move || loading.get(),
+                                move || reload.load(),
+                            )
+                            .into_element(),
+                        ),
+                    );
                 }
                 let list = filtered_items(
                     items,

@@ -257,9 +257,11 @@ impl State {
                 self.history.with(|result| match result {
                     None => loading_state(t!("common.loading")),
                     Some(Err(message)) => error_state(message.clone()),
-                    Some(Ok(history)) if history.items.is_empty() => {
-                        empty_state(t!("intercept.no_decisions"), None, None)
-                    }
+                    Some(Ok(history)) if history.items.is_empty() => empty_state(
+                        t!("intercept.no_decisions"),
+                        Some(t!("platform3_intercept_no_decisions_desc")),
+                        None,
+                    ),
                     Some(Ok(history)) => {
                         table_panel().children(history.items.iter().map(decision_row))
                     }
@@ -273,7 +275,19 @@ impl State {
             body = body.child(inline_alert(t!("intercept.read_only"), || Tone::Info));
         }
         if list.items.is_empty() {
-            return body.child(empty_state(t!("intercept.no_rules"), None, None));
+            let action = list.can_manage.then(|| {
+                button_primary_state(
+                    t!("intercept.new"),
+                    move || self.saving.get(),
+                    move || self.show(Some(Dialog::Edit(None))),
+                )
+                .into_element()
+            });
+            return body.child(empty_state(
+                t!("intercept.no_rules"),
+                Some(t!("platform3_intercept_no_rules_desc")),
+                action,
+            ));
         }
         let mut table = table_panel();
         if wide {
@@ -369,7 +383,13 @@ impl State {
         })
     }
 
-    fn modal(self, title: String, body: View, submit: impl IntoElement) -> impl IntoElement {
+    fn modal(
+        self,
+        title: String,
+        subtitle: String,
+        body: View,
+        submit: impl IntoElement,
+    ) -> impl IntoElement {
         let footer = action_group()
             .w_full()
             .justify_end()
@@ -386,6 +406,7 @@ impl State {
                 Rc::new(move || self.show(None)),
                 body.child(dynamic(move || self.error.get().map(error_state))),
             )
+            .subtitle(subtitle)
             .footer(footer),
         )
     }
@@ -427,7 +448,7 @@ impl State {
             .child(rule_pattern(spec))
             .child(decision_badge(&spec.action))
             .child(paragraph(prompt));
-        self.modal(title, body, submit)
+        self.modal(title, t!("platform3_intercept_confirm_desc"), body, submit)
     }
 
     fn editor(self, rule: Option<&Rule>) -> impl IntoElement {
@@ -508,14 +529,14 @@ impl State {
                         busy,
                         clear,
                     ))),
-            )
-            .child(muted_text(t!("intercept.description")));
+            );
         self.modal(
             if id.is_some() {
                 t!("intercept.edit_title")
             } else {
                 t!("intercept.new")
             },
+            t!("intercept.description"),
             body,
             button_primary_state(t!("intercept.save"), busy, move || {
                 let kind = kind.get_untracked();
@@ -596,7 +617,8 @@ fn rule_pattern(spec: &RuleSpec) -> View {
         other => other.to_string(),
     };
     column()
-        .child(muted_text(kind))
+        .gap(px(3.0))
+        .child(status_badge(kind, || Tone::Info))
         .child(code_block(spec.pattern.clone()))
 }
 
@@ -612,8 +634,8 @@ fn decision_badge(decision: &str) -> View {
 fn decision_row(item: &Decision) -> View {
     let (source, source_tone) = match item.decided_by.as_str() {
         "human" => (t!("intercept.human").to_string(), Tone::Info),
-        "rule" => (t!("intercept.rule").to_string(), Tone::Info),
-        "system" => (t!("intercept.system").to_string(), Tone::Info),
+        "rule" => (t!("intercept.rule").to_string(), Tone::Warning),
+        "system" => (t!("intercept.system").to_string(), Tone::Muted),
         other => (other.to_owned(), Tone::Muted),
     };
     let mut badges = action_group()

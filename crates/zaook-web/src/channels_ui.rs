@@ -302,12 +302,28 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         .child(muted_text("消息渠道仅发送逐次批准的事件摘要。可按需读取 GitHub 摘要和只读 MCP 目录，或导入离线清单。保存和刷新列表均不联网。"))
         .child(when(move || state.dialog.get().is_none() && !state.error.with(String::is_empty),move || error_state(move || state.error.get())))
         .child(when(move || !state.notice.with(String::is_empty),move || inline_alert(move || state.notice.get(),||Tone::Success)))
-        .child(when(move || state.busy.get() && state.dialog.get().is_none(),|| loading_state("正在读取…")))
+        .child(when(move || state.busy.get() && state.dialog.get().is_none(),|| loading_state("正在读取个人渠道…")))
         .child(dynamic(move || {
             let data = state.data.get()?;
             let wide = wide.get();
             let panel = if data.items.is_empty() {
-                table_panel().child(empty_state("暂无个人渠道",Some(if data.can_manage {"可添加通知机器人、GitHub 账号或导入 MCP 工具清单。"} else {"当前账号只有查看权限。"}.into()),None))
+                let action = data.can_manage.then(|| {
+                    button_primary_state(
+                        "添加渠道",
+                        move || state.busy.get(),
+                        move || state.open(Some(Dialog::Edit(None))),
+                    )
+                    .into_element()
+                });
+                table_panel().child(empty_state(
+                    "暂无个人渠道",
+                    Some(if data.can_manage {
+                        "可添加通知机器人、GitHub 账号或导入 MCP 工具清单。".into()
+                    } else {
+                        "当前账号只有查看权限，请联系管理员开启渠道管理权限。".into()
+                    }),
+                    action,
+                ))
             } else {
                 table_panel().children(data.items.iter().map(|item| row(state,&data,item,wide)))
             };
@@ -326,35 +342,53 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             let find = |id| data.items.iter().find(|c| c.id == id);
             Some(match dialog {
                 Dialog::Edit(id) => editor(state, id.and_then(find)),
-                Dialog::Delete(id) => frame(
-                    state,
-                    "删除渠道",
-                    stack()
-                        .child(paragraph(find(id)?.label()))
-                        .child(inline_alert(
-                            "删除本地配置与凭据，未使用的预览也会失效。不会撤销远端授权。",
-                            || Tone::Warning,
-                        )),
-                    Some(
-                        button_danger_outline(
-                            "确认删除",
-                            move || state.busy.get(),
-                            move || state.remove(id),
-                        )
-                        .into_element(),
-                    ),
-                ),
+                Dialog::Delete(id) => {
+                    let channel = find(id)?;
+                    let provider = provider_label(&channel.kind);
+                    let tone = provider_tone(&channel.kind);
+                    frame(
+                        state,
+                        "删除渠道",
+                        Some("删除后不可恢复，请核对渠道名称与类型。".into()),
+                        stack()
+                            .child(
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(paragraph(channel.label()))
+                                    .child(status_badge(provider, move || tone)),
+                            )
+                            .child(inline_alert(
+                                "删除本地配置与凭据，未使用的预览也会失效。不会撤销远端授权。",
+                                || Tone::Danger,
+                            )),
+                        Some(
+                            button_danger_outline(
+                                "确认删除",
+                                move || state.busy.get(),
+                                move || state.remove(id),
+                            )
+                            .into_element(),
+                        ),
+                    )
+                }
                 Dialog::Choose(id, events) => choose(state, find(id)?, &events),
                 Dialog::Approve(id, preview) => approve(state, id, preview),
                 Dialog::Github(id, summary) => frame(
                     state,
                     "GitHub · 只读摘要",
+                    Some("只读摘要 · 不读取仓库内容，也不会执行工具。".into()),
                     github(find(id)?, &summary),
                     None,
                 ),
                 Dialog::Mcp(id, catalog) => frame(
                     state,
                     "MCP · 只读工具清单",
+                    Some("只读工具清单 · 仅展示元数据，不会连接服务或执行工具。".into()),
                     tools(find(id)?, &catalog),
                     None,
                 ),
@@ -467,15 +501,26 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
     }
 }
 
-fn frame(state: State, title: &'static str, body: View, action: Option<AnyElement>) -> AnyElement {
-    let body = body
+fn frame(
+    state: State,
+    title: &'static str,
+    subtitle: Option<String>,
+    body: View,
+    action: Option<AnyElement>,
+) -> AnyElement {
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
         .child(when(
             move || !state.error.with(String::is_empty),
             move || error_state(move || state.error.get()),
         ))
+        .child(body)
         .child(when(
             move || state.busy.get(),
-            || loading_state("正在处理…"),
+            || loading_state("正在处理请求…"),
         ));
     let mut footer = action_group().justify_end().child(button_secondary_state(
         if action.is_some() { "取消" } else { "关闭" },
@@ -485,10 +530,12 @@ fn frame(state: State, title: &'static str, body: View, action: Option<AnyElemen
     if let Some(action) = action {
         footer = footer.child(action);
     }
-    modal_frame(
-        ModalFrame::new(title, 560.0, Rc::new(move || state.open(None)), body).footer(footer),
-    )
-    .into_element()
+    let mut modal =
+        ModalFrame::new(title, 560.0, Rc::new(move || state.open(None)), body).footer(footer);
+    if let Some(subtitle) = subtitle {
+        modal = modal.subtitle(subtitle);
+    }
+    modal_frame(modal).into_element()
 }
 
 fn editor(state: State, item: Option<&Channel>) -> AnyElement {
@@ -549,6 +596,11 @@ fn editor(state: State, item: Option<&Channel>) -> AnyElement {
         } else {
             "添加渠道"
         },
+        Some(if id.is_some() {
+            "请完整重填并保存；新配置会加密替换原配置，旧预览随之失效。".into()
+        } else {
+            "配置由服务器加密保存；保存时不会测试凭据或主动向外发送消息。".into()
+        }),
         body,
         Some(button_primary_state("保存配置", move || state.busy.get(), save).into_element()),
     )
@@ -562,7 +614,12 @@ fn choose(state: State, channel: &Channel, events: &Events) -> AnyElement {
         return frame(
             state,
             "选择站内事件",
-            body.child(muted_text("尚无可发送的站内事件。")),
+            Some("从最近 200 条站内事件中选择一条生成预览。".into()),
+            body.child(empty_state(
+                "尚无可发送的站内事件",
+                Some("请先在事件页确认或产生站内事件，然后重新打开此窗口。".into()),
+                None,
+            )),
             None,
         );
     }
@@ -605,6 +662,7 @@ fn choose(state: State, channel: &Channel, events: &Events) -> AnyElement {
     frame(
         state,
         "选择站内事件",
+        Some("先选择一条事件生成预览，确认后才会发送。".into()),
         body,
         Some(
             button_primary_state(
@@ -636,6 +694,7 @@ fn approve(state: State, id: i64, preview: Rc<Preview>) -> AnyElement {
     frame(
         state,
         "批准本次外发",
+        Some("请核对目标与完整文本；批准后立即发送至外部平台，仅可发送一次。".into()),
         body,
         Some(
             button_primary_state(
@@ -659,7 +718,11 @@ fn github(channel: &Channel, summary: &Summary) -> View {
             "按更新时间列出令牌可见的前 20 个仓库，不读取仓库内容。",
         ));
     if summary.repos.is_empty() {
-        return body.child(muted_text("无可见仓库。"));
+        return body.child(empty_state(
+            "无可见仓库",
+            Some("当前令牌没有可见仓库；请确认账号授权了至少一个仓库后重新读取。".into()),
+            None,
+        ));
     }
     body.child(table_panel().children(summary.repos.iter().map(|repo| {
         let access_label = if repo.private { "私有" } else { "公开" };
@@ -705,7 +768,11 @@ fn tools(channel: &Channel, catalog: &Catalog) -> View {
         body = body.child(muted_text("来源还有下一页，仅展示已导入的这一页。"));
     }
     if catalog.tools.is_empty() {
-        return body.child(muted_text("此页没有工具。"));
+        return body.child(empty_state(
+            "此页没有工具",
+            Some("来源未返回可展示的工具，或仅包含无效条目；请核对清单后重新导入。".into()),
+            None,
+        ));
     }
     body.child(table_panel().children(catalog.tools.iter().map(|tool| {
         let mut info = stack().child(paragraph(tool.name.clone())).child(paragraph(

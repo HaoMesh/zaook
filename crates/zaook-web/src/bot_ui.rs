@@ -1883,7 +1883,12 @@ fn session_bar(st: Console, bot: &Bot) -> View {
     let selector = dynamic(move || {
         let sessions = st.sessions.get();
         if sessions.is_empty() {
-            return None;
+            return Some(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(td_muted("当前 Bot 尚无会话，点击右侧「新建会话」开始。")),
+            );
         }
         let selected = st.session_target.get().unwrap_or(sessions[0].id);
         Some(form_cell(choice_field(
@@ -3066,11 +3071,18 @@ fn triggers_view(st: Console, wide: Memo<bool>, catalog: &Catalog) -> View {
     ));
     body = body.child(when(
         move || st.triggers.with(Vec::is_empty),
-        || {
+        move || {
             empty_state(
                 "尚无触发器",
                 Some("创建定时巡检或健康检查触发，Bot 会按条件自动运行。".into()),
-                None,
+                Some(
+                    button_primary_state(
+                        "新建触发器",
+                        move || st.busy.get() || st.triggers.with(|list| list.len() >= 10),
+                        move || st.show(Dialog::TriggerEdit(None)),
+                    )
+                    .into_element(),
+                ),
             )
         },
     ));
@@ -3187,6 +3199,7 @@ fn trigger_row(st: Console, wide: Memo<bool>, trigger: &Trigger, catalog: &Catal
 fn dialog_frame(
     st: Console,
     title: &str,
+    subtitle: Option<&'static str>,
     width: f32,
     body: View,
     submit: impl IntoElement,
@@ -3200,21 +3213,28 @@ fn dialog_frame(
             move || st.close(),
         ))
         .child(submit);
-    modal_frame(
-        ModalFrame::new(
-            title.to_owned(),
-            width,
-            Rc::new(move || st.close()),
-            body.child(dynamic(move || st.error.get().map(error_state))),
-        )
-        .footer(footer),
+    let content = column()
+        .gap(px(SECTION_GAP))
+        .child(dynamic(move || st.error.get().map(error_state)))
+        .child(body);
+    let mut modal = ModalFrame::new(
+        title.to_owned(),
+        width,
+        Rc::new(move || st.close()),
+        content,
     )
+    .footer(footer);
+    if let Some(subtitle) = subtitle {
+        modal = modal.subtitle(subtitle);
+    }
+    modal_frame(modal)
 }
 
 fn bot_delete_dialog(st: Console, id: i64, name: String) -> impl IntoElement {
     dialog_frame(
         st,
         "删除 Bot",
+        Some("删除后会话、运行记录、记忆与触发器将一并移除，无法恢复。"),
         420.0,
         column().child(paragraph(format!(
             "删除“{name}”及其所有会话、运行记录、记忆和触发器？此操作无法撤销。"
@@ -3249,6 +3269,7 @@ fn session_create_dialog(st: Console, bot: i64) -> impl IntoElement {
     dialog_frame(
         st,
         "新建会话",
+        Some("新会话会保存该 Bot 的后续运行记录。"),
         420.0,
         column().child(field_group(
             "会话名称".into(),
@@ -3297,6 +3318,7 @@ fn session_rename_dialog(st: Console, session: Session) -> impl IntoElement {
     dialog_frame(
         st,
         "重命名会话",
+        Some("仅修改显示名称，不影响历史运行记录。"),
         420.0,
         column().child(field_group(
             "会话名称".into(),
@@ -3318,6 +3340,7 @@ fn session_delete_dialog(st: Console, session: Session) -> impl IntoElement {
     dialog_frame(
         st,
         "删除会话",
+        Some("删除后该会话的运行记录将无法恢复。"),
         420.0,
         column().child(paragraph(format!(
             "删除会话“{title}”及其全部运行记录？此操作无法撤销。"
@@ -3390,6 +3413,7 @@ fn memory_editor(st: Console, memory: Memory) -> impl IntoElement {
     dialog_frame(
         st,
         "编辑记忆",
+        Some("修改后的记忆会在后续运行中生效。"),
         520.0,
         column()
             .gap(px(8.0))
@@ -3418,6 +3442,7 @@ fn memory_delete_dialog(st: Console, memory: Memory) -> impl IntoElement {
     dialog_frame(
         st,
         "删除记忆",
+        Some("删除后该记忆无法恢复。"),
         420.0,
         column()
             .child(paragraph("删除这条记忆？此操作无法撤销。"))
@@ -3809,6 +3834,7 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
     dialog_frame(
         st,
         title,
+        Some("配置运行方式、工具授权与上下文边界；写操作仍需逐次审批。"),
         620.0,
         body,
         button_primary_state(
@@ -4076,6 +4102,7 @@ fn trigger_editor(
         } else {
             "新建触发器"
         },
+        Some("按固定间隔或健康检查结果自动发起巡检运行。"),
         620.0,
         body,
         button_primary_state(
@@ -4096,6 +4123,7 @@ fn trigger_delete_dialog(st: Console, trigger: Trigger) -> impl IntoElement {
     dialog_frame(
         st,
         "删除触发器",
+        Some("删除后该触发器不再自动运行，已发起的运行不受影响。"),
         420.0,
         column().child(paragraph(format!(
             "删除触发器“{name}”？此操作无法撤销，已发起的运行不受影响。"

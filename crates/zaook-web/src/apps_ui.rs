@@ -17,10 +17,11 @@ use crate::hub_ui::permitted as allowed;
 use crate::icons::{Icon, ui_icon};
 use crate::modules_ui::ModulesState;
 use crate::ui::{
-    ModalFrame, Tone, button_primary, button_primary_state, button_secondary,
-    button_secondary_state, field_group, filter_chip, inline_alert, kv_row, modal_frame,
-    password_field, status_badge, text_field, tone_fg,
+    ModalFrame, Tone, button_danger_outline, button_primary, button_primary_state,
+    button_secondary, button_secondary_state, field_group, filter_chip, inline_alert, kv_row,
+    modal_frame, password_field, status_badge, text_field, tone_fg,
 };
+use crate::ui_layout::empty_state;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct AppHealth {
@@ -1044,6 +1045,16 @@ fn plan_modal(state: AppsState, plan: PlanView) -> impl IntoElement {
                 }),
         );
 
+    body = body.child(when(
+        move || plan_error.with(Option::is_some),
+        move || {
+            inline_alert(
+                move || plan_error.get().unwrap_or_default(),
+                || Tone::Danger,
+            )
+        },
+    ));
+
     if !plan.conflicts.is_empty() {
         body = body.child(
             view()
@@ -1096,17 +1107,26 @@ fn plan_modal(state: AppsState, plan: PlanView) -> impl IntoElement {
         .text_size(px(11.0))
         .text_color(move || theme().muted_foreground),
     );
-    body = body.child(when(
-        move || plan_error.with(Option::is_some),
-        move || {
-            inline_alert(
-                move || plan_error.get().unwrap_or_default(),
-                || Tone::Danger,
-            )
-        },
-    ));
-
-    let footer = view()
+    let confirm_label = move || {
+        if busy.get() {
+            t!("apps_ui.applying")
+        } else {
+            match action_kind {
+                "enable" => t!("apps_ui.btn_confirm_enable"),
+                "disable" => t!("apps_ui.btn_confirm_disable"),
+                "install" => t!("apps_ui.btn_confirm_install"),
+                "uninstall" => t!("apps_ui.btn_confirm_uninstall"),
+                "update" => t!("apps_ui.btn_confirm_update"),
+                "deploy" => t!("apps_ui.btn_confirm_deploy"),
+                "remove" => t!("apps_ui.btn_confirm_remove"),
+                "start" => t!("apps_ui.btn_confirm_start"),
+                "stop" => t!("apps_ui.btn_confirm_stop"),
+                "restart" => t!("apps_ui.btn_confirm_restart"),
+                _ => t!("apps_ui.btn_confirm_enable"),
+            }
+        }
+    };
+    let mut footer = view()
         .flex_row()
         .items_center()
         .gap(px(8.0))
@@ -1114,30 +1134,20 @@ fn plan_modal(state: AppsState, plan: PlanView) -> impl IntoElement {
             t!("apps_ui.cancel"),
             move || busy.get(),
             move || cancel_click(),
-        ))
-        .child(button_primary_state(
-            move || {
-                if busy.get() {
-                    t!("apps_ui.applying")
-                } else {
-                    match action_kind {
-                        "enable" => t!("apps_ui.btn_confirm_enable"),
-                        "disable" => t!("apps_ui.btn_confirm_disable"),
-                        "install" => t!("apps_ui.btn_confirm_install"),
-                        "uninstall" => t!("apps_ui.btn_confirm_uninstall"),
-                        "update" => t!("apps_ui.btn_confirm_update"),
-                        "deploy" => t!("apps_ui.btn_confirm_deploy"),
-                        "remove" => t!("apps_ui.btn_confirm_remove"),
-                        "start" => t!("apps_ui.btn_confirm_start"),
-                        "stop" => t!("apps_ui.btn_confirm_stop"),
-                        "restart" => t!("apps_ui.btn_confirm_restart"),
-                        _ => t!("apps_ui.btn_confirm_enable"),
-                    }
-                }
-            },
+        ));
+    if matches!(action_kind, "uninstall" | "remove") {
+        footer = footer.child(button_danger_outline(
+            confirm_label,
             move || busy.get() || !plan.executable,
             move || confirm_state.confirm_plan(),
         ));
+    } else {
+        footer = footer.child(button_primary_state(
+            confirm_label,
+            move || busy.get() || !plan.executable,
+            move || confirm_state.confirm_plan(),
+        ));
+    }
 
     let body = view().flex_col().flex_1().min_h(px(0.0)).w_full().child(
         scroll()
@@ -2023,11 +2033,11 @@ fn detail_config_tab(detail: &AppDetailView) -> View {
                 .text_color(move || theme().muted_foreground),
         );
     if entries.is_empty() && raw_json.is_none() {
-        body = body.child(
-            text(t!("apps_ui.detail_config_empty"))
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
-        );
+        body = body.child(empty_state(
+            t!("apps_ui.detail_config_empty"),
+            Some(t!("platform3_apps_config_empty_desc")),
+            None,
+        ));
         return body;
     }
     if !entries.is_empty() {

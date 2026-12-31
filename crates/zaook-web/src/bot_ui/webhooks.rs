@@ -10,7 +10,7 @@ use crate::ui::{
     inline_alert, status_badge, text_field,
 };
 use crate::ui_layout::{
-    action_group, form_cell, form_grid, section, table_panel, table_row, toolbar,
+    action_group, empty_state, form_cell, form_grid, section, table_panel, table_row, toolbar,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -200,7 +200,11 @@ pub(super) fn panel(st: Panel, wide: Memo<bool>) -> View {
     let body = column().gap(px(8.0))
         .child(toolbar(dynamic(move || {
             if !st.loaded.get() {
-                return muted_text(if st.busy.get() { "正在加载…" } else { "尚未加载" });
+                return muted_text(if st.busy.get() {
+                    "正在加载 Webhook 列表…"
+                } else {
+                    "尚未加载 Webhook 列表，请点击刷新。"
+                });
             }
             let count = st.items.with(Vec::len);
             status_badge(format!("Webhook {count} / 10"), || Tone::Info)
@@ -214,9 +218,20 @@ pub(super) fn panel(st: Panel, wide: Memo<bool>) -> View {
             Some(inline_alert(message, move || if ok { Tone::Success } else { Tone::Danger }).into_element())
         }))
         .child(dynamic(move || st.editor.get().map(|hook| editor(st, hook).into_element())))
-        .child(when(move || st.loaded.get() && st.items.with(Vec::is_empty) && st.editor.with(Option::is_none), || {
-            muted_text("尚未配置 Webhook。创建后即可查看专属触发端点。")
-        }))
+        .child(when(
+            move || {
+                st.loaded.get()
+                    && st.items.with(Vec::is_empty)
+                    && st.editor.with(Option::is_none)
+            },
+            move || {
+                empty_state(
+                    "尚未配置 Webhook",
+                    Some("创建后即可查看专属触发端点，并配置冷却时间与固定任务。".into()),
+                    None,
+                )
+            },
+        ))
         .child(when(move || st.items.with(|items| !items.is_empty()), move || {
             table_panel().child(each(st.items, |hook: &Hook| hook.id, move |hook: ReadSignal<Hook>, _| {
                 dynamic(move || row(st, wide, hook.get()))

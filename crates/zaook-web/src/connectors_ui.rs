@@ -133,15 +133,17 @@ fn param_row(param: &Param) -> View {
         "" => "",
         other => other,
     };
-    let mut meta = Vec::new();
-    if !kind.is_empty() {
-        meta.push(kind.to_string());
-    }
-    meta.push(if param.required {
-        "必填".into()
+    let requirement = if param.required { "必填" } else { "可选" };
+    let requirement_tone = if param.required {
+        Tone::Warning
     } else {
-        "可选".into()
-    });
+        Tone::Muted
+    };
+    let mut badges = action_group();
+    if !kind.is_empty() {
+        badges = badges.child(status_badge(kind.to_string(), || Tone::Info));
+    }
+    badges = badges.child(status_badge(requirement, move || requirement_tone));
     let mut body = view()
         .w_full()
         .min_w(px(0.0))
@@ -162,7 +164,7 @@ fn param_row(param: &Param) -> View {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || theme().foreground),
                 )
-                .child(td_muted(meta.join(" · "))),
+                .child(badges),
         );
     if !param.options.is_empty() {
         body = body.child(
@@ -457,7 +459,10 @@ fn content(st: State, wide: Memo<bool>) -> AnyElement {
         return empty_state(
             "暂无连接器目录",
             Some("请确认当前账号拥有 bots.read 权限，然后刷新重试。".into()),
-            None,
+            Some(
+                button_secondary_state("刷新目录", move || st.loading.get(), move || st.refresh())
+                    .into_element(),
+            ),
         )
         .into_element();
     }
