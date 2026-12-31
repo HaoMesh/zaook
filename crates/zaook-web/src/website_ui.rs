@@ -683,7 +683,7 @@ fn app_state_tone(state: &str) -> Tone {
     match state {
         "active" => Tone::Success,
         "failed" => Tone::Danger,
-        "inactive" => Tone::Muted,
+        "inactive" => Tone::Danger,
         "activating" | "deactivating" | "reloading" | "unavailable" => Tone::Warning,
         _ => Tone::Muted,
     }
@@ -831,7 +831,7 @@ fn body_view(state: WebsiteState) -> View {
                 .items_center()
                 .flex_wrap()
                 .gap(px(8.0))
-                .child(status_badge(version, || Tone::Success))
+                .child(status_badge(version, || Tone::Info))
                 .child(status_badge(
                     if running {
                         nsh_core::t!("website.nginx_running")
@@ -852,6 +852,51 @@ fn body_view(state: WebsiteState) -> View {
                 || Tone::Warning,
             )
         }
+    });
+
+    let summary = dynamic(move || {
+        let items = state.items.get();
+        let enabled = items.iter().filter(|item| item.enabled).count();
+        let disabled = items.len().saturating_sub(enabled);
+        let waf_on = items
+            .iter()
+            .filter(|item| {
+                item.settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.waf.enabled)
+            })
+            .count();
+        action_group()
+            .child(status_badge(
+                format!("{} {enabled}", t!("website.status_enabled")),
+                move || {
+                    if enabled > 0 {
+                        Tone::Success
+                    } else {
+                        Tone::Muted
+                    }
+                },
+            ))
+            .child(status_badge(
+                format!("{} {disabled}", t!("website.status_disabled")),
+                move || {
+                    if disabled > 0 {
+                        Tone::Danger
+                    } else {
+                        Tone::Muted
+                    }
+                },
+            ))
+            .child(status_badge(
+                format!("{} {waf_on}", t!("infra2_waf_on")),
+                move || {
+                    if waf_on > 0 {
+                        Tone::Success
+                    } else {
+                        Tone::Muted
+                    }
+                },
+            ))
     });
 
     let compact = computed(|| window().width.0 < 1240.0);
@@ -946,6 +991,7 @@ fn body_view(state: WebsiteState) -> View {
         .flex_col()
         .gap(px(12.0))
         .child(kind_tabs(state))
+        .child(summary)
         .child(toolbar(
             view()
                 .w_full()
@@ -1062,7 +1108,7 @@ fn site_row(
         } else {
             t!("website.status_disabled")
         },
-        move || if enabled { Tone::Success } else { Tone::Muted },
+        move || if enabled { Tone::Success } else { Tone::Danger },
     );
     let app_badge = app_state.as_deref().map(|st| {
         let tone = app_state_tone(st);
@@ -1085,14 +1131,21 @@ fn site_row(
         ),
         _ => item.root_dir.clone(),
     };
-    let kind_badge = (normalize_kind(&item.kind) == "traditional")
-        .then(|| status_badge(site_kind_label(&item), || Tone::Info));
+    let kind_badge = Some(status_badge(site_kind_label(&item), || Tone::Info));
+    let waf_badge = item
+        .settings
+        .as_ref()
+        .is_some_and(|settings| settings.waf.enabled)
+        .then(|| status_badge(t!("infra2_waf_on"), || Tone::Success));
     if compact {
         let mut badges = action_group().child(status);
         if let Some(badge) = kind_badge.clone() {
             badges = badges.child(badge);
         }
         if let Some(badge) = app_badge.clone() {
+            badges = badges.child(badge);
+        }
+        if let Some(badge) = waf_badge.clone() {
             badges = badges.child(badge);
         }
         return table_row()
@@ -1121,6 +1174,9 @@ fn site_row(
         status_col = status_col.child(badge);
     }
     if let Some(badge) = app_badge {
+        status_col = status_col.child(badge);
+    }
+    if let Some(badge) = waf_badge {
         status_col = status_col.child(badge);
     }
 

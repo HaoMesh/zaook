@@ -516,18 +516,32 @@ pub(super) fn targets_view(state: BackupState) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(alerts(state.error, state.notice))
-        .child(
-            card().child(
-                text(move || {
-                    nsh_core::t!(
-                        "backups.target_summary",
-                        total = state.remote_targets.with(|v| v.len().to_string())
-                    )
-                })
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
-            ),
-        )
+        .child(card().child(dynamic(move || {
+            let (total, ok, error) = state.remote_targets.with(|list| {
+                let ok = list
+                    .iter()
+                    .filter(|target| target.last_check_status.as_deref() == Some("ok"))
+                    .count();
+                let error = list
+                    .iter()
+                    .filter(|target| target.last_check_status.as_deref() == Some("error"))
+                    .count();
+                (list.len(), ok, error)
+            });
+            action_group()
+                .child(status_badge(
+                    nsh_core::t!("backups.target_summary", total = total),
+                    || Tone::Info,
+                ))
+                .child(status_badge(
+                    format!("{} {ok}", nsh_core::t!("backups.target_status_ok")),
+                    move || if ok > 0 { Tone::Success } else { Tone::Muted },
+                ))
+                .child(status_badge(
+                    format!("{} {error}", nsh_core::t!("backups.target_status_error")),
+                    move || if error > 0 { Tone::Danger } else { Tone::Muted },
+                ))
+        })))
         .child(scroll().w_full().min_w(px(0.0)).child(table))
 }
 
@@ -560,7 +574,7 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
                 .child(if enabled {
                     view().into_element()
                 } else {
-                    status_badge(nsh_core::t!("backups.target_disabled"), || Tone::Muted)
+                    status_badge(nsh_core::t!("backups.target_disabled"), || Tone::Danger)
                         .into_element()
                 }),
         )
@@ -884,7 +898,12 @@ pub(super) fn upload_modal(
     let items: Vec<SelectItem> = state.remote_targets.with(|list| {
         list.iter()
             .filter(|t| t.enabled)
-            .map(|t| SelectItem::new(t.id.to_string(), format!("{} ({})", t.name, t.kind)))
+            .map(|t| {
+                SelectItem::new(
+                    t.id.to_string(),
+                    format!("{} ({})", t.name, target_kind_label(&t.kind)),
+                )
+            })
             .collect()
     });
     let has_targets = !items.is_empty();

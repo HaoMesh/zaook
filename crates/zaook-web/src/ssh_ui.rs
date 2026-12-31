@@ -398,11 +398,11 @@ fn page_view(state: SshState) -> View {
         state.info.with(|info| {
             info.as_ref().map(|info| {
                 let (label, tone) = if !info.available {
-                    (t!("ssh.unavailable"), Tone::Muted)
+                    (t!("ssh.unavailable"), Tone::Warning)
                 } else if info.service.active {
                     (t!("ssh.active"), Tone::Success)
                 } else {
-                    (t!("ssh.inactive"), Tone::Warning)
+                    (t!("ssh.inactive"), Tone::Danger)
                 };
                 action_group()
                     .max_w_full()
@@ -452,6 +452,10 @@ fn page_view(state: SshState) -> View {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(move || theme().foreground),
                             )
+                            .child(status_badge(
+                                t!("infra2_ssh_key_count", count = info.keys.len()),
+                                || Tone::Info,
+                            ))
                             .child(td_muted(info.keys_path.clone())),
                         action_group().child(button_primary_state(
                             t!("ssh.add"),
@@ -572,7 +576,7 @@ fn login_row(state: SshState, item: &SshIpStat, narrow: bool) -> View {
     } else if item.pending {
         (t!("ssh.login_pending"), Tone::Warning)
     } else {
-        (t!("ssh.login_normal"), Tone::Muted)
+        (t!("ssh.login_normal"), Tone::Success)
     };
     let blocked = item.banned || item.pending;
     let ip_action = ip.clone();
@@ -765,14 +769,18 @@ fn key_row(state: SshState, key: &PublicKey, narrow: bool) -> View {
             .child(
                 col()
                     .gap(px(4.0))
-                    .child(td(format!("{} · {bits}", key.key_type)))
+                    .child(
+                        action_group()
+                            .child(status_badge(key.key_type.clone(), || Tone::Info))
+                            .child(td_muted(bits)),
+                    )
                     .child(td_muted(fingerprint))
                     .child(td(key.comment.clone())),
             )
             .child(actions);
     }
     table_row()
-        .child(fixed(130.0).child(td(key.key_type.clone())))
+        .child(fixed(130.0).child(status_badge(key.key_type.clone(), || Tone::Info)))
         .child(fixed(54.0).child(td_muted(bits)))
         .child(col().child(td(fingerprint)))
         .child(fixed(136.0).child(td_muted(key.comment.clone())))
@@ -854,7 +862,11 @@ fn key_modal(state: SshState, dialog: Dialog) -> impl IntoElement {
                             .w_full()
                             .flex_col()
                             .gap(px(4.0))
-                            .child(td(format!("{} {}", key.key_type, key.comment)))
+                            .child(
+                                action_group()
+                                    .child(status_badge(key.key_type.clone(), || Tone::Info))
+                                    .child(td(key.comment.clone())),
+                            )
                             .child(
                                 text(key.fingerprint.clone())
                                     .text_size(px(12.0))
@@ -978,7 +990,7 @@ mod tests {
                 ..Default::default()
             });
             core.mount_root(&Root::new::<SshLoginSurface>(|| ()));
-            let mut mounted = core.commit().unwrap().items;
+            let mounted = core.commit().unwrap().items;
             let has = |items: &[MountItem], key: &str| {
                 items.iter().any(
                     |item| matches!(item, MountItem::Text { text, .. } if text.text.contains(key)),

@@ -3781,3 +3781,11 @@ bot_ui:
   hook_name_invalid: "触发器名称不能为空且不超过 64 字。"
   hook_task_invalid: "任务说明不能超过 500 字。"
   hook_cooldown_invalid: "请填写 60–86400 之间的整数秒。"
+
+infra2_waf_on: "WAF 已开"
+infra2_ssh_key_count: "公钥 %{count} 个"
+infra2_database_count: "共 %{count} 个实例"
+infra2_acme_valid: "已签发"
+infra2_acme_processing: "处理中"
+infra2_acme_failed: "失败"
+infra2_acme_unknown: "未知"

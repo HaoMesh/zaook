@@ -100,6 +100,20 @@ impl CertItem {
         };
         status_badge(caption, move || tone)
     }
+    fn source_badge(&self) -> View {
+        status_badge(self.source_label(), || Tone::Info)
+    }
+    fn auto_badge(&self) -> View {
+        let label = self.auto_label();
+        let tone = if !self.renewable() {
+            Tone::Muted
+        } else if self.auto_renew {
+            Tone::Success
+        } else {
+            Tone::Warning
+        };
+        status_badge(label, move || tone)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -668,10 +682,50 @@ fn page_view(state: State) -> impl IntoElement {
             ));
     }
     let summary = dynamic(move || {
-        let mut row = action_group().child(td(t!(
-            "certificate.count",
-            count = state.items.with(Vec::len)
-        )));
+        let (total, valid, expiring, expired) = state.items.with(|items| {
+            items.iter().fold(
+                (items.len(), 0usize, 0usize, 0usize),
+                |(total, valid, expiring, expired), item| match item.status.as_str() {
+                    "expired" => (total, valid, expiring, expired + 1),
+                    "expiring" => (total, valid, expiring + 1, expired),
+                    _ => (total, valid + 1, expiring, expired),
+                },
+            )
+        });
+        let mut row = action_group()
+            .child(status_badge(t!("certificate.count", count = total), || {
+                Tone::Info
+            }))
+            .child(status_badge(
+                format!("{} {valid}", t!("certificate.valid")),
+                move || {
+                    if valid > 0 {
+                        Tone::Success
+                    } else {
+                        Tone::Muted
+                    }
+                },
+            ))
+            .child(status_badge(
+                format!("{} {expiring}", t!("certificate.expiring")),
+                move || {
+                    if expiring > 0 {
+                        Tone::Warning
+                    } else {
+                        Tone::Muted
+                    }
+                },
+            ))
+            .child(status_badge(
+                format!("{} {expired}", t!("certificate.expired")),
+                move || {
+                    if expired > 0 {
+                        Tone::Danger
+                    } else {
+                        Tone::Muted
+                    }
+                },
+            ));
         if let Some(version) = state.openssl.get() {
             row = row.child(status_badge(
                 version
@@ -679,7 +733,7 @@ fn page_view(state: State) -> impl IntoElement {
                     .take(2)
                     .collect::<Vec<_>>()
                     .join(" "),
-                || Tone::Success,
+                || Tone::Info,
             ));
         }
         row
@@ -809,7 +863,11 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
         )
         .child(
             field(t!("certificate.col_issuer"))
-                .child(td(format!("{} · {}", item.source_label(), item.key_type)))
+                .child(
+                    action_group()
+                        .child(item.source_badge())
+                        .child(status_badge(item.key_type.clone(), || Tone::Info)),
+                )
                 .child(td_muted(item.issuer.clone())),
         )
         .child(
@@ -841,7 +899,7 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
             state.open(Dialog::Renew(c.clone()))
         }));
     } else {
-        auto = auto.child(td_muted(item.auto_label()));
+        auto = auto.child(item.auto_badge());
     }
     if state.manage {
         let c = item.clone();
@@ -942,6 +1000,27 @@ fn editor(state: State, upload: bool) -> View {
     .child(inline_alert(t!("certificate.issue_hint"), || Tone::Warning))
 }
 
+fn badge_kv_row(label: String, badge: View) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(px(8.0))
+        .py(px(6.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(
+            text(label)
+                .flex_none()
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(badge)
+}
+
 fn details(state: State, c: &CertItem) -> View {
     let mut body = view()
         .w_full()
@@ -959,12 +1038,15 @@ fn details(state: State, c: &CertItem) -> View {
         ))
         .child(kv_row(t!("certificate.subject"), c.subject.clone()))
         .child(kv_row(t!("certificate.issuer"), c.issuer.clone()))
-        .child(kv_row(t!("certificate.source"), c.source_label()))
-        .child(kv_row(t!("certificate.algorithm"), c.key_type.clone()))
+        .child(badge_kv_row(t!("certificate.source"), c.source_badge()))
+        .child(badge_kv_row(
+            t!("certificate.algorithm"),
+            status_badge(c.key_type.clone(), || Tone::Info),
+        ))
         .child(kv_row(t!("certificate.col_validity"), c.validity()))
         .child(kv_row(t!("certificate.created"), fmt_date(c.created_at)))
         .child(kv_row(t!("certificate.col_sites"), state.site_names(c)))
-        .child(kv_row(t!("certificate.auto"), c.auto_label()))
+        .child(badge_kv_row(t!("certificate.auto"), c.auto_badge()))
         .child(kv_row(t!("certificate.path"), c.path.clone()));
     if c.managed {
         body = body
@@ -1017,6 +1099,15 @@ fn bind_form(state: State, c: &CertItem) -> View {
         }
         body
     })
+}
+
+fn acme_order_status(status: &str) -> (String, Tone) {
+    match status {
+        "valid" => (t!("infra2_acme_valid"), Tone::Success),
+        "failed" | "invalid" => (t!("infra2_acme_failed"), Tone::Danger),
+        "processing" | "pending" => (t!("infra2_acme_processing"), Tone::Warning),
+        _ => (t!("infra2_acme_unknown"), Tone::Muted),
+    }
 }
 
 fn acme_editor(state: State) -> View {
@@ -1077,12 +1168,20 @@ fn acme_editor(state: State) -> View {
     });
     let order_list = dynamic(move || {
         let list = orders.get();
-        let mut col = view().w_full().flex_col().gap(px(2.0));
+        let mut col = view().w_full().flex_col().gap(px(4.0));
         for order in list.iter() {
-            col = col.child(td_muted(format!(
-                "#{} {} · {} · {} {}",
-                order.id, order.name, order.challenge, order.status, order.detail
-            )));
+            let (status_label, status_tone) = acme_order_status(&order.status);
+            col = col.child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(status_badge(status_label, move || status_tone))
+                    .child(td(format!("#{} {}", order.id, order.name)))
+                    .child(td_muted(format!("{} · {}", order.challenge, order.detail))),
+            );
         }
         col
     });
