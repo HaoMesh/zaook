@@ -559,6 +559,15 @@ pub(crate) async fn api_put_authed<T: DeserializeOwned>(
     api_request("PUT", path, Some(body), token.as_deref(), csrf.as_deref()).await
 }
 
+pub(crate) async fn api_patch_authed<T: DeserializeOwned>(
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<T, String> {
+    let token = session_token();
+    let csrf = session_csrf();
+    api_request("PATCH", path, Some(body), token.as_deref(), csrf.as_deref()).await
+}
+
 pub(crate) async fn api_post_authed<T: DeserializeOwned>(
     path: &str,
     body: &serde_json::Value,
