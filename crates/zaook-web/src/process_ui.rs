@@ -2049,58 +2049,62 @@ fn occupancy_panel(state: ProcessState) -> impl IntoElement {
     let busy = state.occ_busy;
 
     let rows = each(
-        move || items_sig.get().into_iter().enumerate().collect::<Vec<_>>(),
-        |item: &(usize, Occupant)| item.0,
+        move || items_sig.get(),
+        |item: &Occupant| (item.pid, item.kind.clone(), item.detail.clone()),
         move |item, _index| {
             let st = st_row_state.clone();
-            let occ = item.get_untracked().1;
-            let pid = occ.pid;
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(10.0))
-                .py(px(5.0))
-                .border_b_1()
-                .border_color(move || theme().border)
-                .child(
-                    text(occ.pid.to_string())
-                        .w(px(64.0))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    text(occ.name)
-                        .w(px(150.0))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground),
-                )
-                .child(
-                    text(occ.user)
-                        .w(px(80.0))
-                        .truncate()
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(status_badge(occupant_kind_label(&occ.kind), || Tone::Info))
-                .child(
-                    text(occ.detail)
-                        .flex_1()
-                        .min_w(px(120.0))
-                        .truncate()
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(row_signal_button(
-                    "查看进程",
-                    false,
-                    || false,
-                    move || {
-                        st.jump_to_process(pid);
-                    },
-                ))
+            dynamic(move || {
+                let st_click = st.clone();
+                let occ = item.get();
+                let pid = occ.pid;
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .border_b_1()
+                    .border_color(move || theme().border)
+                    .child(
+                        text(occ.pid.to_string())
+                            .w(px(64.0))
+                            .text_size(px(12.0))
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        text(occ.name)
+                            .w(px(150.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(
+                        text(occ.user)
+                            .w(px(80.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(status_badge(occupant_kind_label(&occ.kind), || Tone::Info))
+                    .child(
+                        text(occ.detail)
+                            .flex_1()
+                            .min_w(px(120.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(row_signal_button(
+                        "查看进程",
+                        false,
+                        || false,
+                        move || {
+                            st_click.jump_to_process(pid);
+                        },
+                    ))
+                    .into_element()
+            })
         },
     );
 
@@ -2481,31 +2485,41 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
             let disconnect = st_disconnect.clone();
             let back = st_backdrop.clone();
             let rows = each(
-                move || items.get().into_iter().enumerate().collect::<Vec<_>>(),
-                |item: &(usize, ConnInfo)| item.0,
+                move || items.get(),
+                |item: &ConnInfo| {
+                    (
+                        item.proto.clone(),
+                        item.local_addr.clone(),
+                        item.local_port,
+                        item.remote_addr.clone(),
+                        item.remote_port,
+                    )
+                },
                 |item, _index| {
-                    let conn = item.get_untracked().1;
-                    let owner = match (&conn.process, conn.pid) {
-                        (Some(name), Some(pid)) => format!("{name}（{pid}）"),
-                        (None, Some(pid)) => format!("{pid}"),
-                        _ => "—".to_string(),
-                    };
-                    text(format!(
-                        "{} {}:{} → {}:{}  {}  {}",
-                        conn.proto,
-                        conn.local_addr,
-                        conn.local_port,
-                        conn.remote_addr,
-                        conn.remote_port,
-                        conn.state,
-                        owner
-                    ))
-                    .w_full()
-                    .max_w_full()
-                    .truncate()
-                    .text_size(px(11.0))
-                    .line_height(px(17.0))
-                    .text_color(move || theme().foreground)
+                    dynamic(move || {
+                        let conn = item.get();
+                        let owner = match (&conn.process, conn.pid) {
+                            (Some(name), Some(pid)) => format!("{name}（{pid}）"),
+                            (None, Some(pid)) => format!("{pid}"),
+                            _ => "—".to_string(),
+                        };
+                        text(format!(
+                            "{} {}:{} → {}:{}  {}  {}",
+                            conn.proto,
+                            conn.local_addr,
+                            conn.local_port,
+                            conn.remote_addr,
+                            conn.remote_port,
+                            conn.state,
+                            owner
+                        ))
+                        .w_full()
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .line_height(px(17.0))
+                        .text_color(move || theme().foreground)
+                    })
                 },
             );
             let content = card()

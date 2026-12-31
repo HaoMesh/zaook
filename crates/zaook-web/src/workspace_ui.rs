@@ -334,13 +334,16 @@ impl WorkspaceState {
 fn divider(state: WorkspaceState, kind: DragKind) -> View {
     let vertical = kind == DragKind::Split;
     let st = state;
-    view()
+    let base = view()
         .flex_none()
-        .w(move || px(if vertical { 6.0 } else { 0.0 }))
-        .h(move || px(if vertical { 0.0 } else { 6.0 }))
         .bg(move || theme().border)
         .hover(|s| s.bg(move || theme().primary))
-        .on_press_down(move |_: &PressEvent| st.start_drag(kind))
+        .on_press_down(move |_: &PressEvent| st.start_drag(kind));
+    if vertical {
+        base.w(px(6.0)).h_full()
+    } else {
+        base.w_full().h(px(6.0))
+    }
 }
 
 const SECONDARY_CHOICES: [Page; 6] = [
@@ -745,7 +748,7 @@ pub(super) fn page_area(
                 .overflow_hidden()
                 .child(dynamic(move || {
                     if st_split.split.get() {
-                        let ratio = st_split.ratio.get();
+                        let st_ratio = st_split;
                         let second = st_second.secondary.get();
                         let main = render_split(st_side_render.current_page());
                         let side = if second == Page::Terminal {
@@ -766,7 +769,7 @@ pub(super) fn page_area(
                             .child(
                                 view()
                                     .min_w(px(0.0))
-                                    .flex_grow(move || ratio)
+                                    .flex_grow(move || st_ratio.ratio.get())
                                     .flex_shrink(1.0)
                                     .overflow_hidden()
                                     .child(main),
@@ -775,7 +778,7 @@ pub(super) fn page_area(
                             .child(
                                 view()
                                     .min_w(px(0.0))
-                                    .flex_grow(move || 1.0 - ratio)
+                                    .flex_grow(move || 1.0 - st_ratio.ratio.get())
                                     .flex_shrink(1.0)
                                     .flex_col()
                                     .overflow_hidden()
