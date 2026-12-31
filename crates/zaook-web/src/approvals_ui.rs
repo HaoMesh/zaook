@@ -18,8 +18,8 @@ use crate::{
         filter_chip, icon_button, inline_alert, mono_font, status_badge,
     },
     ui_layout::{
-        SECTION_GAP, action_group, empty_state, error_state, loading_state, page_shell, td_muted,
-        toolbar,
+        SECTION_GAP, action_group, empty_state, error_state, loading_state, page_shell,
+        table_panel, td_muted, toolbar,
     },
 };
 
@@ -1131,11 +1131,13 @@ fn content(st: State, wide: Memo<bool>) -> AnyElement {
 
     if history_cards.is_empty() {
         if !empty {
-            body = body.child(section_heading("历史记录".into())).child(
-                text("暂无历史记录。")
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground),
-            );
+            body = body
+                .child(section_heading("历史记录".into()))
+                .child(table_panel().child(empty_state(
+                    "暂无历史记录",
+                    Some("批准或拒绝后的审批会保留在这里，便于追溯决定与结果。".into()),
+                    None,
+                )));
         }
     } else {
         let heading = format!("历史记录（{}）", history_cards.len());

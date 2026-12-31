@@ -17,7 +17,7 @@ use crate::ui::{
     modal_frame, status_badge, text_field,
 };
 use crate::ui_layout::{
-    SECTION_GAP, empty_state, form_cell, form_grid, page_shell, td_muted, toolbar,
+    SECTION_GAP, empty_state, form_cell, form_grid, loading_state, page_shell, td_muted, toolbar,
 };
 
 const API: &str = "/api/v1/agents";
@@ -1173,6 +1173,7 @@ pub fn agents_subpage(sub: AgentSubpage) -> impl IntoElement {
     cleanup(move || st_cleanup.stop());
 
     let enabled = state.enabled;
+    let loading = state.loading;
     let error = state.error;
     let toast = state.toast;
 
@@ -1208,11 +1209,15 @@ pub fn agents_subpage(sub: AgentSubpage) -> impl IntoElement {
                     },
                 ))
                 .child(when(
-                    move || !enabled.get() && sub != AgentSubpage::Settings,
+                    move || loading.get(),
+                    || loading_state("正在读取工作台数据…"),
+                ))
+                .child(when(
+                    move || !loading.get() && !enabled.get() && sub != AgentSubpage::Settings,
                     move || disabled_card(state),
                 ))
                 .child(when(
-                    move || enabled.get() || sub == AgentSubpage::Settings,
+                    move || !loading.get() && (enabled.get() || sub == AgentSubpage::Settings),
                     move || subpage_body(state, sub),
                 )),
         ))
@@ -1235,7 +1240,11 @@ fn subpage_summary(state: AgentsState, sub: AgentSubpage) -> AnyElement {
     let repos = state.repos;
     let adapters = state.adapters;
     let enabled = state.enabled;
+    let loading = state.loading;
     dynamic(move || {
+        if loading.get() {
+            return view().child(status_badge("正在读取概览…", || Tone::Info));
+        }
         let mut row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
         match sub {
             AgentSubpage::Rooms => {
@@ -1467,7 +1476,20 @@ fn rooms_column(state: AgentsState) -> View {
                 )
                 .child(when(
                     move || rooms.get().is_empty(),
-                    move || td_muted(nsh_core::t!("agents_ui.rooms_empty")),
+                    move || {
+                        empty_state(
+                            nsh_core::t!("agents_ui.rooms_empty"),
+                            Some("点击顶部「新建 Room」，选择仓库与分支后即可开始协作。".into()),
+                            Some(
+                                button_primary_state(
+                                    nsh_core::t!("agents_ui.new_room"),
+                                    move || st_click.busy.get() || !st_click.enabled.get(),
+                                    move || st_click.modal.set(Some(ModalKind::NewRoom)),
+                                )
+                                .into_element(),
+                            ),
+                        )
+                    },
                 ))
                 .child(when(
                     move || !rooms.get().is_empty(),
@@ -1537,7 +1559,13 @@ fn message_column(state: AgentsState) -> View {
     let col = card()
         .child(when(
             move || detail.get().is_none(),
-            move || empty_state(nsh_core::t!("agents_ui.select_room"), None, None),
+            move || {
+                empty_state(
+                    nsh_core::t!("agents_ui.select_room"),
+                    Some("从左侧选择已有 Room，或点击「新建 Room」创建协作空间。".into()),
+                    None,
+                )
+            },
         ))
         .child(when(
             move || detail.get().is_some(),
@@ -1567,12 +1595,16 @@ fn message_column(state: AgentsState) -> View {
                                         .flex_col()
                                         .gap(px(6.0))
                                         .p(px(8.0))
-                                        .child(when(
-                                            move || messages.get().is_empty(),
-                                            move || {
-                                                td_muted(nsh_core::t!("agents_ui.messages_empty"))
-                                            },
-                                        ))
+                                        .child(when(move || messages.get().is_empty(), move || {
+                                            empty_state(
+                                                nsh_core::t!("agents_ui.messages_empty"),
+                                                Some(
+                                                    "在下方输入消息并 @成员 发送；首条消息会派发给所选成员。"
+                                                        .into(),
+                                                ),
+                                                None,
+                                            )
+                                        }))
                                         .child(each(
                                             messages,
                                             |m: &MessageRow| m.id,
@@ -1828,7 +1860,7 @@ fn member_strip(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> V
         .child(dynamic(move || {
             let d = detail.get()?;
             if d.members.is_empty() {
-                return Some(td_muted(nsh_core::t!("agents_ui.members_empty")).into_element());
+                return Some(td_muted("暂无成员，请在右侧「成员座位」中添加。").into_element());
             }
             Some(
                 view()
@@ -2004,7 +2036,14 @@ fn members_card(state: AgentsState) -> View {
         .child(dynamic(move || {
             let d = detail.get()?;
             if d.members.is_empty() {
-                return Some(td_muted(nsh_core::t!("agents_ui.members_empty")).into_element());
+                return Some(
+                    empty_state(
+                        nsh_core::t!("agents_ui.members_empty"),
+                        Some("点击右上角「添加成员」，选择可用供应商与模型后即可开始协作。".into()),
+                        None,
+                    )
+                    .into_element(),
+                );
             }
             Some(
                 view()
@@ -2126,7 +2165,16 @@ fn locks_card(state: AgentsState) -> View {
         .child(dynamic(move || {
             let d = detail.get()?;
             if d.locks.is_empty() {
-                return Some(td_muted(nsh_core::t!("agents_ui.locks_empty")).into_element());
+                return Some(
+                    empty_state(
+                        nsh_core::t!("agents_ui.locks_empty"),
+                        Some(
+                            "在下方选择成员并填写路径 glob 后声明所有权，避免并行修改冲突。".into(),
+                        ),
+                        None,
+                    )
+                    .into_element(),
+                );
             }
             let owner = |member_id: i64| {
                 d.members
@@ -2211,7 +2259,14 @@ fn memory_card(state: AgentsState) -> View {
         .child(dynamic(move || {
             let d = detail.get()?;
             if d.memory.is_empty() {
-                return Some(td_muted(nsh_core::t!("agents_ui.memory_empty")).into_element());
+                return Some(
+                    empty_state(
+                        nsh_core::t!("agents_ui.memory_empty"),
+                        Some("在下方记录共享笔记、决策或产物，房间内所有 Agent 均可读取。".into()),
+                        None,
+                    )
+                    .into_element(),
+                );
             }
             Some(
                 view()
@@ -2310,7 +2365,16 @@ fn merge_card(state: AgentsState) -> View {
         .child(dynamic(move || {
             let d = detail.get()?;
             if d.merge_jobs.is_empty() {
-                return Some(td_muted(nsh_core::t!("agents_ui.merge_empty")).into_element());
+                return Some(
+                    empty_state(
+                        nsh_core::t!("agents_ui.merge_empty"),
+                        Some(
+                            "点击「入队合并」将当前房间分支加入队列，批准后执行门禁并合并。".into(),
+                        ),
+                        None,
+                    )
+                    .into_element(),
+                );
             }
             Some(
                 view()
@@ -2451,7 +2515,19 @@ fn merge_queue_view(state: AgentsState) -> View {
                 .map(|r| SelectItem::new(r.id.to_string(), format!("{} · {}", r.name, r.branch)))
                 .collect();
             if room_items.is_empty() {
-                return Some(td_muted(nsh_core::t!("agents_ui.rooms_empty")).into_element());
+                return Some(
+                    empty_state(
+                        nsh_core::t!("agents_ui.rooms_empty"),
+                        Some("请先在「房间」页创建 Room，再回到这里将分支入队合并。".into()),
+                        Some(
+                            button_secondary("前往房间".to_string(), move || {
+                                crate::navigate("agents/rooms")
+                            })
+                            .into_element(),
+                        ),
+                    )
+                    .into_element(),
+                );
             }
             Some(
                 view()
@@ -2531,7 +2607,25 @@ fn merge_queue_view(state: AgentsState) -> View {
             let current_rooms = rooms.get();
             let jobs = filter_merge_jobs(merge_jobs.get(), filter);
             if jobs.is_empty() {
-                return Some(td_muted(nsh_core::t!("agents_ui.merge_empty")).into_element());
+                let action = filter.map(|_| {
+                    button_secondary("查看全部合并".to_string(), move || {
+                        st_filter.merge_filter.set(None)
+                    })
+                    .into_element()
+                });
+                let desc = if filter.is_some() {
+                    "当前房间没有合并任务，可切换到「汇总」查看全部队列。"
+                } else {
+                    "在上方选择房间并入队合并；批准后先运行门禁，通过后才合并到目标分支。"
+                };
+                return Some(
+                    empty_state(
+                        nsh_core::t!("agents_ui.merge_empty"),
+                        Some(desc.into()),
+                        action,
+                    )
+                    .into_element(),
+                );
             }
             Some(
                 view()
@@ -2577,6 +2671,7 @@ fn room_label(rooms: &[Room], room_id: i64) -> String {
 
 fn repos_view(state: AgentsState) -> View {
     let repos = state.repos;
+    let st_new = state;
     card()
         .child(
             text(nsh_core::t!("agents_ui.repos_title"))
@@ -2587,7 +2682,24 @@ fn repos_view(state: AgentsState) -> View {
         .child(dynamic(move || {
             let items = repos.get();
             if items.is_empty() {
-                return Some(td_muted(nsh_core::t!("agents_ui.repos_empty")).into_element());
+                return Some(
+                    empty_state(
+                        nsh_core::t!("agents_ui.repos_empty"),
+                        Some(
+                            "点击「新建仓库」登记本地仓库根目录与门禁命令，随后即可创建 Room。"
+                                .into(),
+                        ),
+                        Some(
+                            button_secondary_state(
+                                nsh_core::t!("agents_ui.new_repo"),
+                                move || st_new.busy.get() || !st_new.enabled.get(),
+                                move || st_new.modal.set(Some(ModalKind::NewRepo)),
+                            )
+                            .into_element(),
+                        ),
+                    )
+                    .into_element(),
+                );
             }
             Some(
                 view()
@@ -2668,7 +2780,14 @@ fn providers_view(state: AgentsState) -> View {
         .child(dynamic(move || {
             let items = adapters.get();
             if items.is_empty() {
-                return Some(td_muted("尚未探测到 CLI 适配器").into_element());
+                return Some(
+                    empty_state(
+                        "尚未探测到 CLI 适配器",
+                        Some("请确认服务端已安装受支持的 CLI 并加入 PATH，然后点击顶部「刷新探测」重试。".into()),
+                        None,
+                    )
+                    .into_element(),
+                );
             }
             Some(
                 view()
@@ -2942,8 +3061,15 @@ fn new_repo_modal(state: AgentsState) -> impl IntoElement {
     let busy = state.busy;
     let body = view()
         .w_full()
+        .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
+        .child(dynamic(move || {
+            state
+                .error
+                .get()
+                .map(|err| inline_alert(SharedString::from(err), || Tone::Danger))
+        }))
         .child(form_grid().child(form_cell(field_group(
             nsh_core::t!("agents_ui.field_repo_name").to_string(),
             text_field(
@@ -2981,22 +3107,28 @@ fn new_repo_modal(state: AgentsState) -> impl IntoElement {
             Some(nsh_core::t!("agents_ui.hint_gate").to_string()),
         ));
     modal_frame(
-        ModalFrame::new(nsh_core::t!("agents_ui.new_repo"), 460.0, on_close, body).footer(
-            view()
-                .flex_row()
-                .justify_end()
-                .items_center()
-                .gap(px(8.0))
-                .child(button_secondary(
-                    nsh_core::t!("common.cancel").to_string(),
-                    move || st_save.modal.set(None),
-                ))
-                .child(button_primary_state(
-                    nsh_core::t!("agents_ui.save"),
-                    move || busy.get(),
-                    move || st_save.create_repo(),
-                )),
-        ),
+        ModalFrame::new(nsh_core::t!("agents_ui.new_repo"), 460.0, on_close, body)
+            .subtitle("登记本机 Git 仓库；保存后可用于创建 Room 并生成隔离 worktree。")
+            .footer(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(button_secondary(
+                        nsh_core::t!("common.cancel").to_string(),
+                        move || st_save.modal.set(None),
+                    ))
+                    .child(button_primary_state(
+                        nsh_core::t!("agents_ui.save"),
+                        move || {
+                            busy.get()
+                                || state.repo_name.with(|v| v.trim().is_empty())
+                                || state.repo_root.with(|v| v.trim().is_empty())
+                        },
+                        move || st_save.create_repo(),
+                    )),
+            ),
     )
 }
 
@@ -3015,6 +3147,7 @@ fn new_room_modal(state: AgentsState) -> impl IntoElement {
     {
         state.room_repo.set(first.clone());
     }
+    let no_repo = repo_ids.is_empty();
     let repo_items: Vec<SelectItem> = state
         .repos
         .get_untracked()
@@ -3024,8 +3157,15 @@ fn new_room_modal(state: AgentsState) -> impl IntoElement {
     let st_auto = state;
     let body = view()
         .w_full()
+        .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
+        .child(dynamic(move || {
+            state
+                .error
+                .get()
+                .map(|err| inline_alert(SharedString::from(err), || Tone::Danger))
+        }))
         .child(choice_field(
             nsh_core::t!("agents_ui.field_repo").to_string(),
             state.room_repo,
@@ -3088,22 +3228,26 @@ fn new_room_modal(state: AgentsState) -> impl IntoElement {
                 )),
         );
     modal_frame(
-        ModalFrame::new(nsh_core::t!("agents_ui.new_room"), 480.0, on_close, body).footer(
-            view()
-                .flex_row()
-                .justify_end()
-                .items_center()
-                .gap(px(8.0))
-                .child(button_secondary(
-                    nsh_core::t!("common.cancel").to_string(),
-                    move || st_save.modal.set(None),
-                ))
-                .child(button_primary_state(
-                    nsh_core::t!("agents_ui.save"),
-                    move || busy.get(),
-                    move || st_save.create_room(),
-                )),
-        ),
+        ModalFrame::new(nsh_core::t!("agents_ui.new_room"), 480.0, on_close, body)
+            .subtitle("Room 以 Git worktree 为边界；创建后可添加成员并开始协作。")
+            .footer(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(button_secondary(
+                        nsh_core::t!("common.cancel").to_string(),
+                        move || st_save.modal.set(None),
+                    ))
+                    .child(button_primary_state(
+                        nsh_core::t!("agents_ui.save"),
+                        move || {
+                            busy.get() || no_repo || state.room_name.with(|v| v.trim().is_empty())
+                        },
+                        move || st_save.create_room(),
+                    )),
+            ),
     )
 }
 
@@ -3123,8 +3267,15 @@ fn add_member_modal(state: AgentsState) -> impl IntoElement {
     let st_leader = state;
     let body = view()
         .w_full()
+        .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
+        .child(dynamic(move || {
+            state
+                .error
+                .get()
+                .map(|err| inline_alert(SharedString::from(err), || Tone::Danger))
+        }))
         .child(field_group(
             nsh_core::t!("agents_ui.field_display_name").to_string(),
             text_field(
@@ -3212,6 +3363,17 @@ fn add_member_modal(state: AgentsState) -> impl IntoElement {
             ),
             Some(nsh_core::t!("agents_ui.hint_budget").to_string()),
         ))
+        .child(dynamic(move || {
+            let raw = state.member_budget.get();
+            if !raw.trim().is_empty() && !matches!(raw.parse::<i64>(), Ok(0..)) {
+                Some(
+                    inline_alert("Token 预算须为非负整数，0 表示不限制。", || Tone::Warning)
+                        .into_element(),
+                )
+            } else {
+                None
+            }
+        }))
         .child(
             view()
                 .flex_row()
@@ -3236,27 +3398,29 @@ fn add_member_modal(state: AgentsState) -> impl IntoElement {
                 )),
         );
     modal_frame(
-        ModalFrame::new(nsh_core::t!("agents_ui.add_member"), 480.0, on_close, body).footer(
-            view()
-                .flex_row()
-                .justify_end()
-                .items_center()
-                .gap(px(8.0))
-                .child(button_secondary(
-                    nsh_core::t!("common.cancel").to_string(),
-                    move || st_save.modal.set(None),
-                ))
-                .child(button_primary_state(
-                    nsh_core::t!("agents_ui.save"),
-                    move || {
-                        busy.get()
-                            || !has_provider
-                            || state.member_name.get().trim().is_empty()
-                            || !matches!(state.member_budget.get().parse::<i64>(), Ok(0..))
-                    },
-                    move || st_save.add_member(),
-                )),
-        ),
+        ModalFrame::new(nsh_core::t!("agents_ui.add_member"), 480.0, on_close, body)
+            .subtitle("选择可用供应商与模型；成员产生写操作时仍需逐次审批。")
+            .footer(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(button_secondary(
+                        nsh_core::t!("common.cancel").to_string(),
+                        move || st_save.modal.set(None),
+                    ))
+                    .child(button_primary_state(
+                        nsh_core::t!("agents_ui.save"),
+                        move || {
+                            busy.get()
+                                || !has_provider
+                                || state.member_name.get().trim().is_empty()
+                                || !matches!(state.member_budget.get().parse::<i64>(), Ok(0..))
+                        },
+                        move || st_save.add_member(),
+                    )),
+            ),
     )
 }
 
@@ -3361,6 +3525,7 @@ fn review_modal(state: AgentsState, id: i64) -> impl IntoElement {
             close_fn(state),
             body,
         )
+        .subtitle("批准后先运行门禁，通过后才执行合并；驳回需填写原因。")
         .footer(footer),
     )
 }
@@ -3383,24 +3548,32 @@ fn confirm_delete_room_modal(state: AgentsState) -> impl IntoElement {
                 .min_w(px(0.0))
                 .text_size(px(12.5))
                 .text_color(move || theme().foreground),
-        );
+        )
+        .child(dynamic(move || {
+            state
+                .error
+                .get()
+                .map(|err| inline_alert(SharedString::from(err), || Tone::Danger))
+        }));
     modal_frame(
-        ModalFrame::new(nsh_core::t!("agents_ui.delete_room"), 460.0, on_close, body).footer(
-            view()
-                .flex_row()
-                .justify_end()
-                .items_center()
-                .gap(px(8.0))
-                .child(button_secondary(
-                    nsh_core::t!("common.cancel").to_string(),
-                    move || st_delete.modal.set(None),
-                ))
-                .child(button_danger_outline(
-                    nsh_core::t!("agents_ui.delete_room"),
-                    move || busy.get(),
-                    move || st_delete.delete_room(),
-                )),
-        ),
+        ModalFrame::new(nsh_core::t!("agents_ui.delete_room"), 460.0, on_close, body)
+            .subtitle("此操作不可恢复，请确认房间名称。")
+            .footer(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(button_secondary(
+                        nsh_core::t!("common.cancel").to_string(),
+                        move || st_delete.modal.set(None),
+                    ))
+                    .child(button_danger_outline(
+                        nsh_core::t!("agents_ui.delete_room"),
+                        move || busy.get(),
+                        move || st_delete.delete_room(),
+                    )),
+            ),
     )
 }
 
@@ -3437,6 +3610,7 @@ fn handoff_modal(state: AgentsState) -> impl IntoElement {
             on_close,
             body,
         )
+        .subtitle("预览仅注入目标成员的上下文草稿，不会自动发送消息。")
         .footer(
             view().flex_row().flex_wrap().gap(px(8.0)).children(
                 state

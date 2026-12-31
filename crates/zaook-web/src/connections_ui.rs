@@ -272,7 +272,11 @@ impl State {
 fn summary_badges(state: State) -> AnyElement {
     dynamic(move || {
         let Some(data) = state.data.get() else {
-            return view();
+            return view().child(td_muted(if state.busy.get() {
+                "正在读取连接概览…"
+            } else {
+                "连接概览待加载，请刷新重试。"
+            }));
         };
         let total = data.items.len();
         let enabled = data.items.iter().filter(|item| item.enabled).count();
@@ -438,12 +442,32 @@ fn account_table(state: State, data: &Data, filter: &str, wide: bool) -> View {
         .filter(|a| filter.is_empty() || a.kind == filter)
         .peekable();
     if rows.peek().is_none() {
+        if !filter.is_empty() {
+            return panel.child(empty_state(
+                "该类型暂无连接",
+                Some("切换其他服务类型，或查看全部连接。".into()),
+                Some(
+                    button_secondary("查看全部连接".to_string(), move || {
+                        state.filter.set("")
+                    })
+                    .into_element(),
+                ),
+            ));
+        }
+        let action = data.can_manage.then(|| {
+            button_primary_state(
+                "添加连接",
+                move || state.busy.get(),
+                move || state.open(Dialog::Edit(None)),
+            )
+            .into_element()
+        });
         let desc = if data.can_manage {
             "点击“添加连接”，为每个账号单独记录状态、额度和到期日。"
         } else {
-            "当前账号只有查看权限。"
+            "当前账号只有查看权限，请联系管理员开启连接管理权限。"
         };
-        return panel.child(empty_state("暂无连接", Some(desc.into()), None));
+        return panel.child(empty_state("暂无连接", Some(desc.into()), action));
     }
     if wide {
         panel = panel.child(
@@ -502,7 +526,11 @@ fn history_panel(state: State) -> View {
             Some(data) => {
                 let mut body = view().w_full().min_w(px(0.0)).flex_col().gap(px(6.0));
                 if data.history.is_empty() {
-                    body = body.child(td_muted("暂无健康记录。"));
+                    body = body.child(empty_state(
+                        "暂无健康记录",
+                        Some("点击连接上的「测试」或查看记录后，会保留最近 20 条验证结果。".into()),
+                        None,
+                    ));
                 }
                 body = body.children(data.history.iter().map(check_history_row));
                 if !data.items.is_empty() {
@@ -827,6 +855,29 @@ fn quota_column(a: &Account) -> View {
     }
 }
 
+fn account_header(item: &Account) -> View {
+    let id = item.id;
+    let kind = KINDS
+        .iter()
+        .find(|(k, _)| *k == item.kind)
+        .map_or("服务", |(_, label)| *label);
+    let (state_label, state_tone) = if item.enabled {
+        health_badge(&item.health)
+    } else {
+        ("已停用", Tone::Muted)
+    };
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(td(format!("{} · #{id}", item.name)))
+        .child(status_badge(kind, || Tone::Info))
+        .child(status_badge(state_label, move || state_tone))
+}
+
 fn mail_table(accounts: &[Mailbox], wide: bool) -> View {
     let mut panel = table_panel();
     if accounts.is_empty() {
@@ -1014,6 +1065,7 @@ fn editor(state: State, item: Option<&Account>) -> impl IntoElement {
         )
     };
     let body = view().w_full().flex_col().gap(px(SECTION_GAP))
+        .child(dialog_error(state))
         .child(form_grid()
             .child(form_cell(choice_field("服务类型".into(), form.kind,
                 KINDS.into_iter().map(|(k,v)| SelectItem::new(k,v)).collect(),
@@ -1054,8 +1106,7 @@ fn editor(state: State, item: Option<&Account>) -> impl IntoElement {
             .child(form_cell(field("下次额度重置日（可选）", "YYYY-MM-DD", form.reset)))
             .child(form_cell(field("到期日（UTC）", "YYYY-MM-DD", form.expires))))
         .child(form_grid()
-            .child(form_cell(field("资源范围（可选）", "如：允许的域名/项目备注", form.scope))))
-        .child(dialog_error(state));
+            .child(form_cell(field("资源范围（可选）", "如：允许的域名/项目备注", form.scope))));
     let title = if editing {
         "编辑连接"
     } else {
@@ -1063,6 +1114,7 @@ fn editor(state: State, item: Option<&Account>) -> impl IntoElement {
     };
     modal_frame(
         ModalFrame::new(title, 580.0, Rc::new(move || state.close()), body)
+            .subtitle("保存后加密存储凭据；令牌不会回显，保存时不会主动联网验证。")
             .footer(dialog_actions(state).child(button_primary_state("保存连接", busy, save))),
     )
 }
@@ -1107,19 +1159,19 @@ fn rotate_dialog(state: State, item: &Account) -> impl IntoElement {
     } else {
         "绑定此连接的 Bot 后续将使用新令牌。本操作不调用模型。"
     };
-    let body=view().w_full().flex_col().gap(px(SECTION_GAP))
-        .child(td(format!("{} · #{id}",item.name)))
+    let body=view().w_full().min_w(px(0.0)).flex_col().gap(px(SECTION_GAP))
+        .child(account_header(item))
+        .child(dialog_error(state))
         .child(inline_alert("请先在服务商创建新令牌。这里只替换本地加密凭据，不会撤销远端旧令牌，也不会修改手动到期日。",||Tone::Warning))
-        .child(field_group("新 API 令牌".into(),password_field("仅写入，不回显".into(),token,move |v|token.set(v)),Some(note.into())))
-        .child(dialog_error(state));
+        .child(field_group("新 API 令牌".into(),password_field("仅写入，不回显".into(),token,move |v|token.set(v)),Some(note.into())));
     modal_frame(
-        ModalFrame::new("轮换令牌", 460.0, Rc::new(move || state.close()), body).footer(
-            dialog_actions(state).child(button_primary_state(
+        ModalFrame::new("轮换令牌", 460.0, Rc::new(move || state.close()), body)
+            .subtitle("替换后需重新测试；原令牌的验证与限流快照将清除。")
+            .footer(dialog_actions(state).child(button_primary_state(
                 "确认替换",
                 move || state.busy.get() || token.with(String::is_empty),
                 save,
-            )),
-        ),
+            ))),
     )
 }
 
@@ -1211,15 +1263,15 @@ fn muse_dialog(state: State, item: &Account) -> impl IntoElement {
         });
     };
     let body=view().w_full().min_w(px(0.0)).flex_col().gap(px(SECTION_GAP))
-        .child(td(format!("{} · #{id}",item.name)))
+        .child(account_header(item))
+        .child(dialog_error(state))
         .child(inline_alert("CLI 不返回账号标识，请核对目标。这里只导入 Muse Code 的两段用量和时间，不覆盖个人助手额度。",||Tone::Info))
         .child(crate::hub_ui::muted_text(format!("定时同步：让各账号将 CLI 用量导出至 ZAOOK_MUSE_USAGE_DIR 下的 {}（面板每 5 分钟读取）。",item.muse_filename.as_deref().unwrap_or_default())))
         .child(field_group("muse usage --json".into(),text_field("粘贴 CLI 输出，请勿输入登录凭据".into(),raw,move|text|raw.set(text)).multiline(true).h(px(104.0)),None))
         .child(dynamic(move||raw.with(|text|muse_export(text).ok().map(|v|column()
             .child(td_muted(format!("采集于 {}",stamp(v.as_of_ms/1000))))
             .child(td(format!("5 小时已用 {}% · 重置 {}",v.window.used_percent,stamp(v.window.resets_at_ms/1000))))
-            .child(td(format!("本周已用 {}% · 重置 {}",v.weekly.used_percent,stamp(v.weekly.resets_at_ms/1000))))))))
-        .child(dialog_error(state));
+            .child(td(format!("本周已用 {}% · 重置 {}",v.weekly.used_percent,stamp(v.weekly.resets_at_ms/1000))))))));
     modal_frame(
         ModalFrame::new(
             "导入 Muse Code 用量",
@@ -1227,6 +1279,7 @@ fn muse_dialog(state: State, item: &Account) -> impl IntoElement {
             Rc::new(move || state.close()),
             body,
         )
+        .subtitle("仅导入 CLI 返回的两段用量快照，不覆盖个人助手额度。")
         .footer(dialog_actions(state).child(button_primary_state(
             "确认导入",
             move || state.busy.get() || raw.with(String::is_empty),
@@ -1280,8 +1333,9 @@ fn import_dialog(state: State, item: &Account) -> impl IntoElement {
             None,
         )
     };
-    let body=view().w_full().flex_col().gap(px(SECTION_GAP))
-        .child(td(format!("{} · #{id}",item.name)))
+    let body=view().w_full().min_w(px(0.0)).flex_col().gap(px(SECTION_GAP))
+        .child(account_header(item))
+        .child(dialog_error(state))
         .child(inline_alert("手动导入会覆盖此连接的额度和周期，不联网、不验证账号。仅发送映射后的数值、单位、周期与重置日。",||Tone::Info))
         .child(field_group("供应商导出的用量 JSON（请勿粘贴密钥）".into(),
             text_field(r#"{"used":90,"limit":100}"#.into(),document,move |v|document.set(v)).multiline(true).h(px(90.0)),
@@ -1291,10 +1345,10 @@ fn import_dialog(state: State, item: &Account) -> impl IntoElement {
         .child(form_grid()
             .child(form_cell(choice_field("单位".into(),unit,UNITS.into_iter().map(|u|SelectItem::new(u,u)).collect(),busy,|_|{})))
             .child(form_cell(choice_field("额度周期".into(),period,period_choices(),busy,|_|{}))))
-        .child(field("下次重置日（可选）","YYYY-MM-DD",reset))
-        .child(dialog_error(state));
+        .child(field("下次重置日（可选）","YYYY-MM-DD",reset));
     modal_frame(
         ModalFrame::new("离线导入额度", 560.0, Rc::new(move || state.close()), body)
+            .subtitle("从供应商导出的 JSON 映射额度字段；仅发送数值、单位、周期与重置日。")
             .footer(dialog_actions(state).child(button_primary_state("确认导入", busy, save))),
     )
 }
@@ -1312,22 +1366,23 @@ fn confirm_remove(state: State, item: &Account) -> impl IntoElement {
     let id = item.id;
     let body = view()
         .w_full()
+        .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
-        .child(td(format!("{} · #{id}", item.name)))
+        .child(account_header(item))
+        .child(dialog_error(state))
         .child(inline_alert(
             "将永久删除本地记录和保存的凭据。此操作不会删除远端账号或撤销令牌。",
-            || Tone::Warning,
-        ))
-        .child(dialog_error(state));
+            || Tone::Danger,
+        ));
     modal_frame(
-        ModalFrame::new("删除连接", 420.0, Rc::new(move || state.close()), body).footer(
-            dialog_actions(state).child(button_danger_outline(
+        ModalFrame::new("删除连接", 420.0, Rc::new(move || state.close()), body)
+            .subtitle("删除后无法恢复，请确认连接名称与类型。")
+            .footer(dialog_actions(state).child(button_danger_outline(
                 "删除连接",
                 move || state.busy.get(),
                 move || state.remove(id),
-            )),
-        ),
+            ))),
     )
 }
 

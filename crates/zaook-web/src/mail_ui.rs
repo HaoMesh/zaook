@@ -486,6 +486,12 @@ fn body_view(state: MailState) -> View {
         })
     });
     let summary = dynamic(move || {
+        if state.loading.get() && state.status.get().is_none() {
+            return view()
+                .w_full()
+                .min_w(px(0.0))
+                .child(status_badge(nsh_core::t!("mail.loading"), || Tone::Info));
+        }
         let domains = state.domains.with(Vec::len);
         let mailboxes = state.mailboxes.with(Vec::len);
         view()
@@ -531,10 +537,18 @@ fn body_view(state: MailState) -> View {
                     if state.error.get().is_some() {
                         return view();
                     }
+                    let action = (!read_only()).then(|| {
+                        button_secondary_state(
+                            nsh_core::t!("mail.create_domain"),
+                            move || state.loading.get() || state.busy.get() || read_only(),
+                            move || state.edit_domain(None),
+                        )
+                        .into_element()
+                    });
                     return empty_state(
                         nsh_core::t!("mail.empty_domains"),
                         Some(nsh_core::t!("mail.empty_domains_desc")),
-                        None,
+                        action,
                     );
                 }
                 let counts: Vec<i64> = items
@@ -582,10 +596,23 @@ fn body_view(state: MailState) -> View {
                     if state.error.get().is_some() {
                         return view();
                     }
+                    let action = (!read_only()).then(|| {
+                        button_secondary_state(
+                            nsh_core::t!("mail.create_mailbox"),
+                            move || {
+                                state.loading.get()
+                                    || state.busy.get()
+                                    || read_only()
+                                    || state.domains.with(Vec::is_empty)
+                            },
+                            move || state.edit_mailbox(None),
+                        )
+                        .into_element()
+                    });
                     return empty_state(
                         nsh_core::t!("mail.empty_mailboxes"),
                         Some(nsh_core::t!("mail.empty_mailboxes_desc")),
-                        None,
+                        action,
                     );
                 }
                 view()
@@ -777,6 +804,13 @@ fn domain_modal(state: MailState, ed: DomainEditor) -> impl IntoElement {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
+        .child(
+            action_group()
+                .child(status_badge(nsh_core::t!("mail.domain"), || Tone::Info))
+                .child(dynamic(move || {
+                    Some(enabled_badge(ed.enabled.get()).into_element())
+                })),
+        )
         .child(field_group(
             nsh_core::t!("mail.domain"),
             text_field(nsh_core::t!("mail.domain_hint"), ed.domain, move |v| {
@@ -812,7 +846,11 @@ fn domain_modal(state: MailState, ed: DomainEditor) -> impl IntoElement {
             move || state.busy.get() || read_only(),
             move || state.submit_domain(ed),
         ));
-    modal_frame(ModalFrame::new(title, 520.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 520.0, on_close, body)
+            .subtitle(nsh_core::t!("platform3_mail_domain_dialog_desc"))
+            .footer(footer),
+    )
 }
 
 fn mailbox_modal(state: MailState, ed: MailboxEditor) -> impl IntoElement {
@@ -855,6 +893,15 @@ fn mailbox_modal(state: MailState, ed: MailboxEditor) -> impl IntoElement {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
+        .child(
+            action_group()
+                .child(status_badge(nsh_core::t!("mail.mailboxes_title"), || {
+                    Tone::Info
+                }))
+                .child(dynamic(move || {
+                    Some(enabled_badge(ed.enabled.get()).into_element())
+                })),
+        )
         .child(field_group(nsh_core::t!("mail.domain"), domains, None))
         .child(
             form_grid()
@@ -910,18 +957,24 @@ fn mailbox_modal(state: MailState, ed: MailboxEditor) -> impl IntoElement {
             move || state.busy.get() || read_only(),
             move || state.submit_mailbox(ed),
         ));
-    modal_frame(ModalFrame::new(title, 600.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 600.0, on_close, body)
+            .subtitle(nsh_core::t!("platform3_mail_mailbox_dialog_desc"))
+            .footer(footer),
+    )
 }
 
 fn delete_modal(state: MailState, target: DeleteTarget) -> impl IntoElement {
-    let (title, desc) = match &target {
+    let (title, desc, kind_label) = match &target {
         DeleteTarget::Domain(_, name) => (
             nsh_core::t!("mail.delete_domain_title"),
             nsh_core::t!("mail.delete_domain_desc", name = name.clone()),
+            nsh_core::t!("mail.domain"),
         ),
         DeleteTarget::Mailbox(_, name) => (
             nsh_core::t!("mail.delete_mailbox_title"),
             nsh_core::t!("mail.delete_mailbox_desc", name = name.clone()),
+            nsh_core::t!("mail.mailboxes_title"),
         ),
     };
     let on_close: Rc<dyn Fn()> = Rc::new(move || {
@@ -930,11 +983,21 @@ fn delete_modal(state: MailState, target: DeleteTarget) -> impl IntoElement {
         }
     });
     let cancel = on_close.clone();
-    let body = view().w_full().min_w(px(0.0)).child(
-        text(SharedString::from(desc))
-            .text_size(px(13.0))
-            .text_color(move || theme().foreground),
-    );
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(status_badge(kind_label, || Tone::Danger))
+        .child(
+            text(SharedString::from(desc))
+                .text_size(px(13.0))
+                .text_color(move || theme().foreground),
+        )
+        .child(inline_alert(
+            nsh_core::t!("platform3_mail_delete_warning"),
+            || Tone::Warning,
+        ));
     let footer = action_group()
         .w_full()
         .justify_end()
@@ -950,7 +1013,11 @@ fn delete_modal(state: MailState, target: DeleteTarget) -> impl IntoElement {
                     state.confirm_delete(target.clone())
                 })),
         );
-    modal_frame(ModalFrame::new(title, 440.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 440.0, on_close, body)
+            .subtitle(nsh_core::t!("platform3_mail_delete_subtitle"))
+            .footer(footer),
+    )
 }
 
 #[cfg(test)]

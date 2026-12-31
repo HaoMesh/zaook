@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::icons::Icon;
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state, button_secondary,
+    ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
     button_secondary_state, field_group, filter_chip, icon_button, inline_alert, modal_frame,
     password_field, status_badge, text_field,
 };
@@ -1216,7 +1216,7 @@ fn alerts(error: Message, notice: Message) -> impl IntoElement {
 pub fn mailbox_page(special_use: &'static str) -> View {
     let state = AggState::new(AggScope::Mail, special_use);
     state.load();
-    subpage_shell(state, mailbox_body(state))
+    subpage_shell(state, mailbox_body(state, AggScope::Mail))
 }
 
 pub fn drafts_page() -> View {
@@ -1261,7 +1261,21 @@ fn account_switcher(state: AggState) -> View {
     let accounts = dynamic(move || {
         let items = state.accounts.get();
         if items.is_empty() {
-            return view().child(label(t("mailagg_ui.no_accounts")));
+            if state.loading.get() {
+                return view().child(label(t("platform3_mailagg_loading_accounts")));
+            }
+            return view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(status_badge(t("mailagg_ui.no_accounts"), || Tone::Muted))
+                .child(button_secondary(
+                    t("mailagg_ui.manage_accounts"),
+                    move || crate::navigate("mail/accounts"),
+                ));
         }
         chip_group().children(items.into_iter().map(|acc| {
             let id = acc.id;
@@ -1340,8 +1354,16 @@ fn list_filters(state: AggState) -> View {
             },
         ))
         .child(dynamic(move || {
+            let page = state.page.get().max(1);
+            let total = state.total.get().max(0);
+            let pages = ((total + 29) / 30).max(1);
             status_badge(
-                format!("{} / {}", state.page.get(), state.total.get()),
+                nsh_core::t!(
+                    "platform3_mailagg_page_summary",
+                    page = page,
+                    pages = pages,
+                    total = total
+                ),
                 || Tone::Info,
             )
         }))
@@ -1449,7 +1471,22 @@ fn summary_badges(state: AggState, scope: AggScope) -> AnyElement {
                     || Tone::Success,
                 ));
             }
-            AggScope::Mail => {}
+            AggScope::Mail => {
+                let total = state.total.get();
+                let unread = state
+                    .messages
+                    .with(|items| items.iter().filter(|m| !m.flags.contains("\\Seen")).count());
+                row = row.child(status_badge(
+                    nsh_core::t!("platform3_mailagg_total", count = total),
+                    || Tone::Info,
+                ));
+                if unread > 0 {
+                    row = row.child(status_badge(
+                        format!("{} {}", t("platform2_ui.mail_unread"), unread),
+                        || Tone::Info,
+                    ));
+                }
+            }
         }
         row
     })
@@ -1465,7 +1502,7 @@ fn toolbar_left(state: AggState, scope: AggScope) -> View {
         .child(summary_badges(state, scope))
 }
 
-fn mailbox_body(state: AggState) -> View {
+fn mailbox_body(state: AggState, scope: AggScope) -> View {
     let width = signal(0.0_f32);
     view()
         .w_full()
@@ -1473,10 +1510,7 @@ fn mailbox_body(state: AggState) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .child(account_switcher(state)),
+            toolbar_left(state, scope),
             action_group()
                 .child(refresh_button(state))
                 .child(compose_button(state)),
@@ -1597,10 +1631,30 @@ fn message_list(state: AggState, compact: bool) -> View {
                     }
                     let items = state.messages.get();
                     if items.is_empty() {
+                        let accounts_empty = state.accounts.with(Vec::is_empty);
+                        let has_filter =
+                            state.search.with(|v| !v.trim().is_empty()) || state.unread_only.get();
+                        let action = if accounts_empty {
+                            button_secondary(t("mailagg_ui.manage_accounts"), move || {
+                                crate::navigate("mail/accounts")
+                            })
+                            .into_element()
+                        } else if has_filter {
+                            button_secondary(t("platform3_mailagg_clear_filters"), move || {
+                                state.search.set(String::new());
+                                state.unread_only.set(false);
+                                state.page.set(1);
+                                state.refresh();
+                            })
+                            .into_element()
+                        } else {
+                            button_secondary(t("common.refresh"), move || state.refresh())
+                                .into_element()
+                        };
                         return empty_state(
                             t("mailagg_ui.messages_empty"),
                             Some(t("mailagg_ui.messages_empty_desc")),
-                            None,
+                            Some(action),
                         );
                     }
                     let selected_id = state.selected.with(|d| d.as_ref().map(|d| d.item.id));
@@ -1705,18 +1759,29 @@ fn message_list(state: AggState, compact: bool) -> View {
                 .py(px(8.0))
                 .border_t_1()
                 .border_color(move || theme().border)
-                .child(button_secondary(t("mailagg_ui.page_prev"), move || {
-                    if state.page.get_untracked() > 1 {
-                        state.page.set(state.page.get_untracked() - 1);
-                        state.refresh();
-                    }
-                }))
-                .child(button_secondary(t("mailagg_ui.page_next"), move || {
-                    if state.page.get_untracked() * 30 < state.total.get_untracked() {
-                        state.page.set(state.page.get_untracked() + 1);
-                        state.refresh();
-                    }
-                })),
+                .child(button_secondary_state(
+                    t("mailagg_ui.page_prev"),
+                    move || state.loading.get() || state.page.get() <= 1,
+                    move || {
+                        if state.page.get_untracked() > 1 {
+                            state.page.set(state.page.get_untracked() - 1);
+                            state.refresh();
+                        }
+                    },
+                ))
+                .child(button_secondary_state(
+                    t("mailagg_ui.page_next"),
+                    move || {
+                        state.loading.get()
+                            || state.page.get_untracked() * 30 >= state.total.get_untracked()
+                    },
+                    move || {
+                        if state.page.get_untracked() * 30 < state.total.get_untracked() {
+                            state.page.set(state.page.get_untracked() + 1);
+                            state.refresh();
+                        }
+                    },
+                )),
         )
 }
 
@@ -1926,7 +1991,7 @@ fn drafts_body(state: AggState) -> View {
                         return empty_state(
                             t("mailagg_ui.drafts_empty"),
                             Some(DRAFTS_EMPTY_DESC.to_string()),
-                            None,
+                            Some(compose_button(state).into_element()),
                         );
                     }
                     view()
@@ -2023,7 +2088,11 @@ fn outbox_body(state: AggState) -> View {
                     }
                     let items = state.outbox.get();
                     if items.is_empty() {
-                        return empty_state(t("mailagg_ui.outbox_empty"), None, None);
+                        return empty_state(
+                            t("mailagg_ui.outbox_empty"),
+                            Some(t("platform3_mailagg_outbox_empty_desc")),
+                            Some(compose_button(state).into_element()),
+                        );
                     }
                     view()
                         .w_full()
@@ -2084,6 +2153,19 @@ fn outbox_row(state: AggState, item: OutboxItem) -> View {
         )
 }
 
+fn add_account_button(state: AggState) -> nsh_base::ButtonElement {
+    button_secondary_state(
+        t("mailagg_ui.add_account"),
+        move || !can_manage(),
+        move || {
+            let providers = state.providers.get_untracked();
+            state.dialog.set(Some(AggDialog::Account(AccountEditor::new(
+                None, &providers,
+            ))));
+        },
+    )
+}
+
 fn accounts_body(state: AggState) -> View {
     view()
         .w_full()
@@ -2094,16 +2176,7 @@ fn accounts_body(state: AggState) -> View {
             toolbar_left(state, AggScope::Accounts),
             action_group()
                 .child(refresh_button(state))
-                .child(button_secondary_state(
-                    t("mailagg_ui.add_account"),
-                    move || !can_manage(),
-                    move || {
-                        let providers = state.providers.get_untracked();
-                        state.dialog.set(Some(AggDialog::Account(AccountEditor::new(
-                            None, &providers,
-                        ))));
-                    },
-                ))
+                .child(add_account_button(state))
                 .child(dynamic(move || {
                     state.fixtures.get().then(|| {
                         button_secondary_state(
@@ -2143,7 +2216,7 @@ fn accounts_body(state: AggState) -> View {
                         return empty_state(
                             t("mailagg_ui.no_accounts"),
                             Some(t("mailagg_ui.no_accounts_desc")),
-                            None,
+                            Some(add_account_button(state).into_element()),
                         );
                     }
                     view()
@@ -2240,6 +2313,7 @@ fn account_row(state: AggState, acc: Account) -> View {
 fn modal_shell(
     state: AggState,
     title: String,
+    subtitle: Option<String>,
     width: f32,
     body: View,
     footer: View,
@@ -2249,7 +2323,11 @@ fn modal_shell(
             state.dialog.set(None);
         }
     });
-    modal_frame(ModalFrame::new(title, width, on_close, body).footer(footer))
+    let mut modal = ModalFrame::new(title, width, on_close, body).footer(footer);
+    if let Some(subtitle) = subtitle {
+        modal = modal.subtitle(subtitle);
+    }
+    modal_frame(modal)
 }
 
 fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
@@ -2278,6 +2356,9 @@ fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
+        .child(dynamic(move || {
+            ed.error.get().map(|msg| inline_alert(msg, || Tone::Danger))
+        }))
         .child(field_group(
             t("mailagg_ui.provider"),
             crate::ui::choice_field(
@@ -2370,16 +2451,30 @@ fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
                     input("60", ed.sync_interval, move |v| ed.sync_interval.set(v)),
                     None,
                 ))),
-        )
-        .child(dynamic(move || {
-            ed.error.get().map(|msg| inline_alert(msg, || Tone::Danger))
-        }));
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary(nsh_core::t!("common.cancel"), move || {
-            state.dialog.set(None)
-        }))
+        );
+    let mut footer = action_group().w_full().justify_end();
+    if let Some(id) = ed.id {
+        footer = footer.child(button_danger_outline(
+            nsh_core::t!("common.delete"),
+            move || state.busy.get() || !can_manage(),
+            move || {
+                let name = state
+                    .accounts
+                    .get_untracked()
+                    .into_iter()
+                    .find(|a| a.id == id)
+                    .map(|a| a.name)
+                    .unwrap_or_default();
+                state.dialog.set(Some(AggDialog::DeleteAccount(id, name)));
+            },
+        ));
+    }
+    let footer = footer
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            move || state.busy.get(),
+            move || state.dialog.set(None),
+        ))
         .child(button_primary_state(
             move || {
                 if state.busy.get() {
@@ -2391,21 +2486,14 @@ fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
             move || state.busy.get() || !can_manage(),
             move || state.submit_account(ed),
         ));
-    if let Some(id) = ed.id {
-        let footer = footer.child(button_danger(nsh_core::t!("common.delete"), move || {
-            let name = state
-                .accounts
-                .get_untracked()
-                .into_iter()
-                .find(|a| a.id == id)
-                .map(|a| a.name)
-                .unwrap_or_default();
-            state.dialog.set(Some(AggDialog::DeleteAccount(id, name)));
-        }));
-        modal_shell(state, title, 620.0, body, footer)
-    } else {
-        modal_shell(state, title, 620.0, body, footer)
-    }
+    modal_shell(
+        state,
+        title,
+        Some(t("platform3_mailagg_account_dialog_desc")),
+        620.0,
+        body,
+        footer,
+    )
 }
 
 fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
@@ -2452,6 +2540,9 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
+        .child(dynamic(move || {
+            ed.error.get().map(|msg| inline_alert(msg, || Tone::Danger))
+        }))
         .child(field_group(
             t("mailagg_ui.accounts"),
             crate::ui::choice_field(
@@ -2498,9 +2589,6 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
         .child(attach_list)
         .child(button_secondary(t("mailagg_ui.attach_file"), move || {
             state.upload_attachments(ed)
-        }))
-        .child(dynamic(move || {
-            ed.error.get().map(|msg| inline_alert(msg, || Tone::Danger))
         }));
     let cancel_close = on_close.clone();
     let footer = action_group()
@@ -2519,7 +2607,11 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
             move || state.busy.get() || !can_send(),
             move || state.send(ed),
         ));
-    modal_frame(ModalFrame::new(t("mailagg_ui.compose"), 600.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(t("mailagg_ui.compose"), 600.0, on_close, body)
+            .subtitle(t("platform3_mailagg_compose_desc"))
+            .footer(footer),
+    )
 }
 
 fn attachment_downloads(raw: &str) -> View {
@@ -2545,26 +2637,36 @@ fn attachment_downloads(raw: &str) -> View {
 }
 
 fn delete_account_modal(state: AggState, id: i64, name: String) -> impl IntoElement {
-    let body = view().w_full().child(
-        text(SharedString::from(nsh_core::t!(
-            "mailagg_ui.delete_account_desc",
-            name = name.clone()
-        )))
-        .text_size(px(13.0))
-        .text_color(move || theme().foreground),
-    );
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(status_badge(t("mailagg_ui.accounts"), || Tone::Danger))
+        .child(inline_alert(
+            SharedString::from(nsh_core::t!(
+                "mailagg_ui.delete_account_desc",
+                name = name.clone()
+            )),
+            || Tone::Danger,
+        ));
     let footer = action_group()
         .w_full()
         .justify_end()
-        .child(button_secondary(nsh_core::t!("common.cancel"), move || {
-            state.dialog.set(None)
-        }))
-        .child(button_danger(nsh_core::t!("common.delete"), move || {
-            state.delete_account(id)
-        }));
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            move || state.busy.get(),
+            move || state.dialog.set(None),
+        ))
+        .child(button_danger_outline(
+            nsh_core::t!("common.delete"),
+            move || state.busy.get(),
+            move || state.delete_account(id),
+        ));
     modal_shell(
         state,
         t("mailagg_ui.delete_account_title"),
+        Some(t("platform3_mailagg_delete_account_subtitle")),
         440.0,
         body,
         footer,

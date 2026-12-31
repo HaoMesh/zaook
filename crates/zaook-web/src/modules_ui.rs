@@ -17,6 +17,7 @@ use crate::ui::{
     button_secondary, button_secondary_state, card, filter_chip, inline_alert, kv_row, modal,
     modal_frame, status_badge, text_field,
 };
+use crate::ui_layout::{empty_state, loading_state, td_muted};
 
 // ---------------------------------------------------------------------------
 // 后端 API 数据类型
@@ -739,6 +740,14 @@ fn detail_modal(state: ModulesState, mod_id: String) -> impl IntoElement {
                         .child(status_badge(
                             move || health_label(&current.get().health.status),
                             move || health_tone(&current.get().health.status),
+                        ))
+                        .child(status_badge(
+                            move || category_label(&current.get().category),
+                            || Tone::Info,
+                        ))
+                        .child(when(
+                            move || current.get().core,
+                            || status_badge(t!("modules_ui.badge_core"), || Tone::Info),
                         )),
                 )
                 .child(button_secondary(t!("modules_ui.close"), close_top)),
@@ -1415,6 +1424,7 @@ pub fn modules_page(state: ModulesState) -> impl IntoElement {
     }
 
     let refresh_state = state.clone();
+    let empty_refresh = state.clone();
     let list_state = state.clone();
     let modal_state = state.clone();
 
@@ -1442,7 +1452,11 @@ pub fn modules_page(state: ModulesState) -> impl IntoElement {
     let summary = dynamic(move || {
         let list = items.get();
         if list.is_empty() {
-            return view();
+            return if loading.get() {
+                view().child(td_muted(t!("platform3_modules_loading_summary")))
+            } else {
+                view()
+            };
         }
         let total = list.len();
         let enabled = list.iter().filter(|m| m.enabled).count();
@@ -1551,22 +1565,53 @@ pub fn modules_page(state: ModulesState) -> impl IntoElement {
                         inline_alert(move || notice.get().unwrap_or_default(), || Tone::Success)
                     },
                 ))
-                .child(when(
-                    move || loading.get() && items.with(Vec::is_empty),
-                    move || {
-                        text(t!("common.loading"))
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground)
-                    },
-                ))
-                .child(when(
-                    move || !loading.get() && filtered_items().is_empty(),
-                    move || {
-                        text(t!("modules_ui.empty"))
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground)
-                    },
-                ))
+                .child(dynamic(move || {
+                    if loading.get() && items.with(Vec::is_empty) {
+                        return Some(loading_state(t!("platform3_modules_loading")).into_element());
+                    }
+                    if error.with(Option::is_some) || !filtered_items().is_empty() {
+                        return None;
+                    }
+                    if items.with(|list| !list.is_empty()) {
+                        return Some(
+                            empty_state(
+                                t!("modules_ui.empty"),
+                                Some(t!("platform3_modules_empty_desc")),
+                                Some(
+                                    button_secondary_state(
+                                        t!("platform3_modules_clear_filters"),
+                                        move || {
+                                            search.with(|v| !v.is_empty())
+                                                || category.with(|v| !v.is_empty())
+                                        },
+                                        move || {
+                                            search.set(String::new());
+                                            category.set("");
+                                        },
+                                    )
+                                    .into_element(),
+                                ),
+                            )
+                            .into_element(),
+                        );
+                    }
+                    let reload = empty_refresh.clone();
+                    Some(
+                        empty_state(
+                            t!("modules_ui.empty"),
+                            Some(t!("platform3_modules_no_modules_desc")),
+                            Some(
+                                button_secondary_state(
+                                    t!("platform3_modules_refresh"),
+                                    move || loading.get(),
+                                    move || reload.load(),
+                                )
+                                .into_element(),
+                            ),
+                        )
+                        .into_element(),
+                    )
+                }))
                 .child(view().w_full().flex_col().gap(px(12.0)).child(each(
                     filtered_items,
                     |m: &ModuleView| m.id.clone(),
