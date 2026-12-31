@@ -4,8 +4,8 @@ use super::commands::Snippet;
 
 #[cfg(target_arch = "wasm32")]
 pub(super) use web::{
-    copy, download, find_history, keywords, prefs, snippets, store, store_find_history,
-    store_keywords, store_prefs,
+    download, find_history, keywords, prefs, snippets, store, store_find_history, store_keywords,
+    store_prefs,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -107,25 +107,6 @@ mod web {
         false
     }
 
-    pub(in crate::terminal_ui) fn copy(text: &str) -> bool {
-        let Some(window) = web_sys::window() else {
-            return false;
-        };
-        let Ok(navigator) = js_sys::Reflect::get(&window, &"navigator".into()) else {
-            return false;
-        };
-        let Ok(clipboard) = js_sys::Reflect::get(&navigator, &"clipboard".into()) else {
-            return false;
-        };
-        let Ok(write) = js_sys::Reflect::get(&clipboard, &"writeText".into()) else {
-            return false;
-        };
-        let Ok(function) = write.dyn_into::<js_sys::Function>() else {
-            return false;
-        };
-        function.call1(&clipboard, &JsValue::from_str(text)).is_ok()
-    }
-
     pub(in crate::terminal_ui) fn prefs() -> Option<TerminalPrefs> {
         storage()
             .and_then(|s| s.get_item(crate::terminal_ui::PREFS_KEY).ok().flatten())
@@ -171,11 +152,6 @@ pub(super) fn keywords() -> Vec<String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn store_keywords(_: &[String]) -> bool {
-    false
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn copy(_: &str) -> bool {
     false
 }
 

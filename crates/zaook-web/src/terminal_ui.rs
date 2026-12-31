@@ -25,8 +25,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_danger_outline, button_primary, button_secondary_state,
-    card, filter_chip, inline_alert, modal_frame, status_badge, text_field, tone_fg,
+    ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state,
+    button_secondary_state, card, filter_chip, inline_alert, modal_frame, status_badge, text_field,
+    tone_fg,
 };
 use crate::ui_layout::text_tooltip;
 
@@ -238,6 +239,8 @@ pub(super) struct TerminalState {
     drawer: Signal<Option<Drawer>>,
     find: Signal<bool>,
     confirm: Signal<Option<Rc<Confirm>>>,
+    confirm_busy: Signal<bool>,
+    confirm_error: Signal<Option<String>>,
     history: Signal<Vec<String>>,
     recordings_revision: Signal<u64>,
     pending: Signal<usize>,
@@ -410,6 +413,8 @@ impl TerminalState {
             drawer: signal(None),
             find: signal(false),
             confirm: signal(None),
+            confirm_busy: signal(false),
+            confirm_error: signal(None),
             history: signal(Vec::new()),
             recordings_revision: signal(0),
             pending: signal(0),
@@ -473,6 +478,8 @@ impl TerminalState {
         self.broadcast.set(false);
         self.notice.set(None);
         self.confirm.set(None);
+        self.confirm_busy.set(false);
+        self.confirm_error.set(None);
         self.drawer.set(None);
         self.find.set(false);
         self.history.set(Vec::new());
@@ -660,42 +667,101 @@ impl TerminalState {
         });
     }
 
-    fn close_tab(&self, id: Id) {
-        let mut tabs = self.tabs.borrow_mut();
-        let Some(index) = tabs.iter().position(|t| t.id == id) else {
+    fn request_close(&self, tab: Id, pane: Option<Id>) {
+        if self.confirm_busy.get_untracked() || self.pending.get_untracked() > 0 {
             return;
-        };
-        let removed = tabs.remove(index);
-        let next = tabs.get(index).or_else(|| tabs.last()).map_or(0, |t| t.id);
-        drop(tabs);
-        if self.active.get_untracked() == id {
-            self.select(next);
         }
-        self.changed();
-        for pane in removed.panes.values() {
-            pane.retire(self, true);
-        }
+        self.confirm_error.set(None);
+        self.confirm
+            .set(Some(Rc::new(Confirm::Close { tab, pane })));
     }
 
-    fn close_pane(&self, id: Id) {
+    fn close_sessions(self: &State, tab_id: Id, pane_id: Option<Id>) {
+        let busy = self.confirm_busy;
+        let error = self.confirm_error;
+        if busy.get_untracked() || self.pending.get_untracked() > 0 {
+            return;
+        }
+        let sessions: Vec<_> = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .into_iter()
+            .flat_map(|tab| tab.panes.values())
+            .filter(|pane| pane_id.is_none_or(|id| id == pane.id))
+            .map(|pane| (pane.id, format!("sessions/{}", segment(&pane.session_id))))
+            .collect();
+        if sessions.is_empty() {
+            self.confirm.set(None);
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let state = self.clone();
+        let epoch = self.epoch.get();
+        crate::spawn_root(self.owner, async move {
+            let mut failures = Vec::new();
+            for (id, path) in sessions {
+                let result = request("DELETE", &path, None).await;
+                if state.epoch.get() != epoch {
+                    return;
+                }
+                match result {
+                    Ok(_) => state.remove_closed_pane(tab_id, id),
+                    Err(reason) => failures.push(t!(
+                        "system5_terminal_close_failed",
+                        id = id,
+                        reason = reason
+                    )),
+                }
+            }
+            busy.set(false);
+            if failures.is_empty() {
+                state.confirm.set(None);
+                state
+                    .notice
+                    .set(Some((Tone::Success, t!("system5_terminal_closed"))));
+            } else {
+                error.set(Some(failures.join("\n")));
+            }
+        });
+    }
+
+    fn remove_closed_pane(&self, tab_id: Id, id: Id) {
         let mut tabs = self.tabs.borrow_mut();
-        let Some(tab) = tabs
-            .iter_mut()
-            .find(|t| t.panes.contains_key(&id) && t.panes.len() > 1)
-        else {
+        let Some(index) = tabs.iter().position(|tab| tab.id == tab_id) else {
             return;
         };
-        let pane = tab.panes.remove(&id).unwrap();
-        tab.layout.remove(id);
-        tab.zoom = None;
-        if tab.focus == id {
-            tab.focus = tab.layout.first();
+        let tab = &mut tabs[index];
+        let Some(pane) = tab.panes.remove(&id) else {
+            return;
+        };
+        let active = self.active.get_untracked() == tab_id;
+        if tab.panes.is_empty() {
+            tabs.remove(index);
+            let next = tabs
+                .get(index)
+                .or_else(|| tabs.last())
+                .map_or(0, |tab| tab.id);
+            drop(tabs);
+            if active {
+                self.select(next);
+            }
+        } else {
+            tab.layout.remove(id);
+            tab.zoom = None;
+            if tab.focus == id {
+                tab.focus = tab.layout.first();
+            }
+            let focus = tab.focus;
+            drop(tabs);
+            if active {
+                self.focused.set(focus);
+            }
         }
-        let focus = tab.focus;
-        drop(tabs);
-        self.focused.set(focus);
         self.changed();
-        pane.retire(self, true);
+        pane.retire(self, false);
     }
 }
 

@@ -45,6 +45,10 @@ impl Document {
         }
     }
 
+    pub(super) fn is_open(self) -> bool {
+        self.path.with_untracked(|path| !path.is_empty())
+    }
+
     fn dirty(self) -> bool {
         self.draft.get() != self.original.get()
     }
@@ -182,23 +186,35 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
         move || {
             let save = state.clone();
             let discard = state.clone();
+            let copied = signal(None);
+            let report_copy = move |tone, msg| copied.set(Some((tone, msg)));
             let panel = card()
                 .w_full()
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .h(move || px((window().height.0 - 32.0).clamp(300.0, 720.0)))
                 .child(
-                    view().w_full().min_w(px(0.0)).overflow_hidden().child(
-                        text(move || doc.path.get())
-                            .max_w_full()
-                            .truncate()
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().card_foreground)
-                            .tooltip(text_tooltip(move || doc.path.get())),
-                    ),
+                    row()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .child(
+                            text(move || doc.path.get())
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .truncate()
+                                .tooltip(text_tooltip(move || doc.path.get()))
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child(copy_button(
+                            nsh_core::t!("files_ui.copy_path"),
+                            move || doc.path.get_untracked(),
+                            report_copy,
+                        )),
                 )
                 .child(errors(doc.error))
+                .child(inline_feedback(copied))
                 .child(
                     row()
                         .flex_wrap()
@@ -209,6 +225,11 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
                                 hash = doc.sha256.with(|h| h.chars().take(12).collect::<String>())
                             )
                         }))
+                        .child(copy_button(
+                            nsh_core::t!("system5_copy_checksum"),
+                            move || doc.sha256.get_untracked(),
+                            report_copy,
+                        ))
                         .child(when(
                             move || doc.dirty(),
                             || status_badge(nsh_core::t!("files_ui.dirty"), || Tone::Warning),

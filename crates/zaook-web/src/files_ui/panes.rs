@@ -833,10 +833,12 @@ fn nav_button(
         .flex_row()
         .items_center()
         .justify_center()
-        .opacity(move || if disabled() { 0.35_f32 } else { 1.0_f32 })
+        .disabled(disabled)
+        .disabled_style(|s| s.opacity(0.35))
         .hover(|s| s.bg(move || theme().accent))
         .child(ui_icon(icon, 16.0).text_color(move || theme().foreground))
-        .accessibility_label(label)
+        .accessibility_label(label.clone())
+        .tooltip(text_tooltip(label))
         .on_press(press)
 }
 
@@ -997,7 +999,15 @@ fn path_bar(state: Files, p: Pane) -> View {
                     ),
                 ),
         )
-        .child(actions::pane_actions(state.clone(), p))
+        .child(copy_button(
+            nsh_core::t!("files_ui.copy_path"),
+            move || p.path(),
+            {
+                let notice = state.notice;
+                move |tone, msg| notice.set(Some((tone, msg)))
+            },
+        ))
+        .child(actions::pane_actions(state, p))
 }
 
 fn filters(p: Pane) -> View {
@@ -3238,12 +3248,10 @@ fn ctx_menu(state: &Files, menu: Rc<CtxMenu>, open_terminal: &Rc<dyn Fn(String)>
                 move || {
                     s_copy_path.ctx.set(None);
                     s_copy_path.ctx_sub.set(false);
-                    match super::copy_text(&clip_path) {
-                        Ok(()) => s_copy_path
-                            .notice
-                            .set(Some((Tone::Success, nsh_core::t!("files_ui.copy_done")))),
-                        Err(err) => s_copy_path.notice.set(Some((Tone::Danger, err))),
-                    }
+                    let notice = s_copy_path.notice;
+                    copy_text(s_copy_path.owner, &clip_path, move |tone, msg| {
+                        notice.set(Some((tone, msg)));
+                    });
                 },
             ))
             .child(ctx_item(

@@ -101,12 +101,22 @@ fn container_row(state: DockerState, c: ContainerView) -> View {
 
     match st_lower.as_str() {
         "running" => {
-            let st1 = state.clone();
-            let id1 = c.id.clone();
-            let st2 = state.clone();
-            let id2 = c.id.clone();
-            let st3 = state.clone();
-            let id3 = c.id.clone();
+            let disrupt = |action: Disruption| {
+                let st = state.clone();
+                let id = c.id.clone();
+                let name = c.name.clone();
+                small_danger_btn(
+                    action.label(),
+                    move || busy.get(),
+                    move || {
+                        st.open_confirm(ConfirmModal::ContainerDisruption {
+                            id: id.clone(),
+                            name: name.clone(),
+                            action: action.clone(),
+                        });
+                    },
+                )
+            };
             let st_logs = state.clone();
             let id_logs = c.id.clone();
             let sid_logs = c.short_id.clone();
@@ -114,23 +124,9 @@ fn container_row(state: DockerState, c: ContainerView) -> View {
             let id_term = c.id.clone();
 
             actions = actions
-                .child(small_btn(
-                    t!("docker_ui.btn_stop"),
-                    move || busy.get(),
-                    move || {
-                        st1.run_container_action(id1.clone(), "stop");
-                    },
-                ))
-                .child(small_btn(
-                    t!("docker_ui.btn_restart"),
-                    move || busy.get(),
-                    move || st2.run_container_action(id2.clone(), "restart"),
-                ))
-                .child(small_btn(
-                    t!("docker_ui.btn_pause"),
-                    move || busy.get(),
-                    move || st3.run_container_action(id3.clone(), "pause"),
-                ))
+                .child(disrupt(Disruption::Stop))
+                .child(disrupt(Disruption::Restart))
+                .child(disrupt(Disruption::Pause))
                 .child(small_btn(
                     t!("docker_ui.btn_logs"),
                     || false,
@@ -232,19 +228,21 @@ fn container_row(state: DockerState, c: ContainerView) -> View {
                         .child(status_badge(badge, move || tone))
                         .child(
                             text(c.name.clone())
+                                .tooltip(text_tooltip(c.name))
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::BOLD)
                                 .max_w_full()
                                 .truncate()
-                                .text_color(move || theme().foreground)
-                                .tooltip(text_tooltip(c.name.clone())),
+                                .text_color(move || theme().foreground),
                         )
                         .child(
-                            text(c.short_id.clone())
+                            text(c.short_id)
+                                .tooltip(text_tooltip(c.id.clone()))
                                 .text_size(px(12.0))
                                 .font_family(mono_font)
                                 .text_color(move || theme().muted_foreground),
-                        ),
+                        )
+                        .child(state.copy_resource(t!("system5_copy_id"), c.id)),
                 )
                 .child(meta),
         )

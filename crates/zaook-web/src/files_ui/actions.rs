@@ -35,7 +35,8 @@ impl Action {
     }
 }
 
-use crate::icons::Icon;
+use crate::process_ui::danger_confirm_button;
+use crate::ui::{ModalFrame, modal_frame};
 
 fn sep() -> impl IntoElement {
     view()
@@ -909,10 +910,10 @@ pub(super) fn transfer_to(
         dest,
         moving,
     });
-    if confirm {
+    if confirm || moving {
         state.action.set(Some(action));
     } else {
-        execute(state.clone(), action, String::new());
+        execute(state.clone(), action, String::new(), None);
     }
 }
 
@@ -963,9 +964,18 @@ fn child_path(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
 
-fn execute(state: Files, action: Rc<Action>, input: String) {
+fn execute(
+    state: Files,
+    action: Rc<Action>,
+    input: String,
+    modal_error: Option<Signal<Option<String>>>,
+) {
+    if !valid_input(&action, &input) {
+        return;
+    }
     let (endpoint, body) = match action.as_ref() {
         Action::Mkdir(dir) => ("mkdir", json!({"path":child_path(dir, &input)})),
+        Action::NewFile(dir) => ("new-file", json!({"path":child_path(dir, &input)})),
         Action::Rename(from) => {
             let dir = from.rsplit_once('/').map_or("", |(dir, _)| dir);
             (
@@ -987,22 +997,21 @@ fn execute(state: Files, action: Rc<Action>, input: String) {
             json!({"items":items, "confirm":true, "recursive":true}),
         ),
         Action::Extract(path) => ("extract", json!({"path": path, "confirm": true})),
-        Action::Quarantine(op) => {
-            cleanup::submit(state, op);
-            return;
-        }
-        Action::Ancestors(..) => return,
-        Action::NewFile(_) => return,
+        Action::Ancestors(..) | Action::Quarantine(_) => return,
     };
     if !state.start() {
         return;
     }
-    state.action.set(None);
+    if let Some(error) = modal_error {
+        error.set(None);
+    }
     crate::spawn_root(state.owner, async move {
         let result = request::<Value>("POST", endpoint, Some(&body)).await;
-        state.busy.set(false);
         match result {
             Ok(_) => {
+                if modal_error.is_some() {
+                    state.action.set(None);
+                }
                 let removed: Vec<&str> = match action.as_ref() {
                     Action::Transfer {
                         moving: true,
@@ -1032,10 +1041,14 @@ fn execute(state: Files, action: Rc<Action>, input: String) {
                     nsh_core::t!("files_ui.completed", action = action.title()),
                 )));
             }
-            Err(e) => state.error(e),
+            Err(e) => match modal_error {
+                Some(error) => error.set(Some(e)),
+                None => state.error(e),
+            },
         }
-        // 批量操作可能部分生效，409 后也必须重新读取目录并丢弃旧计划。
+        // 批量操作可能部分生效，失败后也重新读取目录。
         state.refresh();
+        state.busy.set(false);
     });
 }
 
@@ -1063,6 +1076,7 @@ fn path_list(paths: Vec<String>) -> impl IntoElement {
                 text(move || p.get())
                     .w_full()
                     .truncate()
+                    .tooltip(text_tooltip(move || p.get()))
                     .text_size(px(12.0))
                     .text_color(move || theme().foreground)
                     .tooltip(text_tooltip(move || p.get()))
@@ -1070,81 +1084,49 @@ fn path_list(paths: Vec<String>) -> impl IntoElement {
         )))
 }
 
-fn submit_new_file(
-    state: Files,
-    action: Rc<Action>,
-    name: String,
-    modal_error: Signal<Option<String>>,
-    submitting: Signal<bool>,
-) {
-    let Action::NewFile(dir) = action.as_ref() else {
-        return;
-    };
-    if !valid_input(&action, &name) || submitting.get_untracked() {
-        return;
-    }
-    let dir = dir.clone();
-    let title = action.title();
-    modal_error.set(None);
-    submitting.set(true);
-    crate::spawn_root(state.owner, async move {
-        let body = json!({"path": child_path(&dir, &name)});
-        let result = request::<Value>("POST", "new-file", Some(&body)).await;
-        submitting.set(false);
-        match result {
-            Ok(_) => {
-                state.action.set(None);
-                state.notice.set(Some((
-                    Tone::Success,
-                    nsh_core::t!("files_ui.completed", action = title),
-                )));
-                state.refresh();
-            }
-            Err(e) => modal_error.set(Some(e)),
-        }
-    });
-}
-
-fn confirmation(state: Files, action: Rc<Action>) -> ModalFrame {
+fn confirmation(state: Files, action: Rc<Action>) -> impl IntoElement {
     let current = state.action;
-    let dismiss: Rc<dyn Fn()> = Rc::new(move || current.set(None));
-    let mut body = view().w_full().min_w(px(0.0)).flex_col().gap(px(10.0));
+    let busy = state.busy;
+    let dismiss = move || {
+        if !busy.get_untracked() {
+            current.set(None);
+        }
+    };
+    let on_close: Rc<dyn Fn()> = Rc::new(dismiss);
+    let mut body = view().w_full().min_w(px(0.0)).flex_col().gap(px(8.0));
     let input = signal(match action.as_ref() {
         Action::Rename(path) => path.rsplit('/').next().unwrap_or_default().to_owned(),
         Action::Chmod(_, mode) => mode.clone(),
         _ => String::new(),
     });
     let modal_error: Signal<Option<String>> = signal(None);
-    let submitting: Signal<bool> = signal(false);
+    let requires_new_plan = matches!(
+        &*action,
+        Action::Delete(_) | Action::Quarantine(cleanup::Operation::Put(..))
+    );
+    let stale_plan = move || requires_new_plan && modal_error.with(Option::is_some);
     match action.as_ref() {
         Action::Ancestors(id, paths) => {
             let pane = state.panes[*id];
-            let close = dismiss.clone();
-            let row_dismiss = dismiss.clone();
-            let rows = each(
-                paths.clone(),
-                |p: &String| p.clone(),
-                move |path, _| {
-                    let dismiss = row_dismiss.clone();
-                    small_button(
-                        move || path.get(),
-                        move || {
-                            dismiss();
-                            pane.go(path.get_untracked());
-                        },
-                    )
-                },
+            let body = body.child(scroll().h(px(200.0)).child(
+                view().flex_col().gap(px(6.0)).child(each(
+                    paths.clone(),
+                    |p: &String| p.clone(),
+                    move |path, _| {
+                        small_button(
+                            move || path.get(),
+                            move || {
+                                dismiss();
+                                pane.go(path.get_untracked());
+                            },
+                        )
+                    },
+                )),
+            ));
+            return modal_frame(
+                ModalFrame::new(action.title(), 540.0, on_close, body)
+                    .footer(row().child(button_secondary(nsh_core::t!("files_ui.close"), dismiss))),
             );
-            let footer = row()
-                .w_full()
-                .flex_wrap()
-                .justify_end()
-                .child(button_secondary(
-                    nsh_core::t!("files_ui.close"),
-                    move || close(),
-                ));
-            return ModalFrame::new(action.title(), 540.0, dismiss, body.child(rows))
-                .footer(footer);
         }
         Action::NewFile(path) => {
             let check = action.clone();
@@ -1158,20 +1140,18 @@ fn confirmation(state: Files, action: Rc<Action>) -> ModalFrame {
                     })
                     .select_text_on_focus(true)
                     .on_submit(move |_: &str| {
-                        submit_new_file(
+                        execute(
                             submit_state.clone(),
                             submit_action.clone(),
                             input.get_untracked(),
-                            modal_error,
-                            submitting,
+                            Some(modal_error),
                         );
                     }),
                 )
                 .child(when(
                     move || input.with(|s| !s.is_empty() && !valid_input(&check, s)),
                     || hint(nsh_core::t!("files_ui.invalid_name")),
-                ))
-                .child(errors(modal_error));
+                ));
         }
         Action::Mkdir(path) | Action::Rename(path) | Action::Chmod(path, _) => {
             let mode = matches!(&*action, Action::Chmod(..));
@@ -1195,13 +1175,23 @@ fn confirmation(state: Files, action: Rc<Action>) -> ModalFrame {
                     },
                 ));
         }
-        Action::Transfer { sources, dest, .. } => {
+        Action::Transfer {
+            sources,
+            dest,
+            moving,
+        } => {
             body = body
                 .child(hint(nsh_core::t!(
                     "files_ui.destination",
                     path = dest.clone()
                 )))
                 .child(path_list(sources.clone()));
+            if *moving {
+                body = body.child(inline_alert(
+                    nsh_core::t!("system5_files_move_impact"),
+                    || Tone::Warning,
+                ));
+            }
         }
         Action::Quarantine(op) => {
             body = body.child(crate::hub_ui::paragraph(op.description()));
@@ -1237,55 +1227,65 @@ fn confirmation(state: Files, action: Rc<Action>) -> ModalFrame {
         }
     }
 
-    let cancel = dismiss.clone();
     let mut buttons = row()
         .w_full()
         .flex_wrap()
         .justify_end()
-        .child(button_secondary(
+        .child(button_secondary_state(
             nsh_core::t!("files_ui.cancel"),
-            move || {
-                cancel();
-            },
+            move || busy.get(),
+            dismiss,
         ));
+    let title = action.title();
     let confirm = action.clone();
     let submit_state = state.clone();
     let submit = move || {
-        if matches!(&*confirm, Action::NewFile(_)) {
-            submit_new_file(
+        if stale_plan() {
+            return;
+        }
+        if let Action::Quarantine(op) = confirm.as_ref() {
+            cleanup::submit(submit_state.clone(), op, modal_error);
+        } else {
+            execute(
                 submit_state.clone(),
                 confirm.clone(),
                 input.get_untracked(),
-                modal_error,
-                submitting,
+                Some(modal_error),
             );
-        } else {
-            execute(submit_state.clone(), confirm.clone(), input.get_untracked());
         }
     };
     if matches!(
         &*action,
-        Action::Delete(_) | Action::Quarantine(cleanup::Operation::Purge(..))
+        Action::Delete(_)
+            | Action::Quarantine(cleanup::Operation::Put(..) | cleanup::Operation::Purge(..))
+            | Action::Transfer { moving: true, .. }
     ) {
-        buttons = buttons.child(button_danger(action.title(), submit));
+        let label = title.clone();
+        buttons = buttons.child(when(
+            move || !stale_plan(),
+            move || danger_confirm_button(label.clone(), busy, submit.clone()),
+        ));
     } else {
-        let label = nsh_core::t!("files_ui.confirm");
-        let invalid_action = action.clone();
-        let invalid = computed(move || input.with(|s| !valid_input(&invalid_action, s)));
+        let invalid = computed(move || input.with(|s| !valid_input(&action, s)));
         buttons = buttons.child(button_primary_state(
-            label,
-            move || submitting.get() || invalid.get(),
+            move || {
+                if busy.get() {
+                    nsh_core::t!("infra4_processing")
+                } else {
+                    nsh_core::t!("files_ui.confirm")
+                }
+            },
+            move || busy.get() || invalid.get(),
             submit,
         ));
     }
-    ModalFrame::new(action.title(), 540.0, dismiss, body).footer(buttons)
+    let body = body.child(errors(modal_error)).child(when(stale_plan, || {
+        hint(nsh_core::t!("system5_files_review_again"))
+    }));
+    modal_frame(ModalFrame::new(title, 540.0, on_close, body).footer(buttons))
 }
 
 pub(super) fn dialogs(state: Files) -> impl IntoElement {
     let action = state.action;
-    dynamic(move || {
-        action
-            .get()
-            .map(|a| modal_frame(confirmation(state.clone(), a)).into_element())
-    })
+    dynamic(move || action.get().map(|a| confirmation(state.clone(), a)))
 }
