@@ -236,7 +236,7 @@ fn room_tone(status: &str) -> Tone {
     match status {
         "active" => Tone::Success,
         "paused" => Tone::Warning,
-        "merging" => Tone::Success,
+        "merging" => Tone::Info,
         _ => Tone::Muted,
     }
 }
@@ -253,7 +253,7 @@ fn member_status_label(status: &str) -> &'static str {
 
 fn member_tone(status: &str) -> Tone {
     match status {
-        "running" => Tone::Success,
+        "running" => Tone::Info,
         "error" => Tone::Danger,
         _ => Tone::Muted,
     }
@@ -276,7 +276,7 @@ fn merge_tone(status: &str) -> Tone {
     match status {
         "merged" => Tone::Success,
         "failed" | "rolled_back" => Tone::Danger,
-        "merging" => Tone::Success,
+        "merging" => Tone::Info,
         "gating" => Tone::Info,
         "awaiting_approval" => Tone::Warning,
         "rejected" => Tone::Danger,
@@ -2129,6 +2129,7 @@ fn member_seat(st: AgentsState, m: Member) -> View {
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
                 .child(button_secondary_state(
@@ -2197,7 +2198,14 @@ fn locks_card(state: AgentsState) -> View {
                             .items_center()
                             .justify_between()
                             .gap(px(6.0))
-                            .child(td_muted(format!("{} · {}", l.path_glob, owner_name)))
+                            .child(
+                                text(format!("{} · {}", l.path_glob.clone(), owner_name))
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(move || theme().muted_foreground)
+                                    .tooltip(text(l.path_glob)),
+                            )
                             .child(button_danger_outline(
                                 nsh_core::t!("agents_ui.remove"),
                                 || false,
@@ -2580,21 +2588,23 @@ fn merge_queue_view(state: AgentsState) -> View {
                         .text_color(move || theme().card_foreground),
                 )
                 .child(dynamic(move || {
+                    let jobs = merge_jobs.get();
                     let mut chips = view()
                         .flex_row()
                         .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
                         .child(filter_chip(
-                            "汇总".to_string(),
+                            format!("汇总 {}", jobs.len()),
                             move || merge_filter.get().is_none(),
                             move || st_filter.merge_filter.set(None),
                         ));
                     for room in rooms.get() {
                         let rid = room.id;
+                        let count = jobs.iter().filter(|job| job.room_id == rid).count();
                         let st_chip = st_filter;
                         chips = chips.child(filter_chip(
-                            room.name.clone(),
+                            format!("{} {count}", room.name),
                             move || merge_filter.get() == Some(rid),
                             move || st_chip.merge_filter.set(Some(rid)),
                         ));
@@ -2708,6 +2718,18 @@ fn repos_view(state: AgentsState) -> View {
                     .flex_col()
                     .gap(px(8.0))
                     .children(items.into_iter().map(|repo| {
+                        let gate = if repo.gate_command.is_empty() {
+                            "-".to_string()
+                        } else {
+                            repo.gate_command.clone()
+                        };
+                        let gate_hint = gate.clone();
+                        let branch = if repo.default_branch.is_empty() {
+                            "-".to_string()
+                        } else {
+                            repo.default_branch.clone()
+                        };
+                        let branch_hint = branch.clone();
                         view()
                             .w_full()
                             .min_w(px(0.0))
@@ -2733,27 +2755,24 @@ fn repos_view(state: AgentsState) -> View {
                                     )
                                     .child(td_muted(format!("#{}", repo.id))),
                             )
-                            .child(kv_row("路径".to_string(), repo.root.clone()))
-                            .child(kv_row(
-                                nsh_core::t!("agents_ui.field_worktree_root").to_string(),
-                                repo.worktree_root.clone(),
-                            ))
-                            .child(kv_row(
-                                "默认分支".to_string(),
-                                if repo.default_branch.is_empty() {
-                                    "-".to_string()
-                                } else {
-                                    repo.default_branch.clone()
-                                },
-                            ))
-                            .child(kv_row(
-                                nsh_core::t!("agents_ui.field_gate").to_string(),
-                                if repo.gate_command.is_empty() {
-                                    "-".to_string()
-                                } else {
-                                    repo.gate_command.clone()
-                                },
-                            ))
+                            .child(
+                                kv_row("路径".to_string(), repo.root.clone())
+                                    .tooltip(text(repo.root.clone())),
+                            )
+                            .child(
+                                kv_row(
+                                    nsh_core::t!("agents_ui.field_worktree_root").to_string(),
+                                    repo.worktree_root.clone(),
+                                )
+                                .tooltip(text(repo.worktree_root.clone())),
+                            )
+                            .child(
+                                kv_row("默认分支".to_string(), branch).tooltip(text(branch_hint)),
+                            )
+                            .child(
+                                kv_row(nsh_core::t!("agents_ui.field_gate").to_string(), gate)
+                                    .tooltip(text(gate_hint)),
+                            )
                             .into_element()
                     }))
                     .into_element(),

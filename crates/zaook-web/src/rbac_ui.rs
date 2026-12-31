@@ -16,7 +16,7 @@ use crate::{
     },
     ui_layout::{
         action_group, chip_group, empty_state, error_state, form_cell, form_grid, loading_state,
-        pagination_bar, table_head, table_panel, table_row, td, td_muted, th, toolbar,
+        pagination_bar, table_head, table_panel, table_row, td, th, toolbar,
     },
 };
 
@@ -1064,7 +1064,7 @@ pub fn roles_card(state: &RolesCardState) -> View {
                 ))
                 .child(status_badge(
                     nsh_core::t!("platform2_ui.rbac_roles_custom", count = custom),
-                    || Tone::Muted,
+                    || Tone::Info,
                 ))
         }))
         .child(alert_view(message, is_error, error))
@@ -1610,10 +1610,14 @@ fn login_log_row(item: LoginLogItem) -> View {
                 .child(td(SharedString::from(username))),
         )
         .child(
-            view()
-                .w(px(120.0))
-                .flex_none()
-                .child(td_muted(SharedString::from(item.ip))),
+            view().w(px(120.0)).flex_none().child(
+                text(SharedString::from(item.ip.clone()))
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground)
+                    .tooltip(text(SharedString::from(item.ip))),
+            ),
         )
         .child(
             view()
@@ -1624,16 +1628,24 @@ fn login_log_row(item: LoginLogItem) -> View {
                 })),
         )
         .child(
-            view()
-                .w(px(140.0))
-                .flex_none()
-                .child(td_muted(SharedString::from(reason))),
+            view().w(px(140.0)).flex_none().child(
+                text(SharedString::from(reason.clone()))
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground)
+                    .tooltip(text(SharedString::from(reason))),
+            ),
         )
         .child(
-            view()
-                .flex_1()
-                .min_w(px(160.0))
-                .child(td_muted(SharedString::from(agent))),
+            view().flex_1().min_w(px(160.0)).child(
+                text(SharedString::from(agent.clone()))
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground)
+                    .tooltip(text(SharedString::from(agent))),
+            ),
         )
 }
 

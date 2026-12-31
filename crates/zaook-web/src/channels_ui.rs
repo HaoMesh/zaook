@@ -417,9 +417,12 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
                 .gap(px(6.0))
                 .child(
                     text(item.name.clone())
+                        .max_w_full()
+                        .truncate()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground),
+                        .text_color(move || theme().foreground)
+                        .tooltip(text(item.name.clone())),
                 )
                 .child(status_badge(provider, move || provider_tone_value))
                 .child(td_muted(format!("#{id}"))),
@@ -602,7 +605,20 @@ fn editor(state: State, item: Option<&Channel>) -> AnyElement {
             "配置由服务器加密保存；保存时不会测试凭据或主动向外发送消息。".into()
         }),
         body,
-        Some(button_primary_state("保存配置", move || state.busy.get(), save).into_element()),
+        Some(
+            button_primary_state(
+                move || {
+                    if state.busy.get() {
+                        "保存中…".to_string()
+                    } else {
+                        "保存配置".to_string()
+                    }
+                },
+                move || state.busy.get(),
+                save,
+            )
+            .into_element(),
+        ),
     )
 }
 
@@ -698,7 +714,13 @@ fn approve(state: State, id: i64, preview: Rc<Preview>) -> AnyElement {
         body,
         Some(
             button_primary_state(
-                "批准并发送一次",
+                move || {
+                    if state.busy.get() {
+                        "发送中…".to_string()
+                    } else {
+                        "批准并发送一次".to_string()
+                    }
+                },
                 move || state.busy.get(),
                 move || state.send(id, &preview),
             )

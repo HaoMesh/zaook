@@ -2023,7 +2023,14 @@ fn draft_row(state: AggState, d: Draft) -> View {
                         .items_center()
                         .gap(px(6.0))
                         .child(status_badge(t("platform2_ui.mail_draft"), || Tone::Warning))
-                        .child(td(subject)),
+                        .child(
+                            text(subject.clone())
+                                .max_w_full()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground)
+                                .tooltip(text(subject)),
+                        ),
                 )
                 .child(downloads),
         )
@@ -2108,7 +2115,7 @@ fn outbox_row(state: AggState, item: OutboxItem) -> View {
     let can_cancel = item.can_cancel;
     let (status, tone) = match item.status.as_str() {
         "queued" => (t("mailagg_ui.status_queued"), Tone::Info),
-        "sending" => (t("mailagg_ui.status_sending"), Tone::Success),
+        "sending" => (t("mailagg_ui.status_sending"), Tone::Info),
         "accepted" => (t("mailagg_ui.status_accepted"), Tone::Success),
         "failed" => (t("mailagg_ui.status_failed"), Tone::Danger),
         "unknown" => (t("mailagg_ui.status_unknown"), Tone::Warning),
@@ -2122,7 +2129,16 @@ fn outbox_row(state: AggState, item: OutboxItem) -> View {
     let to = item.to_addrs.clone();
     let last_error = item.last_error.clone();
     let downloads = attachment_downloads(&item.attachments_json);
-    let mut subject_cell = col().child(td(subject)).child(downloads);
+    let mut subject_cell = col()
+        .child(
+            text(subject.clone())
+                .max_w_full()
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(move || theme().foreground)
+                .tooltip(text(subject)),
+        )
+        .child(downloads);
     if !last_error.is_empty() {
         subject_cell = subject_cell.child(label(last_error));
     }
@@ -2254,20 +2270,31 @@ fn account_row(state: AggState, acc: Account) -> View {
     }
     let provider_empty = provider.is_empty();
     table_row()
-        .child(col().child(td(title)).child(status_badge(
-            if provider_empty {
-                "-".to_string()
-            } else {
-                provider
-            },
-            move || {
-                if provider_empty {
-                    Tone::Muted
-                } else {
-                    Tone::Info
-                }
-            },
-        )))
+        .child(
+            col()
+                .child(
+                    text(title.clone())
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground)
+                        .tooltip(text(title)),
+                )
+                .child(status_badge(
+                    if provider_empty {
+                        "-".to_string()
+                    } else {
+                        provider
+                    },
+                    move || {
+                        if provider_empty {
+                            Tone::Muted
+                        } else {
+                            Tone::Info
+                        }
+                    },
+                )),
+        )
         .child(sync_cell.child(view().child(if enabled {
             status_badge(t("mailagg_ui.enabled"), || Tone::Success)
         } else {

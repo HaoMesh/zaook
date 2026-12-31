@@ -649,7 +649,7 @@ fn health_tone(status: &str) -> Tone {
     match status {
         "healthy" => Tone::Success,
         "degraded" => Tone::Warning,
-        "unhealthy" | "unavailable" => Tone::Danger,
+        "unhealthy" | "unavailable" | "disabled" => Tone::Danger,
         _ => Tone::Muted,
     }
 }
@@ -658,6 +658,7 @@ fn state_tone(state: &str) -> Tone {
     match state {
         "running" | "enabled" | "installed" => Tone::Success,
         "stopped" => Tone::Warning,
+        "disabled" => Tone::Danger,
         _ => Tone::Muted,
     }
 }
@@ -861,7 +862,7 @@ fn app_status(app: &AppSummary) -> (String, Tone) {
     } else if app.enabled {
         (t!("apps_ui.state_enabled"), Tone::Success)
     } else {
-        (t!("apps_ui.state_disabled"), Tone::Muted)
+        (t!("apps_ui.state_disabled"), Tone::Danger)
     }
 }
 
@@ -1186,10 +1187,13 @@ fn detail_info_box(label: String, value: String) -> View {
                 .text_color(move || theme().muted_foreground),
         )
         .child(
-            text(SharedString::from(value))
+            text(SharedString::from(value.clone()))
+                .max_w_full()
+                .truncate()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
+                .text_color(move || theme().foreground)
+                .tooltip(text(SharedString::from(value))),
         )
 }
 

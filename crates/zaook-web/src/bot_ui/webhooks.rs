@@ -312,7 +312,7 @@ fn row(st: Panel, wide: Memo<bool>, hook: Hook) -> View {
                 .child(paragraph(hook.name.clone()))
                 .child(status_badge(
                     if enabled { "已启用" } else { "已停用" },
-                    move || if enabled { Tone::Success } else { Tone::Muted },
+                    move || if enabled { Tone::Success } else { Tone::Danger },
                 )),
         )
         .child(pre_text(format!("POST {}", endpoint(id))))

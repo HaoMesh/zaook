@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::{
     api_delete_ok_authed, api_get_authed, api_post_ok_authed, api_put_authed,
-    hub_ui::stamp,
+    hub_ui::{muted_text, stamp},
     icons::Icon,
     ui::{
         ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
@@ -343,15 +343,35 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         checks_request: signal(0),
     };
     state.refresh();
-    let filters = chip_group().children(std::iter::once(("", "全部")).chain(KINDS).map(
-        move |(kind, title)| {
-            filter_chip(
-                title.into(),
-                move || state.filter.get() == kind,
-                move || state.filter.set(kind),
-            )
-        },
-    ));
+    let filters =
+        dynamic(move || {
+            let count = |kind: &'static str| {
+                state.data.with(|data| {
+                    data.as_ref().map_or(0, |data| {
+                        if kind.is_empty() {
+                            data.items.len()
+                        } else {
+                            data.items.iter().filter(|item| item.kind == kind).count()
+                        }
+                    })
+                })
+            };
+            let loaded = state.data.with(Option::is_some);
+            chip_group().children(std::iter::once(("", "全部")).chain(KINDS).map(
+                |(kind, title)| {
+                    let label = if loaded {
+                        format!("{title} {}", count(kind))
+                    } else {
+                        title.to_string()
+                    };
+                    filter_chip(
+                        label,
+                        move || state.filter.get() == kind,
+                        move || state.filter.set(kind),
+                    )
+                },
+            ))
+        });
     let actions = action_group()
         .child(icon_button(
             Icon::Refresh,
@@ -384,6 +404,9 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                 .child(summary_badges(state))
                 .child(filters),
             actions,
+        ))
+        .child(muted_text(
+            "每个账号单独记录验证状态、额度与到期日；凭据仅在本机加密保存，不会回显。",
         ))
         .child(when(
             move || state.dialog.get().is_none() && !state.error.with(String::is_empty),
@@ -603,12 +626,26 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
                 .child(td(a.name.clone()))
                 .child(status_badge(kind, || Tone::Info)),
         )
-        .child(td_muted(detail));
+        .child(
+            text(detail.clone())
+                .max_w_full()
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground)
+                .tooltip(text(detail)),
+        );
     if !a.resource_scope.is_empty() {
-        identity = identity.child(td_muted(format!("范围：{}", a.resource_scope)));
+        identity = identity.child(
+            text(format!("范围：{}", a.resource_scope))
+                .max_w_full()
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground)
+                .tooltip(text(a.resource_scope.clone())),
+        );
     }
     let (label, tone) = match a.status.as_str() {
-        _ if !a.enabled => ("已停用", Tone::Muted),
+        _ if !a.enabled => ("已停用", Tone::Danger),
         "manual" => ("手动记录 · 未验证", Tone::Muted),
         "verified" => ("令牌有效", Tone::Success),
         "limited" => ("有效 · 区域读取受限", Tone::Warning),
@@ -645,7 +682,14 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
         status = status.child(td_muted(stamp(ts)));
     }
     if !a.model.is_empty() {
-        status = status.child(td_muted(a.model.clone()));
+        status = status.child(
+            text(a.model.clone())
+                .max_w_full()
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground)
+                .tooltip(text(a.model.clone())),
+        );
     }
     if let Some(check) = &a.latest_check {
         let (label, tone) = health_badge(&check.health);
@@ -747,6 +791,7 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
                     view()
                         .w_full()
                         .flex_row()
+                        .flex_wrap()
                         .gap(px(8.0))
                         .child(status)
                         .child(quota),
@@ -889,7 +934,7 @@ fn mail_table(accounts: &[Mailbox], wide: bool) -> View {
     }
     panel = panel.children(accounts.iter().map(|m| {
         let (label, tone) = match m.status.as_str() {
-            "disabled" => ("已停用", Tone::Muted),
+            "disabled" => ("已停用", Tone::Danger),
             "synced" => ("同步成功", Tone::Success),
             "error" => ("同步失败", Tone::Danger),
             _ => ("等待同步", Tone::Muted),
@@ -1115,7 +1160,17 @@ fn editor(state: State, item: Option<&Account>) -> impl IntoElement {
     modal_frame(
         ModalFrame::new(title, 580.0, Rc::new(move || state.close()), body)
             .subtitle("保存后加密存储凭据；令牌不会回显，保存时不会主动联网验证。")
-            .footer(dialog_actions(state).child(button_primary_state("保存连接", busy, save))),
+            .footer(dialog_actions(state).child(button_primary_state(
+                move || {
+                    if busy() {
+                        "保存中…".to_string()
+                    } else {
+                        "保存连接".to_string()
+                    }
+                },
+                busy,
+                save,
+            ))),
     )
 }
 
@@ -1168,7 +1223,13 @@ fn rotate_dialog(state: State, item: &Account) -> impl IntoElement {
         ModalFrame::new("轮换令牌", 460.0, Rc::new(move || state.close()), body)
             .subtitle("替换后需重新测试；原令牌的验证与限流快照将清除。")
             .footer(dialog_actions(state).child(button_primary_state(
-                "确认替换",
+                move || {
+                    if state.busy.get() {
+                        "替换中…".to_string()
+                    } else {
+                        "确认替换".to_string()
+                    }
+                },
                 move || state.busy.get() || token.with(String::is_empty),
                 save,
             ))),

@@ -721,12 +721,17 @@ fn app_card(state: &AppsState, app: &AppSummary) -> View {
                 .child(state_badge(app)),
         )
         .child(
-            view().w_full().h(px(36.)).overflow_hidden().child(
-                text(app.description.clone())
-                    .text_size(px(12.5))
-                    .line_height(px(18.))
-                    .text_color(move || theme().muted_foreground),
-            ),
+            view()
+                .w_full()
+                .h(px(36.0))
+                .overflow_hidden()
+                .tooltip(text(app.description.clone()))
+                .child(
+                    text(app.description.clone())
+                        .text_size(px(12.5))
+                        .line_height(px(18.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
         )
         .child(
             view()
