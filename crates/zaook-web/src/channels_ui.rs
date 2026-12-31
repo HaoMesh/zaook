@@ -2,13 +2,16 @@
 use std::rc::Rc;
 
 use nsh_base::{SelectItem, theme};
-use nsh_core::prelude::*;
+use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
     api_delete_ok_authed, api_get_authed, api_post_authed, api_post_ok_authed, api_put_authed,
-    hub_ui::{clip, muted_text, paragraph, pre_text, stamp},
+    hub_ui::{
+        clip, copyable_value, danger_confirmation, muted_text, paragraph, pre_text, stamp,
+        working_label,
+    },
     icons::Icon,
     ui::{
         ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
@@ -17,7 +20,7 @@ use crate::{
     },
     ui_layout::{
         PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, loading_state, page_shell,
-        table_panel, table_row, td_muted, toolbar,
+        table_panel, table_row, td_muted, text_tooltip, toolbar,
     },
 };
 
@@ -158,12 +161,13 @@ impl State {
         });
     }
 
-    fn changed(self, result: Result<(), String>) {
+    fn changed(self, result: Result<(), String>, notice: String) {
         self.busy.set(false);
         match result {
             Ok(()) => {
                 self.open(None);
                 self.refresh();
+                self.notice.set(notice);
             }
             Err(e) => self.error.set(e),
         }
@@ -188,7 +192,10 @@ impl State {
             return;
         }
         crate::spawn_root(self.owner, async move {
-            self.changed(api_delete_ok_authed(&format!("{API}/{id}")).await);
+            self.changed(
+                api_delete_ok_authed(&format!("{API}/{id}")).await,
+                t!("platform5_channel_deleted"),
+            );
         });
     }
 
@@ -200,11 +207,12 @@ impl State {
         crate::spawn_root(self.owner, async move {
             let result = api_post_ok_authed(&format!("{API}/{id}/send"), &body).await;
             self.busy.set(false);
-            self.open(None);
             match result {
-                Ok(()) => self
-                    .notice
-                    .set("通知已获平台确认。再次发送须重新选择并批准。".into()),
+                Ok(()) => {
+                    self.open(None);
+                    self.notice
+                        .set("通知已获平台确认。再次发送须重新选择并批准。".into());
+                }
                 Err(e) => self.error.set(e),
             }
         });
@@ -280,13 +288,17 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
     };
     state.refresh();
     let actions = action_group()
-        .child(icon_button(
-            Icon::Refresh,
-            "刷新本地列表".into(),
-            || false,
-            move || state.busy.get(),
-            move || state.refresh(),
-        ))
+        .child(
+            icon_button(
+                Icon::Refresh,
+                "刷新本地列表".into(),
+                || false,
+                move || state.busy.get(),
+                move || state.refresh(),
+            )
+            .disabled(move || state.busy.get())
+            .tooltip(text_tooltip("刷新本地列表")),
+        )
         .child(button_primary_state(
             "添加渠道",
             move || {
@@ -367,7 +379,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                                 || Tone::Danger,
                             )),
                         Some(
-                            button_danger_outline(
+                            danger_confirmation(
                                 "确认删除",
                                 move || state.busy.get(),
                                 move || state.remove(id),
@@ -425,7 +437,7 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
                         .tooltip(text(item.name.clone())),
                 )
                 .child(status_badge(provider, move || provider_tone_value))
-                .child(td_muted(format!("#{id}"))),
+                .child(copyable_value(id.to_string(), &t!("platform5_id"))),
         )
         .child(td_muted(format!("配置于 {}", stamp(item.updated_at))));
     let fallback_label = if data.can_manage {
@@ -589,7 +601,7 @@ fn editor(state: State, item: Option<&Channel>) -> AnyElement {
                 token.set(String::new());
                 raw.set(String::new());
             }
-            state.changed(result);
+            state.changed(result, t!("platform5_channel_saved"));
         });
     };
     frame(
@@ -682,7 +694,7 @@ fn choose(state: State, channel: &Channel, events: &Events) -> AnyElement {
         body,
         Some(
             button_primary_state(
-                "预览通知",
+                working_label("预览通知", move || state.busy.get()),
                 move || state.busy.get() || selected.with(String::is_empty),
                 preview,
             )
@@ -692,6 +704,8 @@ fn choose(state: State, channel: &Channel, events: &Events) -> AnyElement {
 }
 
 fn approve(state: State, id: i64, preview: Rc<Preview>) -> AnyElement {
+    let submitted = signal(false);
+    let busy = move || state.busy.get();
     let body = stack()
         .child(paragraph(format!(
             "{} · #{id} → {}",
@@ -706,23 +720,28 @@ fn approve(state: State, id: i64, preview: Rc<Preview>) -> AnyElement {
         .child(muted_text(format!(
             "预览有效至 {}，仅可发送一次。",
             stamp(preview.expires_at)
-        )));
+        )))
+        .child(when(
+            move || submitted.get() && !busy(),
+            || muted_text(t!("platform5_channel_send_again")),
+        ));
     frame(
         state,
         "批准本次外发",
         Some("请核对目标与完整文本；批准后立即发送至外部平台，仅可发送一次。".into()),
         body,
         Some(
-            button_primary_state(
+            when(
+                move || !submitted.get() || busy(),
                 move || {
-                    if state.busy.get() {
-                        "发送中…".to_string()
-                    } else {
-                        "批准并发送一次".to_string()
-                    }
+                    let preview = preview.clone();
+                    danger_confirmation("批准并发送一次", busy, move || {
+                        if !submitted.get_untracked() && !state.busy.get_untracked() {
+                            submitted.set(true);
+                            state.send(id, &preview);
+                        }
+                    })
                 },
-                move || state.busy.get(),
-                move || state.send(id, &preview),
             )
             .into_element(),
         ),

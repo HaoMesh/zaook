@@ -1,10 +1,15 @@
 //! Shared hub DTOs and small display helpers used by Bot, Connector,
 //! Approval, Connection and Health pages.
 use nsh_base::theme;
-use nsh_core::prelude::*;
+use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 
-use crate::{pages::format_datetime_utc8, ui::Tone, ui_layout::BODY_SIZE};
+use crate::{
+    icons::Icon,
+    pages::format_datetime_utc8,
+    ui::{Tone, button_danger, button_secondary_state, icon_button, inline_alert},
+    ui_layout::{BODY_SIZE, td_mono, td_muted, text_tooltip},
+};
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct Param {
@@ -158,6 +163,88 @@ pub(crate) fn clip(raw: &str, max: usize) -> String {
     let mut out: String = trimmed.chars().take(max).collect();
     out.push('…');
     out
+}
+
+pub(crate) fn working_label(
+    label: impl Into<SharedString>,
+    busy: impl Fn() -> bool + Copy + 'static,
+) -> impl Fn() -> SharedString {
+    let label = label.into();
+    move || {
+        if busy() {
+            t!("infra4_processing").into()
+        } else {
+            label.clone()
+        }
+    }
+}
+
+pub(crate) fn danger_confirmation(
+    label: impl Into<SharedString>,
+    busy: impl Fn() -> bool + Copy + 'static,
+    press: impl Fn() + Clone + 'static,
+) -> impl IntoElement {
+    let label = label.into();
+    dynamic(move || {
+        if busy() {
+            button_secondary_state(t!("infra4_processing"), || true, || {}).into_element()
+        } else {
+            button_danger(label.clone(), press.clone()).into_element()
+        }
+    })
+}
+
+pub(crate) fn copyable_value(value: impl Into<SharedString>, label: &str) -> View {
+    let value = value.into();
+    if value.trim().is_empty() {
+        return view().child(td_muted("—"));
+    }
+    let result = signal(None::<Result<(), String>>);
+    let label = t!("platform5_copy_value", label = label);
+    let copy = value.clone();
+    view()
+        .min_w(px(0.0))
+        .max_w_full()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            view()
+                .min_w(px(0.0))
+                .max_w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .min_w(px(0.0))
+                        .tooltip(text_tooltip(value.clone()))
+                        .child(td_mono(value)),
+                )
+                .child(
+                    icon_button(
+                        Icon::Copy,
+                        label.clone(),
+                        || false,
+                        || false,
+                        move || {
+                            result.set(Some(crate::files_ui::copy_text(&copy)));
+                        },
+                    )
+                    .tooltip(text_tooltip(label)),
+                ),
+        )
+        .child(dynamic(move || {
+            result.with(|result| match result {
+                None => None,
+                Some(Ok(())) => Some(inline_alert(t!("platform5_copy_requested"), || {
+                    Tone::Success
+                })),
+                Some(Err(reason)) => Some(inline_alert(
+                    t!("platform5_copy_failed", reason = reason.as_str()),
+                    || Tone::Danger,
+                )),
+            })
+        }))
 }
 
 /// Render long or untrusted text as wrapped fixed-width body lines.

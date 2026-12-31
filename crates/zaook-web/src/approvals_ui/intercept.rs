@@ -10,7 +10,7 @@ use serde_json::json;
 use super::{WRITE_TOOL_PARAMS, code_block, section_heading};
 use crate::{
     api_delete_ok_authed, api_get_authed, api_post_ok_authed, api_put_authed,
-    hub_ui::{muted_text, paragraph, stamp},
+    hub_ui::{copyable_value, danger_confirmation, muted_text, paragraph, stamp, working_label},
     icons::Icon,
     ui::{
         ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
@@ -114,6 +114,7 @@ pub(super) struct State {
     request: Signal<u64>,
     dialog: Signal<Option<Dialog>>,
     error: Signal<Option<SharedString>>,
+    notice: Signal<Option<SharedString>>,
     saving: Signal<bool>,
 }
 
@@ -126,6 +127,7 @@ impl State {
             request: signal(0),
             dialog: signal(None),
             error: signal(None),
+            notice: signal(None),
             saving: signal(false),
         }
     }
@@ -164,18 +166,20 @@ impl State {
         }
     }
 
-    fn mutate(self, operation: impl Future<Output = Result<(), String>> + 'static) {
+    fn mutate(self, notice: String, operation: impl Future<Output = Result<(), String>> + 'static) {
         if self.saving.get_untracked() || !self.can_manage() {
             return;
         }
         self.saving.set(true);
         self.error.set(None);
+        self.notice.set(None);
         crate::spawn_root(self.owner, async move {
             let result = operation.await;
             self.saving.set(false);
             match result {
                 Ok(()) => {
                     self.show(None);
+                    self.notice.set(Some(notice.into()));
                     self.refresh();
                 }
                 Err(message) => self.error.set(Some(message.into())),
@@ -191,7 +195,7 @@ impl State {
                 return;
             }
         };
-        self.mutate(async move {
+        self.mutate(t!("platform5_rule_saved"), async move {
             let body = json!(spec);
             match id {
                 Some(id) => api_put_authed::<serde_json::Value>(&format!("{RULES}/{id}"), &body)
@@ -245,6 +249,11 @@ impl State {
                     })),
             ))
             .child(muted_text(t!("intercept.description")))
+            .child(dynamic(move || {
+                self.notice
+                    .get()
+                    .map(|notice| inline_alert(notice, || Tone::Success))
+            }))
             .child(dynamic(move || {
                 self.rules.with(|result| match result {
                     None => loading_state(t!("common.loading")),
@@ -419,11 +428,12 @@ impl State {
             (
                 t!("intercept.delete_title"),
                 t!("intercept.delete_prompt"),
-                button_danger_outline(t!("intercept.delete_confirm"), busy, move || {
-                    self.mutate(
-                        async move { api_delete_ok_authed(&format!("{RULES}/{id}")).await },
-                    );
-                }),
+                danger_confirmation(t!("intercept.delete_confirm"), busy, move || {
+                    self.mutate(t!("platform5_rule_deleted"), async move {
+                        api_delete_ok_authed(&format!("{RULES}/{id}")).await
+                    });
+                })
+                .into_element(),
             )
         } else {
             let enabled = spec.enabled;
@@ -431,17 +441,21 @@ impl State {
                 enabled: !enabled,
                 ..spec.clone()
             };
-            (
-                toggle_label(enabled),
-                if enabled {
-                    t!("intercept.disable_prompt")
-                } else {
-                    t!("intercept.enable_prompt")
-                },
-                button_primary_state(toggle_label(enabled), busy, move || {
-                    self.save(Some(id), updated.clone())
-                }),
-            )
+            let submit = move || self.save(Some(id), updated.clone());
+            let label = toggle_label(enabled);
+            if enabled {
+                (
+                    label.clone(),
+                    t!("intercept.disable_prompt"),
+                    danger_confirmation(label, busy, submit).into_element(),
+                )
+            } else {
+                (
+                    label.clone(),
+                    t!("intercept.enable_prompt"),
+                    button_primary_state(working_label(label, busy), busy, submit).into_element(),
+                )
+            }
         };
         let body = column()
             .child(paragraph(format!("#{id} · {}", spec.name)))
@@ -475,11 +489,33 @@ impl State {
         let busy = move || self.saving.get();
         let clear = move |_: String| self.error.set(None);
         let expanded = signal(false);
+        let save = move || {
+            if self.saving.get_untracked() {
+                return;
+            }
+            let kind = kind.get_untracked();
+            let pattern = if kind == "tool" {
+                tool.get_untracked()
+            } else {
+                prefix.get_untracked()
+            };
+            self.save(
+                id,
+                RuleSpec {
+                    name: name.get_untracked(),
+                    kind,
+                    pattern,
+                    action: action.get_untracked(),
+                    enabled: enabled.with_untracked(|v| v == "on"),
+                },
+            );
+        };
         let body = column()
             .gap(px(SECTION_GAP))
             .child(field_group(
                 t!("intercept.name"),
-                text_field(t!("intercept.name_example"), name, move |s| name.set(s)),
+                text_field(t!("intercept.name_example"), name, move |s| name.set(s))
+                    .on_submit(move |_: &str| save()),
                 None,
             ))
             .child(choice_field(
@@ -538,24 +574,7 @@ impl State {
             },
             t!("intercept.description"),
             body,
-            button_primary_state(t!("intercept.save"), busy, move || {
-                let kind = kind.get_untracked();
-                let pattern = if kind == "tool" {
-                    tool.get_untracked()
-                } else {
-                    prefix.get_untracked()
-                };
-                self.save(
-                    id,
-                    RuleSpec {
-                        name: name.get_untracked(),
-                        kind,
-                        pattern,
-                        action: action.get_untracked(),
-                        enabled: enabled.with_untracked(|v| v == "on"),
-                    },
-                );
-            }),
+            button_primary_state(working_label(t!("intercept.save"), busy), busy, save),
         )
     }
 }
@@ -659,10 +678,11 @@ fn decision_row(item: &Decision) -> View {
             run = item.run_id,
             tool = item.tool_id.as_str()
         )))
-        .child(muted_text(t!(
-            "intercept.arguments_hash",
-            hash = item.arguments_hash.as_str()
-        )))
+        .child(muted_text(t!("platform5_arguments_hash")))
+        .child(copyable_value(
+            item.arguments_hash.clone(),
+            &t!("platform5_arguments_hash"),
+        ))
 }
 
 #[cfg(test)]

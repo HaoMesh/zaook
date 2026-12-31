@@ -1,16 +1,19 @@
 //! 面板内部 Webhook：仅允许当前个人会话触发已配置的巡检。
-use nsh_core::prelude::*;
+use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::json;
 
 use super::{BOTS, TRIGGERS, check_row, column, duration_label};
-use crate::hub_ui::{muted_text, paragraph, pre_text, stamp};
+use crate::hub_ui::{
+    copyable_value, danger_confirmation, muted_text, paragraph, pre_text, stamp, working_label,
+};
 use crate::ui::{
     Tone, button_danger_outline, button_primary_state, button_secondary_state, field_group,
     inline_alert, status_badge, text_field,
 };
 use crate::ui_layout::{
-    action_group, empty_state, form_cell, form_grid, section, table_panel, table_row, toolbar,
+    action_group, empty_state, form_cell, form_grid, loading_state, section, table_panel,
+    table_row, toolbar,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -129,32 +132,46 @@ impl Panel {
     }
 
     fn save(self, id: Option<i64>, body: serde_json::Value) {
+        let revision = self.revision.get_untracked();
         self.request(async move {
             let url = match id {
                 Some(id) => format!("{}/{id}", self.base()),
                 None => self.base(),
             };
             crate::api_post_ok_authed(&url, &body).await?;
+            if self.revision.get_untracked() != revision {
+                return Ok(());
+            }
             self.editor.set(None);
+            self.message.set(Some((t!("platform5_hook_saved"), true)));
             self.load().await
         });
     }
 
     fn remove(self, id: i64) {
+        let revision = self.revision.get_untracked();
         self.request(async move {
             crate::api_delete_ok_authed(&format!("{}/{id}", self.base())).await?;
+            if self.revision.get_untracked() != revision {
+                return Ok(());
+            }
             self.items
                 .update(|items| items.retain(|item| item.id != id));
             self.deleting.set(None);
+            self.message.set(Some((t!("platform5_hook_deleted"), true)));
             Ok(())
         });
     }
 
     fn run(self, id: i64) {
+        let revision = self.revision.get_untracked();
         self.request(async move {
             let event_id = format!("panel-{id}-{}", crate::now_ms());
             let result: Receipt =
                 crate::api_post_authed(&endpoint(id), &json!({"event_id": event_id})).await?;
+            if self.revision.get_untracked() != revision {
+                return Ok(());
+            }
             let message = match (result.duplicate, result.run_id) {
                 (false, Some(run)) => format!("已发起运行 #{run}，请在工作台刷新会话查看结果。"),
                 (true, Some(run)) => format!("该事件已发起运行 #{run}，未重复执行。"),
@@ -200,11 +217,11 @@ pub(super) fn panel(st: Panel, wide: Memo<bool>) -> View {
     let body = column().gap(px(8.0))
         .child(toolbar(dynamic(move || {
             if !st.loaded.get() {
-                return muted_text(if st.busy.get() {
-                    "正在加载 Webhook 列表…"
+                return if st.busy.get() {
+                    loading_state(t!("platform5_hook_loading"))
                 } else {
-                    "尚未加载 Webhook 列表，请点击刷新。"
-                });
+                    muted_text("尚未加载 Webhook 列表，请点击刷新。")
+                };
             }
             let count = st.items.with(Vec::len);
             status_badge(format!("Webhook {count} / 10"), || Tone::Info)
@@ -213,7 +230,11 @@ pub(super) fn panel(st: Panel, wide: Memo<bool>) -> View {
         .child(pre_text("Content-Type: application/json\n{\"event_id\":\"deploy-2026-12-31-01\"}".into()))
         .child(muted_text("仅提交 event_id（1–128 位英文字母、数字或 . _ : -），请求体不超过 1024 字节。同一 Webhook 的同一编号不会重复执行。试运行会真实执行并进入冷却。"))
         .child(when(move || st.loaded.get() && !st.bot_enabled.get(), || inline_alert("Bot 已停用，请先启用 Bot 再触发。", || Tone::Warning)))
+        .child(when(move || st.loaded.get() && st.busy.get() && st.editor.with(Option::is_none) && st.deleting.with(Option::is_none), || status_badge(t!("infra4_processing"), || Tone::Info)))
         .child(dynamic(move || {
+            if st.editor.with(Option::is_some) || st.deleting.with(Option::is_some) {
+                return None;
+            }
             let (message, ok) = st.message.get()?;
             Some(inline_alert(message, move || if ok { Tone::Success } else { Tone::Danger }).into_element())
         }))
@@ -269,32 +290,81 @@ fn editor(st: Panel, hook: Hook) -> View {
     let cooldown = signal(hook.cooldown_secs.to_string());
     let enabled = signal(hook.enabled);
     let busy = move || st.busy.get();
-    column().gap(px(8.0))
-        .child(form_grid()
-            .child(form_cell(field_group("名称".into(), text_field("例如：部署后巡检".into(), name, move |s| name.set(s)), Some("最多 64 字，同一 Bot 内不可重复。".into()))))
-            .child(form_cell(field_group("冷却时间（秒）".into(), text_field("1800".into(), cooldown, move |s| cooldown.set(s)), Some("60–86400 秒。".into())))))
-        .child(field_group("固定任务（可选）".into(), text_field("例如：总结当前健康状态".into(), task, move |s| task.set(s)).multiline(true).h(px(68.0)), Some("最多 500 字。留空时按 Webhook 名称发起巡检。".into())))
-        .child(check_row("启用 Webhook", move || enabled.get(), busy, move |on| enabled.set(on)))
-        .child(action_group()
-            .child(button_primary_state(if id.is_some() { "保存修改" } else { "创建 Webhook" }, move || busy() || name.with(|s| s.trim().is_empty()), move || {
-                let input = validate_hook_input(
-                    &name.get_untracked(),
-                    &task.get_untracked(),
-                    &cooldown.get_untracked(),
-                );
-                let (name, task, seconds) = match input {
-                    Ok(value) => value,
-                    Err(error) => {
-                        st.message.set(Some((error, false)));
-                        return;
-                    }
-                };
-                st.save(id, json!({"name": name, "task": task, "enabled": enabled.get_untracked(), "cooldown_secs": seconds}));
-            }))
-            .child(button_secondary_state("取消", busy, move || {
-                st.editor.set(None);
-                st.message.set(None);
-            })))
+    let submit = move || {
+        if st.busy.get_untracked() {
+            return;
+        }
+        let input = validate_hook_input(
+            &name.get_untracked(),
+            &task.get_untracked(),
+            &cooldown.get_untracked(),
+        );
+        let (name, task, seconds) = match input {
+            Ok(value) => value,
+            Err(error) => {
+                st.message.set(Some((error, false)));
+                return;
+            }
+        };
+        st.save(id, json!({"name": name, "task": task, "enabled": enabled.get_untracked(), "cooldown_secs": seconds}));
+    };
+    column()
+        .gap(px(8.0))
+        .child(dynamic(move || {
+            st.message
+                .get()
+                .and_then(|(message, ok)| (!ok).then(|| inline_alert(message, || Tone::Danger)))
+        }))
+        .child(
+            form_grid()
+                .child(form_cell(field_group(
+                    "名称".into(),
+                    text_field("例如：部署后巡检".into(), name, move |s| {
+                        name.set(s)
+                    })
+                    .on_submit(move |_: &str| submit()),
+                    Some("最多 64 字，同一 Bot 内不可重复。".into()),
+                )))
+                .child(form_cell(field_group(
+                    "冷却时间（秒）".into(),
+                    text_field("1800".into(), cooldown, move |s| cooldown.set(s)),
+                    Some("60–86400 秒。".into()),
+                ))),
+        )
+        .child(field_group(
+            "固定任务（可选）".into(),
+            text_field("例如：总结当前健康状态".into(), task, move |s| {
+                task.set(s)
+            })
+            .multiline(true)
+            .h(px(68.0)),
+            Some("最多 500 字。留空时按 Webhook 名称发起巡检。".into()),
+        ))
+        .child(check_row(
+            "启用 Webhook",
+            move || enabled.get(),
+            busy,
+            move |on| enabled.set(on),
+        ))
+        .child(
+            action_group()
+                .child(button_primary_state(
+                    working_label(
+                        if id.is_some() {
+                            "保存修改"
+                        } else {
+                            "创建 Webhook"
+                        },
+                        busy,
+                    ),
+                    move || busy() || name.with(|s| s.trim().is_empty()),
+                    submit,
+                ))
+                .child(button_secondary_state("取消", busy, move || {
+                    st.editor.set(None);
+                    st.message.set(None);
+                })),
+        )
 }
 
 fn row(st: Panel, wide: Memo<bool>, hook: Hook) -> View {
@@ -315,7 +385,7 @@ fn row(st: Panel, wide: Memo<bool>, hook: Hook) -> View {
                     move || if enabled { Tone::Success } else { Tone::Danger },
                 )),
         )
-        .child(pre_text(format!("POST {}", endpoint(id))))
+        .child(copyable_value(endpoint(id), &t!("platform5_hook_endpoint")))
         .child(muted_text(format!(
             "冷却 {} · {last}",
             duration_label(hook.cooldown_secs)
@@ -332,25 +402,37 @@ fn row(st: Panel, wide: Memo<bool>, hook: Hook) -> View {
     ));
     if st.can_manage.get() {
         if st.deleting.get() == Some(id) {
-            info = info.child(muted_text(
-                "确认删除该端点和去重记录？已发起的运行不受影响。",
-            ));
+            info = info
+                .child(inline_alert(
+                    t!("platform5_hook_delete_scope", name = hook.name.as_str()),
+                    || Tone::Danger,
+                ))
+                .child(dynamic(move || {
+                    st.message.get().and_then(|(message, ok)| {
+                        (!ok).then(|| inline_alert(message, || Tone::Danger))
+                    })
+                }));
             actions = actions
-                .child(button_danger_outline("确认删除", busy, move || {
-                    st.remove(id)
-                }))
                 .child(button_secondary_state("取消", busy, move || {
-                    st.deleting.set(None)
+                    st.deleting.set(None);
+                    st.message.set(None);
+                }))
+                .child(danger_confirmation("确认删除", busy, move || {
+                    st.remove(id)
                 }));
         } else {
             actions = actions
                 .child(button_secondary_state(
                     "编辑 / 启停",
                     locked,
-                    move || st.editor.set(Some(hook.clone())),
+                    move || {
+                        st.message.set(None);
+                        st.editor.set(Some(hook.clone()));
+                    },
                 ))
                 .child(button_danger_outline("删除", locked, move || {
-                    st.deleting.set(Some(id))
+                    st.message.set(None);
+                    st.deleting.set(Some(id));
                 }));
         }
     }

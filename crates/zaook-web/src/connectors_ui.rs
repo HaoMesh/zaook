@@ -1,17 +1,19 @@
 //! 连接器目录：按权限展示可用工具、风险分类、审批策略与参数说明。
 
 use nsh_base::theme;
-use nsh_core::prelude::*;
+use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 
 use crate::{
     api_get_authed,
-    hub_ui::{Connector, Param, Tool, classification_view, muted_text},
+    hub_ui::{
+        Connector, Param, Tool, classification_view, copyable_value, muted_text, working_label,
+    },
     icons::Icon,
     ui::{Tone, button_secondary_state, icon_button, mono_font, status_badge},
     ui_layout::{
         SECTION_GAP, action_group, empty_state, error_state, loading_state, page_shell, td_muted,
-        toolbar,
+        text_tooltip, toolbar,
     },
 };
 
@@ -223,15 +225,7 @@ fn tool_row(tool: &Tool, last: bool) -> View {
                         .text_color(move || theme().foreground)
                         .tooltip(text(title)),
                 )
-                .child(
-                    text(tool.id.clone())
-                        .max_w_full()
-                        .truncate()
-                        .font_family(mono_font)
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground)
-                        .tooltip(text(tool.id.clone())),
-                ),
+                .child(copyable_value(tool.id.clone(), &t!("platform5_tool_id"))),
         )
         .child(badges);
     if !tool.description.trim().is_empty() {
@@ -472,8 +466,12 @@ fn content(st: State, wide: Memo<bool>) -> AnyElement {
             "暂无连接器目录",
             Some("请确认当前账号拥有 bots.read 权限，然后刷新重试。".into()),
             Some(
-                button_secondary_state("刷新目录", move || st.loading.get(), move || st.refresh())
-                    .into_element(),
+                button_secondary_state(
+                    working_label("刷新目录", move || st.loading.get()),
+                    move || st.loading.get(),
+                    move || st.refresh(),
+                )
+                .into_element(),
             ),
         )
         .into_element();
@@ -533,18 +531,26 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         .gap(px(SECTION_GAP))
         .child(toolbar(
             summary_badges(st),
-            action_group().child(icon_button(
-                Icon::Refresh,
-                "刷新连接器目录".into(),
-                || false,
-                move || st.loading.get(),
-                move || st.refresh(),
-            )),
+            action_group().child(
+                icon_button(
+                    Icon::Refresh,
+                    "刷新连接器目录".into(),
+                    || false,
+                    move || st.loading.get(),
+                    move || st.refresh(),
+                )
+                .disabled(move || st.loading.get())
+                .tooltip(text_tooltip("刷新连接器目录")),
+            ),
         ))
         .child(muted_text(
             "按当前账号权限展示连接器与工具；展开可查看参数、风险分类与审批策略。",
         ))
         .child(dynamic(move || st.error.get().map(error_state)))
+        .child(when(
+            move || st.loaded.get() && st.loading.get(),
+            || loading_state("正在读取连接器目录…"),
+        ))
         .child(dynamic(move || content(st, wide)));
     page_shell(body)
 }

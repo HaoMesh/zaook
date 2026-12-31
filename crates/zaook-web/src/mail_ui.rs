@@ -9,15 +9,17 @@ use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::hub_ui::{copyable_value, danger_confirmation};
 use crate::icons::Icon;
 use crate::ui::{
-    ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
-    field_group, filter_chip, icon_button, icon_button_danger, inline_alert, modal_frame,
-    password_field, status_badge, text_field,
+    ModalFrame, Tone, button_primary_state, button_secondary_state, field_group, filter_chip,
+    icon_button, icon_button_danger, inline_alert, modal_frame, password_field, status_badge,
+    text_field,
 };
 use crate::ui_layout::{
     SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
-    loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
+    loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, text_tooltip, th,
+    toolbar,
 };
 
 mod aggregator;
@@ -389,6 +391,7 @@ impl MailState {
         }
         self.busy.set(true);
         self.notice.set(None);
+        self.error.set(None);
         spawn(async move {
             let (path, kind) = match &target {
                 DeleteTarget::Domain(id, _) => (format!("{API}/domains/{id}"), 0),
@@ -396,9 +399,9 @@ impl MailState {
             };
             let result = crate::api_delete_ok_authed(&path).await;
             self.busy.set(false);
-            self.dialog.set(None);
             match result {
                 Ok(()) => {
+                    self.dialog.set(None);
                     self.notice.set(Some(SharedString::from(match kind {
                         0 => nsh_core::t!("mail.domain_deleted"),
                         _ => nsh_core::t!("mail.mailbox_deleted"),
@@ -636,13 +639,17 @@ fn body_view(state: MailState) -> View {
                 .child(status)
                 .child(summary),
             action_group()
-                .child(icon_button(
-                    Icon::Refresh,
-                    nsh_core::t!("common.refresh"),
-                    || false,
-                    move || state.loading.get() || state.busy.get(),
-                    move || state.load(),
-                ))
+                .child(
+                    icon_button(
+                        Icon::Refresh,
+                        nsh_core::t!("common.refresh"),
+                        || false,
+                        move || state.loading.get() || state.busy.get(),
+                        move || state.load(),
+                    )
+                    .disabled(move || state.loading.get() || state.busy.get())
+                    .tooltip(text_tooltip(nsh_core::t!("common.refresh"))),
+                )
                 .child(button_secondary_state(
                     nsh_core::t!("mail.create_domain"),
                     disabled,
@@ -654,7 +661,10 @@ fn body_view(state: MailState) -> View {
                     move || state.edit_mailbox(None),
                 )),
         ))
-        .child(alerts(state.error, state.notice))
+        .child(when(
+            move || state.dialog.with(Option::is_none),
+            move || alerts(state.error, state.notice),
+        ))
         .child(
             view()
                 .w_full()
@@ -688,18 +698,9 @@ fn domain_row(state: MailState, item: &MailDomain, count: i64) -> View {
     let name = item.domain.clone();
     let data = Rc::new(item.clone());
     let edit = data.clone();
+    let disabled = move || state.busy.get() || read_only();
     table_row()
-        .child(
-            col().child(
-                text(SharedString::from(name.clone()))
-                    .w_full()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_size(px(12.0))
-                    .text_color(move || theme().foreground)
-                    .tooltip(text(SharedString::from(name.clone()))),
-            ),
-        )
+        .child(col().child(copyable_value(name.clone(), &nsh_core::t!("mail.domain"))))
         .child(
             view()
                 .w(px(84.0))
@@ -709,25 +710,34 @@ fn domain_row(state: MailState, item: &MailDomain, count: i64) -> View {
         .child(view().w(px(84.0)).flex_none().child(td(count.to_string())))
         .child(
             actions()
-                .child(icon_button(
-                    Icon::Pencil,
-                    nsh_core::t!("mail.edit"),
-                    || false,
-                    read_only,
-                    move || state.edit_domain(Some(&edit)),
-                ))
-                .child(icon_button_danger(
-                    Icon::Trash2,
-                    nsh_core::t!("mail.delete"),
-                    read_only,
-                    move || {
-                        state.notice.set(None);
-                        state.dialog.set(Some(Dialog::Confirm(DeleteTarget::Domain(
-                            id,
-                            name.clone(),
-                        ))));
-                    },
-                )),
+                .child(
+                    icon_button(
+                        Icon::Pencil,
+                        nsh_core::t!("mail.edit"),
+                        || false,
+                        disabled,
+                        move || state.edit_domain(Some(&edit)),
+                    )
+                    .disabled(disabled)
+                    .tooltip(text_tooltip(nsh_core::t!("mail.edit"))),
+                )
+                .child(
+                    icon_button_danger(
+                        Icon::Trash2,
+                        nsh_core::t!("mail.delete"),
+                        disabled,
+                        move || {
+                            state.notice.set(None);
+                            state.error.set(None);
+                            state.dialog.set(Some(Dialog::Confirm(DeleteTarget::Domain(
+                                id,
+                                name.clone(),
+                            ))));
+                        },
+                    )
+                    .disabled(disabled)
+                    .tooltip(text_tooltip(nsh_core::t!("mail.delete"))),
+                ),
         )
 }
 
@@ -736,18 +746,12 @@ fn mailbox_row(state: MailState, item: &Mailbox) -> View {
     let name = item.address();
     let data = Rc::new(item.clone());
     let edit = data.clone();
+    let disabled = move || state.busy.get() || read_only();
     table_row()
-        .child(
-            col().child(
-                text(SharedString::from(name.clone()))
-                    .w_full()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_size(px(12.0))
-                    .text_color(move || theme().foreground)
-                    .tooltip(text(SharedString::from(name.clone()))),
-            ),
-        )
+        .child(col().child(copyable_value(
+            name.clone(),
+            &nsh_core::t!("platform5_email_address"),
+        )))
         .child(col().child(td_muted(item.domain.clone())))
         .child(
             view()
@@ -763,25 +767,34 @@ fn mailbox_row(state: MailState, item: &Mailbox) -> View {
         )
         .child(
             actions()
-                .child(icon_button(
-                    Icon::Pencil,
-                    nsh_core::t!("mail.edit"),
-                    || false,
-                    read_only,
-                    move || state.edit_mailbox(Some(&edit)),
-                ))
-                .child(icon_button_danger(
-                    Icon::Trash2,
-                    nsh_core::t!("mail.delete"),
-                    read_only,
-                    move || {
-                        state.notice.set(None);
-                        state.dialog.set(Some(Dialog::Confirm(DeleteTarget::Mailbox(
-                            id,
-                            name.clone(),
-                        ))));
-                    },
-                )),
+                .child(
+                    icon_button(
+                        Icon::Pencil,
+                        nsh_core::t!("mail.edit"),
+                        || false,
+                        disabled,
+                        move || state.edit_mailbox(Some(&edit)),
+                    )
+                    .disabled(disabled)
+                    .tooltip(text_tooltip(nsh_core::t!("mail.edit"))),
+                )
+                .child(
+                    icon_button_danger(
+                        Icon::Trash2,
+                        nsh_core::t!("mail.delete"),
+                        disabled,
+                        move || {
+                            state.notice.set(None);
+                            state.error.set(None);
+                            state.dialog.set(Some(Dialog::Confirm(DeleteTarget::Mailbox(
+                                id,
+                                name.clone(),
+                            ))));
+                        },
+                    )
+                    .disabled(disabled)
+                    .tooltip(text_tooltip(nsh_core::t!("mail.delete"))),
+                ),
         )
 }
 
@@ -999,6 +1012,7 @@ fn delete_modal(state: MailState, target: DeleteTarget) -> impl IntoElement {
     };
     let on_close: Rc<dyn Fn()> = Rc::new(move || {
         if !state.busy.get_untracked() {
+            state.error.set(None);
             state.dialog.set(None);
         }
     });
@@ -1016,8 +1030,9 @@ fn delete_modal(state: MailState, target: DeleteTarget) -> impl IntoElement {
         )
         .child(inline_alert(
             nsh_core::t!("platform3_mail_delete_warning"),
-            || Tone::Warning,
-        ));
+            || Tone::Danger,
+        ))
+        .child(dynamic(move || state.error.get().map(error_state)));
     let footer = action_group()
         .w_full()
         .justify_end()
@@ -1026,17 +1041,8 @@ fn delete_modal(state: MailState, target: DeleteTarget) -> impl IntoElement {
             move || state.busy.get(),
             move || cancel(),
         ))
-        .child(button_danger_outline(
-            {
-                let label = title.clone();
-                move || {
-                    if state.busy.get() {
-                        "删除中…".to_string()
-                    } else {
-                        label.clone()
-                    }
-                }
-            },
+        .child(danger_confirmation(
+            title.clone(),
             move || state.busy.get(),
             move || state.confirm_delete(target.clone()),
         ));

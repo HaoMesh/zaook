@@ -7,10 +7,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use nsh_base::{SelectItem, button, theme};
-use nsh_core::prelude::*;
+use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::hub_ui::{copyable_value, danger_confirmation, working_label};
+use crate::monitor::fmt_bytes;
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
     button_secondary_state, card, choice_field, field_group, filter_chip, inline_alert, kv_row,
@@ -191,7 +193,15 @@ enum ModalKind {
     AddMember,
     Handoff,
     Review(i64),
-    DeleteRoom,
+    Confirm(RoomAction),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RoomAction {
+    DeleteRoom(i64),
+    RemoveMember(i64, i64),
+    ReleaseLock(i64, i64),
+    Interrupt(i64, i64),
 }
 
 /// 工作台子页：由外层导航选择后传入 [`agents_subpage`]。
@@ -470,6 +480,22 @@ impl AgentsState {
         self.toast.set(None);
     }
 
+    fn begin_action(self) -> bool {
+        if self.busy.get_untracked() {
+            return false;
+        }
+        self.busy.set(true);
+        self.clear_feedback();
+        true
+    }
+
+    fn open_confirmation(self, action: RoomAction) {
+        if !self.busy.get_untracked() {
+            self.clear_feedback();
+            self.modal.set(Some(ModalKind::Confirm(action)));
+        }
+    }
+
     fn refresh_all(self) {
         let st = self;
         spawn(async move {
@@ -688,6 +714,7 @@ impl AgentsState {
             st.busy.set(false);
             match res {
                 Ok(_) => {
+                    st.toast.set(Some(t!("platform5_agent_message_sent")));
                     st.load_room_inner().await;
                 }
                 Err(err) => {
@@ -728,29 +755,6 @@ impl AgentsState {
                         st.messages.set(merged);
                         st.message_total.set(data.total);
                     }
-                }
-                Err(err) => st.set_error(err),
-            }
-        });
-    }
-
-    fn interrupt(self, member_id: i64) {
-        let st = self;
-        let Some(room_id) = st.selected_room.get_untracked() else {
-            return;
-        };
-        spawn(async move {
-            match crate::api_post_authed::<serde_json::Value>(
-                &format!("{API}/rooms/{room_id}/interrupt"),
-                &json!({"member_id": member_id}),
-            )
-            .await
-            {
-                Ok(_) => {
-                    st.toast.set(Some(
-                        nsh_core::t!("agents_ui.toast_interrupted").to_string(),
-                    ));
-                    st.load_room_inner().await;
                 }
                 Err(err) => st.set_error(err),
             }
@@ -862,59 +866,21 @@ impl AgentsState {
         });
     }
 
-    fn update_room_mode(self, mode: String) {
+    fn update_room(self, fields: serde_json::Value) {
         let st = self;
         let Some(room_id) = st.selected_room.get_untracked() else {
             return;
         };
-        spawn(async move {
-            match crate::api_patch_authed::<Room>(
-                &format!("{API}/rooms/{room_id}"),
-                &json!({"mode": mode}),
-            )
-            .await
-            {
-                Ok(_) => st.load_room_inner().await,
-                Err(err) => st.set_error(err),
-            }
-        });
-    }
-
-    fn update_room_auto_merge(self, value: bool) {
-        let st = self;
-        let Some(room_id) = st.selected_room.get_untracked() else {
+        if !st.begin_action() {
             return;
-        };
+        }
         spawn(async move {
-            match crate::api_patch_authed::<Room>(
-                &format!("{API}/rooms/{room_id}"),
-                &json!({"auto_merge": value}),
-            )
-            .await
-            {
-                Ok(_) => st.load_room_inner().await,
-                Err(err) => st.set_error(err),
-            }
-        });
-    }
-
-    fn delete_room(self) {
-        let st = self;
-        let Some(room_id) = st.selected_room.get_untracked() else {
-            return;
-        };
-        st.clear_feedback();
-        spawn(async move {
-            match crate::api_delete_ok_authed(&format!("{API}/rooms/{room_id}")).await {
-                Ok(()) => {
-                    st.modal.set(None);
-                    st.selected_room.set(None);
-                    st.detail.set(None);
-                    st.messages.set(Vec::new());
-                    st.toast.set(Some(
-                        nsh_core::t!("agents_ui.toast_room_deleted").to_string(),
-                    ));
-                    st.load_lists_inner().await;
+            let result =
+                crate::api_patch_authed::<Room>(&format!("{API}/rooms/{room_id}"), &fields).await;
+            st.busy.set(false);
+            match result {
+                Ok(_) => {
+                    st.toast.set(Some(t!("platform5_agent_room_updated")));
                     st.load_room_inner().await;
                 }
                 Err(err) => st.set_error(err),
@@ -922,16 +888,67 @@ impl AgentsState {
         });
     }
 
+    fn confirm_room_action(self, action: RoomAction) {
+        let st = self;
+        if !st.begin_action() {
+            return;
+        }
+        spawn(async move {
+            let (path, notice) = match action {
+                RoomAction::DeleteRoom(id) => (
+                    format!("{API}/rooms/{id}"),
+                    t!("agents_ui.toast_room_deleted"),
+                ),
+                RoomAction::RemoveMember(room, member) => (
+                    format!("{API}/rooms/{room}/members/{member}"),
+                    t!("platform5_agent_member_removed"),
+                ),
+                RoomAction::ReleaseLock(room, lock) => (
+                    format!("{API}/rooms/{room}/locks/{lock}"),
+                    t!("platform5_agent_lock_released"),
+                ),
+                RoomAction::Interrupt(room, _) => (
+                    format!("{API}/rooms/{room}/interrupt"),
+                    t!("agents_ui.toast_interrupted"),
+                ),
+            };
+            let result = if let RoomAction::Interrupt(_, member) = action {
+                crate::api_post_authed::<serde_json::Value>(&path, &json!({"member_id": member}))
+                    .await
+                    .map(|_| ())
+            } else {
+                crate::api_delete_ok_authed(&path).await
+            };
+            st.busy.set(false);
+            if let Err(err) = result {
+                st.set_error(err);
+                return;
+            }
+            st.modal.set(None);
+            st.toast.set(Some(notice));
+            if let RoomAction::DeleteRoom(id) = action {
+                if st.selected_room.get_untracked() == Some(id) {
+                    st.selected_room.set(None);
+                    st.detail.set(None);
+                    st.messages.set(Vec::new());
+                }
+                st.load_lists_inner().await;
+            }
+            st.load_room_inner().await;
+        });
+    }
+
     fn create_repo(self) {
         let st = self;
+        if !st.begin_action() {
+            return;
+        }
         let body = json!({
             "name": st.repo_name.get_untracked(),
             "root": st.repo_root.get_untracked(),
             "worktree_root": st.repo_worktree_root.get_untracked(),
             "gate_command": st.repo_gate.get_untracked(),
         });
-        st.busy.set(true);
-        st.clear_feedback();
         spawn(async move {
             let res = crate::api_post_authed::<Repo>(&format!("{API}/repos"), &body).await;
             st.busy.set(false);
@@ -954,6 +971,9 @@ impl AgentsState {
 
     fn create_room(self) {
         let st = self;
+        if !st.begin_action() {
+            return;
+        }
         let repo_id: i64 = st.room_repo.get_untracked().parse().unwrap_or(0);
         let body = json!({
             "repo_id": repo_id,
@@ -963,8 +983,6 @@ impl AgentsState {
             "mode": st.room_mode.get_untracked(),
             "auto_merge": st.room_auto_merge.get_untracked(),
         });
-        st.busy.set(true);
-        st.clear_feedback();
         spawn(async move {
             let res = crate::api_post_authed::<Room>(&format!("{API}/rooms"), &body).await;
             st.busy.set(false);
@@ -990,6 +1008,9 @@ impl AgentsState {
         let Some(room_id) = st.selected_room.get_untracked() else {
             return;
         };
+        if !st.begin_action() {
+            return;
+        }
         let budget: i64 = st.member_budget.get_untracked().parse().unwrap_or(0);
         let body = json!({
             "display_name": st.member_name.get_untracked(),
@@ -1000,8 +1021,6 @@ impl AgentsState {
             "is_leader": st.member_leader.get_untracked(),
             "budget_tokens": budget,
         });
-        st.busy.set(true);
-        st.clear_feedback();
         spawn(async move {
             let res =
                 crate::api_post_authed::<Member>(&format!("{API}/rooms/{room_id}/members"), &body)
@@ -1029,29 +1048,19 @@ impl AgentsState {
         let Some(room_id) = st.selected_room.get_untracked() else {
             return;
         };
+        if !st.begin_action() {
+            return;
+        }
         spawn(async move {
-            match crate::api_patch_authed::<Member>(
+            let result = crate::api_patch_authed::<Member>(
                 &format!("{API}/rooms/{room_id}/members/{member_id}"),
                 &json!({"status": status}),
             )
-            .await
-            {
-                Ok(_) => st.load_room_inner().await,
-                Err(err) => st.set_error(err),
-            }
-        });
-    }
-
-    fn remove_member(self, member_id: i64) {
-        let st = self;
-        let Some(room_id) = st.selected_room.get_untracked() else {
-            return;
-        };
-        spawn(async move {
-            match crate::api_delete_ok_authed(&format!("{API}/rooms/{room_id}/members/{member_id}"))
-                .await
-            {
-                Ok(()) => {
+            .await;
+            st.busy.set(false);
+            match result {
+                Ok(_) => {
+                    st.toast.set(Some(t!("platform5_agent_member_updated")));
                     st.load_room_inner().await;
                 }
                 Err(err) => st.set_error(err),
@@ -1070,32 +1079,22 @@ impl AgentsState {
             st.set_error(nsh_core::t!("agents_ui.error_lock_fields").to_string());
             return;
         }
+        if !st.begin_action() {
+            return;
+        }
         spawn(async move {
-            match crate::api_post_authed::<LockRow>(
+            let result = crate::api_post_authed::<LockRow>(
                 &format!("{API}/rooms/{room_id}/locks"),
                 &json!({"member_id": member_id, "path_glob": glob}),
             )
-            .await
-            {
+            .await;
+            st.busy.set(false);
+            match result {
                 Ok(_) => {
+                    st.toast.set(Some(t!("platform5_agent_lock_claimed")));
                     st.lock_glob.set(String::new());
                     st.load_room_inner().await;
                 }
-                Err(err) => st.set_error(err),
-            }
-        });
-    }
-
-    fn delete_lock(self, lock_id: i64) {
-        let st = self;
-        let Some(room_id) = st.selected_room.get_untracked() else {
-            return;
-        };
-        spawn(async move {
-            match crate::api_delete_ok_authed(&format!("{API}/rooms/{room_id}/locks/{lock_id}"))
-                .await
-            {
-                Ok(()) => st.load_room_inner().await,
                 Err(err) => st.set_error(err),
             }
         });
@@ -1107,17 +1106,19 @@ impl AgentsState {
             return;
         };
         let content = st.memory_content.get_untracked();
-        if content.trim().is_empty() {
+        if content.trim().is_empty() || !st.begin_action() {
             return;
         }
         spawn(async move {
-            match crate::api_post_authed::<MemoryRow>(
+            let result = crate::api_post_authed::<MemoryRow>(
                 &format!("{API}/rooms/{room_id}/memory"),
                 &json!({"kind": st.memory_kind.get_untracked(), "content": content}),
             )
-            .await
-            {
+            .await;
+            st.busy.set(false);
+            match result {
                 Ok(_) => {
+                    st.toast.set(Some(t!("platform5_agent_memory_added")));
                     st.memory_content.set(String::new());
                     st.load_room_inner().await;
                 }
@@ -1140,8 +1141,11 @@ impl AgentsState {
                         return;
                     }
                     st.handoff_text.set(data.context);
-                    st.handoff_meta
-                        .set(format!("{} / {} bytes", data.bytes, data.limit));
+                    st.handoff_meta.set(format!(
+                        "{} / {}",
+                        fmt_bytes(data.bytes as u64),
+                        fmt_bytes(data.limit as u64)
+                    ));
                     st.modal.set(Some(ModalKind::Handoff));
                 }
                 Err(err) => st.set_error(err),
@@ -1191,7 +1195,7 @@ pub fn agents_subpage(sub: AgentSubpage) -> impl IntoElement {
                 .gap(px(12.0))
                 .child(subpage_toolbar(state, sub))
                 .child(when(
-                    move || error.get().is_some(),
+                    move || state.modal.with(Option::is_none) && error.with(Option::is_some),
                     move || {
                         inline_alert(
                             move || error.get().map(|e| e.to_string()).unwrap_or_default(),
@@ -1211,6 +1215,10 @@ pub fn agents_subpage(sub: AgentSubpage) -> impl IntoElement {
                 .child(when(
                     move || loading.get(),
                     || loading_state("正在读取工作台数据…"),
+                ))
+                .child(when(
+                    move || state.busy.get() && state.modal.with(Option::is_none),
+                    || status_badge(t!("infra4_processing"), || Tone::Info),
                 ))
                 .child(when(
                     move || !loading.get() && !enabled.get() && sub != AgentSubpage::Settings,
@@ -1802,8 +1810,14 @@ fn room_controls(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> 
                         ))
                         .child(button_danger_outline(
                             nsh_core::t!("agents_ui.delete_room"),
-                            || false,
-                            move || st_delete.modal.set(Some(ModalKind::DeleteRoom)),
+                            move || st_busy.busy.get() || detail.with(Option::is_none),
+                            move || {
+                                if let Some(id) = detail
+                                    .with_untracked(|data| data.as_ref().map(|data| data.room.id))
+                                {
+                                    st_delete.open_confirmation(RoomAction::DeleteRoom(id));
+                                }
+                            },
                         )),
                 ),
         )
@@ -1826,12 +1840,12 @@ fn room_controls(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> 
                             .child(filter_chip(
                                 nsh_core::t!("agents_ui.mode_p2p").to_string(),
                                 move || detail.get().is_some_and(|d| d.room.mode == "p2p"),
-                                move || st_p2p.update_room_mode("p2p".to_string()),
+                                move || st_p2p.update_room(json!({"mode": "p2p"})),
                             ))
                             .child(filter_chip(
                                 nsh_core::t!("agents_ui.mode_leader").to_string(),
                                 move || detail.get().is_some_and(|d| d.room.mode == "leader"),
-                                move || st_leader.update_room_mode("leader".to_string()),
+                                move || st_leader.update_room(json!({"mode": "leader"})),
                             ))
                     },
                 ))
@@ -1843,7 +1857,7 @@ fn room_controls(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> 
                             .get_untracked()
                             .map(|d| d.room.auto_merge)
                             .unwrap_or(true);
-                        st_auto.update_room_auto_merge(next);
+                        st_auto.update_room(json!({"auto_merge": next}));
                     },
                 )),
         )
@@ -1882,6 +1896,7 @@ fn member_strip(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> V
                         let status = m.status.clone();
                         let tone = member_tone(&status);
                         let mid = m.id;
+                        let room = m.room_id;
                         view()
                             .flex_row()
                             .items_center()
@@ -1902,17 +1917,14 @@ fn member_strip(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> V
                             )
                             .child(when(move || status == "running", {
                                 move || {
-                                    button()
-                                        .h(px(20.0))
-                                        .px(px(6.0))
-                                        .rounded(px(4.0))
-                                        .bg(move || theme().destructive)
-                                        .on_press(move || st_stop.interrupt(mid))
-                                        .child(
-                                            text(nsh_core::t!("agents_ui.interrupt"))
-                                                .text_size(px(10.0))
-                                                .text_color(move || theme().primary_foreground),
-                                        )
+                                    button_danger_outline(
+                                        t!("agents_ui.interrupt"),
+                                        move || st_stop.busy.get(),
+                                        move || {
+                                            st_stop
+                                                .open_confirmation(RoomAction::Interrupt(room, mid))
+                                        },
+                                    )
                                 }
                             }))
                             .into_element()
@@ -1980,13 +1992,18 @@ fn composer(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> View 
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(view().flex_1().min_w(px(120.0)).child(text_field(
-                    nsh_core::t!("agents_ui.composer_placeholder").to_string(),
-                    input,
-                    move |v| {
-                        st_input.input.set(v);
-                    },
-                )))
+                .child(
+                    view().flex_1().min_w(px(120.0)).child(
+                        text_field(
+                            nsh_core::t!("agents_ui.composer_placeholder").to_string(),
+                            input,
+                            move |v| {
+                                st_input.input.set(v);
+                            },
+                        )
+                        .on_submit(move |_: &str| st_send.send_message()),
+                    ),
+                )
                 .child(button_primary_state(
                     nsh_core::t!("agents_ui.send"),
                     move || busy.get() || input.get().trim().is_empty(),
@@ -2065,6 +2082,7 @@ fn member_seat(st: AgentsState, m: Member) -> View {
     let st_remove = st;
     let st_disable = st;
     let mid = m.id;
+    let room = m.room_id;
     let disabled = m.status == "disabled";
     let next_status: &'static str = if disabled { "idle" } else { "disabled" };
     let leader = m.is_leader;
@@ -2138,13 +2156,13 @@ fn member_seat(st: AgentsState, m: Member) -> View {
                     } else {
                         nsh_core::t!("agents_ui.disable_member")
                     },
-                    || false,
+                    move || st_disable.busy.get(),
                     move || st_disable.set_member_status(mid, next_status),
                 ))
                 .child(button_danger_outline(
                     nsh_core::t!("agents_ui.remove_member"),
-                    || false,
-                    move || st_remove.remove_member(mid),
+                    move || st_remove.busy.get(),
+                    move || st_remove.open_confirmation(RoomAction::RemoveMember(room, mid)),
                 )),
         )
 }
@@ -2192,6 +2210,7 @@ fn locks_card(state: AgentsState) -> View {
                         let st_del = st;
                         let owner_name = owner(l.member_id);
                         let lid = l.id;
+                        let room = l.room_id;
                         view()
                             .w_full()
                             .flex_row()
@@ -2199,17 +2218,18 @@ fn locks_card(state: AgentsState) -> View {
                             .justify_between()
                             .gap(px(6.0))
                             .child(
-                                text(format!("{} · {}", l.path_glob.clone(), owner_name))
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground)
-                                    .tooltip(text(l.path_glob)),
+                                view()
+                                    .min_w(px(0.0))
+                                    .flex_col()
+                                    .child(copyable_value(l.path_glob, &t!("platform5_path")))
+                                    .child(td_muted(owner_name)),
                             )
                             .child(button_danger_outline(
                                 nsh_core::t!("agents_ui.remove"),
-                                || false,
-                                move || st_del.delete_lock(lid),
+                                move || st_del.busy.get(),
+                                move || {
+                                    st_del.open_confirmation(RoomAction::ReleaseLock(room, lid))
+                                },
                             ))
                             .into_element()
                     }))
@@ -2245,8 +2265,9 @@ fn locks_card(state: AgentsState) -> View {
                     lock_glob,
                     move |v| st_glob.lock_glob.set(v),
                 ))
-                .child(button_secondary(
-                    nsh_core::t!("agents_ui.claim_lock").to_string(),
+                .child(button_secondary_state(
+                    working_label(t!("agents_ui.claim_lock"), move || st_glob.busy.get()),
+                    move || st_glob.busy.get(),
                     move || st_glob.claim_lock(),
                 ))
         }))
@@ -2354,8 +2375,12 @@ fn memory_card(state: AgentsState) -> View {
                     memory_content,
                     move |v| st_content.memory_content.set(v),
                 ))
-                .child(button_secondary(
-                    nsh_core::t!("agents_ui.add_memory").to_string(),
+                .child(button_secondary_state(
+                    working_label(t!("agents_ui.add_memory"), move || st_content.busy.get()),
+                    move || {
+                        st_content.busy.get()
+                            || memory_content.with(|content| content.trim().is_empty())
+                    },
                     move || st_content.add_memory(),
                 )),
         )
@@ -2755,17 +2780,19 @@ fn repos_view(state: AgentsState) -> View {
                                     )
                                     .child(td_muted(format!("#{}", repo.id))),
                             )
-                            .child(
-                                kv_row("路径".to_string(), repo.root.clone())
-                                    .tooltip(text(repo.root.clone())),
-                            )
-                            .child(
-                                kv_row(
-                                    nsh_core::t!("agents_ui.field_worktree_root").to_string(),
-                                    repo.worktree_root.clone(),
-                                )
-                                .tooltip(text(repo.worktree_root.clone())),
-                            )
+                            .child(field_group(
+                                t!("agents_ui.field_repo_root"),
+                                copyable_value(repo.root, &t!("agents_ui.field_repo_root")),
+                                None,
+                            ))
+                            .child(field_group(
+                                t!("agents_ui.field_worktree_root"),
+                                copyable_value(
+                                    repo.worktree_root,
+                                    &t!("agents_ui.field_worktree_root"),
+                                ),
+                                None,
+                            ))
                             .child(
                                 kv_row("默认分支".to_string(), branch).tooltip(text(branch_hint)),
                             )
@@ -3060,7 +3087,7 @@ fn render_modals(state: AgentsState) -> impl IntoElement {
             Some(ModalKind::AddMember) => add_member_modal(state).into_element(),
             Some(ModalKind::Handoff) => handoff_modal(state).into_element(),
             Some(ModalKind::Review(id)) => review_modal(state, id).into_element(),
-            Some(ModalKind::DeleteRoom) => confirm_delete_room_modal(state).into_element(),
+            Some(ModalKind::Confirm(action)) => room_action_modal(state, action).into_element(),
             None => view().into_element(),
         },
     ))
@@ -3069,6 +3096,7 @@ fn render_modals(state: AgentsState) -> impl IntoElement {
 fn close_fn(state: AgentsState) -> Rc<dyn Fn()> {
     Rc::new(move || {
         if !state.busy.get_untracked() {
+            state.error.set(None);
             state.modal.set(None);
         }
     })
@@ -3076,6 +3104,7 @@ fn close_fn(state: AgentsState) -> Rc<dyn Fn()> {
 
 fn new_repo_modal(state: AgentsState) -> impl IntoElement {
     let on_close = close_fn(state);
+    let cancel = on_close.clone();
     let st_save = state;
     let busy = state.busy;
     let body = view()
@@ -3134,12 +3163,13 @@ fn new_repo_modal(state: AgentsState) -> impl IntoElement {
                     .justify_end()
                     .items_center()
                     .gap(px(8.0))
-                    .child(button_secondary(
-                        nsh_core::t!("common.cancel").to_string(),
-                        move || st_save.modal.set(None),
+                    .child(button_secondary_state(
+                        t!("common.cancel"),
+                        move || busy.get(),
+                        move || cancel(),
                     ))
                     .child(button_primary_state(
-                        nsh_core::t!("agents_ui.save"),
+                        working_label(t!("agents_ui.save"), move || busy.get()),
                         move || {
                             busy.get()
                                 || state.repo_name.with(|v| v.trim().is_empty())
@@ -3153,6 +3183,7 @@ fn new_repo_modal(state: AgentsState) -> impl IntoElement {
 
 fn new_room_modal(state: AgentsState) -> impl IntoElement {
     let on_close = close_fn(state);
+    let cancel = on_close.clone();
     let st_save = state;
     let busy = state.busy;
     let repo_ids: Vec<String> = state
@@ -3255,12 +3286,13 @@ fn new_room_modal(state: AgentsState) -> impl IntoElement {
                     .justify_end()
                     .items_center()
                     .gap(px(8.0))
-                    .child(button_secondary(
-                        nsh_core::t!("common.cancel").to_string(),
-                        move || st_save.modal.set(None),
+                    .child(button_secondary_state(
+                        t!("common.cancel"),
+                        move || busy.get(),
+                        move || cancel(),
                     ))
                     .child(button_primary_state(
-                        nsh_core::t!("agents_ui.save"),
+                        working_label(t!("agents_ui.save"), move || busy.get()),
                         move || {
                             busy.get() || no_repo || state.room_name.with(|v| v.trim().is_empty())
                         },
@@ -3272,6 +3304,7 @@ fn new_room_modal(state: AgentsState) -> impl IntoElement {
 
 fn add_member_modal(state: AgentsState) -> impl IntoElement {
     let on_close = close_fn(state);
+    let cancel = on_close.clone();
     let st_save = state;
     let busy = state.busy;
     let adapters: Vec<SelectItem> = state
@@ -3425,12 +3458,13 @@ fn add_member_modal(state: AgentsState) -> impl IntoElement {
                     .justify_end()
                     .items_center()
                     .gap(px(8.0))
-                    .child(button_secondary(
-                        nsh_core::t!("common.cancel").to_string(),
-                        move || st_save.modal.set(None),
+                    .child(button_secondary_state(
+                        t!("common.cancel"),
+                        move || busy.get(),
+                        move || cancel(),
                     ))
                     .child(button_primary_state(
-                        nsh_core::t!("agents_ui.save"),
+                        working_label(t!("agents_ui.save"), move || busy.get()),
                         move || {
                             busy.get()
                                 || !has_provider
@@ -3519,81 +3553,102 @@ fn review_modal(state: AgentsState, id: i64) -> impl IntoElement {
                 .get()
                 .map(|err| inline_alert(err, || Tone::Danger))
         }));
-    let footer = view().child(when(
-        move || job().is_some_and(|j| j.status == "awaiting_approval"),
-        move || {
-            view()
-                .flex_row()
-                .gap(px(8.0))
-                .child(button_danger_outline(
-                    nsh_core::t!("agents_ui.reject"),
-                    move || state.busy.get() || state.review_reason.get().trim().is_empty(),
-                    move || state.merge_action(id, "reject"),
-                ))
-                .child(button_primary_state(
-                    nsh_core::t!("agents_ui.approve"),
-                    move || state.busy.get(),
-                    move || state.merge_action(id, "approve"),
-                ))
-        },
-    ));
+    let close = close_fn(state);
+    let cancel = close.clone();
+    let footer = crate::ui_layout::action_group()
+        .child(button_secondary_state(
+            t!("common.cancel"),
+            move || state.busy.get(),
+            move || cancel(),
+        ))
+        .child(when(
+            move || job().is_some_and(|j| j.status == "awaiting_approval"),
+            move || {
+                view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(button_danger_outline(
+                        nsh_core::t!("agents_ui.reject"),
+                        move || state.busy.get() || state.review_reason.get().trim().is_empty(),
+                        move || state.merge_action(id, "reject"),
+                    ))
+                    .child(danger_confirmation(
+                        t!("agents_ui.approve"),
+                        move || state.busy.get(),
+                        move || state.merge_action(id, "approve"),
+                    ))
+            },
+        ));
     modal_frame(
-        ModalFrame::new(
-            nsh_core::t!("agents_ui.review_job"),
-            640.0,
-            close_fn(state),
-            body,
-        )
-        .subtitle("批准后先运行门禁，通过后才执行合并；驳回需填写原因。")
-        .footer(footer),
+        ModalFrame::new(nsh_core::t!("agents_ui.review_job"), 640.0, close, body)
+            .subtitle("批准后先运行门禁，通过后才执行合并；驳回需填写原因。")
+            .footer(footer),
     )
 }
 
-fn confirm_delete_room_modal(state: AgentsState) -> impl IntoElement {
-    let on_close = close_fn(state);
-    let st_delete = state;
-    let busy = state.busy;
-    let room_name = state
-        .detail
-        .with(|d| d.as_ref().map(|d| room_title(&d.room)).unwrap_or_default());
+fn room_action_modal(state: AgentsState, action: RoomAction) -> impl IntoElement {
+    let close = close_fn(state);
+    let cancel = close.clone();
+    let busy = move || state.busy.get();
+    let (title, scope) = state.detail.with_untracked(|detail| match action {
+        RoomAction::DeleteRoom(id) => {
+            let room = detail
+                .as_ref()
+                .filter(|detail| detail.room.id == id)
+                .map_or_else(|| format!("#{id}"), |detail| room_title(&detail.room));
+            (
+                t!("agents_ui.delete_room"),
+                t!("platform5_agent_delete_room_scope", room = room),
+            )
+        }
+        RoomAction::RemoveMember(room, member) | RoomAction::Interrupt(room, member) => {
+            let name = detail
+                .as_ref()
+                .filter(|detail| detail.room.id == room)
+                .and_then(|detail| detail.members.iter().find(|item| item.id == member))
+                .map_or_else(|| format!("#{member}"), |item| item.display_name.clone());
+            if matches!(action, RoomAction::Interrupt(..)) {
+                (
+                    t!("agents_ui.interrupt"),
+                    t!("platform5_agent_interrupt_scope", member = name),
+                )
+            } else {
+                (
+                    t!("agents_ui.remove_member"),
+                    t!("platform5_agent_remove_member_scope", member = name),
+                )
+            }
+        }
+        RoomAction::ReleaseLock(room, lock) => {
+            let path = detail
+                .as_ref()
+                .filter(|detail| detail.room.id == room)
+                .and_then(|detail| detail.locks.iter().find(|item| item.id == lock))
+                .map_or_else(|| format!("#{lock}"), |item| item.path_glob.clone());
+            (
+                t!("platform5_agent_release_lock"),
+                t!("platform5_agent_release_lock_scope", path = path),
+            )
+        }
+    });
     let body = view()
         .w_full()
-        .min_w(px(0.0))
         .flex_col()
         .gap(px(8.0))
-        .child(
-            text(nsh_core::t!("agents_ui.delete_room_confirm", room = room_name).to_string())
-                .w_full()
-                .min_w(px(0.0))
-                .text_size(px(12.5))
-                .text_color(move || theme().foreground),
-        )
+        .child(inline_alert(scope, || Tone::Danger))
         .child(dynamic(move || {
-            state
-                .error
-                .get()
-                .map(|err| inline_alert(SharedString::from(err), || Tone::Danger))
+            state.error.get().map(crate::ui_layout::error_state)
         }));
-    modal_frame(
-        ModalFrame::new(nsh_core::t!("agents_ui.delete_room"), 460.0, on_close, body)
-            .subtitle("此操作不可恢复，请确认房间名称。")
-            .footer(
-                view()
-                    .flex_row()
-                    .justify_end()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(button_secondary(
-                        nsh_core::t!("common.cancel").to_string(),
-                        move || st_delete.modal.set(None),
-                    ))
-                    .child(button_danger_outline(
-                        nsh_core::t!("agents_ui.delete_room"),
-                        move || busy.get(),
-                        move || st_delete.delete_room(),
-                    )),
-            ),
-    )
+    let footer = crate::ui_layout::action_group()
+        .child(button_secondary_state(
+            t!("common.cancel"),
+            busy,
+            move || cancel(),
+        ))
+        .child(danger_confirmation(title.clone(), busy, move || {
+            state.confirm_room_action(action)
+        }));
+    modal_frame(ModalFrame::new(title, 460.0, close, body).footer(footer))
 }
 
 fn handoff_modal(state: AgentsState) -> impl IntoElement {

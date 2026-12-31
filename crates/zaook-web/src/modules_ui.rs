@@ -12,6 +12,7 @@ use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::hub_ui::{copyable_value, danger_confirmation, working_label};
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary, button_primary_state,
     button_secondary, button_secondary_state, card, filter_chip, inline_alert, kv_row, modal,
@@ -88,6 +89,8 @@ struct ModulesInner {
     search: Signal<String>,
     category: Signal<&'static str>,
     detail_id: Signal<Option<String>>,
+    disable_id: Signal<Option<String>>,
+    disable_error: Signal<Option<String>>,
     seq: Signal<u64>,
 }
 
@@ -110,6 +113,8 @@ impl ModulesState {
                 search: signal(String::new()),
                 category: signal(""),
                 detail_id: signal(None),
+                disable_id: signal(None),
+                disable_error: signal(None),
                 seq: signal(0),
             }),
         }
@@ -128,6 +133,8 @@ impl ModulesState {
         i.search.set(String::new());
         i.category.set("");
         i.detail_id.set(None);
+        i.disable_id.set(None);
+        i.disable_error.set(None);
     }
 
     pub fn load(&self) {
@@ -342,8 +349,14 @@ impl ModulesState {
         self.set_busy(&id, true);
         self.inner.error.set(None);
         self.inner.notice.set(None);
+        self.inner.disable_error.set(None);
 
         let state = self.clone();
+        let error = if enable {
+            self.inner.error
+        } else {
+            self.inner.disable_error
+        };
         let op = if enable { "enable" } else { "disable" };
         let path = format!("/api/v1/modules/{}/{op}", encode_segment(&id));
         let token = crate::session_token();
@@ -365,13 +378,13 @@ impl ModulesState {
                             t!("modules_ui.notice_disabled", name = name)
                         };
                         state.inner.notice.set(Some(msg));
+                        if !enable {
+                            state.inner.disable_id.set(None);
+                        }
                     }
-                    Err(_) => state
-                        .inner
-                        .error
-                        .set(Some(decode_mapped_error(status, &body))),
+                    Err(_) => error.set(Some(decode_mapped_error(status, &body))),
                 },
-                Err(e) => state.inner.error.set(Some(e)),
+                Err(e) => error.set(Some(e)),
             }
         });
     }
@@ -545,6 +558,8 @@ fn detail_modal(state: ModulesState, mod_id: String) -> impl IntoElement {
     let draft: Signal<SharedString> = signal(pretty_config(&initial.config));
     let dirty: Signal<bool> = signal(false);
     let busy: Signal<bool> = signal(false);
+    let loading = signal(true);
+    let disabled = move || loading.get() || busy.get();
     let modal_error: Signal<Option<String>> = signal(None);
     let modal_notice: Signal<Option<String>> = signal(None);
 
@@ -559,13 +574,14 @@ fn detail_modal(state: ModulesState, mod_id: String) -> impl IntoElement {
         let csrf = crate::session_csrf();
         crate::spawn_root(owner, async move {
             let path = format!("/api/v1/modules/{}", encode_segment(&fetch_id));
-            if let Ok((status, body)) =
-                crate::api_send("GET", &path, None, token.as_deref(), csrf.as_deref()).await
-            {
-                if detail_id.get_untracked().as_deref() != Some(fetch_id.as_str()) {
-                    return;
-                }
-                match crate::decode_api::<ModuleView>(status, &body) {
+            let result =
+                crate::api_send("GET", &path, None, token.as_deref(), csrf.as_deref()).await;
+            if detail_id.get_untracked().as_deref() != Some(fetch_id.as_str()) {
+                return;
+            }
+            loading.set(false);
+            match result {
+                Ok((status, body)) => match crate::decode_api::<ModuleView>(status, &body) {
                     Ok(updated) => {
                         if !dirty.get_untracked() {
                             draft.set(pretty_config(&updated.config));
@@ -574,14 +590,17 @@ fn detail_modal(state: ModulesState, mod_id: String) -> impl IntoElement {
                         state_fetch.upsert_module(updated);
                     }
                     Err(_) => modal_error.set(Some(decode_mapped_error(status, &body))),
-                }
+                },
+                Err(message) => modal_error.set(Some(message)),
             }
         });
     }
 
-    let close_top = move || detail_id.set(None);
-    let close_bottom = move || detail_id.set(None);
-    let close_backdrop = move || detail_id.set(None);
+    let close = move || {
+        if !busy.get_untracked() {
+            detail_id.set(None);
+        }
+    };
 
     let save = {
         let state_save = state.clone();
@@ -750,7 +769,11 @@ fn detail_modal(state: ModulesState, mod_id: String) -> impl IntoElement {
                             || status_badge(t!("modules_ui.badge_core"), || Tone::Info),
                         )),
                 )
-                .child(button_secondary(t!("modules_ui.close"), close_top)),
+                .child(button_secondary_state(
+                    t!("modules_ui.close"),
+                    move || busy.get(),
+                    close,
+                )),
         )
         .child(
             scroll()
@@ -765,6 +788,10 @@ fn detail_modal(state: ModulesState, mod_id: String) -> impl IntoElement {
                         .flex_col()
                         .gap(px(12.0))
                         .p(px(20.0))
+                        .child(when(
+                            move || loading.get(),
+                            || loading_state(t!("common.loading")),
+                        ))
                         .child(
                             view()
                                 .w_full()
@@ -863,7 +890,7 @@ fn detail_modal(state: ModulesState, mod_id: String) -> impl IntoElement {
                                                 .auto_focus(false)
                                                 .line_numbers(true)
                                                 .soft_wrap(false)
-                                                .read_only(move || busy.get())
+                                                .read_only(disabled)
                                                 .value(move || draft.get())
                                                 .on_change(move |v: &SharedString| {
                                                     draft.set(v.clone());
@@ -906,28 +933,28 @@ fn detail_modal(state: ModulesState, mod_id: String) -> impl IntoElement {
                 .border_color(move || theme().border)
                 .child(button_secondary_state(
                     t!("modules_ui.btn_check"),
-                    move || busy.get(),
+                    disabled,
                     check,
                 ))
                 .child(button_secondary_state(
                     t!("modules_ui.close"),
                     move || busy.get(),
-                    close_bottom,
+                    close,
                 ))
                 .child(button_primary_state(
                     move || {
                         if busy.get() {
-                            t!("modules_ui.saving")
+                            t!("infra4_processing")
                         } else {
                             t!("modules_ui.btn_save_config")
                         }
                     },
-                    move || busy.get(),
+                    disabled,
                     save,
                 )),
         );
 
-    modal(720.0, content, close_backdrop)
+    modal(720.0, content, close)
 }
 
 // ---------------------------------------------------------------------------
@@ -940,13 +967,14 @@ fn module_card(state: ModulesState, item: ReadSignal<ModuleView>) -> impl IntoEl
     let detail_id_sig = state.inner.detail_id;
 
     let state_enable = state.clone();
-    let state_disable = state.clone();
+    let disable_id = state.inner.disable_id;
+    let disable_error = state.inner.disable_error;
     let state_check = state.clone();
 
     let id_enable = mod_id.clone();
     let id_disable = mod_id.clone();
     let id_check = mod_id.clone();
-    let id_detail = mod_id;
+    let id_detail = mod_id.clone();
 
     let is_busy = move || item.with(|m| busy_ids.with(|set| set.contains(&m.id)));
 
@@ -978,11 +1006,7 @@ fn module_card(state: ModulesState, item: ReadSignal<ModuleView>) -> impl IntoEl
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || theme().card_foreground),
                         )
-                        .child(
-                            text(move || item.get().id)
-                                .text_size(px(12.0))
-                                .text_color(move || theme().muted_foreground),
-                        )
+                        .child(copyable_value(mod_id, &t!("platform5_id")))
                         .child(status_badge(
                             move || format!("v{}", item.get().version),
                             || Tone::Muted,
@@ -1107,10 +1131,10 @@ fn module_card(state: ModulesState, item: ReadSignal<ModuleView>) -> impl IntoEl
                         !m.core && m.enabled
                     },
                     move || {
-                        let s = state_disable.clone();
                         let id = id_disable.clone();
                         button_danger_outline(t!("modules_ui.btn_disable"), is_busy, move || {
-                            s.toggle_module(id.clone(), false)
+                            disable_error.set(None);
+                            disable_id.set(Some(id.clone()));
                         })
                     },
                 ))
@@ -1147,8 +1171,62 @@ fn module_card(state: ModulesState, item: ReadSignal<ModuleView>) -> impl IntoEl
                     )
                     .h(px(30.0))
                     .px(px(10.0))
-                }),
+                })
+                .child(when(is_busy, || {
+                    status_badge(t!("infra4_processing"), || Tone::Info)
+                })),
         )
+}
+
+fn disable_modal(state: ModulesState, id: String) -> impl IntoElement {
+    let target = state.inner.disable_id;
+    let busy_ids = state.inner.busy_ids;
+    let error = state.inner.disable_error;
+    let name = state.inner.items.with_untracked(|items| {
+        items
+            .iter()
+            .find(|item| item.id == id)
+            .map_or_else(|| id.clone(), |item| item.name.clone())
+    });
+    let busy = move || {
+        target.with(|target| {
+            target
+                .as_ref()
+                .is_some_and(|id| busy_ids.with(|ids| ids.contains(id)))
+        })
+    };
+    let close = move || {
+        if !busy() {
+            target.set(None);
+        }
+    };
+    let body = view()
+        .w_full()
+        .flex_col()
+        .gap(px(8.0))
+        .child(inline_alert(
+            t!("platform5_module_disable_scope", name = name),
+            || Tone::Danger,
+        ))
+        .child(dynamic(move || {
+            error.get().map(crate::ui_layout::error_state)
+        }));
+    let footer = crate::ui_layout::action_group()
+        .child(button_secondary_state(t!("common.cancel"), busy, close))
+        .child(danger_confirmation(
+            t!("modules_ui.btn_disable"),
+            busy,
+            move || state.toggle_module(id.clone(), false),
+        ));
+    modal_frame(
+        ModalFrame::new(
+            t!("platform5_module_disable_title"),
+            440.0,
+            Rc::new(close),
+            body,
+        )
+        .footer(footer),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1431,6 +1509,7 @@ pub fn modules_page(state: ModulesState) -> impl IntoElement {
     let empty_refresh = state.clone();
     let list_state = state.clone();
     let modal_state = state.clone();
+    let disable_id = state.inner.disable_id;
 
     let filtered_items = move || {
         let q = search.get().trim().to_ascii_lowercase();
@@ -1522,7 +1601,7 @@ pub fn modules_page(state: ModulesState) -> impl IntoElement {
                 .child(crate::ui_layout::toolbar(
                     summary,
                     crate::ui_layout::action_group().child(button_secondary_state(
-                        t!("common.refresh"),
+                        working_label(t!("common.refresh"), move || loading.get()),
                         move || loading.get(),
                         move || refresh_state.load(),
                     )),
@@ -1626,6 +1705,9 @@ pub fn modules_page(state: ModulesState) -> impl IntoElement {
             detail_id
                 .get()
                 .map(|id| detail_modal(modal_state.clone(), id))
+        }))
+        .child(dynamic(move || {
+            disable_id.get().map(|id| disable_modal(state.clone(), id))
         }))
 }
 
