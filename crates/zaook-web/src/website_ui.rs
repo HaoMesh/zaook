@@ -207,7 +207,7 @@ impl WebsiteEditor {
                 None,
                 String::new(),
                 String::new(),
-                normalize_kind(create_kind).to_string(),
+                create_kind.to_string(),
                 String::new(),
                 String::new(),
                 "80".to_string(),
@@ -1759,6 +1759,7 @@ mod tests {
             let item = state.editor.get_untracked().unwrap();
             assert_eq!(item.kind, "static");
             let ed = WebsiteEditor::new(None, &item.kind);
+            assert_eq!(ed.kind.get_untracked(), "static");
             ed.kind.set("php".into());
             assert!(ed.payload().is_err(), "php requires php_fpm");
             ed.name.set("blog".into());
