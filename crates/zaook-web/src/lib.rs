@@ -1223,19 +1223,10 @@ fn topbar(
         .child(when(
             move || !compact.get(),
             move || {
-                view()
-                    .flex_none()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(999.0))
-                    .bg(move || theme().muted.opacity(0.75))
-                    .child(
-                        text(move || {
-                            latest.with(|s| desktop_ui::topbar::metrics_label(s.as_ref(), true))
-                        })
-                        .text_size(px(11.0))
-                        .text_color(move || theme().foreground),
-                    )
+                status_badge(
+                    move || latest.with(|s| desktop_ui::topbar::metrics_label(s.as_ref(), true)),
+                    move || latest.with(|s| crate::ui::metrics_tone(s.as_ref())),
+                )
             },
         ))
         .child(when(

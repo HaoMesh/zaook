@@ -72,7 +72,7 @@ pub fn tone_dot(tone: impl Fn() -> Tone + Copy + 'static) -> View {
         .bg(move || tone_fg(tone()))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Tone {
     Success,
@@ -938,6 +938,30 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
     )
 }
 
+/// Semantic tone for the topbar load badge; high CPU/memory pressure surfaces a colored warning.
+pub fn metrics_tone(sample: Option<&crate::monitor::Sample>) -> Tone {
+    match sample {
+        Some(s) => metrics_tone_parts(s.cpu.usage_pct, s.memory.used_bytes, s.memory.total_bytes),
+        None => Tone::Muted,
+    }
+}
+
+fn metrics_tone_parts(cpu: Option<f64>, used: u64, total: u64) -> Tone {
+    let cpu = cpu.unwrap_or(0.0);
+    let mem_pct = if total > 0 {
+        used as f64 / total as f64 * 100.0
+    } else {
+        0.0
+    };
+    if cpu >= 85.0 || mem_pct >= 90.0 {
+        Tone::Danger
+    } else if cpu >= 65.0 || mem_pct >= 75.0 {
+        Tone::Warning
+    } else {
+        Tone::Success
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,5 +1167,15 @@ mod tests {
             )),
             "fixed 600x420 card"
         );
+    }
+
+    #[test]
+    fn metrics_tone_reflects_load() {
+        assert_eq!(metrics_tone(None), Tone::Muted);
+        assert_eq!(metrics_tone_parts(Some(12.0), 4, 10), Tone::Success);
+        assert_eq!(metrics_tone_parts(Some(70.0), 4, 10), Tone::Warning);
+        assert_eq!(metrics_tone_parts(Some(10.0), 8, 10), Tone::Warning);
+        assert_eq!(metrics_tone_parts(Some(90.0), 4, 10), Tone::Danger);
+        assert_eq!(metrics_tone_parts(Some(10.0), 10, 10), Tone::Danger);
     }
 }
