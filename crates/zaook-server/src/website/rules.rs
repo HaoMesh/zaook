@@ -206,6 +206,125 @@ impl Default for Waf {
     }
 }
 
+impl Waf {
+    pub(super) fn validate(&mut self) -> Result<(), AppError> {
+        self.level = self.level.trim().to_string();
+        if !matches!(self.level.as_str(), "normal" | "strict") {
+            return Err(invalid(
+                "website_waf_level",
+                "WAF 级别仅支持 normal 或 strict",
+            ));
+        }
+        if self.max_query_len != 0 && !(64..=8192).contains(&self.max_query_len) {
+            return Err(invalid(
+                "website_waf_query_len",
+                "查询串长度上限需为 0（不限制）或 64-8192",
+            ));
+        }
+        if self.max_header_kb != 0 && !(4..=64).contains(&self.max_header_kb) {
+            return Err(invalid(
+                "website_waf_header_kb",
+                "请求头缓冲区需为 0（不额外设置）或 4-64 KiB",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// First fixed WAF rule hit for a local preview request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WafHit {
+    pub status: u16,
+    pub rule: &'static str,
+}
+
+/// Evaluate the exact fixed rules rendered by `render_protection`, in Nginx
+/// `if` order, returning the first hit. Matching is ASCII case-insensitive;
+/// no real HTTP request is made and no user-supplied pattern is compiled.
+pub fn evaluate_waf(
+    waf: &Waf,
+    method: &str,
+    uri: &str,
+    query: &str,
+    user_agent: &str,
+) -> Option<WafHit> {
+    if !waf.enabled {
+        return None;
+    }
+    // Nginx matches `$request_uri`, which contains both path and query string.
+    let uri_lower = uri.to_ascii_lowercase();
+    let query_lower = query.to_ascii_lowercase();
+    const TRAVERSAL: [&str; 5] = ["..", ".%2e", "%2e%2e", "/etc/passwd", "/proc/self"];
+    if TRAVERSAL
+        .iter()
+        .any(|pattern| uri_lower.contains(pattern) || query_lower.contains(pattern))
+    {
+        return Some(WafHit {
+            status: 403,
+            rule: "path_traversal",
+        });
+    }
+    const INJECTION: [&str; 10] = [
+        "union select",
+        "union+select",
+        "unionselect",
+        "sleep(",
+        "benchmark(",
+        "<script",
+        "javascript:",
+        "into outfile",
+        "into+outfile",
+        "intooutfile",
+    ];
+    if INJECTION
+        .iter()
+        .any(|pattern| query_lower.contains(pattern))
+    {
+        return Some(WafHit {
+            status: 403,
+            rule: "injection",
+        });
+    }
+    if waf.level == "strict"
+        && !["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+            .iter()
+            .any(|allowed| method.eq_ignore_ascii_case(allowed))
+    {
+        return Some(WafHit {
+            status: 405,
+            rule: "method_not_allowed",
+        });
+    }
+    if waf.block_scanners {
+        let agent = user_agent.to_ascii_lowercase();
+        const SCANNERS: [&str; 10] = [
+            "sqlmap",
+            "nikto",
+            "masscan",
+            "acunetix",
+            "nessus",
+            "nmap",
+            "wpscan",
+            "dirbuster",
+            "gobuster",
+            "hydra",
+        ];
+        if SCANNERS.iter().any(|name| agent.contains(name)) {
+            return Some(WafHit {
+                status: 403,
+                rule: "scanner",
+            });
+        }
+    }
+    if waf.max_query_len > 0 && query.len() > usize::from(waf.max_query_len) {
+        return Some(WafHit {
+            status: 414,
+            rule: "query_too_long",
+        });
+    }
+    None
+}
+
 /// Standard security response headers; switches only apply while enabled.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -575,25 +694,7 @@ impl Settings {
         normalize_access(&mut self.access.allow)?;
         normalize_access(&mut self.access.deny)?;
         if self.waf.enabled {
-            self.waf.level = self.waf.level.trim().to_string();
-            if !matches!(self.waf.level.as_str(), "normal" | "strict") {
-                return Err(invalid(
-                    "website_waf_level",
-                    "WAF 级别仅支持 normal 或 strict",
-                ));
-            }
-            if self.waf.max_query_len != 0 && !(64..=8192).contains(&self.waf.max_query_len) {
-                return Err(invalid(
-                    "website_waf_query_len",
-                    "查询串长度上限需为 0（不限制）或 64-8192",
-                ));
-            }
-            if self.waf.max_header_kb != 0 && !(4..=64).contains(&self.waf.max_header_kb) {
-                return Err(invalid(
-                    "website_waf_header_kb",
-                    "请求头缓冲区需为 0（不额外设置）或 4-64 KiB",
-                ));
-            }
+            self.waf.validate()?;
         } else {
             self.waf = Waf::default();
         }
@@ -813,4 +914,207 @@ pub(super) fn render(out: &mut String, site: &Website, htpasswd_dir: &Path) {
         out.push_str("        try_files $uri $uri/ =404;\n");
     }
     out.push_str("    }\n");
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active_waf() -> Waf {
+        Waf {
+            enabled: true,
+            level: "strict".into(),
+            block_scanners: true,
+            max_query_len: 64,
+            max_header_kb: 0,
+        }
+    }
+
+    fn hit(status: u16, rule: &'static str) -> Option<WafHit> {
+        Some(WafHit { status, rule })
+    }
+
+    #[test]
+    fn disabled_waf_always_allows_every_probe() {
+        let waf = Waf::default();
+        for (method, uri, query, ua) in [
+            (
+                "PROPFIND",
+                "/../etc/passwd",
+                "union+select sleep(1)",
+                "sqlmap/1.7",
+            ),
+            (
+                "GET",
+                "/proc/self/environ",
+                "<script>alert(1)</script>",
+                "Nikto",
+            ),
+            ("GET", "/", &"a".repeat(4096), "Hydra"),
+        ] {
+            assert_eq!(evaluate_waf(&waf, method, uri, query, ua), None);
+        }
+    }
+
+    #[test]
+    fn path_traversal_and_injection_patterns_match_case_insensitively() {
+        let waf = Waf {
+            enabled: true,
+            ..Default::default()
+        };
+        for uri in [
+            "/../etc/shadow",
+            "/a/.%2e/b",
+            "/%2e%2e/config",
+            "/ETC/PASSWD",
+            "/proc/self/fd",
+        ] {
+            assert_eq!(
+                evaluate_waf(&waf, "GET", uri, "", ""),
+                hit(403, "path_traversal")
+            );
+        }
+        for query in [
+            "q=union select 1,2",
+            "q=UNION+SELECT+1",
+            "q=unionselect1",
+            "q=sleep(5)",
+            "q=BENCHMARK(1000000,MD5(1))",
+            "q=<script>alert(1)</script>",
+            "q=javascript:alert(1)",
+            "q=into outfile '/tmp/x'",
+            "q=INTO+OUTFILE+'/tmp/x'",
+        ] {
+            assert_eq!(
+                evaluate_waf(&waf, "GET", "/", query, ""),
+                hit(403, "injection")
+            );
+        }
+        assert_eq!(
+            evaluate_waf(&waf, "GET", "/blog/post?a=1", "q=hello", "Mozilla/5.0"),
+            None
+        );
+    }
+
+    #[test]
+    fn strict_method_scanner_and_query_length_rules_match() {
+        let mut waf = active_waf();
+        for method in ["GET", "head", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+            assert_eq!(evaluate_waf(&waf, method, "/", "", ""), None);
+        }
+        assert_eq!(
+            evaluate_waf(&waf, "PROPFIND", "/", "", ""),
+            hit(405, "method_not_allowed")
+        );
+        waf.level = "normal".into();
+        assert_eq!(evaluate_waf(&waf, "PROPFIND", "/", "", ""), None);
+        waf.level = "strict".into();
+
+        for agent in [
+            "sqlmap/1.7#stable",
+            "NIKTO/2.1.6",
+            "masscan",
+            "Acunetix",
+            "Nessus",
+            "Nmap Scripting Engine",
+            "WPScan v3",
+            "dirbuster",
+            "gobuster",
+            "hydra",
+        ] {
+            assert_eq!(
+                evaluate_waf(&waf, "GET", "/", "", agent),
+                hit(403, "scanner")
+            );
+        }
+        assert_eq!(evaluate_waf(&waf, "GET", "/", "", "curl/8.0"), None);
+        waf.block_scanners = false;
+        assert_eq!(evaluate_waf(&waf, "GET", "/", "", "sqlmap"), None);
+        waf.block_scanners = true;
+
+        assert_eq!(evaluate_waf(&waf, "GET", "/", &"a".repeat(64), ""), None);
+        assert_eq!(
+            evaluate_waf(&waf, "GET", "/", &"a".repeat(65), ""),
+            hit(414, "query_too_long")
+        );
+        waf.max_query_len = 0;
+        assert_eq!(evaluate_waf(&waf, "GET", "/", &"a".repeat(4096), ""), None);
+    }
+
+    #[test]
+    fn first_hit_follows_rendered_directive_order() {
+        let waf = active_waf();
+        assert_eq!(
+            evaluate_waf(&waf, "PROPFIND", "/etc/passwd", "union select", "sqlmap"),
+            hit(403, "path_traversal")
+        );
+        assert_eq!(
+            evaluate_waf(&waf, "PROPFIND", "/", "sleep(1)", "sqlmap"),
+            hit(403, "injection")
+        );
+        assert_eq!(
+            evaluate_waf(&waf, "PROPFIND", "/", "", "sqlmap"),
+            hit(405, "method_not_allowed")
+        );
+        assert_eq!(
+            evaluate_waf(&waf, "GET", "/", &"a".repeat(65), "sqlmap"),
+            hit(403, "scanner")
+        );
+    }
+
+    #[test]
+    fn evaluated_statuses_match_render_protection_directives() {
+        let waf = active_waf();
+        let mut out = String::new();
+        render_protection(&mut out, &waf, &SecHeaders::default());
+        let returns: Vec<&str> = out
+            .lines()
+            .filter_map(|line| line.split("return ").nth(1))
+            .map(|rest| rest.split_whitespace().next().unwrap_or(""))
+            .collect();
+        assert_eq!(returns, ["403;", "403;", "405;", "403;", "414;"]);
+        assert_eq!(
+            evaluate_waf(&waf, "GET", "/../x", "", "").unwrap().status,
+            403
+        );
+        assert_eq!(
+            evaluate_waf(&waf, "GET", "/", "union select", "")
+                .unwrap()
+                .status,
+            403
+        );
+        assert_eq!(
+            evaluate_waf(&waf, "TRACE", "/", "", "").unwrap().status,
+            405
+        );
+        assert_eq!(
+            evaluate_waf(&waf, "GET", "/", "", "gobuster")
+                .unwrap()
+                .status,
+            403
+        );
+        assert_eq!(
+            evaluate_waf(&waf, "GET", "/", &"x".repeat(65), "")
+                .unwrap()
+                .status,
+            414
+        );
+    }
+
+    #[test]
+    fn waf_validate_rejects_invalid_values() {
+        let mut waf = Waf {
+            level: " paranoid ".into(),
+            ..Default::default()
+        };
+        assert_eq!(waf.validate().unwrap_err().code(), "website_waf_level");
+        waf.level = "strict".into();
+        waf.max_query_len = 32;
+        assert_eq!(waf.validate().unwrap_err().code(), "website_waf_query_len");
+        waf.max_query_len = 0;
+        waf.max_header_kb = 128;
+        assert_eq!(waf.validate().unwrap_err().code(), "website_waf_header_kb");
+        waf.max_header_kb = 8;
+        assert!(waf.validate().is_ok());
+        assert_eq!(waf.level, "strict");
+    }
 }

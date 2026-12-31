@@ -1675,6 +1675,66 @@ mod tests {
     }
 
     #[test]
+    fn waf_self_test_card_and_blocked_badge_render_in_tall_modal() {
+        let size = Size::new(Points(1366.0), Points(3200.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<WebsiteSurface>(|| ()));
+        let mut mounted = core.commit().unwrap().items;
+        for (button, labels) in [
+            ("website.btn_edit", vec!["website.basic"]),
+            (
+                "website.config",
+                vec![
+                    "website.waf_title",
+                    "website.waf_test_title",
+                    "website.waf_test_method",
+                    "website.waf_test_uri",
+                    "website.waf_test_query",
+                    "website.waf_test_ua",
+                    "website.waf_test_btn",
+                ],
+            ),
+            ("website.logs", vec!["website.waf_blocked_hits"]),
+        ] {
+            let mut node = mounted
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Text { id, text, .. } if text.text.contains(button) => Some(*id),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {button}"));
+            while !core.listens(node, EventKind::Press) {
+                node = mounted
+                    .iter()
+                    .rev()
+                    .find_map(|item| match item {
+                        MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("no parent for {button}"));
+            }
+            core.component_event(node, EventKind::Press, &EventPayload::None);
+            let changes = core.commit().unwrap().items;
+            for label in labels {
+                assert!(
+                    changes.iter().any(|item| matches!(
+                        item,
+                        MountItem::Text { text, .. } if text.text.contains(label)
+                    )),
+                    "{label} after {button}"
+                );
+            }
+            mounted.extend(changes);
+        }
+    }
+
+    #[test]
     fn runtime_payload_validation_matches_server_contract() {
         crate::with_page_owner(|| {
             let item = WebsiteItem {
