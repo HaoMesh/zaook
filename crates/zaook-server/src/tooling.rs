@@ -138,6 +138,7 @@ const CONNECTOR_TOOLS: &[(&str, &[&str])] = &[
             "firewall.status.read",
             "metrics.read",
             "ports.list",
+            "process.detail.read",
             "processes.list",
             "service.logs.read",
             "service.restart",
@@ -307,6 +308,22 @@ fn tool_spec(id: &str) -> Option<ToolSpec> {
         });
     }
     let spec = match id {
+        "process.detail.read" => ToolSpec {
+            id: id.into(),
+            title: "进程详情".into(),
+            connector: "zaook_ops".into(),
+            description: "按 PID 读取单个进程的只读详情（名称、状态、线程、内存与 CPU 时间），不返回命令行、环境变量或打开的文件。".into(),
+            classification: "read".into(),
+            approval: "never".into(),
+            permission: "ops.read".into(),
+            parameters: vec![param(
+                "pid",
+                "integer",
+                true,
+                "目标进程 PID（正整数）",
+                &[],
+            )],
+        },
         "service.restart" => ToolSpec {
             id: id.into(),
             title: "重启服务".into(),
@@ -433,7 +450,8 @@ fn module_gate(id: &str) -> Option<&'static str> {
         "docker.usage.read" => Some("docker"),
         "firewall.status.read" => Some("firewall"),
         "ssh.status.read" => Some("ssh"),
-        "processes.list"
+        "process.detail.read"
+        | "processes.list"
         | "ports.list"
         | "services.list"
         | "services.dependencies.read"
@@ -620,12 +638,17 @@ pub(crate) async fn execute_read(
     state: &AppState,
     tool_id: &str,
     connection_ids: &[i64],
+    params: &Value,
 ) -> Result<ToolOutcome, AppError> {
     let spec =
         find(tool_id).ok_or_else(|| bad("invalid_tool", format!("工具不存在：{tool_id}")))?;
     authorize_read(&spec, |p| access.allows(p))?;
     require_enabled(access, &spec)?;
+    let params = validate_read_params(&spec, params)?;
 
+    if tool_id == "process.detail.read" {
+        return Ok(process_detail(&params));
+    }
     if crate::health_center::CHECKS.iter().any(|c| c.0 == tool_id) {
         return health_check(access, tool_id).await;
     }
@@ -667,6 +690,193 @@ async fn health_check(access: &Access, tool_id: &str) -> Result<ToolOutcome, App
         vec![format!("{}：{}｜{}", check.title, check.status, detail)],
         alert,
     ))
+}
+
+/// Validates public parameters for read-only tools. Values are normalized to
+/// trimmed strings because the bot UI transports every parameter as text.
+pub(crate) fn validate_read_params(spec: &ToolSpec, params: &Value) -> Result<Value, AppError> {
+    let obj = match params {
+        Value::Null => Map::new(),
+        Value::Object(map) => map.clone(),
+        _ => return Err(bad("invalid_tool_params", "工具参数必须为 JSON 对象")),
+    };
+    for key in obj.keys() {
+        if !spec.parameters.iter().any(|p| p.name == *key) {
+            return Err(bad("invalid_tool_params", format!("不支持的参数：{key}")));
+        }
+    }
+    let mut out = Map::new();
+    for p in &spec.parameters {
+        let value = match obj.get(&p.name) {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(Value::Number(n)) if p.kind == "integer" => n.to_string(),
+            _ => {
+                return Err(bad(
+                    "invalid_tool_params",
+                    format!("参数 {} 格式无效", p.name),
+                ));
+            }
+        };
+        if value.is_empty() {
+            if p.required {
+                return Err(bad(
+                    "invalid_tool_params",
+                    format!("缺少必填参数：{}", p.name),
+                ));
+            }
+            continue;
+        }
+        if p.kind == "enum" && !p.options.iter().any(|o| o == &value) {
+            return Err(bad(
+                "invalid_tool_params",
+                format!("参数 {} 取值无效", p.name),
+            ));
+        }
+        if p.kind == "integer" && (value.len() > 12 || value.parse::<u64>().is_err()) {
+            return Err(bad(
+                "invalid_tool_params",
+                format!("参数 {} 必须为非负整数", p.name),
+            ));
+        }
+        out.insert(p.name.clone(), Value::String(value));
+    }
+    Ok(Value::Object(out))
+}
+
+#[derive(Debug)]
+struct ProcStat {
+    comm: String,
+    state: String,
+    ppid: u64,
+    utime: u64,
+    stime: u64,
+    threads: u64,
+    vsize: u64,
+    rss_pages: u64,
+}
+
+fn parse_proc_stat(raw: &str) -> Option<ProcStat> {
+    let open = raw.find('(')?;
+    let close = raw.rfind(')')?;
+    if close <= open || !raw[..open].trim().chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let comm = raw[open + 1..close].to_string();
+    let rest: Vec<&str> = raw[close + 1..].split_whitespace().collect();
+    if rest.len() < 22 {
+        return None;
+    }
+    let num = |index: usize| -> Option<u64> { rest.get(index)?.parse().ok() };
+    Some(ProcStat {
+        comm,
+        state: rest[0].to_string(),
+        ppid: num(1)?,
+        utime: num(11)?,
+        stime: num(12)?,
+        threads: num(17)?,
+        vsize: num(20)?,
+        rss_pages: num(21)?,
+    })
+}
+
+fn status_kb(status: &str, field: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let rest = line
+            .strip_prefix(field)?
+            .trim_start()
+            .strip_prefix(':')?
+            .trim();
+        let mut parts = rest.split_whitespace();
+        let value = parts.next()?.parse::<u64>().ok()?;
+        match parts.next() {
+            None | Some("kB") => Some(value),
+            _ => None,
+        }
+    })
+}
+
+fn process_detail(params: &Value) -> ToolOutcome {
+    let pid = params
+        .get("pid")
+        .and_then(Value::as_str)
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .filter(|pid| *pid > 0);
+    let Some(pid) = pid else {
+        return outcome("failed", "进程 PID 必须为正整数", Vec::new(), "unknown");
+    };
+    let stat_raw = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return outcome(
+                "failed",
+                format!("进程 {pid} 不存在或已退出"),
+                Vec::new(),
+                "unknown",
+            );
+        }
+        Err(_) => {
+            return outcome(
+                "failed",
+                format!("无法读取进程 {pid} 的只读状态"),
+                Vec::new(),
+                "unknown",
+            );
+        }
+    };
+    let Some(stat) = parse_proc_stat(&stat_raw) else {
+        return outcome(
+            "failed",
+            format!("无法解析进程 {pid} 的只读状态"),
+            Vec::new(),
+            "unknown",
+        );
+    };
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    // SAFETY: sysconf only reads static system limits and accepts these constants.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_size = if page_size > 0 {
+        page_size as u64
+    } else {
+        4096
+    };
+    // SAFETY: same as above; _SC_CLK_TCK is the clock tick rate for utime/stime.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hz = if hz > 0 { hz as f64 } else { 100.0 };
+    let rss_bytes = status_kb(&status, "VmRSS")
+        .map_or(stat.rss_pages.saturating_mul(page_size), |kb| {
+            kb.saturating_mul(1024)
+        });
+    let vsize_bytes = status_kb(&status, "VmSize").map_or(stat.vsize, |kb| kb.saturating_mul(1024));
+    let threads = status_kb(&status, "Threads").unwrap_or(stat.threads);
+    let cpu_secs = (stat.utime.saturating_add(stat.stime)) as f64 / hz;
+    let comm = truncate(&sanitize(&stat.comm), 64);
+    let state = truncate(&sanitize(&stat.state), 8);
+    let mib = 1024.0 * 1024.0;
+    let summary = format!(
+        "进程 {pid}（{comm}）状态 {state}，线程 {threads}，RSS {:.1} MiB，CPU {:.2} 秒",
+        rss_bytes as f64 / mib,
+        cpu_secs
+    );
+    outcome(
+        "succeeded",
+        summary,
+        vec![
+            format!("PID：{pid}｜名称：{comm}｜状态：{state}"),
+            format!("父进程：{}｜线程：{threads}", stat.ppid),
+            format!(
+                "内存 RSS：{:.1} MiB｜虚拟内存：{:.1} MiB",
+                rss_bytes as f64 / mib,
+                vsize_bytes as f64 / mib
+            ),
+            format!(
+                "CPU 时间：{cpu_secs:.2} 秒（用户 {:.2} + 内核 {:.2}）",
+                stat.utime as f64 / hz,
+                stat.stime as f64 / hz
+            ),
+        ],
+        "ok",
+    )
 }
 
 fn worst_health(healths: &[&str]) -> &'static str {

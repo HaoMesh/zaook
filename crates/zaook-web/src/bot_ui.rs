@@ -849,7 +849,7 @@ impl Console {
     ) -> Result<serde_json::Value, String> {
         let mut out = serde_json::Map::new();
         for tool in tools {
-            if !selected.contains(&tool.id) || tool.parameters.is_empty() || !is_write(tool) {
+            if !selected.contains(&tool.id) || tool.parameters.is_empty() {
                 continue;
             }
             let mut values = serde_json::Map::new();
@@ -2041,20 +2041,20 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
             }
             plan
         }));
-    let write_tools: Vec<Tool> = bot
+    let param_tools: Vec<Tool> = bot
         .config
         .tools
         .iter()
         .filter_map(|id| catalog.tools.iter().find(|t| &t.id == id))
-        .filter(|t| is_write(t) && !t.parameters.is_empty())
+        .filter(|t| !t.parameters.is_empty())
         .cloned()
         .collect();
-    if !write_tools.is_empty() {
+    if !param_tools.is_empty() {
         body = body.child(dynamic(move || {
             let selected = st.tools.get();
             let mut panel = view().w_full().min_w(px(0.0)).flex_col().gap(px(8.0));
             let mut any = false;
-            for tool in write_tools.iter().filter(|t| selected.contains(&t.id)) {
+            for tool in param_tools.iter().filter(|t| selected.contains(&t.id)) {
                 any = true;
                 let class_label = classification_label(&tool.classification);
                 let class_tone = classification_tone(&tool.classification);
@@ -2128,7 +2128,11 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
                                         .text_color(move || theme().foreground),
                                 )
                                 .child(status_badge(class_label, move || class_tone))
-                                .child(td_muted("执行参数 · 批准后按此执行")),
+                                .child(td_muted(if is_write(tool) {
+                                    "执行参数 · 批准后按此执行"
+                                } else {
+                                    "执行参数 · 只读工具按此执行"
+                                })),
                         )
                         .child(grid),
                 );

@@ -24,7 +24,7 @@ fn catalog_has_unique_ids_and_stable_grouped_order() {
         match spec.classification.as_str() {
             "read" => {
                 assert_eq!(spec.approval, "never");
-                assert!(spec.parameters.is_empty());
+                assert!(spec.parameters.iter().all(|p| !p.name.is_empty()));
             }
             "write" | "sensitive_write" => assert_eq!(spec.approval, "always"),
             other => panic!("未知分类：{other}"),
@@ -281,4 +281,74 @@ fn text_helpers_bound_and_sanitize_evidence() {
     assert_eq!(out.evidence.len(), 1);
     assert_eq!(out.evidence[0].chars().count(), 300);
     assert_eq!(out.alert.as_deref(), Some("ok"));
+}
+
+#[test]
+fn process_detail_requires_valid_pid_and_rejects_unknown_keys() {
+    let spec = find("process.detail.read").unwrap();
+    assert_eq!(spec.classification, "read");
+    assert_eq!(spec.approval, "never");
+    assert_eq!(spec.permission, "ops.read");
+    assert_eq!(
+        validate_read_params(&spec, &json!({}))
+            .unwrap_err()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(validate_read_params(&spec, &json!({"pid": ""})).is_err());
+    assert!(validate_read_params(&spec, &json!({"pid": "abc"})).is_err());
+    assert!(validate_read_params(&spec, &json!({"pid": "1.5"})).is_err());
+    assert!(validate_read_params(&spec, &json!({"pid": "-1"})).is_err());
+    assert!(validate_read_params(&spec, &json!({"pid": "1", "unit": "x"})).is_err());
+    assert!(validate_read_params(&spec, &json!(["1"])).is_err());
+    assert_eq!(
+        validate_read_params(&spec, &json!({"pid": " 42 "})).unwrap(),
+        json!({"pid": "42"})
+    );
+    assert_eq!(
+        validate_read_params(&spec, &json!({"pid": 7})).unwrap(),
+        json!({"pid": "7"})
+    );
+    let plain = find("processes.list").unwrap();
+    assert!(validate_read_params(&plain, &json!({})).is_ok());
+    assert!(validate_read_params(&plain, &json!(null)).is_ok());
+    assert!(validate_read_params(&plain, &json!({"pid": "1"})).is_err());
+}
+
+#[test]
+fn proc_stat_parser_handles_spaces_and_parentheses_in_comm() {
+    let raw = "1234 (my (odd) proc) S 1 2 3 4 5 6 7 8 9 10 150 25 0 0 20 0 4 0 999 4096000 512 18446744073709551615";
+    let stat = parse_proc_stat(raw).unwrap();
+    assert_eq!(stat.comm, "my (odd) proc");
+    assert_eq!(stat.state, "S");
+    assert_eq!(stat.ppid, 1);
+    assert_eq!(stat.utime, 150);
+    assert_eq!(stat.stime, 25);
+    assert_eq!(stat.threads, 4);
+    assert_eq!(stat.vsize, 4096000);
+    assert_eq!(stat.rss_pages, 512);
+    assert!(parse_proc_stat("garbage").is_none());
+    assert!(parse_proc_stat("1 (short) S 1 2 3").is_none());
+    assert!(
+        parse_proc_stat("x (comm) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20").is_none()
+    );
+}
+
+#[test]
+fn process_detail_reads_live_process_and_reports_missing_pid() {
+    let pid = std::process::id();
+    let out = process_detail(&json!({"pid": pid.to_string()}));
+    assert_eq!(out.status, "succeeded", "{}", out.summary);
+    assert_eq!(out.alert.as_deref(), Some("ok"));
+    assert!(
+        out.evidence
+            .iter()
+            .any(|line| line.contains(&format!("PID：{pid}")))
+    );
+    assert!(out.summary.contains(&format!("进程 {pid}")));
+    let missing = process_detail(&json!({"pid": u32::MAX.to_string()}));
+    assert_eq!(missing.status, "failed");
+    assert!(missing.summary.contains("不存在"));
+    let invalid = process_detail(&json!({}));
+    assert_eq!(invalid.status, "failed");
 }

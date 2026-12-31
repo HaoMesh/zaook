@@ -1654,7 +1654,8 @@ async fn execute_run(
         let step = format!("第 {}/{} 步 · {}", index + 1, run.tools.len(), spec.title);
         let started_at = now_unix();
         if spec.classification == "read" {
-            let outcome = tooling::execute_read(access, state, tool, &connection_ids)
+            let read_params = tool_params.get(tool).cloned().unwrap_or(Value::Null);
+            let outcome = tooling::execute_read(access, state, tool, &connection_ids, &read_params)
                 .await
                 .unwrap_or_else(|error| ToolOutcome {
                     status: "failed",

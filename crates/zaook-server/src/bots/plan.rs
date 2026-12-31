@@ -111,11 +111,12 @@ pub(super) fn prepare_selection(
                 )
             })?;
         if spec.classification == "read" {
-            if raw_params.contains_key(id) {
-                return Err(bad(
-                    "bot_tool_params_invalid",
-                    format!("只读工具不接受参数：{id}"),
-                ));
+            let empty = json!({});
+            let normalized =
+                tooling::validate_read_params(&spec, raw_params.get(id).unwrap_or(&empty))
+                    .map_err(|error| bad("bot_tool_params_invalid", error.public_message()))?;
+            if normalized.as_object().is_some_and(|map| !map.is_empty()) {
+                params_out.insert(id.clone(), normalized);
             }
         } else {
             if runbook {
