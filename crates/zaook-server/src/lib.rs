@@ -33,6 +33,7 @@ pub mod ext_auth;
 pub mod files;
 pub mod firewall;
 pub mod ftp;
+mod gpu;
 mod health_center;
 mod hub;
 mod hub_common;
@@ -100,6 +101,7 @@ pub fn api_router(state: api::AppState) -> Router {
             get(panel_access::get).put(panel_access::put),
         )
         .route("/audit/logs", get(api::audit_logs))
+        .merge(gpu::routes())
         .route("/system/metrics", get(api::system_metrics))
         .route("/system/metrics/history", get(api::metrics_history))
         .route(
