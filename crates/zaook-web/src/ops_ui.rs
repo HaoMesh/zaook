@@ -873,72 +873,22 @@ fn small_button(label: String, on_press: impl Fn() + 'static) -> impl IntoElemen
 
 fn sort_chip(key: &'static str, label: String, state: OpsState) -> impl IntoElement {
     let sig = state.proc_sort;
-    button()
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .rounded(px(999.0))
-        .border_1()
-        .border_color(move || {
-            if sig.get().as_ref() == key {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if sig.get().as_ref() == key {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .on_press(move || {
+    ui_filter_chip(
+        label,
+        move || sig.get().as_ref() == key,
+        move || {
             state.proc_sort.set(SharedString::from(key));
             spawn(load_procs(state.clone()));
-        })
-        .child(text(label).text_size(px(11.0)).text_color(move || {
-            if sig.get().as_ref() == key {
-                theme().primary_foreground
-            } else {
-                theme().foreground
-            }
-        }))
+        },
+    )
 }
 
 fn filter_chip(key: &'static str, label: String, filter: Signal<SharedString>) -> impl IntoElement {
-    button()
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .rounded(px(999.0))
-        .border_1()
-        .border_color(move || {
-            if filter.get().as_ref() == key {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if filter.get().as_ref() == key {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .on_press(move || {
-            filter.set(SharedString::from(key));
-        })
-        .child(text(label).text_size(px(11.0)).text_color(move || {
-            if filter.get().as_ref() == key {
-                theme().primary_foreground
-            } else {
-                theme().foreground
-            }
-        }))
+    ui_filter_chip(
+        label,
+        move || filter.get().as_ref() == key,
+        move || filter.set(SharedString::from(key)),
+    )
 }
 
 fn processes_panel(state: OpsState) -> impl IntoElement {

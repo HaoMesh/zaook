@@ -96,7 +96,7 @@ impl Status {
             Self::Ok => Tone::Success,
             Self::Warning => Tone::Warning,
             Self::Critical => Tone::Danger,
-            Self::Disabled => Tone::Warning,
+            Self::Disabled => Tone::Danger,
             Self::Unknown => Tone::Muted,
         }
     }
@@ -277,7 +277,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                 ))
                 .child(status_badge(
                     format!("{} {disabled}", Status::Disabled.label()),
-                    || Tone::Warning,
+                    || Tone::Danger,
                 ));
             let cols = if wide.get() { 2 } else { 1 };
             let mut groups: Vec<Vec<HealthCheck>> = vec![Vec::new(); cols];

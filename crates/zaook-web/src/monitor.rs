@@ -16,7 +16,7 @@ use crate::ui::{
     button_secondary_state, card, field_group, filter_chip, inline_alert, modal_frame,
     password_field, status_badge, text_field, tone_fg,
 };
-use crate::ui_layout::{self, empty_state, loading_state};
+use crate::ui_layout::{self, empty_state, loading_state, page_shell};
 use serde_json::json;
 
 const HISTORY_POINTS: usize = 60;
@@ -2811,6 +2811,22 @@ fn filesystems_card(latest: Signal<Option<Sample>>) -> View {
         ))
 }
 
+fn net_state_label(operstate: &str) -> String {
+    match operstate {
+        "up" => t!("core4_net_state_up").to_string(),
+        "down" => t!("core4_net_state_down").to_string(),
+        _ => t!("core4_net_state_unknown").to_string(),
+    }
+}
+
+fn net_state_tone(operstate: &str) -> Tone {
+    match operstate {
+        "up" => Tone::Success,
+        "down" => Tone::Danger,
+        _ => Tone::Muted,
+    }
+}
+
 fn networks_card(latest: Signal<Option<Sample>>) -> View {
     let mut rows: Vec<View> = Vec::with_capacity(MAX_ROWS);
     for i in 0..MAX_ROWS {
@@ -2825,20 +2841,47 @@ fn networks_card(latest: Signal<Option<Sample>>) -> View {
                     .py(px(6.0))
                     .border_b_1()
                     .border_color(move || theme().border)
-                    .child(td_cell(
-                        move || {
-                            latest
-                                .get()
-                                .and_then(|s| {
-                                    s.networks
-                                        .get(i)
-                                        .map(|n| format!("{} ({})", n.interface, n.operstate))
-                                })
-                                .unwrap_or_else(dash)
-                        },
-                        150.0,
-                        true,
-                    ))
+                    .child(
+                        view()
+                            .w(px(150.0))
+                            .flex_none()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(td_cell(
+                                move || {
+                                    latest
+                                        .get()
+                                        .and_then(|s| {
+                                            s.networks.get(i).map(|n| n.interface.clone())
+                                        })
+                                        .unwrap_or_else(dash)
+                                },
+                                84.0,
+                                true,
+                            ))
+                            .child(status_badge(
+                                move || {
+                                    latest
+                                        .get()
+                                        .and_then(|s| {
+                                            s.networks.get(i).map(|n| net_state_label(&n.operstate))
+                                        })
+                                        .unwrap_or_else(|| {
+                                            t!("core4_net_state_unknown").to_string()
+                                        })
+                                },
+                                move || {
+                                    latest
+                                        .get()
+                                        .and_then(|s| {
+                                            s.networks.get(i).map(|n| net_state_tone(&n.operstate))
+                                        })
+                                        .unwrap_or(Tone::Muted)
+                                },
+                            )),
+                    )
                     .child(td_cell(
                         move || {
                             latest
@@ -2884,11 +2927,24 @@ fn networks_card(latest: Signal<Option<Sample>>) -> View {
         .overflow_hidden()
         .child(section_title("monitor.nets_title"))
         .child(
-            scroll()
-                .horizontal()
-                .w_full()
-                .min_w(px(0.0))
-                .child(view().min_w(px(550.0)).w_full().flex_col().children(rows)),
+            scroll().horizontal().w_full().min_w(px(0.0)).child(
+                view()
+                    .min_w(px(550.0))
+                    .w_full()
+                    .flex_col()
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(th(t!("core4_monitor_th_interface"), 150.0))
+                            .child(th(t!("core4_monitor_th_rx"), 120.0))
+                            .child(th(t!("core4_monitor_th_tx"), 120.0))
+                            .child(th(t!("core4_monitor_th_total_rx"), 120.0)),
+                    )
+                    .children(rows),
+            ),
         )
         .child(card_placeholder(
             move || latest.get().is_none(),
@@ -3377,7 +3433,7 @@ fn alerts_modal(state: MonitorState) -> impl IntoElement {
                         if enabled.get() {
                             Tone::Success
                         } else {
-                            Tone::Warning
+                            Tone::Danger
                         }
                     },
                 )),
@@ -4042,7 +4098,7 @@ fn channel_row(state: MonitorState, index: usize) -> View {
                         {
                             Tone::Success
                         } else {
-                            Tone::Warning
+                            Tone::Danger
                         }
                     },
                 )),
@@ -4227,11 +4283,7 @@ fn rule_row(state: MonitorState, rule: AlertRuleItem) -> View {
     } else {
         t!("monitor.rules_disabled").to_string()
     };
-    let enabled_tone = if enabled {
-        Tone::Success
-    } else {
-        Tone::Warning
-    };
+    let enabled_tone = if enabled { Tone::Success } else { Tone::Danger };
     let channels = state.channels;
     let channel_ids = rule.channels.clone();
     let edit_rule = rule.clone();
@@ -4387,7 +4439,13 @@ fn rules_tab(state: MonitorState, _wide: Memo<bool>) -> View {
                     ))
                     .child(status_badge(
                         format!("{} {}", t!("monitor.rules_disabled"), disabled),
-                        || Tone::Warning,
+                        move || {
+                            if disabled > 0 {
+                                Tone::Danger
+                            } else {
+                                Tone::Muted
+                            }
+                        },
                     )),
             )
         }))
@@ -4469,11 +4527,7 @@ fn alert_channel_row(state: MonitorState, channel: AlertChannelItem) -> View {
         t!("monitor.rules_disabled").to_string()
     };
     let has_password = channel.has_password;
-    let enabled_tone = if enabled {
-        Tone::Success
-    } else {
-        Tone::Warning
-    };
+    let enabled_tone = if enabled { Tone::Success } else { Tone::Danger };
     let testing = state.channel_testing;
     let toggle_state = state.clone();
     let edit_state = state.clone();
@@ -4610,7 +4664,13 @@ fn channels_tab(state: MonitorState, _wide: Memo<bool>) -> View {
                     ))
                     .child(status_badge(
                         format!("{} {}", t!("monitor.rules_disabled"), disabled),
-                        || Tone::Warning,
+                        move || {
+                            if disabled > 0 {
+                                Tone::Danger
+                            } else {
+                                Tone::Muted
+                            }
+                        },
                     )),
             )
         }))
@@ -5268,7 +5328,7 @@ fn rule_modal(state: MonitorState) -> impl IntoElement {
                                 if enabled.get() {
                                     Tone::Success
                                 } else {
-                                    Tone::Warning
+                                    Tone::Danger
                                 }
                             },
                         )),
@@ -5439,7 +5499,7 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
                                 if enabled.get() {
                                     Tone::Success
                                 } else {
-                                    Tone::Warning
+                                    Tone::Danger
                                 }
                             },
                         )),
@@ -5605,8 +5665,6 @@ pub fn monitor_page_with_history(
         .min_w(px(0.0))
         .flex_col()
         .gap(px(12.0))
-        .px(px(16.0))
-        .py(px(14.0))
         .child(header_row(system, latest, status, connected))
         .child(when(
             move || error.get().is_some(),
@@ -5765,7 +5823,7 @@ pub fn monitor_page_with_history(
         .min_w(px(0.0))
         .h_full()
         .flex_col()
-        .child(scroll().flex_1().w_full().min_w(px(0.0)).child(content))
+        .child(page_shell(content))
         .child(when(
             move || alert_open.get(),
             move || alerts_modal(alert_state.clone()),

@@ -99,7 +99,7 @@ pub fn fmt_elapsed(ms: u64) -> String {
 /// 状态元数据映射：返回 `(i18n key, Tone)`
 pub fn status_meta(status: &str) -> (&'static str, Tone) {
     match status {
-        "running" => ("task_ui.status_running", Tone::Success),
+        "running" => ("task_ui.status_running", Tone::Info),
         "done" => ("task_ui.status_done", Tone::Success),
         "failed" => ("task_ui.status_failed", Tone::Danger),
         "cancelled" => ("task_ui.status_cancelled", Tone::Muted),
@@ -422,7 +422,7 @@ fn render_task_panel_content(st: TaskCenterState) -> View {
                     },
                     move || {
                         if st_summary.running_count.get() > 0 {
-                            Tone::Success
+                            Tone::Info
                         } else {
                             Tone::Muted
                         }
@@ -659,7 +659,13 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                         .justify_end()
                         .mt(px(4.0))
                         .child(button_danger_outline(
-                            "取消",
+                            move || {
+                                if st_c.action_busy.get() {
+                                    nsh_core::t!("core4_task_cancelling").to_string()
+                                } else {
+                                    "取消".to_string()
+                                }
+                            },
                             move || st_c.action_busy.get(),
                             move || {
                                 let tid = tid_sig.get_untracked().id;
@@ -693,7 +699,7 @@ mod tests {
     fn test_status_meta() {
         let (lbl_r, tone_r) = status_meta("running");
         assert_eq!(lbl_r, "task_ui.status_running");
-        assert!(tone_r == Tone::Success);
+        assert!(tone_r == Tone::Info);
 
         let (lbl_d, tone_d) = status_meta("done");
         assert_eq!(lbl_d, "task_ui.status_done");

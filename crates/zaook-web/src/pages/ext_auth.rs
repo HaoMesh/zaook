@@ -408,7 +408,7 @@ fn section_view(
                         if s.enabled.get() {
                             Tone::Success
                         } else {
-                            Tone::Warning
+                            Tone::Danger
                         }
                     },
                 )),

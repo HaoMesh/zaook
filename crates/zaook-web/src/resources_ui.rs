@@ -233,7 +233,7 @@ fn state_label(status: &str) -> (&'static str, Tone) {
     match status {
         "online" => ("在线", Tone::Success),
         "enabled" => ("已启用", Tone::Success),
-        "disabled" => ("已停用", Tone::Warning),
+        "disabled" => ("已停用", Tone::Danger),
         "registered" => ("已登记", Tone::Info),
         "valid" => ("有效期内", Tone::Success),
         "synced" => ("已同步", Tone::Success),
@@ -1418,8 +1418,12 @@ impl State {
             ("error", t!("servers_ui.status_error")),
             ("unknown", t!("servers_ui.status_unknown")),
         ] {
+            let count = items
+                .iter()
+                .filter(|s| status.is_empty() || s.last_status == status)
+                .count();
             statuses = statuses.child(filter_chip(
-                label,
+                format!("{label} {count}"),
                 move || self.status_filter.get() == status,
                 move || self.status_filter.set(status),
             ));
@@ -1520,7 +1524,7 @@ impl State {
                 .child(td(item.name.clone()));
             if !item.enabled {
                 name_col = name_col.child(status_badge(t!("servers_ui.status_disabled"), || {
-                    Tone::Warning
+                    Tone::Danger
                 }));
             }
 
@@ -1939,7 +1943,7 @@ impl State {
                     if !item.enabled {
                         badges = badges
                             .child(status_badge(t!("servers_ui.status_disabled"), || {
-                                Tone::Warning
+                                Tone::Danger
                             }));
                     }
                     body = body.child(badges);
