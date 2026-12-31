@@ -708,35 +708,16 @@ pub(crate) fn save_site(
     let mut site = build(old.as_ref())?;
     site.id = id;
     if site.kind != "proxy" {
-        match fs::metadata(&site.root_dir) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => {
-                return Err(invalid(
-                    "website_root_unavailable",
-                    format!("站点目录不可用：{}", sanitize_text(&site.root_dir)),
-                ));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(err) = fs::create_dir_all(&site.root_dir) {
-                    return Err(invalid(
-                        "website_root_unavailable",
-                        format!(
-                            "无法创建站点目录：{}（{err}）",
-                            sanitize_text(&site.root_dir)
-                        ),
-                    ));
-                }
-            }
-            Err(err) => {
-                return Err(invalid(
-                    "website_root_unavailable",
-                    format!(
-                        "无法访问站点目录：{}（{err}）",
-                        sanitize_text(&site.root_dir)
-                    ),
-                ));
-            }
+        // A file at the root path is a definite configuration error; creating
+        // the directory is best-effort because the panel may run unprivileged
+        // or the path may be on a volume that is not mounted yet.
+        if fs::metadata(&site.root_dir).is_ok_and(|meta| !meta.is_dir()) {
+            return Err(invalid(
+                "website_root_unavailable",
+                format!("站点目录不可用：{}", sanitize_text(&site.root_dir)),
+            ));
         }
+        let _ = fs::create_dir_all(&site.root_dir);
     }
     site.id = upsert_website(&tx, &site)?;
     let name = old.as_ref().map_or(&site.name, |s| &s.name);

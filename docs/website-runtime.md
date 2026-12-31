@@ -25,7 +25,7 @@
 | `env` | string | `""` | ≤4096 字节、≤64 行非空，每行 `KEY=VALUE`（KEY 匹配 `[A-Za-z_][A-Za-z0-9_]*`，VALUE 允许 `=`、空值，不含控制字符） |
 | `auto_restart` | bool | `true` | `true` → systemd `Restart=on-failure`，`false` → `Restart=no` |
 
-保存站点时对需要 `root_dir` 的类型自动 `create_dir_all`；若路径存在但不是目录，返回 400 `website_root_unavailable`。删除站点不删除站点目录。
+保存站点时对需要 `root_dir` 的类型尽力执行 `create_dir_all`（无权限或卷未挂载时不阻断保存，Nginx/systemd 会如实暴露运行时错误）；若路径存在但不是目录，返回 400 `website_root_unavailable`。删除站点不删除站点目录。
 
 ## systemd 脚本与单元
 
@@ -83,7 +83,7 @@ export KEY='VALUE'
 | `website_app_port` | 应用端口为 0 或与站点监听端口相同 |
 | `website_app_env` | 环境变量超长、超行或格式不合法 |
 | `website_app_runtime` | 运行时标识超长或含非法字符 |
-| `website_root_unavailable` | 站点目录不存在且无法创建，或路径存在但不是目录 |
+| `website_root_unavailable` | 站点根目录存在但不是目录 |
 | `app_invalid_action` | 应用操作不是 start/stop/restart |
 | `website_not_runtime` | 对非托管应用站点执行应用操作或读取应用日志 |
 | `website_disabled` | 站点已禁用时执行应用启停 |
