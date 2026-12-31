@@ -1,14 +1,17 @@
+use std::rc::Rc;
+
 use nsh_base::{checkbox, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use super::feedback::{busy_label, danger_confirm_button};
 use crate::{
     ui::{
-        Tone, button_primary_state, button_secondary_state, card, field_group, inline_alert,
-        password_field, status_badge, text_field,
+        ModalFrame, Tone, button_danger_outline, button_secondary_state, card, field_group,
+        inline_alert, modal_frame, password_field, status_badge, text_field,
     },
-    ui_layout::{action_group, form_cell, form_grid},
+    ui_layout::{action_group, form_cell, form_grid, loading_state},
 };
 
 const API: &str = "/api/v1/settings/ext-auth";
@@ -196,6 +199,8 @@ struct Form {
     oidc: Section,
     ldap: Section,
     busy: Signal<bool>,
+    loaded: Signal<bool>,
+    confirm_open: Signal<bool>,
     message: Signal<Option<(bool, String)>>,
 }
 
@@ -204,6 +209,7 @@ impl Form {
         if self.busy.get_untracked() {
             return;
         }
+        let refreshing = self.loaded.get_untracked();
         self.busy.set(true);
         self.message.set(None);
         spawn(async move {
@@ -215,6 +221,11 @@ impl Form {
                         .load(&d.oidc, &OIDC_KEYS, d.oidc.has_client_secret);
                     self.ldap
                         .load(&d.ldap, &LDAP_KEYS, d.ldap.has_bind_password);
+                    self.loaded.set(true);
+                    if refreshing {
+                        self.message
+                            .set(Some((false, t!("core5_ext_auth_refreshed"))));
+                    }
                 }
                 Err(e) => self.message.set(Some((true, e))),
             }
@@ -222,7 +233,10 @@ impl Form {
     }
 
     fn save(self) {
-        if self.busy.get_untracked() {
+        if self.busy.get_untracked()
+            || !self.loaded.get_untracked()
+            || !self.confirm_open.get_untracked()
+        {
             return;
         }
         let o = &self.oidc;
@@ -258,6 +272,7 @@ impl Form {
                         .load(&d.oidc, &OIDC_KEYS, d.oidc.has_client_secret);
                     self.ldap
                         .load(&d.ldap, &LDAP_KEYS, d.ldap.has_bind_password);
+                    self.confirm_open.set(false);
                     self.message
                         .set(Some((false, t!("settings.ext_auth_saved"))));
                 }
@@ -289,7 +304,18 @@ impl Form {
             let r: Result<TestResult, _> = crate::api_post_authed(LDAP_TEST_API, &body).await;
             self.busy.set(false);
             match r {
-                Ok(t) => self.message.set(Some((!t.ok, t.detail))),
+                Ok(result) => {
+                    let detail = if result.detail.trim().is_empty() {
+                        if result.ok {
+                            t!("core5_ldap_test_ok")
+                        } else {
+                            t!("core5_ldap_test_failed")
+                        }
+                    } else {
+                        result.detail
+                    };
+                    self.message.set(Some((!result.ok, detail)));
+                }
                 Err(e) => self.message.set(Some((true, e))),
             }
         });
@@ -438,11 +464,46 @@ fn section_view(
         ))
 }
 
+fn confirm_providers(form: Form) -> impl IntoElement {
+    let busy = move || form.busy.get();
+    let close = move || {
+        if !form.busy.get_untracked() {
+            form.confirm_open.set(false);
+        }
+    };
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(inline_alert(t!("core5_ext_auth_save_scope"), || {
+            Tone::Warning
+        }))
+        .child(dynamic(move || {
+            form.message
+                .get()
+                .map(|(_, error)| inline_alert(error, || Tone::Danger))
+        }));
+    let footer = action_group()
+        .child(button_secondary_state(t!("common.cancel"), busy, close))
+        .child(danger_confirm_button(
+            t!("settings.ext_auth_save"),
+            t!("core5_saving"),
+            busy,
+            move || form.save(),
+        ));
+    modal_frame(
+        ModalFrame::new(t!("settings.ext_auth_save"), 480.0, Rc::new(close), body).footer(footer),
+    )
+}
+
 pub(super) fn ext_auth_card() -> View {
     let form = Form {
         oidc: Section::new(),
         ldap: Section::new(),
         busy: signal(false),
+        loaded: signal(false),
+        confirm_open: signal(false),
         message: signal(None),
     };
     form.refresh();
@@ -459,23 +520,40 @@ pub(super) fn ext_auth_card() -> View {
                 .text_size(px(12.0))
                 .text_color(move || theme().muted_foreground),
         )
-        .child(section_view(
-            form,
-            form.oidc,
-            t!("settings.ext_auth_oidc"),
-            &OIDC_KEYS,
-            t!("settings.ext_auth_client_secret"),
-            "oidc",
+        .child(when(
+            move || !form.loaded.get() && form.busy.get(),
+            || loading_state(t!("core5_ext_auth_loading")),
         ))
-        .child(section_view(
-            form,
-            form.ldap,
-            t!("settings.ext_auth_ldap"),
-            &LDAP_KEYS,
-            t!("settings.ext_auth_bind_password"),
-            "ldap",
+        .child(when(
+            move || form.loaded.get(),
+            move || {
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(section_view(
+                        form,
+                        form.oidc,
+                        t!("settings.ext_auth_oidc"),
+                        &OIDC_KEYS,
+                        t!("settings.ext_auth_client_secret"),
+                        "oidc",
+                    ))
+                    .child(section_view(
+                        form,
+                        form.ldap,
+                        t!("settings.ext_auth_ldap"),
+                        &LDAP_KEYS,
+                        t!("settings.ext_auth_bind_password"),
+                        "ldap",
+                    ))
+            },
         ))
         .child(dynamic(move || {
+            if form.confirm_open.get() {
+                return None;
+            }
             form.message.get().map(|(error, msg)| {
                 inline_alert(
                     msg,
@@ -486,21 +564,34 @@ pub(super) fn ext_auth_card() -> View {
         .child(
             action_group()
                 .child(button_secondary_state(
-                    t!("common.refresh"),
+                    busy_label(t!("common.refresh"), t!("core5_refreshing"), move || {
+                        form.busy.get()
+                    }),
                     move || form.busy.get(),
                     move || form.refresh(),
                 ))
                 .child(button_secondary_state(
                     t!("settings.ext_auth_ldap_test"),
-                    move || form.busy.get(),
+                    move || form.busy.get() || !form.loaded.get(),
                     move || form.test_ldap(),
                 ))
-                .child(button_primary_state(
+                .child(button_danger_outline(
                     t!("settings.ext_auth_save"),
-                    move || form.busy.get(),
-                    move || form.save(),
+                    move || form.busy.get() || !form.loaded.get(),
+                    move || {
+                        form.message.set(None);
+                        form.confirm_open.set(true);
+                    },
                 )),
         )
+        .child(when(
+            move || form.busy.get() && form.loaded.get() && !form.confirm_open.get(),
+            || status_badge(t!("infra4_processing"), || Tone::Info),
+        ))
+        .child(when(
+            move || form.confirm_open.get(),
+            move || confirm_providers(form),
+        ))
 }
 
 #[cfg(test)]

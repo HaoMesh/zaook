@@ -6,7 +6,8 @@ use serde::Deserialize;
 use crate::{
     hub_ui::stamp,
     icons::Icon,
-    ui::{Tone, button_secondary_state, icon_button, status_badge},
+    pages::feedback::{busy_label, labeled_icon_button, with_text_tooltip},
+    ui::{Tone, button_secondary_state, inline_alert, status_badge},
     ui_layout::{action_group, empty_state, error_state, loading_state, page_shell, toolbar},
 };
 
@@ -32,7 +33,7 @@ struct HealthState {
     items: Signal<Vec<HealthCheck>>,
     loading: Signal<bool>,
     error: Signal<Option<SharedString>>,
-    request_id: Signal<u64>,
+    refreshed: Signal<bool>,
 }
 
 impl HealthState {
@@ -40,33 +41,28 @@ impl HealthState {
         Self {
             owner,
             items: signal(Vec::new()),
-            loading: signal(true),
+            loading: signal(false),
             error: signal(None),
-            request_id: signal(0),
+            refreshed: signal(false),
         }
     }
 
-    fn load(self) {
-        let request = self.request_id.get_untracked() + 1;
-        self.request_id.set(request);
+    fn load(self, refresh: bool) {
+        if self.loading.get_untracked() {
+            return;
+        }
         self.loading.set(true);
+        self.refreshed.set(false);
+        self.error.set(None);
         crate::spawn_root(self.owner, async move {
             match crate::api_get_authed::<Report>(API).await {
                 Ok(report) => {
-                    if self.request_id.get_untracked() == request {
-                        self.items.set(report.items);
-                        self.error.set(None);
-                    }
+                    self.items.set(report.items);
+                    self.refreshed.set(refresh);
                 }
-                Err(error) => {
-                    if self.request_id.get_untracked() == request {
-                        self.error.set(Some(error.into()));
-                    }
-                }
+                Err(error) => self.error.set(Some(error.into())),
             }
-            if self.request_id.get_untracked() == request {
-                self.loading.set(false);
-            }
+            self.loading.set(false);
         });
     }
 }
@@ -145,25 +141,30 @@ fn check_row(item: HealthCheck) -> View {
         "services.dependencies.read" => "打开服务列表，核对失败单元",
         _ => "打开对应模块",
     };
+    let title = SharedString::from(item.title);
+    let detail = SharedString::from(item.detail);
     let body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(6.0))
-        .child(
-            text(item.title)
+        .child(with_text_tooltip(
+            text(title.clone())
+                .max_w_full()
+                .truncate()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().foreground),
-        )
-        .child(
-            text(item.detail)
-                .w_full()
-                .min_w(px(0.0))
+            title,
+        ))
+        .child(with_text_tooltip(
+            text(detail.clone())
+                .max_w_full()
+                .truncate()
                 .text_size(px(12.0))
-                .line_height(px(18.0))
                 .text_color(move || theme().muted_foreground),
-        )
+            detail,
+        ))
         .child(
             text(format!("检查于 {}", stamp(item.checked_at)))
                 .text_size(px(11.0))
@@ -190,7 +191,7 @@ fn check_row(item: HealthCheck) -> View {
         )
         .child(view().flex_none().child(badge));
     if let Some(target) = jump {
-        row = row.child(icon_button(
+        row = row.child(labeled_icon_button(
             Icon::ChevronRight,
             if target == "apps" {
                 "打开应用中心"
@@ -209,7 +210,8 @@ fn check_row(item: HealthCheck) -> View {
 pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
     let owner = Owner::current();
     let state = HealthState::new(owner);
-    state.load();
+    state.load(false);
+    let busy = move || state.loading.get();
     let body = view()
         .w_full()
         .min_w(px(0.0))
@@ -219,30 +221,37 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             text("仅检查已授权的本机资源。为减少负载，部分结果会复用最多 60 秒，请留意检查时间。")
                 .text_size(px(12.0))
                 .text_color(move || theme().muted_foreground),
-            action_group().child(icon_button(
-                Icon::Refresh,
-                nsh_core::t!("common.refresh").to_string(),
-                || false,
-                move || state.loading.get(),
-                move || state.load(),
+            action_group().child(button_secondary_state(
+                busy_label(
+                    nsh_core::t!("common.refresh"),
+                    nsh_core::t!("core5_refreshing"),
+                    busy,
+                ),
+                busy,
+                move || state.load(true),
             )),
         ))
         .child(dynamic(move || state.error.get().map(error_state)))
+        .child(when(
+            move || state.refreshed.get(),
+            || inline_alert(nsh_core::t!("core5_health_refreshed"), || Tone::Success),
+        ))
         .child(dynamic(move || {
             if state.loading.get() && state.items.with(|items| items.is_empty()) {
                 return loading_state(SharedString::from("正在采集健康状态…")).into_element();
             }
             let items = state.items.get();
             if items.is_empty() {
+                if state.error.with(Option::is_some) {
+                    return view().into_element();
+                }
                 return empty_state(
                     SharedString::from("暂无可执行的检查"),
                     Some("请为当前角色授予读取权限后刷新。".into()),
                     Some(
-                        button_secondary_state(
-                            nsh_core::t!("common.refresh"),
-                            move || state.loading.get(),
-                            move || state.load(),
-                        )
+                        button_secondary_state(nsh_core::t!("common.refresh"), busy, move || {
+                            state.load(true)
+                        })
                         .into_element(),
                     ),
                 )
