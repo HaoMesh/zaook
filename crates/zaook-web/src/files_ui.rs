@@ -413,6 +413,21 @@ fn errors(error: Signal<Option<String>>) -> impl IntoElement {
     )
 }
 
+static PENDING_FILES_PATH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub(super) fn set_pending_path(path: String) {
+    if let Ok(mut slot) = PENDING_FILES_PATH.lock() {
+        *slot = Some(path);
+    }
+}
+
+pub(super) fn take_pending_path() -> Option<String> {
+    PENDING_FILES_PATH
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
 pub(super) fn files_page(
     state: Files,
     open_terminal: impl Fn(String) + 'static,

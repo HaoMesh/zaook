@@ -314,6 +314,7 @@ pub struct WebsiteState {
     pub nginx_busy: Signal<bool>,
     pub search: Signal<String>,
     pub seed_index: Signal<bool>,
+    editor_tab: Signal<details::Tab>,
 }
 
 impl WebsiteState {
@@ -336,6 +337,7 @@ impl WebsiteState {
             nginx_busy: signal(false),
             search: signal(String::new()),
             seed_index: signal(true),
+            editor_tab: signal(details::Tab::Basic),
         }
     }
 
@@ -436,6 +438,7 @@ impl WebsiteState {
 
     fn open_create(self) {
         self.notice.set(None);
+        self.editor_tab.set(details::Tab::Basic);
         self.load_runtimes();
         let category = normalize_kind(&self.kind_filter.get_untracked());
         let kind = if category == "traditional" {
@@ -452,7 +455,14 @@ impl WebsiteState {
 
     fn open_edit(self, item: Rc<WebsiteItem>) {
         self.notice.set(None);
+        self.editor_tab.set(details::Tab::Basic);
         self.load_runtimes();
+        self.editor.set(Some(item));
+    }
+
+    fn open_logs(self, item: Rc<WebsiteItem>) {
+        self.notice.set(None);
+        self.editor_tab.set(details::Tab::Logs);
         self.editor.set(Some(item));
     }
 
@@ -590,6 +600,11 @@ fn site_url(item: &WebsiteItem) -> Option<String> {
     } else {
         Some(format!("{scheme}://{domain}:{}", item.listen_port))
     }
+}
+
+fn open_files_at(path: String) {
+    crate::files_ui::set_pending_path(path);
+    let _ = set_app_url_with("#/files", HistoryBehavior::Push);
 }
 
 fn open_url(url: &str) {
@@ -870,7 +885,7 @@ fn body_view(state: WebsiteState) -> View {
                 )
                 .child(
                     view()
-                        .w(px(336.0))
+                        .w(px(380.0))
                         .flex_none()
                         .child(th(nsh_core::t!("website.col_actions"))),
                 )
@@ -998,6 +1013,7 @@ fn site_row(
     let enabled = item.enabled;
     let runtime = is_runtime_kind(&item.kind);
     let edit_item = item.clone();
+    let logs_item = item.clone();
     let delete_item = Rc::new(DeleteTarget {
         id,
         name: item.name.clone(),
@@ -1006,6 +1022,15 @@ fn site_row(
     if enabled && let Some(url) = site_url(&item) {
         actions = actions.child(button_secondary(t!("website.btn_visit"), move || {
             open_url(&url)
+        }));
+    }
+    actions = actions.child(button_secondary(t!("website.btn_logs"), move || {
+        state.open_logs(logs_item.clone())
+    }));
+    if !item.root_dir.is_empty() && normalize_kind(&item.kind) != "proxy" {
+        let dir = item.root_dir.clone();
+        actions = actions.child(button_secondary(t!("website.btn_files"), move || {
+            open_files_at(dir.clone())
         }));
     }
     actions = actions.child(button_secondary_state(
@@ -1109,7 +1134,7 @@ fn site_row(
                 .child(td(format!(":{}", item.listen_port))),
         )
         .child(status_col)
-        .child(view().w(px(336.0)).flex_none().child(actions))
+        .child(view().w(px(380.0)).flex_none().child(actions))
 }
 
 fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
@@ -1166,9 +1191,14 @@ fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
                 )),
         );
     modal_frame(
-        ModalFrame::new(title, 820.0, on_close, details::tabs(state, ed))
-            .subtitle(t!("website.editor_hint"))
-            .footer(footer),
+        ModalFrame::new(
+            title,
+            820.0,
+            on_close,
+            details::tabs(state, ed, state.editor_tab.get_untracked()),
+        )
+        .subtitle(t!("website.editor_hint"))
+        .footer(footer),
     )
 }
 

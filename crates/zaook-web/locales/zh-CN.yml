@@ -1907,6 +1907,8 @@ website:
   search_empty_title: "没有匹配的站点"
   search_empty_desc: "试试更换关键字，或清空搜索条件。"
   btn_visit: "访问"
+  btn_logs: "日志"
+  btn_files: "文件"
   seed_index: "初始化默认首页（目录为空时生成 index.html / index.php）"
   col_name: "站点名称"
   col_domains: "域名"

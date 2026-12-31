@@ -618,9 +618,9 @@ pub(super) enum Tab {
     Config,
 }
 
-pub(super) fn tabs(state: WebsiteState, ed: WebsiteEditor) -> View {
+pub(super) fn tabs(state: WebsiteState, ed: WebsiteEditor, initial: Tab) -> View {
     use Tab::*;
-    let tab = signal(Basic);
+    let tab = signal(initial);
     let draft = ed.draft;
     let fixed = [
         (Rewrite, t!("website.rewrite")),

@@ -1654,6 +1654,10 @@ fn authed_shell(
             Page::Files => {
                 let files = files_for_otherwise.clone();
                 let terminal = terminal_for_otherwise.clone();
+                if let Some(path) = files_ui::take_pending_path() {
+                    files.request_path(path);
+                    files_request.update(|seq| *seq = seq.wrapping_add(1));
+                }
                 // request_path 的待处理路径只在 files_page 入口消费。仅显式跨页
                 // 导航刷新文件视图，不订阅窗口位置、焦点、最小化或经典路由。
                 dynamic(move || {
