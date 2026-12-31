@@ -731,6 +731,8 @@ audit:
   action_docker_compose_pull: "拉取 Compose 镜像"
   action_docker_compose_write: "修改 Compose 配置"
   action_docker_compose_rollback: "回滚 Compose 配置"
+  action_website_nginx_test: "校验 Nginx 配置"
+  action_website_nginx_reload: "重载 Nginx 配置"
   action_toolbox: "工具箱操作"
   action_toolbox_network_port: "端口连通检测"
   action_toolbox_network_dns: "DNS 解析"
