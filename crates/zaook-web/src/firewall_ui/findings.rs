@@ -271,6 +271,7 @@ impl FindingsState {
 
     pub(super) fn open_detail(self, finding: &SecurityFinding) {
         self.detail_error.set(None);
+        self.notice.set(None);
         self.edit_status.set(finding.status.clone().into());
         self.edit_notes.set(finding.notes.clone());
         self.detail_id.set(Some(finding.id));
@@ -296,7 +297,10 @@ impl FindingsState {
     }
 
     pub(super) fn save_detail(self) {
-        if self.saving.get_untracked() || read_only() {
+        if self.saving.get_untracked()
+            || self.retesting_id.with_untracked(Option::is_some)
+            || read_only()
+        {
             return;
         }
         let Some(current) = self.selected_finding() else {
@@ -338,7 +342,10 @@ impl FindingsState {
     }
 
     pub(super) fn retest(self, id: i64) {
-        if self.retesting_id.get_untracked().is_some() || read_only() {
+        if self.retesting_id.with_untracked(Option::is_some)
+            || self.saving.get_untracked()
+            || read_only()
+        {
             return;
         }
         self.retesting_id.set(Some(id));
@@ -512,6 +519,16 @@ fn findings_rows(fs: FindingsState, write_disabled: impl Fn() -> bool + Copy + '
         return loading_state(t!("firewall.loading"));
     }
     let Some(data) = fs.items.get() else {
+        if fs.error.with(Option::is_some) {
+            return view()
+                .py(px(12.0))
+                .items_center()
+                .child(button_secondary_state(
+                    t!("common.refresh"),
+                    move || fs.loading.get(),
+                    move || fs.load(),
+                ));
+        }
         return empty_state(
             t!("firewall.finding_empty"),
             Some(t!("firewall.finding_empty_desc")),
@@ -639,8 +656,8 @@ pub(super) fn detail_modal(
     let allowed = allowed_next_statuses(&finding.status, &finding.evidence, &finding.poe);
     let evidence_empty = finding.evidence.trim().is_empty();
     let poe_unknown = finding.poe == "unknown";
-    let first_seen = format_ts(finding.first_seen_at);
-    let last_checked = format_ts(finding.last_checked_at);
+    let first_seen = format_time(finding.first_seen_at);
+    let last_checked = format_time(finding.last_checked_at);
 
     let evidence_view = if evidence_empty {
         inline_alert(t!("firewall.finding_evidence_empty"), || Tone::Warning)
@@ -674,7 +691,7 @@ pub(super) fn detail_modal(
             .gap(px(6.0))
             .children(finding.retests.iter().map(|r| {
                 let (out_label, out_tone) = outcome_badge(&r.outcome);
-                let time = format_ts(r.created_at);
+                let time = format_time(r.created_at);
                 let mut meta = action_group()
                     .child(status_badge(out_label, move || out_tone))
                     .child(td_muted(time));
@@ -714,10 +731,16 @@ pub(super) fn detail_modal(
         )
         .child(
             chip_group()
-                .child(td_muted(t!(
-                    "firewall.finding_code_label",
-                    code = finding.code
-                )))
+                .child(copyable(
+                    td_mono(format!("#{id}")),
+                    t!("infra5_id"),
+                    id.to_string(),
+                ))
+                .child(copyable(
+                    td_muted(t!("firewall.finding_code_label", code = finding.code)),
+                    t!("infra5_finding_code"),
+                    finding.code.clone(),
+                ))
                 .child(td_muted(t!(
                     "firewall.finding_first_seen",
                     time = first_seen
@@ -749,7 +772,15 @@ pub(super) fn detail_modal(
             .readonly(move || fs.saving.get() || write_disabled()),
             None,
         ))
-        .child(dynamic(move || fs.detail_error.get().map(error_state)))
+        .child(dynamic(move || {
+            if let Some(error) = fs.detail_error.get() {
+                Some(error_state(error))
+            } else {
+                fs.notice
+                    .get()
+                    .map(|message| inline_alert(message, || Tone::Success))
+            }
+        }))
         .child(section(
             t!("firewall.finding_retest_history"),
             None,
@@ -784,7 +815,7 @@ pub(super) fn detail_modal(
                     t!("firewall.finding_save")
                 }
             },
-            move || write_disabled() || fs.saving.get(),
+            move || write_disabled() || fs.saving.get() || fs.retesting_id.with(Option::is_some),
             move || fs.save_detail(),
         ));
 

@@ -811,13 +811,13 @@ fn app_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
     let Some(id) = ed.id else {
         return stack().child(hint(t!("website.app_save_first")));
     };
-    let current = state
-        .apps
-        .with(|map| map.get(&id).cloned())
-        .unwrap_or_else(|| "unknown".into());
-    let busy = state.app_busy.get() == id;
-    let unit = format!("zaook-app-{}.service", ed.name.get_untracked());
+    let target = Rc::new(SiteTarget {
+        id,
+        name: ed.name.get_untracked(),
+    });
+    let unit = format!("zaook-app-{}.service", target.name);
     let action_btn = |label: String, action: &'static str| {
+        let target = target.clone();
         button_secondary_state(
             move || {
                 if state.app_busy.get() == id {
@@ -826,8 +826,12 @@ fn app_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                     label.clone()
                 }
             },
-            move || state.app_busy.get() == id,
-            move || state.app_action(id, action),
+            move || state.app_busy.get() != 0 || state.busy_id.get() != 0 || ed.busy.get(),
+            move || match action {
+                "restart" => state.ask_confirm(ConfirmAction::Restart(target.clone())),
+                "stop" => state.ask_confirm(ConfirmAction::Stop(target.clone())),
+                _ => state.app_action(id, action),
+            },
         )
     };
     let logs = signal(AppLogs::default());
@@ -875,11 +879,18 @@ fn app_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                         .items_center()
                         .flex_wrap()
                         .gap(px(8.0))
-                        .child({
-                            let tone = app_state_tone(&current);
-                            status_badge(app_state_label(&current), move || tone)
-                        })
-                        .child(hint(t!("website.app_unit", unit = unit))),
+                        .child(dynamic(move || {
+                            state.apps.with(|map| {
+                                let current = map.get(&id).map(String::as_str).unwrap_or("unknown");
+                                let tone = app_state_tone(current);
+                                status_badge(app_state_label(current), move || tone)
+                            })
+                        }))
+                        .child(copyable(
+                            td_muted(t!("website.app_unit", unit = unit)),
+                            t!("infra5_service_unit"),
+                            unit,
+                        )),
                 )
                 .child(
                     action_group()
@@ -889,18 +900,23 @@ fn app_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                 ),
         )
         .child(dynamic(move || {
-            if busy {
-                hint(t!("website.app_busy")).into_element()
-            } else {
-                view().into_element()
-            }
+            state
+                .app_feedback
+                .get()
+                .map(|(message, tone)| inline_alert(message, move || tone))
         }))
         .child(toolbar(
             th(t!("website.app_logs")),
             action_group()
                 .child(toggle(t!("website.app_live"), live))
                 .child(button_secondary_state(
-                    t!("common.refresh"),
+                    move || {
+                        if loading.get() {
+                            t!("website.loading")
+                        } else {
+                            t!("common.refresh")
+                        }
+                    },
                     move || loading.get(),
                     fetch,
                 )),
@@ -1446,11 +1462,11 @@ fn blocked_ips_view(
         let ip = item.ip.clone();
         table = table.child(
             table_row()
-                .child(
-                    view()
-                        .flex_1()
-                        .child(with_tip(td(item.ip.clone()), item.ip.clone())),
-                )
+                .child(view().flex_1().min_w(px(0.0)).child(copyable(
+                    td(item.ip.clone()),
+                    t!("website.blocked_ip_col"),
+                    item.ip.clone(),
+                )))
                 .child(
                     view()
                         .flex_none()
@@ -1552,13 +1568,13 @@ fn traffic_table(data: &Logs) -> View {
         table = table.child(row(
             status_code_badge(*code),
             group.requests.to_string(),
-            group.bytes.to_string(),
+            crate::backup_ui::format_size(group.bytes),
         ));
     }
     table.child(row(
         view().child(td(t!("website.total"))),
         total.to_string(),
-        size.to_string(),
+        crate::backup_ui::format_size(size),
     ))
 }
 
@@ -1576,6 +1592,7 @@ fn logs_tab(ed: WebsiteEditor) -> View {
     let live = signal(true);
     let loading = signal(false);
     let failure = signal(None::<String>);
+    let loaded = signal(false);
     let errors = signal(false);
     let query = signal(String::new());
     let ban_busy = signal(false);
@@ -1636,6 +1653,7 @@ fn logs_tab(ed: WebsiteEditor) -> View {
             match crate::api_get_authed(&format!("/api/v1/website/{id}/logs")).await {
                 Ok(data) => {
                     logs.set(data);
+                    loaded.set(true);
                     failure.set(None);
                 }
                 Err(e) => failure.set(Some(e)),
@@ -1722,8 +1740,10 @@ fn logs_tab(ed: WebsiteEditor) -> View {
             move || {
                 let st_confirm = request_ban;
                 let on_close: Rc<dyn Fn()> = Rc::new(move || {
-                    ban_preview.set(None);
-                    ban_error.set(None);
+                    if !ban_busy.get_untracked() {
+                        ban_preview.set(None);
+                        ban_error.set(None);
+                    }
                 });
                 let cancel = on_close.clone();
                 let body = stack()
@@ -1754,26 +1774,21 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                         move || ban_busy.get(),
                         move || cancel(),
                     ))
-                    .child(
-                        view()
-                            .opacity(move || if ban_busy.get() { 0.5_f32 } else { 1.0_f32 })
-                            .child(button_danger(
-                                move || {
-                                    if ban_busy.get() {
-                                        t!("infra4_website_banning")
-                                    } else {
-                                        t!("website.blocked_ban_confirm_btn")
-                                    }
-                                },
-                                move || {
-                                    if !ban_busy.get_untracked()
-                                        && let Some((ip, _)) = ban_preview.get_untracked()
-                                    {
-                                        st_confirm(ip, true);
-                                    }
-                                },
-                            )),
-                    );
+                    .child(danger_confirm(
+                        move || {
+                            if ban_busy.get() {
+                                t!("infra4_website_banning")
+                            } else {
+                                t!("website.blocked_ban_confirm_btn")
+                            }
+                        },
+                        move || ban_busy.get() || read_only(),
+                        move || {
+                            if let Some((ip, _)) = ban_preview.get_untracked() {
+                                st_confirm(ip, true);
+                            }
+                        },
+                    ));
                 modal_frame(
                     ModalFrame::new(
                         t!("website.blocked_ban_confirm_title"),
@@ -1789,8 +1804,10 @@ fn logs_tab(ed: WebsiteEditor) -> View {
             move || clear_confirm.get(),
             move || {
                 let on_close: Rc<dyn Fn()> = Rc::new(move || {
-                    clear_confirm.set(false);
-                    clear_error.set(None);
+                    if !clear_busy.get_untracked() {
+                        clear_confirm.set(false);
+                        clear_error.set(None);
+                    }
                 });
                 let cancel = on_close.clone();
                 let body = stack()
@@ -1809,24 +1826,17 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                         move || clear_busy.get(),
                         move || cancel(),
                     ))
-                    .child(
-                        view()
-                            .opacity(move || if clear_busy.get() { 0.5_f32 } else { 1.0_f32 })
-                            .child(button_danger(
-                                move || {
-                                    if clear_busy.get() {
-                                        t!("infra4_website_logs_clearing")
-                                    } else {
-                                        t!("website.logs_clear_confirm_btn")
-                                    }
-                                },
-                                move || {
-                                    if !clear_busy.get_untracked() {
-                                        request_clear();
-                                    }
-                                },
-                            )),
-                    );
+                    .child(danger_confirm(
+                        move || {
+                            if clear_busy.get() {
+                                t!("infra4_website_logs_clearing")
+                            } else {
+                                t!("website.logs_clear_confirm_btn")
+                            }
+                        },
+                        move || clear_busy.get() || read_only(),
+                        request_clear,
+                    ));
                 modal_frame(
                     ModalFrame::new(t!("website.logs_clear_title"), 460.0, on_close, body)
                         .footer(footer),
@@ -1855,7 +1865,13 @@ fn logs_tab(ed: WebsiteEditor) -> View {
             action_group()
                 .child(toggle(t!("website.live"), live))
                 .child(button_secondary_state(
-                    t!("common.refresh"),
+                    move || {
+                        if loading.get() {
+                            t!("website.loading")
+                        } else {
+                            t!("common.refresh")
+                        }
+                    },
                     move || loading.get(),
                     fetch,
                 ))
@@ -1870,6 +1886,14 @@ fn logs_tab(ed: WebsiteEditor) -> View {
         }))
         .child(dynamic(move || failure.get().map(error_state)))
         .child(dynamic(move || {
+            if !loaded.get() {
+                return if loading.get() {
+                    loading_state(t!("website.loading"))
+                } else {
+                    view()
+                }
+                .into_element();
+            }
             let has_match = logs.with(|data| data.match_count(errors.get(), &query.get()) > 0);
             if has_match {
                 code_block(move || logs.with(|data| data.filtered(errors.get(), &query.get())))

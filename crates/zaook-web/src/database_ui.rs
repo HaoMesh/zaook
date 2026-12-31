@@ -9,44 +9,17 @@ use serde_json::{Value, json};
 
 use crate::icons::Icon;
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_primary_state, button_secondary,
-    button_secondary_state, field_group, filter_chip, icon_button, icon_button_danger,
-    inline_alert, modal_frame, password_field, status_badge, text_field,
+    ModalFrame, Tone, button_primary_state, button_secondary_state, field_group, filter_chip,
+    icon_button_danger, inline_alert, modal_frame, password_field, status_badge, text_field,
 };
 use crate::ui_layout::{
     SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
     loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
 };
 
-const API: &str = "/api/v1/databases";
+use crate::website_ui::feedback::{copyable, danger_confirm, tip, with_tip};
 
-/// 截断的实例名称、地址与版本通过悬停提示保留完整内容。
-fn with_tip(content: impl IntoElement, tip: String) -> View {
-    view()
-        .min_w(px(0.0))
-        .max_w_full()
-        .child(
-            view()
-                .min_w(px(0.0))
-                .max_w_full()
-                .overflow_hidden()
-                .child(content),
-        )
-        .tooltip(
-            view()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().card)
-                .child(
-                    text(tip)
-                        .text_size(px(11.5))
-                        .text_color(move || theme().foreground),
-                ),
-        )
-}
+const API: &str = "/api/v1/databases";
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -250,6 +223,7 @@ impl Editor {
 // 每次打开实例分配独立的列表状态，关闭后晚到的响应不会污染另一个实例。
 #[derive(PartialEq)]
 struct Browser {
+    id: i64,
     instance: String,
     driver: Driver,
     path: String,
@@ -263,6 +237,7 @@ struct Browser {
 impl Browser {
     fn new(item: &Instance) -> Rc<Self> {
         Rc::new(Self {
+            id: item.id,
             instance: item.name.clone(),
             driver: item.driver,
             path: format!("{API}/{}/databases", item.id),
@@ -352,6 +327,7 @@ struct DatabaseState {
     error: Message,
     notice: Message,
     dialog: Signal<Option<Dialog>>,
+    dialog_error: Message,
     testing: Signal<Option<i64>>,
 }
 
@@ -365,6 +341,7 @@ impl DatabaseState {
             error: signal(None),
             notice: signal(None),
             dialog: signal(None),
+            dialog_error: signal(None),
             testing: signal(None),
         }
     }
@@ -448,15 +425,23 @@ impl DatabaseState {
                     latency_ms = res.latency_ms,
                     message = res.message
                 )))),
-                Ok(_) => self
+                Ok(res) if res.message.trim().is_empty() => self
                     .error
                     .set(Some(nsh_core::t!("database.test_failed").into())),
-                Err(e) => self.error.set(Some(SharedString::from(format!(
-                    "{}：{e}",
-                    nsh_core::t!("database.test_failed")
-                )))),
+                Ok(res) => self.error.set(Some(
+                    nsh_core::t!("infra5_database_test_reason", reason = res.message).into(),
+                )),
+                Err(e) => self.error.set(Some(
+                    nsh_core::t!("infra5_database_test_reason", reason = e).into(),
+                )),
             }
         });
+    }
+
+    fn ask_delete(self, target: DeleteTarget) {
+        self.notice.set(None);
+        self.dialog_error.set(None);
+        self.dialog.set(Some(Dialog::Confirm(target)));
     }
 
     fn confirm_delete(self, target: DeleteTarget) {
@@ -464,8 +449,7 @@ impl DatabaseState {
             return;
         }
         self.busy.set(true);
-        self.error.set(None);
-        self.notice.set(None);
+        self.dialog_error.set(None);
         spawn(async move {
             let path = match &target {
                 DeleteTarget::Instance(id, _) => format!("{API}/{id}"),
@@ -473,26 +457,22 @@ impl DatabaseState {
             };
             let result = crate::api_delete_ok_authed(&path).await;
             self.busy.set(false);
+            if let Err(e) = result {
+                self.dialog_error.set(Some(e.into()));
+                return;
+            }
             match target {
-                DeleteTarget::Instance(_, _) => match result {
-                    Ok(()) => {
-                        self.dialog.set(None);
-                        self.notice
-                            .set(Some(nsh_core::t!("database.deleted").into()));
-                        self.load();
-                    }
-                    Err(e) => self.error.set(Some(e.into())),
-                },
+                DeleteTarget::Instance(_, _) => {
+                    self.dialog.set(None);
+                    self.notice
+                        .set(Some(nsh_core::t!("database.deleted").into()));
+                    self.load();
+                }
                 DeleteTarget::Database(browser, _) => {
-                    match result {
-                        Ok(()) => {
-                            browser
-                                .notice
-                                .set(Some(nsh_core::t!("database.database_dropped").into()));
-                            browser.load();
-                        }
-                        Err(e) => browser.error.set(Some(e.into())),
-                    }
+                    browser
+                        .notice
+                        .set(Some(nsh_core::t!("database.database_dropped").into()));
+                    browser.load();
                     self.dialog.set(Some(Dialog::Browse(browser)));
                 }
             }
@@ -567,8 +547,8 @@ fn actions() -> View {
     action_group().w(px(225.0)).flex_none().justify_end()
 }
 
-fn test_disabled(state: DatabaseState, id: i64) -> impl Fn() -> bool + Copy + 'static {
-    move || state.testing.get() == Some(id) || state.busy.get() || read_only()
+fn test_disabled(state: DatabaseState) -> bool {
+    state.testing.with(Option::is_some) || state.loading.get() || state.busy.get() || read_only()
 }
 
 fn body_view(state: DatabaseState) -> View {
@@ -639,11 +619,19 @@ fn body_view(state: DatabaseState) -> View {
         .child(toolbar(
             status,
             action_group()
-                .child(icon_button(
-                    Icon::Refresh,
-                    nsh_core::t!("common.refresh"),
-                    || false,
-                    move || state.loading.get() || state.busy.get(),
+                .child(button_secondary_state(
+                    move || {
+                        if state.loading.get() {
+                            nsh_core::t!("database.loading")
+                        } else {
+                            nsh_core::t!("common.refresh")
+                        }
+                    },
+                    move || {
+                        state.loading.get()
+                            || state.busy.get()
+                            || state.testing.with(Option::is_some)
+                    },
                     move || state.load(),
                 ))
                 .child(button_primary_state(
@@ -661,10 +649,13 @@ fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> View {
     let name = item.name.clone();
     let data = Rc::new(item.clone());
     let edit = data.clone();
-    let disabled_test = test_disabled(state, id);
+    let busy =
+        move || state.loading.get() || state.busy.get() || state.testing.with(Option::is_some);
+    let edit_disabled = move || busy() || read_only();
     let controls = actions()
-        .child(button_secondary(
+        .child(button_secondary_state(
             nsh_core::t!("database.databases"),
+            busy,
             move || state.browse(&data),
         ))
         .child(button_secondary_state(
@@ -675,34 +666,38 @@ fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> View {
                     nsh_core::t!("database.test")
                 }
             },
-            disabled_test,
+            move || test_disabled(state),
             move || state.test(id),
         ))
-        .child(icon_button(
-            Icon::Pencil,
-            nsh_core::t!("database.edit"),
-            || false,
-            read_only,
-            move || state.edit(Some(&edit)),
-        ))
-        .child(icon_button_danger(
-            Icon::Trash2,
-            nsh_core::t!("database.delete"),
-            read_only,
-            move || {
-                state.notice.set(None);
-                state
-                    .dialog
-                    .set(Some(Dialog::Confirm(DeleteTarget::Instance(
-                        id,
-                        name.clone(),
-                    ))));
-            },
-        ));
+        .child(
+            crate::ui::icon_button(
+                Icon::Pencil,
+                nsh_core::t!("database.edit"),
+                || false,
+                edit_disabled,
+                move || state.edit(Some(&edit)),
+            )
+            .disabled(edit_disabled)
+            .tooltip(tip(nsh_core::t!("database.edit"))),
+        )
+        .child(
+            icon_button_danger(
+                Icon::Trash2,
+                nsh_core::t!("database.delete"),
+                edit_disabled,
+                move || state.ask_delete(DeleteTarget::Instance(id, name.clone())),
+            )
+            .disabled(edit_disabled)
+            .tooltip(tip(nsh_core::t!("database.delete"))),
+        );
     let driver_tone = item.driver.tone();
     let driver = status_badge(item.driver.label(), move || driver_tone);
     let address_text = item.address();
-    let address = with_tip(td_muted(address_text.clone()), address_text);
+    let address = copyable(
+        td_muted(address_text.clone()),
+        nsh_core::t!("database.address"),
+        address_text,
+    );
     let user_text = if item.username.is_empty() {
         nsh_core::t!("common.unknown")
     } else {
@@ -855,24 +850,38 @@ fn databases_modal(state: DatabaseState, browser: Rc<Browser>) -> impl IntoEleme
     let refresh = browser.clone();
     let driver = browser.driver.label();
     let driver_tone = browser.driver.tone();
+    let id = browser.id.to_string();
     let controls = toolbar(
         view()
             .flex_1()
             .min_w(px(160.0))
             .flex_col()
             .gap(px(6.0))
-            .child(status_badge(driver, move || driver_tone))
+            .child(
+                action_group()
+                    .child(status_badge(driver, move || driver_tone))
+                    .child(copyable(
+                        td_muted(format!("#{id}")),
+                        nsh_core::t!("infra5_id"),
+                        id,
+                    )),
+            )
             .child(
                 text_field(nsh_core::t!("database.database_hint"), name, move |v| {
                     name.set(v)
                 })
+                .readonly(move || disabled() || read_only())
                 .on_submit(move |_: &str| enter.create(state.busy)),
             ),
         action_group()
-            .child(icon_button(
-                Icon::Refresh,
-                nsh_core::t!("common.refresh"),
-                || false,
+            .child(button_secondary_state(
+                move || {
+                    if loading.get() {
+                        nsh_core::t!("database.loading_databases")
+                    } else {
+                        nsh_core::t!("common.refresh")
+                    }
+                },
                 disabled,
                 move || refresh.load(),
             ))
@@ -923,25 +932,31 @@ fn databases_modal(state: DatabaseState, browser: Rc<Browser>) -> impl IntoEleme
                         let target = browser.clone();
                         let name = entry.name.clone();
                         table_row()
-                            .child(col().child(with_tip(td(name.clone()), name.clone())))
-                            .child(view().w(px(48.0)).flex_none().justify_end().child(
-                                icon_button_danger(
-                                    Icon::Trash2,
-                                    nsh_core::t!("database.delete"),
-                                    move || disabled() || read_only(),
-                                    move || {
-                                        // 列表可能包含面板不支持的标识符，不能直接拼到请求路径中。
-                                        if target.validate(&name) {
-                                            state.dialog.set(Some(Dialog::Confirm(
-                                                DeleteTarget::Database(
+                            .child(col().child(copyable(
+                                td(name.clone()),
+                                nsh_core::t!("database.database_name"),
+                                name.clone(),
+                            )))
+                            .child(
+                                view().w(px(48.0)).flex_none().justify_end().child(
+                                    icon_button_danger(
+                                        Icon::Trash2,
+                                        nsh_core::t!("database.delete"),
+                                        move || disabled() || read_only(),
+                                        move || {
+                                            // 列表可能包含面板不支持的标识符，不能直接拼到请求路径中。
+                                            if target.validate(&name) {
+                                                state.ask_delete(DeleteTarget::Database(
                                                     target.clone(),
                                                     name.clone(),
-                                                ),
-                                            )));
-                                        }
-                                    },
+                                                ));
+                                            }
+                                        },
+                                    )
+                                    .disabled(move || disabled() || read_only())
+                                    .tooltip(tip(nsh_core::t!("database.delete"))),
                                 ),
-                            ))
+                            )
                     }))
             })
         }));
@@ -1001,7 +1016,7 @@ fn delete_modal(state: DatabaseState, target: DeleteTarget) -> impl IntoElement 
                 .text_size(px(13.0))
                 .text_color(move || theme().foreground),
         )
-        .child(dynamic(move || state.error.get().map(error_state)));
+        .child(dynamic(move || state.dialog_error.get().map(error_state)));
     let delete_label = title.clone();
     let footer = action_group()
         .w_full()
@@ -1011,24 +1026,17 @@ fn delete_modal(state: DatabaseState, target: DeleteTarget) -> impl IntoElement 
             move || state.busy.get(),
             move || cancel(),
         ))
-        .child(
-            view()
-                .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
-                .child(button_danger(
-                    move || {
-                        if state.busy.get() {
-                            nsh_core::t!("infra4_deleting")
-                        } else {
-                            delete_label.clone()
-                        }
-                    },
-                    move || {
-                        if !state.busy.get_untracked() {
-                            state.confirm_delete(target.clone());
-                        }
-                    },
-                )),
-        );
+        .child(danger_confirm(
+            move || {
+                if state.busy.get() {
+                    nsh_core::t!("infra4_deleting")
+                } else {
+                    delete_label.clone()
+                }
+            },
+            move || state.busy.get() || read_only(),
+            move || state.confirm_delete(target.clone()),
+        ));
     modal_frame(ModalFrame::new(title, 440.0, on_close, body).footer(footer))
 }
 
@@ -1155,17 +1163,14 @@ mod tests {
     }
 
     #[test]
-    fn test_action_busy_state_is_scoped_to_instance_row() {
+    fn connection_tests_are_disabled_while_another_instance_is_being_tested() {
         crate::with_page_owner(|| {
             let state = DatabaseState::new();
-            let disabled = test_disabled(state, 7);
-            assert!(!disabled());
+            assert!(!test_disabled(state));
             state.testing.set(Some(8));
-            assert!(!disabled());
-            state.testing.set(Some(7));
-            assert!(disabled());
+            assert!(test_disabled(state));
             state.testing.set(None);
-            assert!(!disabled());
+            assert!(!test_disabled(state));
         });
     }
 }

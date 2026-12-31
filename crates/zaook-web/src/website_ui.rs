@@ -12,9 +12,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) mod details;
+pub(crate) mod feedback;
 
+use self::feedback::{copyable, danger_confirm, with_tip};
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state, button_secondary,
+    ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
     button_secondary_state, field_group, filter_chip, inline_alert, modal_frame, password_field,
     status_badge, text_field,
 };
@@ -103,34 +105,6 @@ pub struct WebsiteListData {
 pub(crate) const WEBSITE_KINDS: [&str; 6] =
     ["traditional", "node", "python", "go", "other", "proxy"];
 
-/// 截断的站点名称、域名与根目录通过悬停提示保留完整内容。
-fn with_tip(content: impl IntoElement, tip: String) -> View {
-    view()
-        .min_w(px(0.0))
-        .max_w_full()
-        .child(
-            view()
-                .min_w(px(0.0))
-                .max_w_full()
-                .overflow_hidden()
-                .child(content),
-        )
-        .tooltip(
-            view()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().card)
-                .child(
-                    text(tip)
-                        .text_size(px(11.5))
-                        .text_color(move || theme().foreground),
-                ),
-        )
-}
-
 fn is_runtime_kind(kind: &str) -> bool {
     matches!(kind, "node" | "python" | "go" | "other")
 }
@@ -193,10 +167,19 @@ fn site_kind_label(item: &WebsiteItem) -> SharedString {
     site_kind_from_parts(&item.kind, fpm)
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct DeleteTarget {
-    pub id: i64,
-    pub name: String,
+#[derive(PartialEq)]
+struct SiteTarget {
+    id: i64,
+    name: String,
+}
+
+#[derive(PartialEq)]
+enum ConfirmAction {
+    Delete(Rc<SiteTarget>),
+    Disable(Rc<SiteTarget>),
+    Restart(Rc<SiteTarget>),
+    Stop(Rc<SiteTarget>),
+    Reload,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -333,10 +316,12 @@ pub struct WebsiteState {
     pub notice: Signal<Option<SharedString>>,
     pub loaded: Signal<bool>,
     editor: Signal<Option<Rc<WebsiteItem>>>,
-    pub confirm: Signal<Option<Rc<DeleteTarget>>>,
+    confirm: Signal<Option<Rc<ConfirmAction>>>,
+    confirm_error: Signal<Option<SharedString>>,
     pub busy_id: Signal<i64>,
     pub apps: Signal<BTreeMap<i64, String>>,
     pub app_busy: Signal<i64>,
+    app_feedback: Signal<Option<(SharedString, Tone)>>,
     pub runtimes: Signal<RuntimeInventory>,
     pub kind_filter: Signal<String>,
     pub nginx_busy: Signal<bool>,
@@ -357,9 +342,11 @@ impl WebsiteState {
             loaded: signal(false),
             editor: signal(None),
             confirm: signal(None),
+            confirm_error: signal(None),
             busy_id: signal(0),
             apps: signal(BTreeMap::new()),
             app_busy: signal(0),
+            app_feedback: signal(None),
             runtimes: signal(RuntimeInventory::default()),
             kind_filter: signal("traditional".to_string()),
             nginx_busy: signal(false),
@@ -374,7 +361,13 @@ impl WebsiteState {
             return;
         }
         self.nginx_busy.set(true);
-        self.error.set(None);
+        let reloading = action == "reload";
+        let error = if reloading {
+            self.confirm_error
+        } else {
+            self.error
+        };
+        error.set(None);
         self.notice.set(None);
         crate::spawn_root(self.owner, async move {
             let path = format!("/api/v1/website/nginx/{action}");
@@ -382,13 +375,16 @@ impl WebsiteState {
             self.nginx_busy.set(false);
             match res {
                 Ok(body) => {
+                    if reloading {
+                        self.confirm.set(None);
+                    }
                     let message = body["message"]
                         .as_str()
                         .map(str::to_string)
                         .unwrap_or_else(|| t!("website.nginx_action_ok").to_string());
                     self.notice.set(Some(SharedString::from(message)));
                 }
-                Err(e) => self.error.set(Some(SharedString::from(e))),
+                Err(e) => error.set(Some(e.into())),
             }
         });
     }
@@ -418,8 +414,10 @@ impl WebsiteState {
             return;
         }
         self.app_busy.set(id);
-        self.error.set(None);
+        self.confirm_error.set(None);
         self.notice.set(None);
+        self.app_feedback.set(None);
+        let confirmed = action != "start";
         crate::spawn_root(self.owner, async move {
             let path = format!("/api/v1/websites/{id}/app/{action}");
             let res: Result<AppStateItem, String> =
@@ -435,14 +433,24 @@ impl WebsiteState {
                         "stop" => "website.app_stopped_toast",
                         _ => "website.app_restarted_toast",
                     };
-                    self.notice.set(Some(SharedString::from(nsh_core::t!(key))));
+                    if confirmed {
+                        self.confirm.set(None);
+                    }
+                    let message = SharedString::from(t!(key));
+                    self.app_feedback
+                        .set(Some((message.clone(), Tone::Success)));
+                    self.notice.set(Some(message));
                 }
-                Err(e) => self.error.set(Some(SharedString::from(e))),
+                Err(e) if confirmed => self.confirm_error.set(Some(e.into())),
+                Err(e) => self.app_feedback.set(Some((e.into(), Tone::Danger))),
             }
         });
     }
 
     pub fn load(self) {
+        if self.loading.get_untracked() {
+            return;
+        }
         self.loading.set(true);
         self.error.set(None);
         crate::spawn_root(self.owner, async move {
@@ -483,6 +491,7 @@ impl WebsiteState {
 
     fn open_edit(self, item: Rc<WebsiteItem>) {
         self.notice.set(None);
+        self.app_feedback.set(None);
         self.editor_tab.set(details::Tab::Basic);
         self.load_runtimes();
         self.editor.set(Some(item));
@@ -490,13 +499,14 @@ impl WebsiteState {
 
     fn open_logs(self, item: Rc<WebsiteItem>) {
         self.notice.set(None);
+        self.app_feedback.set(None);
         self.editor_tab.set(details::Tab::Logs);
         self.editor.set(Some(item));
     }
 
-    fn ask_delete(self, target: Rc<DeleteTarget>) {
-        self.error.set(None);
-        self.confirm.set(Some(target));
+    fn ask_confirm(self, action: ConfirmAction) {
+        self.confirm_error.set(None);
+        self.confirm.set(Some(Rc::new(action)));
     }
 
     fn toggle(self, id: i64, enable: bool) {
@@ -505,6 +515,12 @@ impl WebsiteState {
         }
         self.busy_id.set(id);
         self.notice.set(None);
+        let error = if enable {
+            self.error
+        } else {
+            self.confirm_error
+        };
+        error.set(None);
         crate::spawn_root(self.owner, async move {
             let path = format!(
                 "/api/v1/websites/{id}/{}",
@@ -515,6 +531,9 @@ impl WebsiteState {
             self.busy_id.set(0);
             match res {
                 Ok(_) => {
+                    if !enable {
+                        self.confirm.set(None);
+                    }
                     self.notice.set(Some(SharedString::from(if enable {
                         nsh_core::t!("website.enabled_toast")
                     } else {
@@ -522,18 +541,18 @@ impl WebsiteState {
                     })));
                     self.load();
                 }
-                Err(e) => self.error.set(Some(SharedString::from(e))),
+                Err(e) => error.set(Some(e.into())),
             }
         });
     }
 
-    fn confirm_delete(self, target: Rc<DeleteTarget>) {
+    fn confirm_delete(self, id: i64) {
         if self.busy_id.get_untracked() != 0 {
             return;
         }
-        let id = target.id;
         self.busy_id.set(id);
-        self.error.set(None);
+        self.confirm_error.set(None);
+        self.notice.set(None);
         crate::spawn_root(self.owner, async move {
             let path = format!("/api/v1/websites/{id}");
             let res = crate::api_delete_ok_authed(&path).await;
@@ -546,7 +565,7 @@ impl WebsiteState {
                     ))));
                     self.load();
                 }
-                Err(e) => self.error.set(Some(SharedString::from(e))),
+                Err(e) => self.confirm_error.set(Some(e.into())),
             }
         });
     }
@@ -843,7 +862,7 @@ fn page_view(state: WebsiteState) -> impl IntoElement {
             state
                 .confirm
                 .get()
-                .map(|target| delete_modal(state, target))
+                .map(|action| confirm_modal(state, action))
         }))
 }
 
@@ -1023,7 +1042,10 @@ fn body_view(state: WebsiteState) -> View {
                     ),
                 );
             }
-            return loading_state(nsh_core::t!("website.loading"));
+            return view()
+                .py(px(12.0))
+                .items_center()
+                .child(button_secondary(t!("common.refresh"), move || state.load()));
         }
         let apps = state.apps.get();
         view()
@@ -1079,11 +1101,17 @@ fn body_view(state: WebsiteState) -> View {
                         }
                     },
                     move || state.nginx_busy.get(),
-                    move || state.nginx_action("reload"),
+                    move || state.ask_confirm(ConfirmAction::Reload),
                 ))
                 .child(button_secondary_state(
-                    nsh_core::t!("common.refresh"),
-                    move || loading.get(),
+                    move || {
+                        if loading.get() {
+                            t!("website.loading")
+                        } else {
+                            t!("common.refresh")
+                        }
+                    },
+                    move || loading.get() || state.busy_id.get() != 0 || state.nginx_busy.get(),
                     move || state.load(),
                 ))
                 .child(dynamic(move || {
@@ -1123,7 +1151,7 @@ fn site_row(
     let runtime = is_runtime_kind(&item.kind);
     let edit_item = item.clone();
     let logs_item = item.clone();
-    let delete_item = Rc::new(DeleteTarget {
+    let target = Rc::new(SiteTarget {
         id,
         name: item.name.clone(),
     });
@@ -1142,6 +1170,9 @@ fn site_row(
             open_files_at(dir.clone())
         }));
     }
+    let disable_target = target.clone();
+    let site_busy =
+        move || state.busy_id.get() != 0 || state.app_busy.get() != 0 || state.loading.get();
     actions = actions.child(button_secondary_state(
         move || {
             if state.busy_id.get() == id {
@@ -1152,10 +1183,17 @@ fn site_row(
                 t!("website.btn_enable")
             }
         },
-        move || state.busy_id.get() == id,
-        move || state.toggle(id, !enabled),
+        site_busy,
+        move || {
+            if enabled {
+                state.ask_confirm(ConfirmAction::Disable(disable_target.clone()));
+            } else {
+                state.toggle(id, true);
+            }
+        },
     ));
     if runtime && enabled {
+        let restart_target = target.clone();
         actions = actions.child(button_secondary_state(
             move || {
                 if state.app_busy.get() == id {
@@ -1164,8 +1202,8 @@ fn site_row(
                     t!("website.app_restart")
                 }
             },
-            move || state.app_busy.get() == id,
-            move || state.app_action(id, "restart"),
+            site_busy,
+            move || state.ask_confirm(ConfirmAction::Restart(restart_target.clone())),
         ));
     }
     let actions = actions
@@ -1174,8 +1212,8 @@ fn site_row(
         }))
         .child(button_danger_outline(
             t!("website.btn_delete"),
-            move || state.busy_id.get() != 0,
-            move || state.ask_delete(delete_item.clone()),
+            site_busy,
+            move || state.ask_confirm(ConfirmAction::Delete(target.clone())),
         ));
     let status = status_badge(
         if enabled {
@@ -1189,11 +1227,7 @@ fn site_row(
         let tone = app_state_tone(st);
         status_badge(app_state_label(st), move || tone)
     });
-    let domains = if item.domains.is_empty() {
-        "—".to_string()
-    } else {
-        item.domains.join(", ")
-    };
+    let domains = item.domains.join(", ");
     let root_hint = match item.kind.as_str() {
         "proxy" => format!("→ {}", item.upstream),
         kind if is_runtime_kind(kind) => format!(
@@ -1205,6 +1239,24 @@ fn site_row(
                 .unwrap_or_default()
         ),
         _ => item.root_dir.clone(),
+    };
+    let location = if item.kind == "proxy" {
+        copyable(
+            td_muted(root_hint),
+            t!("website.field_upstream"),
+            item.upstream.clone(),
+        )
+    } else {
+        copyable(
+            td_muted(root_hint),
+            t!("website.field_root"),
+            item.root_dir.clone(),
+        )
+    };
+    let domains_display = if domains.is_empty() {
+        "—"
+    } else {
+        domains.as_str()
     };
     let kind_tone_value = kind_tone(&item.kind);
     let kind_badge = Some(status_badge(site_kind_label(&item), move || {
@@ -1226,7 +1278,7 @@ fn site_row(
         if let Some(badge) = waf_badge.clone() {
             badges = badges.child(badge);
         }
-        let domains_line = format!("{} · :{}", domains, item.listen_port);
+        let domains_line = format!("{} · :{}", domains_display, item.listen_port);
         return table_row()
             .flex_col()
             .items_start()
@@ -1236,8 +1288,12 @@ fn site_row(
                     .child(with_tip(td(item.name.clone()), item.name.clone()))
                     .child(badges),
             )
-            .child(with_tip(td_muted(domains_line.clone()), domains_line))
-            .child(with_tip(td_muted(root_hint.clone()), root_hint))
+            .child(copyable(
+                td_muted(domains_line),
+                t!("website.col_domains"),
+                domains,
+            ))
+            .child(location)
             .child(actions);
     }
     let name_col = view()
@@ -1246,7 +1302,7 @@ fn site_row(
         .flex_col()
         .gap(px(2.0))
         .child(with_tip(td(item.name.clone()), item.name.clone()))
-        .child(with_tip(td_muted(root_hint.clone()), root_hint));
+        .child(location);
     let mut status_col = view()
         .w(px(124.0))
         .flex_none()
@@ -1265,12 +1321,11 @@ fn site_row(
 
     table_row()
         .child(name_col)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(160.0))
-                .child(with_tip(td(domains.clone()), domains)),
-        )
+        .child(view().flex_1().min_w(px(160.0)).child(copyable(
+            td(domains_display.to_string()),
+            t!("website.col_domains"),
+            domains,
+        )))
         .child(
             view()
                 .w(px(96.0))
@@ -1380,11 +1435,15 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
         )
         .child(
             form_grid()
-                .child(text_input(
+                .child(form_cell(field_group(
                     t!("website.field_name"),
-                    t!("website.field_name_placeholder"),
-                    ed.name,
-                ))
+                    text_field(t!("website.field_name_placeholder"), ed.name, move |v| {
+                        ed.name.set(v)
+                    })
+                    .readonly(move || ed.busy.get())
+                    .on_submit(move |_: &str| state.submit(ed)),
+                    None,
+                )))
                 .child(text_input(
                     t!("website.field_port"),
                     t!("website.field_port_placeholder"),
@@ -1397,7 +1456,9 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                 t!("website.field_domains_placeholder"),
                 ed.domains,
                 move |v| ed.domains.set(v),
-            ),
+            )
+            .readonly(move || ed.busy.get())
+            .on_submit(move |_: &str| state.submit(ed)),
             Some(t!("website.field_domains_hint")),
         ))
         .child(when(
@@ -1663,68 +1724,75 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
     form
 }
 
-fn delete_modal(state: WebsiteState, target: Rc<DeleteTarget>) -> impl IntoElement {
-    let closing = state;
+fn confirm_modal(state: WebsiteState, action: Rc<ConfirmAction>) -> impl IntoElement {
+    let (title, label, desc) = match action.as_ref() {
+        ConfirmAction::Delete(target) => (
+            t!("website.delete_title"),
+            t!("website.btn_confirm_delete"),
+            t!("website.delete_desc", name = target.name),
+        ),
+        ConfirmAction::Disable(target) => (
+            t!("website.btn_disable"),
+            t!("website.btn_disable"),
+            t!("infra5_website_disable_scope", name = target.name),
+        ),
+        ConfirmAction::Restart(target) => (
+            t!("website.app_restart"),
+            t!("website.app_restart"),
+            t!("infra5_website_restart_scope", name = target.name),
+        ),
+        ConfirmAction::Stop(target) => (
+            t!("website.app_stop"),
+            t!("website.app_stop"),
+            t!("infra5_website_stop_scope", name = target.name),
+        ),
+        ConfirmAction::Reload => (
+            t!("website.nginx_reload_btn"),
+            t!("website.nginx_reload_btn"),
+            t!("infra5_website_reload_scope"),
+        ),
+    };
+    let busy =
+        move || state.busy_id.get() != 0 || state.app_busy.get() != 0 || state.nginx_busy.get();
     let on_close: Rc<dyn Fn()> = Rc::new(move || {
-        if closing.busy_id.get_untracked() == 0 {
-            closing.error.set(None);
-            closing.confirm.set(None);
+        if !busy() {
+            state.confirm.set(None);
         }
     });
-    let cancel_btn = on_close.clone();
-    let target_for_confirm = target.clone();
+    let cancel = on_close.clone();
     let body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
-        .child(
-            text(SharedString::from(nsh_core::t!(
-                "website.delete_desc",
-                name = target.name.clone()
-            )))
-            .text_size(px(13.0))
-            .text_color(move || theme().foreground),
-        )
-        .child(dynamic(move || state.error.get().map(error_state)));
-    let footer = view()
+        .child(inline_alert(desc, || Tone::Warning))
+        .child(dynamic(move || state.confirm_error.get().map(error_state)));
+    let footer = action_group()
         .w_full()
-        .flex_row()
-        .items_center()
         .justify_end()
-        .gap(px(8.0))
         .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || state.busy_id.get() != 0,
-            move || cancel_btn(),
+            t!("common.cancel"),
+            busy,
+            move || cancel(),
         ))
-        .child(
-            view()
-                .opacity(move || {
-                    if state.busy_id.get() != 0 {
-                        0.5_f32
-                    } else {
-                        1.0_f32
-                    }
-                })
-                .child(button_danger(
-                    move || {
-                        if state.busy_id.get() != 0 {
-                            nsh_core::t!("infra4_deleting")
-                        } else {
-                            nsh_core::t!("website.btn_confirm_delete")
-                        }
-                    },
-                    move || {
-                        if state.busy_id.get_untracked() == 0 {
-                            state.confirm_delete(target_for_confirm.clone());
-                        }
-                    },
-                )),
-        );
-    modal_frame(
-        ModalFrame::new(nsh_core::t!("website.delete_title"), 440.0, on_close, body).footer(footer),
-    )
+        .child(danger_confirm(
+            move || {
+                if busy() {
+                    t!("infra4_processing")
+                } else {
+                    label.clone()
+                }
+            },
+            busy,
+            move || match action.as_ref() {
+                ConfirmAction::Delete(target) => state.confirm_delete(target.id),
+                ConfirmAction::Disable(target) => state.toggle(target.id, false),
+                ConfirmAction::Restart(target) => state.app_action(target.id, "restart"),
+                ConfirmAction::Stop(target) => state.app_action(target.id, "stop"),
+                ConfirmAction::Reload => state.nginx_action("reload"),
+            },
+        ));
+    modal_frame(ModalFrame::new(title, 480.0, on_close, body).footer(footer))
 }
 
 #[cfg(test)]

@@ -88,12 +88,7 @@ fn payload(editor: Option<GuardEditor>) -> Result<Value, String> {
 
 impl State {
     pub(super) fn load_guard(self) {
-        self.guard.set(None);
-        spawn(async move {
-            let result = crate::api_get_authed::<GuardStatus>(GUARD_API).await;
-            self.guard
-                .set(Some(result.map(Rc::new).map_err(Into::into)));
-        });
+        load_resource(self.guard, GUARD_API.to_owned());
     }
 
     pub(super) fn submit_guard(self, editor: Option<GuardEditor>) {
@@ -120,7 +115,6 @@ impl State {
             match result {
                 Ok(status) => {
                     let applied = status.available && status.active == enabled;
-                    self.guard.set(Some(Ok(Rc::new(status))));
                     if applied {
                         self.close();
                         let message = if enabled {
@@ -130,9 +124,14 @@ impl State {
                         };
                         self.notice.set(Some(message.into()));
                     } else {
-                        self.dialog_error
-                            .set(Some(t!("firewall.guard_mismatch").into()));
+                        let detail = if status.detail.is_empty() {
+                            t!("firewall.guard_mismatch")
+                        } else {
+                            status.detail.clone()
+                        };
+                        self.dialog_error.set(Some(detail.into()));
                     }
+                    self.guard.set(Some(Ok(Rc::new(status))));
                 }
                 Err(error) => self.dialog_error.set(Some(error.into())),
             }
@@ -143,7 +142,7 @@ impl State {
 pub(super) fn guard_view(state: State) -> View {
     let status = match state.guard.get() {
         None => return loading_state(t!("firewall.loading")),
-        Some(Err(error)) => return error_state(error),
+        Some(Err(error)) => return retry_error(error, move || state.load_guard()),
         Some(Ok(status)) => status,
     };
     let (label, tone) = if !status.available {
@@ -202,11 +201,11 @@ pub(super) fn guard_view(state: State) -> View {
                 Tone::Warning
             }))
         } else {
-            chip_group().children(
-                status
-                    .allowlist
-                    .iter()
-                    .map(|ip| status_badge(ip.clone(), || Tone::Muted)),
+            let sources = status.allowlist.join(", ");
+            copyable(
+                td_mono(sources.clone()),
+                t!("firewall.guard_allowlist"),
+                sources,
             )
         };
         panel = panel

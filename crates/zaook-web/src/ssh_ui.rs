@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use crate::icons::{Icon, ui_icon};
 use crate::ui::{
-    ModalFrame, Tone, button_danger, button_primary_state, button_secondary_state, field_group,
-    icon_button, icon_button_danger, inline_alert, modal_frame, status_badge, text_field,
+    ModalFrame, Tone, button_primary_state, button_secondary_state, field_group,
+    icon_button_danger, inline_alert, modal_frame, status_badge, text_field,
 };
 use crate::ui_layout::{
     PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
@@ -18,35 +18,9 @@ use crate::ui_layout::{
     th, toolbar,
 };
 
-const API: &str = "/api/v1/ssh";
+use crate::website_ui::feedback::{copyable, danger_confirm, tip, with_tip};
 
-/// 截断单元格的完整内容通过悬停提示保留，避免长路径与指纹无法辨认。
-fn with_tip(content: impl IntoElement, tip: String) -> View {
-    view()
-        .min_w(px(0.0))
-        .max_w_full()
-        .child(
-            view()
-                .min_w(px(0.0))
-                .max_w_full()
-                .overflow_hidden()
-                .child(content),
-        )
-        .tooltip(
-            view()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().card)
-                .child(
-                    text(tip)
-                        .text_size(px(11.5))
-                        .text_color(move || theme().foreground),
-                ),
-        )
-}
+const API: &str = "/api/v1/ssh";
 
 #[derive(Deserialize)]
 struct Settings {
@@ -176,6 +150,7 @@ enum Dialog {
     Add,
     Remove(usize),
     Ban,
+    SaveSettings,
 }
 
 #[derive(Clone, Copy)]
@@ -184,6 +159,9 @@ struct SshState {
     form: Form,
     failures: Signal<Option<LoginFailures>>,
     login_loading: Signal<bool>,
+    login_error: Signal<Option<String>>,
+    login_notice: Signal<Option<String>>,
+    keys_notice: Signal<Option<String>>,
     ban_target: Signal<String>,
     ban_confirm: Signal<bool>,
     loading: Signal<bool>,
@@ -202,6 +180,9 @@ impl SshState {
             form: Form::new(),
             failures: signal(None),
             login_loading: signal(false),
+            login_error: signal(None),
+            login_notice: signal(None),
+            keys_notice: signal(None),
             ban_target: signal(String::new()),
             ban_confirm: signal(false),
             loading: signal(false),
@@ -253,18 +234,18 @@ impl SshState {
             return;
         }
         self.login_loading.set(true);
+        self.login_error.set(None);
         spawn(async move {
-            if let Ok(data) =
-                crate::api_get_authed::<LoginFailures>("/api/v1/ssh/login-failures").await
-            {
-                self.failures.set(Some(data));
+            match crate::api_get_authed::<LoginFailures>("/api/v1/ssh/login-failures").await {
+                Ok(data) => self.failures.set(Some(data)),
+                Err(e) => self.login_error.set(Some(e)),
             }
             self.login_loading.set(false);
         });
     }
 
     fn open_ban(self, ip: String) {
-        self.feedback.set(None);
+        self.login_notice.set(None);
         self.dialog_error.set(None);
         self.ban_target.set(ip);
         self.ban_confirm.set(false);
@@ -303,19 +284,29 @@ impl SshState {
                 Ok(reply) => {
                     let applied = reply["dry_run"].as_bool() == Some(false);
                     self.close();
-                    self.feedback.set(Some((
-                        if applied {
-                            t!("ssh.login_ban_applied")
-                        } else {
-                            t!("ssh.login_ban_ok")
-                        },
-                        Tone::Success,
-                    )));
+                    self.login_notice.set(Some(if applied {
+                        t!("ssh.login_ban_applied")
+                    } else {
+                        t!("ssh.login_ban_ok")
+                    }));
                     self.load_login_failures();
                 }
                 Err(e) => self.dialog_error.set(Some(e)),
             }
         });
+    }
+
+    fn ask_save(self) {
+        if self.disabled() {
+            return;
+        }
+        if let Err(error) = self.form.payload() {
+            self.feedback.set(Some((error, Tone::Danger)));
+            return;
+        }
+        self.feedback.set(None);
+        self.dialog_error.set(None);
+        self.dialog.set(Some(Dialog::SaveSettings));
     }
 
     fn save(self) {
@@ -325,18 +316,19 @@ impl SshState {
         let body = match self.form.payload() {
             Ok(body) => body,
             Err(e) => {
-                self.feedback.set(Some((e, Tone::Danger)));
+                self.dialog_error.set(Some(e));
                 return;
             }
         };
         self.busy.set(true);
-        self.feedback.set(None);
+        self.dialog_error.set(None);
         spawn(async move {
             let result =
                 crate::api_put_authed::<SaveResult>(&format!("{API}/settings"), &body).await;
             self.busy.set(false);
             match result {
                 Ok(saved) => {
+                    self.close();
                     self.feedback.set(Some(if saved.reload_ok {
                         (t!("ssh.saved"), Tone::Success)
                     } else {
@@ -344,13 +336,13 @@ impl SshState {
                     }));
                     self.load(false);
                 }
-                Err(e) => self.feedback.set(Some((e, Tone::Danger))),
+                Err(e) => self.dialog_error.set(Some(e)),
             }
         });
     }
 
     fn open(self, dialog: Dialog) {
-        self.feedback.set(None);
+        self.keys_notice.set(None);
         self.dialog_error.set(None);
         self.draft.set(String::new());
         self.dialog.set(Some(dialog));
@@ -372,10 +364,6 @@ impl SshState {
             self.dialog_error.set(Some(t!("ssh.err_key")));
             return;
         }
-        if dialog == Dialog::Ban {
-            self.submit_ban();
-            return;
-        }
         self.busy.set(true);
         self.dialog_error.set(None);
         spawn(async move {
@@ -391,13 +379,13 @@ impl SshState {
                         .await
                         .map(|()| t!("ssh.removed"))
                 }
-                Dialog::Ban => Ok(String::new()),
+                Dialog::Ban | Dialog::SaveSettings => unreachable!("not a public-key action"),
             };
             self.busy.set(false);
             match result {
                 Ok(message) => {
                     self.close();
-                    self.feedback.set(Some((message, Tone::Success)));
+                    self.keys_notice.set(Some(message));
                     self.load(false);
                 }
                 Err(e) => self.dialog_error.set(Some(e)),
@@ -435,8 +423,9 @@ fn page_view(state: SshState) -> View {
                 action_group()
                     .max_w_full()
                     .child(status_badge(label, move || tone))
-                    .child(with_tip(
+                    .child(copyable(
                         td_muted(info.config_path.clone()),
+                        t!("infra5_ssh_config_path"),
                         info.config_path.clone(),
                     ))
             })
@@ -449,10 +438,14 @@ fn page_view(state: SshState) -> View {
         .gap(px(PAGE_GAP))
         .child(toolbar(
             header,
-            action_group().child(icon_button(
-                Icon::Refresh,
-                t!("common.refresh"),
-                || false,
+            action_group().child(button_secondary_state(
+                move || {
+                    if state.loading.get() {
+                        t!("ssh.loading")
+                    } else {
+                        t!("common.refresh")
+                    }
+                },
                 move || state.busy.get() || state.loading.get(),
                 move || state.load(true),
             )),
@@ -478,8 +471,9 @@ fn page_view(state: SshState) -> View {
                                 t!("infra2_ssh_key_count", count = info.keys.len()),
                                 || Tone::Info,
                             ))
-                            .child(with_tip(
+                            .child(copyable(
                                 td_muted(info.keys_path.clone()),
+                                t!("infra5_ssh_keys_path"),
                                 info.keys_path.clone(),
                             )),
                         action_group().child(button_primary_state(
@@ -490,6 +484,12 @@ fn page_view(state: SshState) -> View {
                     )
                 })
             })
+        }))
+        .child(dynamic(move || {
+            state
+                .keys_notice
+                .get()
+                .map(|message| inline_alert(message, || Tone::Success))
         }))
         .child(table_panel().child(dynamic(move || {
             if state.loading.get() {
@@ -536,15 +536,30 @@ fn page_view(state: SshState) -> View {
 }
 
 fn login_stats_section(state: SshState) -> View {
+    let retry = move || {
+        button_secondary_state(
+            t!("common.refresh"),
+            move || state.login_loading.get() || state.busy.get(),
+            move || state.load_login_failures(),
+        )
+    };
     let content = dynamic(move || {
-        if state.login_loading.get() && state.failures.get().is_none() {
-            return loading_state(t!("ssh.loading"));
+        if state.login_loading.get() && state.failures.with(Option::is_none) {
+            return loading_state(t!("infra5_ssh_login_loading"));
+        }
+        if let Some(error) = state.login_error.get() {
+            return view()
+                .flex_col()
+                .items_start()
+                .gap(px(8.0))
+                .child(error_state(error))
+                .child(retry());
         }
         let Some(data) = state.failures.get() else {
             return empty_state(
                 t!("infra3_ssh_login_empty_title"),
                 Some(t!("infra3_ssh_login_empty_desc")),
-                None,
+                Some(retry().into_element()),
             );
         };
         let mut summary = action_group()
@@ -564,8 +579,9 @@ fn login_stats_section(state: SshState) -> View {
         if !data.source.is_empty() {
             summary = summary
                 .child(td_muted(t!("ssh.login_source")))
-                .child(with_tip(
-                    status_badge(data.source.clone(), || Tone::Info),
+                .child(copyable(
+                    td_muted(data.source.clone()),
+                    t!("ssh.login_source"),
                     data.source.clone(),
                 ));
         }
@@ -578,7 +594,7 @@ fn login_stats_section(state: SshState) -> View {
                 .child(empty_state(
                     t!("infra3_ssh_login_empty_title"),
                     Some(t!("infra3_ssh_login_empty_desc")),
-                    None,
+                    Some(retry().into_element()),
                 ));
         }
         let narrow = window().width.0 < 760.0;
@@ -600,7 +616,18 @@ fn login_stats_section(state: SshState) -> View {
     section(
         t!("ssh.login_stats"),
         Some(t!("ssh.login_stats_hint")),
-        content,
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(SECTION_GAP))
+            .child(dynamic(move || {
+                state
+                    .login_notice
+                    .get()
+                    .map(|message| inline_alert(message, || Tone::Success))
+            }))
+            .child(content),
     )
 }
 
@@ -637,6 +664,7 @@ fn login_row(state: SshState, item: &SshIpStat, narrow: bool) -> View {
     } else {
         item.last_seen.clone()
     };
+    let ip = copyable(td_mono(ip.clone()), t!("ssh.login_top_ips"), ip);
     if narrow {
         return table_row()
             .flex_wrap()
@@ -646,7 +674,7 @@ fn login_row(state: SshState, item: &SshIpStat, narrow: bool) -> View {
                     .gap(px(4.0))
                     .child(
                         action_group()
-                            .child(with_tip(td_mono(ip.clone()), ip.clone()))
+                            .child(ip)
                             .child(status_badge(label, move || tone))
                             .child(td_muted(format!("{failed} / {success}"))),
                     )
@@ -655,7 +683,7 @@ fn login_row(state: SshState, item: &SshIpStat, narrow: bool) -> View {
             .child(action);
     }
     table_row()
-        .child(fixed(140.0).child(with_tip(td_mono(ip), item.ip.clone())))
+        .child(fixed(140.0).child(ip))
         .child(fixed(64.0).child(td_muted(failed)))
         .child(fixed(64.0).child(td_muted(success)))
         .child(fixed(140.0).child(td_muted(last)))
@@ -680,7 +708,7 @@ fn settings_section(state: SshState) -> View {
                 .disabled(move || state.disabled())
                 .value(move || value.get())
                 .on_change(move |v: &Option<f64>| value.set(*v))
-                .on_submit(move |_: &Option<f64>| state.save()),
+                .on_submit(move |_: &Option<f64>| state.ask_save()),
             None))
     };
     let choice = move |label: String, value: Signal<String>, root: bool| {
@@ -778,7 +806,7 @@ fn settings_section(state: SshState) -> View {
                             }
                         },
                         move || state.disabled(),
-                        move || state.save(),
+                        move || state.ask_save(),
                     )),
             ),
     )
@@ -803,22 +831,28 @@ fn key_header() -> View {
 
 fn key_row(state: SshState, key: &PublicKey, narrow: bool) -> View {
     let index = key.index;
-    let actions = fixed(48.0).items_end().child(icon_button_danger(
-        Icon::Trash2,
-        t!("ssh.remove"),
-        move || state.disabled(),
-        move || state.open(Dialog::Remove(index)),
-    ));
+    let disabled = move || state.disabled();
+    let actions = fixed(48.0).items_end().child(
+        icon_button_danger(Icon::Trash2, t!("ssh.remove"), disabled, move || {
+            state.open(Dialog::Remove(index))
+        })
+        .disabled(disabled)
+        .tooltip(tip(t!("ssh.remove"))),
+    );
     let bits = key
         .bits
         .map(|n| n.to_string())
         .unwrap_or_else(|| t!("common.unknown"));
-    let fingerprint_tip = if key.fingerprint.is_empty() {
+    let fingerprint_label = if key.fingerprint.is_empty() {
         t!("common.unknown")
     } else {
         key.fingerprint.clone()
     };
-    let fingerprint = fingerprint_tip.clone();
+    let fingerprint = copyable(
+        td_mono(fingerprint_label),
+        t!("ssh.fingerprint"),
+        key.fingerprint.clone(),
+    );
     let comment = key.comment.clone();
     if narrow {
         return table_row()
@@ -830,7 +864,7 @@ fn key_row(state: SshState, key: &PublicKey, narrow: bool) -> View {
                             .child(status_badge(key.key_type.clone(), || Tone::Info))
                             .child(td_muted(bits)),
                     )
-                    .child(with_tip(td_muted(fingerprint), fingerprint_tip))
+                    .child(fingerprint)
                     .child(with_tip(td(comment.clone()), comment)),
             )
             .child(actions);
@@ -838,7 +872,7 @@ fn key_row(state: SshState, key: &PublicKey, narrow: bool) -> View {
     table_row()
         .child(fixed(130.0).child(status_badge(key.key_type.clone(), || Tone::Info)))
         .child(fixed(54.0).child(td_muted(bits)))
-        .child(col().child(with_tip(td(fingerprint), fingerprint_tip)))
+        .child(col().child(fingerprint))
         .child(fixed(136.0).child(with_tip(td_muted(comment.clone()), comment)))
         .child(actions)
 }
@@ -887,9 +921,11 @@ fn key_modal(state: SshState, dialog: Dialog) -> impl IntoElement {
             let ip = state.ban_target.with(|v| v.clone());
             body = body
                 .child(inline_alert(t!("ssh.login_ban_hint"), || Tone::Warning))
-                .child(td_mono(ip))
+                .child(copyable(td_mono(ip.clone()), t!("ssh.login_top_ips"), ip))
                 .child(
                     checkbox()
+                        .accessibility_label(t!("ssh.login_ban_confirm"))
+                        .disabled(move || state.busy.get())
                         .checked(move || state.ban_confirm.get())
                         .on_change(move |checked: &bool| state.ban_confirm.set(*checked))
                         .flex_row()
@@ -901,18 +937,51 @@ fn key_modal(state: SshState, dialog: Dialog) -> impl IntoElement {
                                 .text_color(move || theme().foreground),
                         ),
                 );
-            footer = footer.child(button_primary_state(
+            footer = footer.child(dynamic(move || {
+                let disabled = move || state.disabled();
+                if state.ban_confirm.get() {
+                    danger_confirm(
+                        move || {
+                            if state.busy.get() {
+                                t!("infra4_ssh_banning")
+                            } else {
+                                t!("ssh.login_ban")
+                            }
+                        },
+                        disabled,
+                        move || state.submit_ban(),
+                    )
+                } else {
+                    button_primary_state(
+                        move || {
+                            if state.busy.get() {
+                                t!("infra4_creating")
+                            } else {
+                                t!("ssh.login_ban_dry_run")
+                            }
+                        },
+                        disabled,
+                        move || state.submit_ban(),
+                    )
+                    .into_element()
+                }
+            }));
+            t!("ssh.login_ban_title")
+        }
+        Dialog::SaveSettings => {
+            body = body.child(inline_alert(t!("infra5_ssh_save_scope"), || Tone::Warning));
+            footer = footer.child(danger_confirm(
                 move || {
                     if state.busy.get() {
-                        t!("infra4_ssh_banning")
+                        t!("ssh.saving")
                     } else {
-                        t!("ssh.login_ban")
+                        t!("ssh.save")
                     }
                 },
-                move || state.busy.get(),
-                move || state.submit_ban(),
+                move || state.disabled(),
+                move || state.save(),
             ));
-            t!("ssh.login_ban_title")
+            t!("infra5_ssh_save_title")
         }
         Dialog::Remove(index) => {
             body = body.child(
@@ -935,31 +1004,24 @@ fn key_modal(state: SshState, dialog: Dialog) -> impl IntoElement {
                                     .child(status_badge(key.key_type.clone(), || Tone::Info))
                                     .child(td(key.comment.clone())),
                             )
-                            .child(
-                                text(key.fingerprint.clone())
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground),
-                            )
+                            .child(copyable(
+                                td_mono(key.fingerprint.clone()),
+                                t!("ssh.fingerprint"),
+                                key.fingerprint.clone(),
+                            ))
                     })
             }));
-            footer = footer.child(
-                view()
-                    .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
-                    .child(button_danger(
-                        move || {
-                            if state.busy.get() {
-                                t!("infra4_deleting")
-                            } else {
-                                t!("ssh.remove")
-                            }
-                        },
-                        move || {
-                            if !state.busy.get_untracked() {
-                                state.submit_key(dialog);
-                            }
-                        },
-                    )),
-            );
+            footer = footer.child(danger_confirm(
+                move || {
+                    if state.busy.get() {
+                        t!("infra4_deleting")
+                    } else {
+                        t!("ssh.remove")
+                    }
+                },
+                move || state.disabled(),
+                move || state.submit_key(dialog),
+            ));
             t!("ssh.remove")
         }
     };

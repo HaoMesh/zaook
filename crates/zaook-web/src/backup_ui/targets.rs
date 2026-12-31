@@ -323,7 +323,8 @@ fn delete_target(state: BackupState, target: RemoteTarget) {
         return;
     }
     state.busy.set(true);
-    state.error.set(None);
+    state.dialog_error.set(None);
+    state.notice.set(None);
     spawn(async move {
         match crate::api_delete_ok_authed(&format!("{TARGETS_API}/{}", target.id)).await {
             Ok(()) => {
@@ -334,7 +335,7 @@ fn delete_target(state: BackupState, target: RemoteTarget) {
                 ))));
                 state.load_remote_targets();
             }
-            Err(err) => state.error.set(Some(err.into())),
+            Err(err) => state.dialog_error.set(Some(err.into())),
         }
         state.busy.set(false);
     });
@@ -379,7 +380,12 @@ pub(super) fn open_objects(state: BackupState, target: RemoteTarget) {
         return;
     }
     state.busy.set(true);
-    state.error.set(None);
+    let error = if state.dialog.with_untracked(Option::is_some) {
+        state.dialog_error
+    } else {
+        state.error
+    };
+    error.set(None);
     spawn(async move {
         match crate::api_get_authed::<RemoteObjectList>(&format!(
             "{TARGETS_API}/{}/objects",
@@ -387,11 +393,11 @@ pub(super) fn open_objects(state: BackupState, target: RemoteTarget) {
         ))
         .await
         {
-            Ok(list) => state.dialog.set(Some(Dialog::RemoteObjects {
+            Ok(list) => state.open(Dialog::RemoteObjects {
                 target,
                 objects: Rc::new(list.items),
-            })),
-            Err(err) => state.error.set(Some(err.into())),
+            }),
+            Err(err) => error.set(Some(err.into())),
         }
         state.busy.set(false);
     });
@@ -402,7 +408,7 @@ fn fetch_remote_object(state: BackupState, target_id: i64, key: String) {
         return;
     }
     state.busy.set(true);
-    state.error.set(None);
+    state.dialog_error.set(None);
     spawn(async move {
         match crate::api_post_authed::<BackupJob>(
             &format!("{TARGETS_API}/{target_id}/fetch"),
@@ -418,7 +424,7 @@ fn fetch_remote_object(state: BackupState, target_id: i64, key: String) {
                 ))));
                 state.load();
             }
-            Err(err) => state.error.set(Some(err.into())),
+            Err(err) => state.dialog_error.set(Some(err.into())),
         }
         state.busy.set(false);
     });
@@ -429,11 +435,11 @@ pub(super) fn open_upload(state: BackupState, job: BackupJob) {
         .remote_targets
         .with(|list| list.iter().find(|t| t.enabled).map(|t| t.id.to_string()))
         .unwrap_or_default();
-    state.dialog.set(Some(Dialog::RemoteUpload {
+    state.open(Dialog::RemoteUpload {
         job,
         target_id: signal(default_target),
         error: signal(None),
-    }));
+    });
 }
 
 fn submit_upload(state: BackupState, job_id: i64, target_id: Signal<String>, error: Message) {
@@ -499,18 +505,21 @@ pub(super) fn targets_view(state: BackupState) -> View {
                 ),
         )
         .child(dynamic(move || {
-            if state.loading.get() && state.remote_targets.with(Vec::is_empty) {
+            if state.remote_loading.get() && state.remote_targets.with(Vec::is_empty) {
                 return loading_state(nsh_core::t!("infra3_targets_loading")).into_element();
             }
             let rows = state.remote_targets.get();
             if rows.is_empty() {
+                if state.remote_error.with(Option::is_some) {
+                    return view().into_element();
+                }
                 return empty_state(
                     nsh_core::t!("infra3_target_empty_title"),
                     Some(nsh_core::t!("backups.target_empty_desc")),
                     Some(
                         button_primary_state(
                             nsh_core::t!("backups.target_create"),
-                            move || state.loading.get() || state.busy.get() || read_only(),
+                            move || state.remote_loading.get() || state.busy.get() || read_only(),
                             move || {
                                 state
                                     .dialog
@@ -535,6 +544,7 @@ pub(super) fn targets_view(state: BackupState) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(alerts(state.error, state.notice))
+        .child(dynamic(move || state.remote_error.get().map(error_state)))
         .child(card().child(dynamic(move || {
             let (total, ok, error) = state.remote_targets.with(|list| {
                 let ok = list
@@ -582,6 +592,8 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
     let t_obj = target.clone();
     let t_edit = target.clone();
     let t_del = target;
+    let busy = move || state.remote_loading.get() || state.busy.get();
+    let disabled = move || busy() || read_only();
 
     table_row()
         .child(
@@ -608,7 +620,11 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
                     kind_badge_tone
                 })),
         )
-        .child(col().child(with_tip(td_muted(location.clone()), location)))
+        .child(col().child(copyable(
+            td_muted(location.clone()),
+            nsh_core::t!("backups.target_th_location"),
+            location,
+        )))
         .child(
             view()
                 .w(px(200.0))
@@ -631,31 +647,35 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
                             nsh_core::t!("backups.target_test")
                         }
                     },
-                    move || state.busy.get() || read_only(),
+                    disabled,
                     move || test_target(state, t_test.clone()),
                 ))
                 .child(button_secondary_state(
                     nsh_core::t!("backups.target_objects"),
-                    move || state.busy.get(),
+                    busy,
                     move || open_objects(state, t_obj.clone()),
                 ))
-                .child(icon_button(
-                    Icon::Pencil,
-                    nsh_core::t!("backups.target_edit"),
-                    || false,
-                    move || state.busy.get() || read_only(),
-                    move || {
-                        state
-                            .dialog
-                            .set(Some(Dialog::TargetForm(TargetForm::from_target(&t_edit))))
-                    },
-                ))
-                .child(icon_button_danger(
-                    Icon::Trash2,
-                    nsh_core::t!("backups.delete"),
-                    move || state.busy.get() || read_only(),
-                    move || state.dialog.set(Some(Dialog::TargetDelete(t_del.clone()))),
-                )),
+                .child(
+                    icon_button(
+                        Icon::Pencil,
+                        nsh_core::t!("backups.target_edit"),
+                        || false,
+                        disabled,
+                        move || state.open(Dialog::TargetForm(TargetForm::from_target(&t_edit))),
+                    )
+                    .disabled(disabled)
+                    .tooltip(tip(nsh_core::t!("backups.target_edit"))),
+                )
+                .child(
+                    icon_button_danger(
+                        Icon::Trash2,
+                        nsh_core::t!("backups.delete"),
+                        disabled,
+                        move || state.open(Dialog::TargetDelete(t_del.clone())),
+                    )
+                    .disabled(disabled)
+                    .tooltip(tip(nsh_core::t!("backups.delete"))),
+                ),
         )
 }
 
@@ -854,7 +874,7 @@ pub(super) fn delete_modal(state: BackupState, target: RemoteTarget) -> impl Int
                 .text_size(px(13.0))
                 .text_color(move || theme().foreground),
         )
-        .child(dynamic(move || state.error.get().map(error_state)));
+        .child(dynamic(move || state.dialog_error.get().map(error_state)));
     let delete_label = title.clone();
     let footer = action_group()
         .w_full()
@@ -864,24 +884,17 @@ pub(super) fn delete_modal(state: BackupState, target: RemoteTarget) -> impl Int
             move || state.busy.get(),
             move || cancel(),
         ))
-        .child(
-            view()
-                .opacity(move || if state.busy.get() { 0.5_f32 } else { 1.0_f32 })
-                .child(button_danger(
-                    move || {
-                        if state.busy.get() {
-                            nsh_core::t!("infra4_deleting")
-                        } else {
-                            delete_label.clone()
-                        }
-                    },
-                    move || {
-                        if !state.busy.get_untracked() {
-                            delete_target(state, target.clone());
-                        }
-                    },
-                )),
-        );
+        .child(danger_confirm(
+            move || {
+                if state.busy.get() {
+                    nsh_core::t!("infra4_deleting")
+                } else {
+                    delete_label.clone()
+                }
+            },
+            move || state.busy.get() || read_only(),
+            move || delete_target(state, target.clone()),
+        ));
     modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
 }
 
@@ -900,7 +913,12 @@ pub(super) fn objects_modal(
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
-        .child(dynamic(move || state.error.get().map(error_state)));
+        .child(copyable(
+            td_muted(format!("#{target_id}")),
+            nsh_core::t!("infra5_id"),
+            target_id.to_string(),
+        ))
+        .child(dynamic(move || state.dialog_error.get().map(error_state)));
     if objects.is_empty() {
         body = body.child(empty_state(
             nsh_core::t!("infra3_objects_empty_title"),
@@ -938,8 +956,15 @@ pub(super) fn objects_modal(
                 table_row()
                     .child(
                         col()
-                            .child(with_tip(td(obj.key.clone()), obj.key.clone()))
-                            .child(td_muted(obj.last_modified.clone())),
+                            .child(copyable(
+                                td(obj.key.clone()),
+                                nsh_core::t!("infra3_objects_th_key"),
+                                obj.key.clone(),
+                            ))
+                            .child(with_tip(
+                                td_muted(obj.last_modified.clone()),
+                                obj.last_modified.clone(),
+                            )),
                     )
                     .child(
                         view()
@@ -968,7 +993,13 @@ pub(super) fn objects_modal(
         .w_full()
         .justify_end()
         .child(button_secondary_state(
-            nsh_core::t!("common.refresh"),
+            move || {
+                if state.busy.get() {
+                    nsh_core::t!("infra4_processing")
+                } else {
+                    nsh_core::t!("common.refresh")
+                }
+            },
             move || state.busy.get(),
             move || open_objects(state, refresh_target.clone()),
         ));
@@ -984,19 +1015,7 @@ pub(super) fn upload_modal(
     let on_close = close_handler(state);
     let cancel = on_close.clone();
     let busy = move || state.busy.get();
-    let items: Vec<SelectItem> = state.remote_targets.with(|list| {
-        list.iter()
-            .filter(|t| t.enabled)
-            .map(|t| {
-                SelectItem::new(
-                    t.id.to_string(),
-                    format!("{} ({})", t.name, target_kind_label(&t.kind)),
-                )
-            })
-            .collect()
-    });
-    let has_targets = !items.is_empty();
-    let mut body = view()
+    let body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
@@ -1006,38 +1025,60 @@ pub(super) fn upload_modal(
             text(nsh_core::t!("backups.upload_desc", name = job.name.clone()))
                 .text_size(px(13.0))
                 .text_color(move || theme().foreground),
-        );
-    if has_targets {
-        body = body.child(form_grid().child(form_cell(choice_field(
-            nsh_core::t!("backups.upload_target"),
-            target_id,
-            items,
-            busy,
-            |_| {},
-        ))));
-    } else {
-        body = body.child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(8.0))
-                .child(inline_alert(nsh_core::t!("backups.upload_none"), || {
-                    Tone::Warning
-                }))
-                .child(action_group().child(button_secondary_state(
-                    nsh_core::t!("infra3_upload_go_targets"),
-                    move || state.busy.get(),
-                    move || {
-                        if !state.busy.get_untracked() {
-                            state.dialog.set(None);
-                            state.tab.set(Tab::Targets);
-                            state.load_remote_targets();
-                        }
-                    },
-                ))),
-        );
-    }
+        )
+        .child(dynamic(move || {
+            if state.remote_loading.get() {
+                return loading_state(nsh_core::t!("infra3_targets_loading"));
+            }
+            if let Some(message) = state.remote_error.get() {
+                return view()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(error_state(message))
+                    .child(button_secondary_state(
+                        nsh_core::t!("common.refresh"),
+                        busy,
+                        move || state.load_remote_targets(),
+                    ));
+            }
+            let items: Vec<SelectItem> = state.remote_targets.with(|list| {
+                list.iter()
+                    .filter(|target| target.enabled)
+                    .map(|target| {
+                        SelectItem::new(
+                            target.id.to_string(),
+                            format!("{} ({})", target.name, target_kind_label(&target.kind)),
+                        )
+                    })
+                    .collect()
+            });
+            if items.is_empty() {
+                return empty_state(
+                    nsh_core::t!("backups.upload_none"),
+                    None,
+                    Some(
+                        button_secondary_state(
+                            nsh_core::t!("infra3_upload_go_targets"),
+                            busy,
+                            move || {
+                                state.dialog.set(None);
+                                state.tab.set(Tab::Targets);
+                                state.load_remote_targets();
+                            },
+                        )
+                        .into_element(),
+                    ),
+                );
+            }
+            form_grid().child(form_cell(choice_field(
+                nsh_core::t!("backups.upload_target"),
+                target_id,
+                items,
+                busy,
+                |_| {},
+            )))
+        }));
     let job_id = job.id;
     let footer = action_group()
         .w_full()
@@ -1055,7 +1096,15 @@ pub(super) fn upload_modal(
                     nsh_core::t!("backups.upload_submit")
                 }
             },
-            move || !has_targets || state.busy.get() || read_only(),
+            move || {
+                state.remote_loading.get()
+                    || state.remote_error.with(Option::is_some)
+                    || state.busy.get()
+                    || read_only()
+                    || !state
+                        .remote_targets
+                        .with(|list| list.iter().any(|target| target.enabled))
+            },
             move || submit_upload(state, job_id, target_id, error),
         ));
     modal_frame(
