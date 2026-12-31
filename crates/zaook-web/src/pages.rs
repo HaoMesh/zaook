@@ -84,6 +84,27 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+fn badge_kv_row(label: String, badge: View) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(px(8.0))
+        .py(px(6.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(
+            text(label)
+                .flex_none()
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(badge)
+}
+
 fn health_card(
     health: Signal<Option<HealthData>>,
     last_updated: Signal<u64>,
@@ -126,16 +147,10 @@ fn health_card(
                         .child(button_secondary(nsh_core::t!("common.refresh"), on_refresh)),
                 ),
         )
-        .child(
-            view().flex_col().child(kv_row(
-                nsh_core::t!("overview.status"),
-                move || match health.get() {
-                    Some(h) if h.status == "ok" => nsh_core::t!("app.online"),
-                    Some(_) => nsh_core::t!("app.degraded"),
-                    None => nsh_core::t!("common.unknown"),
-                },
-            )),
-        )
+        .child(badge_kv_row(
+            nsh_core::t!("overview.status"),
+            status_badge(status_text, badge_tone),
+        ))
         .child(
             view()
                 .flex_col()
@@ -146,16 +161,21 @@ fn health_card(
                         .unwrap_or_else(dash)
                 })),
         )
-        .child(
-            view().flex_col().child(kv_row(
-                nsh_core::t!("overview.database"),
+        .child(badge_kv_row(
+            nsh_core::t!("overview.database"),
+            status_badge(
                 move || match health.get() {
                     Some(h) if h.database == "ok" => nsh_core::t!("overview.db_ok"),
                     Some(_) => nsh_core::t!("overview.db_error"),
                     None => nsh_core::t!("overview.db_checking"),
                 },
-            )),
-        )
+                move || match health.get() {
+                    Some(h) if h.database == "ok" => Tone::Success,
+                    Some(_) => Tone::Danger,
+                    None => Tone::Muted,
+                },
+            ),
+        ))
         .child(
             view().flex_col().child(kv_row(
                 nsh_core::t!("overview.version"),
@@ -858,12 +878,8 @@ fn maintenance_card(state: &MaintState) -> View {
             let name_cfg = b.name.clone();
             let has_cfg = b.has_config;
             let created = format_datetime_utc8(b.created_at.max(0) as u64 * 1000);
-            let meta = format!(
-                "{} · {} · {}",
-                backup_kind_label(&b.kind),
-                created,
-                crate::monitor::fmt_bytes(b.db_size)
-            );
+            let kind = backup_kind_label(&b.kind);
+            let meta = format!("{} · {}", created, crate::monitor::fmt_bytes(b.db_size));
             let title = b.name.clone();
             col = col.child(
                 view()
@@ -891,9 +907,19 @@ fn maintenance_card(state: &MaintState) -> View {
                                     .text_color(move || theme().foreground),
                             )
                             .child(
-                                text(meta)
-                                    .text_size(px(11.0))
-                                    .text_color(move || theme().muted_foreground),
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(status_badge(kind, || Tone::Info))
+                                    .child(
+                                        text(meta)
+                                            .text_size(px(11.0))
+                                            .text_color(move || theme().muted_foreground),
+                                    ),
                             ),
                     )
                     .child(
@@ -932,7 +958,7 @@ fn maintenance_card(state: &MaintState) -> View {
                 "warn" => Tone::Warning,
                 _ => Tone::Danger,
             };
-            let level = item.level.clone();
+            let level = item.level.to_uppercase();
             let message = item.message.clone();
             col = col.child(
                 view()
@@ -941,11 +967,7 @@ fn maintenance_card(state: &MaintState) -> View {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        text(format!("[{}]", level.to_uppercase()))
-                            .text_size(px(11.0))
-                            .text_color(move || tone_fg(tone)),
-                    )
+                    .child(status_badge(level, move || tone))
                     .child(
                         text(message)
                             .flex_1()
@@ -1011,10 +1033,23 @@ fn maintenance_card(state: &MaintState) -> View {
                 })),
         )
         .child(
-            text(t!("settings.maint_backups_title"))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(t!("settings.maint_backups_title"))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(status_badge(
+                    move || t!("core2_maint_backup_count", count = backups.get().len()),
+                    || Tone::Info,
+                )),
         )
         .child(when(
             move || backups.with(Vec::is_empty),
@@ -1743,7 +1778,7 @@ fn user_row(state: &UsersCardState, user: UserItem) -> View {
         ))
         .child(when(
             move || totp_on,
-            move || status_badge(nsh_core::t!("settings.users_totp_on"), || Tone::Muted),
+            move || status_badge(nsh_core::t!("settings.users_totp_on"), || Tone::Success),
         ));
 
     let roles_signal = state.roles;
@@ -2490,6 +2525,42 @@ pub fn audit_logs_page(state: AuditPageState) -> impl IntoElement {
                     )
                 }),
             ))
+            .child(dynamic(move || {
+                let list = items.get();
+                if list.is_empty() {
+                    return None;
+                }
+                let (mut ok, mut warn, mut fail) = (0usize, 0usize, 0usize);
+                for item in &list {
+                    match audit_result_tone(&item.result) {
+                        Tone::Success => ok += 1,
+                        Tone::Warning => warn += 1,
+                        Tone::Danger => fail += 1,
+                        _ => {}
+                    }
+                }
+                Some(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(status_badge(
+                            format!("{} {ok}", nsh_core::t!("audit.result_success")),
+                            || Tone::Success,
+                        ))
+                        .child(status_badge(
+                            format!("{} {warn}", nsh_core::t!("audit.result_warning")),
+                            || Tone::Warning,
+                        ))
+                        .child(status_badge(
+                            format!("{} {fail}", nsh_core::t!("audit.result_failure")),
+                            || Tone::Danger,
+                        )),
+                )
+            }))
             .child(when(
                 move || error.get().is_some(),
                 move || error_state(move || error.get().map(|s| s.to_string()).unwrap_or_default()),

@@ -67,6 +67,22 @@ impl Event {
             None
         }
     }
+
+    fn kind_badge(&self) -> (&'static str, Tone) {
+        if self.approval_id.is_some() || self.kind.starts_with("approval.") {
+            ("审批", Tone::Info)
+        } else if self.connection_id.is_some() || self.kind.starts_with("connection.") {
+            ("服务账号", Tone::Info)
+        } else if self.kind == "daily.report" {
+            ("运维日报", Tone::Info)
+        } else if self.kind.starts_with("backup.") {
+            ("备份", Tone::Info)
+        } else if self.bot_id.is_some() || self.run_id.is_some() || self.trigger_id.is_some() {
+            ("运维 Bot", Tone::Info)
+        } else {
+            ("系统", Tone::Muted)
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -247,10 +263,13 @@ impl Inbox {
             "warning" => ("需关注", Tone::Warning),
             _ => ("消息", Tone::Info),
         };
+        let (kind_label, kind_tone) = item.kind_badge();
         let id = item.id;
-        let mut heading = action_group().child(status_badge(label, move || tone));
+        let mut heading = action_group()
+            .child(status_badge(kind_label, move || kind_tone))
+            .child(status_badge(label, move || tone));
         if unread {
-            heading = heading.child(status_badge("未读", || Tone::Info));
+            heading = heading.child(status_badge("未读", || Tone::Warning));
         }
         let mut actions = action_group();
         if unread {
@@ -302,7 +321,16 @@ impl Inbox {
                 move || self.only_unread.get(),
                 move || self.load(true, false),
             ))
-            .child(muted_text(move || format!("{} 条未读", self.count.get())));
+            .child(status_badge(
+                move || format!("{} 条未读", self.count.get()),
+                move || {
+                    if self.count.get() > 0 {
+                        Tone::Warning
+                    } else {
+                        Tone::Muted
+                    }
+                },
+            ));
         let actions = action_group()
             .child(button_secondary_state(
                 "全部标为已读",

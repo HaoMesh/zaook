@@ -96,7 +96,8 @@ impl Status {
             Self::Ok => Tone::Success,
             Self::Warning => Tone::Warning,
             Self::Critical => Tone::Danger,
-            Self::Disabled | Self::Unknown => Tone::Muted,
+            Self::Disabled => Tone::Warning,
+            Self::Unknown => Tone::Muted,
         }
     }
 
@@ -250,9 +251,27 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                     Status::Unknown => unknown += 1,
                 }
             }
-            let summary = format!(
-                "正常 {ok} · 需关注 {warn} · 异常 {crit} · 未知 {unknown} · 已停用 {disabled}"
-            );
+            let summary = action_group()
+                .gap(px(8.0))
+                .child(status_badge(format!("{} {ok}", Status::Ok.label()), || {
+                    Tone::Success
+                }))
+                .child(status_badge(
+                    format!("{} {warn}", Status::Warning.label()),
+                    || Tone::Warning,
+                ))
+                .child(status_badge(
+                    format!("{} {crit}", Status::Critical.label()),
+                    || Tone::Danger,
+                ))
+                .child(status_badge(
+                    format!("{} {unknown}", Status::Unknown.label()),
+                    || Tone::Muted,
+                ))
+                .child(status_badge(
+                    format!("{} {disabled}", Status::Disabled.label()),
+                    || Tone::Warning,
+                ));
             let cols = if wide.get() { 2 } else { 1 };
             let mut groups: Vec<Vec<HealthCheck>> = vec![Vec::new(); cols];
             for (index, item) in items.into_iter().enumerate() {
@@ -263,11 +282,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                 .min_w(px(0.0))
                 .flex_col()
                 .gap(px(10.0))
-                .child(
-                    text(summary)
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                )
+                .child(summary)
                 .child(
                     view()
                         .w_full()

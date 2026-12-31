@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::{
     ui::{
         Tone, button_primary_state, button_secondary_state, card, field_group, filter_chip,
-        inline_alert, kv_row, password_field, text_field,
+        inline_alert, kv_row, password_field, status_badge, text_field,
     },
     ui_layout::{action_group, chip_group, form_cell, form_grid},
 };
@@ -195,18 +195,22 @@ pub(super) fn access_card() -> View {
                         .readonly(move || form.busy.get()),
                         Some(t!("settings.access_list_hint")),
                     ))
-                    .child(
-                        text(move || {
+                    .child(status_badge(
+                        move || {
                             if form.enabled.get() {
                                 t!("settings.access_entry_on")
                             } else {
                                 t!("settings.access_entry_off")
                             }
-                        })
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
-                    )
+                        },
+                        move || {
+                            if form.enabled.get() {
+                                Tone::Success
+                            } else {
+                                Tone::Warning
+                            }
+                        },
+                    ))
                     .child({
                         let mut choices = chip_group();
                         for (mode, key) in [

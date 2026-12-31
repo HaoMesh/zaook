@@ -2145,6 +2145,21 @@ fn sparkline(hist: Signal<Vec<f64>>, tone: impl Fn(f64) -> Tone + Copy + 'static
         .children(bars)
 }
 
+fn ws_status_tone(connected: bool, status: &str) -> Tone {
+    if connected {
+        return Tone::Success;
+    }
+    let connecting = t!("monitor.ws_connecting");
+    if status == connecting.as_str() {
+        return Tone::Warning;
+    }
+    let idle = t!("monitor.ws_idle");
+    if status == idle.as_str() {
+        return Tone::Muted;
+    }
+    Tone::Danger
+}
+
 fn header_row(
     system: Signal<Option<SystemStatic>>,
     latest: Signal<Option<Sample>>,
@@ -2181,13 +2196,7 @@ fn header_row(
                 .gap(px(8.0))
                 .child(status_badge(
                     move || status.get().to_string(),
-                    move || {
-                        if connected.get() {
-                            Tone::Success
-                        } else {
-                            Tone::Warning
-                        }
-                    },
+                    move || ws_status_tone(connected.get(), status.get().as_ref()),
                 ))
                 .child(
                     text(move || match latest.get() {
@@ -2518,10 +2527,10 @@ fn gpu_card(wide: Memo<bool>) -> impl IntoElement {
     poll_gpu(state);
     dynamic(move || {
         let title = section_title("monitor.gpu.title");
-        let hint = match state.get() {
-            GpuState::Loading => "monitor.gpu.loading",
-            GpuState::Unavailable => "monitor.gpu.empty",
-            GpuState::Failed => "monitor.gpu.error",
+        let (hint, hint_tone) = match state.get() {
+            GpuState::Loading => ("monitor.gpu.loading", Tone::Warning),
+            GpuState::Unavailable => ("monitor.gpu.empty", Tone::Muted),
+            GpuState::Failed => ("monitor.gpu.error", Tone::Danger),
             GpuState::Ready(data) => {
                 let wide = wide.get();
                 let mut panel = card().w_full().gap(px(14.0)).child(title);
@@ -2531,9 +2540,10 @@ fn gpu_card(wide: Memo<bool>) -> impl IntoElement {
                 return panel;
             }
         };
-        card()
-            .w_full()
-            .child(ui_layout::toolbar(title, ui_layout::td_muted(t!(hint))))
+        card().w_full().child(ui_layout::toolbar(
+            title,
+            status_badge(t!(hint).to_string(), move || hint_tone),
+        ))
     })
 }
 
@@ -3308,17 +3318,22 @@ fn alerts_modal(state: MonitorState) -> impl IntoElement {
                     move || enabled.get(),
                     move || enabled.set(!enabled.get()),
                 ))
-                .child(
-                    text(move || {
+                .child(status_badge(
+                    move || {
                         if enabled.get() {
                             t!("monitor.alerts_state_on").to_string()
                         } else {
                             t!("monitor.alerts_state_off").to_string()
                         }
-                    })
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground),
-                ),
+                    },
+                    move || {
+                        if enabled.get() {
+                            Tone::Success
+                        } else {
+                            Tone::Warning
+                        }
+                    },
+                )),
         )
         .child(field_group(
             t!("monitor.alerts_cpu").to_string(),
@@ -3544,17 +3559,22 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                             move || recovery.get(),
                             move || recovery.set(!recovery.get()),
                         ))
-                        .child(
-                            text(move || {
+                        .child(status_badge(
+                            move || {
                                 if recovery.get() {
                                     t!("monitor.notify_recovery_on").to_string()
                                 } else {
                                     t!("monitor.notify_recovery_off").to_string()
                                 }
-                            })
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                        ),
+                            },
+                            move || {
+                                if recovery.get() {
+                                    Tone::Success
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        )),
                 )
                 .child(
                     view()
@@ -3588,17 +3608,22 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                             move || quiet_enabled.get(),
                             move || quiet_enabled.set(!quiet_enabled.get()),
                         ))
-                        .child(
-                            text(move || {
+                        .child(status_badge(
+                            move || {
                                 if quiet_enabled.get() {
                                     t!("monitor.notify_quiet_on").to_string()
                                 } else {
                                     t!("monitor.notify_quiet_off").to_string()
                                 }
-                            })
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                        ),
+                            },
+                            move || {
+                                if quiet_enabled.get() {
+                                    Tone::Success
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        )),
                 )
                 .child(
                     view()
@@ -3924,15 +3949,23 @@ fn channel_row(state: MonitorState, index: usize) -> View {
                         channels
                             .get()
                             .get(index)
-                            .map(|channel| {
-                                format!("{} · {}", channel.name, notify_kind_label(&channel.kind))
-                            })
+                            .map(|channel| channel.name.clone())
                             .unwrap_or_default()
                     })
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || theme().foreground),
                 )
+                .child(status_badge(
+                    move || {
+                        channels
+                            .get()
+                            .get(index)
+                            .map(|channel| notify_kind_label(&channel.kind))
+                            .unwrap_or_default()
+                    },
+                    || Tone::Info,
+                ))
                 .child(view().flex_1())
                 .child(status_badge(
                     move || {
@@ -3956,7 +3989,7 @@ fn channel_row(state: MonitorState, index: usize) -> View {
                         {
                             Tone::Success
                         } else {
-                            Tone::Muted
+                            Tone::Warning
                         }
                     },
                 )),
@@ -3992,26 +4025,43 @@ fn channel_row(state: MonitorState, index: usize) -> View {
 }
 
 fn event_row(event: NotifyEvent) -> impl IntoElement {
-    let action = if event.event == "resolved" {
+    let resolved = event.event == "resolved";
+    let action = if resolved {
         t!("monitor.notify_event_resolved").to_string()
     } else {
         t!("monitor.notify_event_firing").to_string()
     };
+    let tone = if resolved {
+        Tone::Success
+    } else {
+        Tone::Danger
+    };
     let line = t!(
-        "monitor.notify_event_item",
+        "core2_monitor_notify_event_line",
         time = crate::pages::format_datetime_utc8(event.ts.max(0) as u64 * 1000),
         kind = alert_kind_label(&event.kind),
-        event = action,
         value = format!("{:.1}", event.value),
         threshold = format!("{:.1}", event.threshold),
         sent = event.sent,
         failed = event.failed
     )
     .to_string();
-    text(SharedString::from(line))
-        .text_size(px(11.0))
-        .line_height(px(16.0))
-        .text_color(move || theme().muted_foreground)
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(status_badge(action, move || tone))
+        .child(
+            text(SharedString::from(line))
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .text_color(move || theme().muted_foreground),
+        )
 }
 
 const MONITOR_TABS: [(&str, &str); 4] = [
@@ -4124,7 +4174,11 @@ fn rule_row(state: MonitorState, rule: AlertRuleItem) -> View {
     } else {
         t!("monitor.rules_disabled").to_string()
     };
-    let enabled_tone = if enabled { Tone::Success } else { Tone::Muted };
+    let enabled_tone = if enabled {
+        Tone::Success
+    } else {
+        Tone::Warning
+    };
     let channels = state.channels;
     let channel_ids = rule.channels.clone();
     let edit_rule = rule.clone();
@@ -4165,9 +4219,19 @@ fn rule_row(state: MonitorState, rule: AlertRuleItem) -> View {
                 )),
         )
         .child(
-            text(format!("{metric_text} · {condition} · {duration_text}"))
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(status_badge(metric_text, || Tone::Info))
+                .child(
+                    text(format!("{condition} · {duration_text}"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
         )
         .child(
             text(move || {
@@ -4248,6 +4312,31 @@ fn rules_tab(state: MonitorState, _wide: Memo<bool>) -> View {
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )
+        .child(dynamic(move || {
+            let list = rules.get();
+            if list.is_empty() {
+                return None;
+            }
+            let enabled = list.iter().filter(|rule| rule.enabled).count();
+            let disabled = list.len().saturating_sub(enabled);
+            Some(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(status_badge(
+                        format!("{} {}", t!("monitor.rules_enabled"), enabled),
+                        || Tone::Success,
+                    ))
+                    .child(status_badge(
+                        format!("{} {}", t!("monitor.rules_disabled"), disabled),
+                        || Tone::Warning,
+                    )),
+            )
+        }))
         .child(when(
             move || error.get().is_some(),
             move || {
@@ -4321,7 +4410,12 @@ fn alert_channel_row(state: MonitorState, channel: AlertChannelItem) -> View {
     } else {
         t!("monitor.rules_disabled").to_string()
     };
-    let enabled_tone = if enabled { Tone::Success } else { Tone::Muted };
+    let has_password = channel.has_password;
+    let enabled_tone = if enabled {
+        Tone::Success
+    } else {
+        Tone::Warning
+    };
     let testing = state.channel_testing;
     let toggle_state = state.clone();
     let edit_state = state.clone();
@@ -4352,11 +4446,7 @@ fn alert_channel_row(state: MonitorState, channel: AlertChannelItem) -> View {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
                 )
-                .child(
-                    text(kind_text)
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                )
+                .child(status_badge(kind_text, || Tone::Info))
                 .child(status_badge(
                     move || enabled_text.clone(),
                     move || enabled_tone,
@@ -4367,11 +4457,13 @@ fn alert_channel_row(state: MonitorState, channel: AlertChannelItem) -> View {
                 .text_size(px(12.0))
                 .text_color(move || theme().muted_foreground),
         )
-        .child(
-            text(password_text)
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
-        )
+        .child(status_badge(password_text, move || {
+            if has_password {
+                Tone::Info
+            } else {
+                Tone::Muted
+            }
+        }))
         .child(
             view()
                 .w_full()
@@ -4438,6 +4530,31 @@ fn channels_tab(state: MonitorState, _wide: Memo<bool>) -> View {
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )
+        .child(dynamic(move || {
+            let list = channels.get();
+            if list.is_empty() {
+                return None;
+            }
+            let enabled = list.iter().filter(|channel| channel.enabled).count();
+            let disabled = list.len().saturating_sub(enabled);
+            Some(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(status_badge(
+                        format!("{} {}", t!("monitor.rules_enabled"), enabled),
+                        || Tone::Success,
+                    ))
+                    .child(status_badge(
+                        format!("{} {}", t!("monitor.rules_disabled"), disabled),
+                        || Tone::Warning,
+                    )),
+            )
+        }))
         .child(when(
             move || error.get().is_some(),
             move || {
@@ -4531,6 +4648,13 @@ fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
         failed = event.failed
     )
     .to_string();
+    let delivery_tone = if event.failed > 0 {
+        Tone::Warning
+    } else if event.sent > 0 {
+        Tone::Success
+    } else {
+        Tone::Muted
+    };
     let ack_state = state.clone();
     let delete_state = state.clone();
     view()
@@ -4572,9 +4696,19 @@ fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
                 ),
         )
         .child(
-            text(format!("{metric_text} · {value_text} / {threshold_text}"))
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(status_badge(metric_text, || Tone::Info))
+                .child(
+                    text(format!("{value_text} / {threshold_text}"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                ),
         )
         .child(
             text(message)
@@ -4582,11 +4716,7 @@ fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
                 .line_height(px(18.0))
                 .text_color(move || theme().foreground),
         )
-        .child(
-            text(delivery)
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
-        )
+        .child(status_badge(delivery, move || delivery_tone))
         .child(
             view()
                 .w_full()
@@ -4723,6 +4853,34 @@ fn events_tab(state: MonitorState, _wide: Memo<bool>) -> View {
                     move || refresh_state.refresh_events(),
                 )),
         )
+        .child(dynamic(move || {
+            let list = events.get();
+            if list.is_empty() {
+                return None;
+            }
+            let open = list.iter().filter(|event| event.status == "open").count();
+            let resolved = list
+                .iter()
+                .filter(|event| event.status == "resolved")
+                .count();
+            Some(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(status_badge(
+                        format!("{} {}", t!("monitor.events_status_open"), open),
+                        || Tone::Danger,
+                    ))
+                    .child(status_badge(
+                        format!("{} {}", t!("monitor.events_status_resolved"), resolved),
+                        || Tone::Success,
+                    )),
+            )
+        }))
         .child(status_row)
         .child(level_row)
         .child(metric_row)
@@ -5015,17 +5173,22 @@ fn rule_modal(state: MonitorState) -> impl IntoElement {
                             move || enabled.get(),
                             move || enabled.set(!enabled.get()),
                         ))
-                        .child(
-                            text(move || {
+                        .child(status_badge(
+                            move || {
                                 if enabled.get() {
                                     t!("monitor.alerts_state_on").to_string()
                                 } else {
                                     t!("monitor.alerts_state_off").to_string()
                                 }
-                            })
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                        ),
+                            },
+                            move || {
+                                if enabled.get() {
+                                    Tone::Success
+                                } else {
+                                    Tone::Warning
+                                }
+                            },
+                        )),
                 )
                 .child(field_group(
                     t!("monitor.rules_field_channels").to_string(),
@@ -5181,17 +5344,22 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
                             move || enabled.get(),
                             move || enabled.set(!enabled.get()),
                         ))
-                        .child(
-                            text(move || {
+                        .child(status_badge(
+                            move || {
                                 if enabled.get() {
                                     t!("monitor.alerts_state_on").to_string()
                                 } else {
                                     t!("monitor.alerts_state_off").to_string()
                                 }
-                            })
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                        ),
+                            },
+                            move || {
+                                if enabled.get() {
+                                    Tone::Success
+                                } else {
+                                    Tone::Warning
+                                }
+                            },
+                        )),
                 )
                 .child(when(
                     move || kind.get() == "smtp",

@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     ui::{
         Tone, button_primary_state, button_secondary_state, card, field_group, inline_alert,
-        password_field, text_field,
+        password_field, status_badge, text_field,
     },
     ui_layout::{action_group, form_cell, form_grid},
 };
@@ -383,10 +383,35 @@ fn section_view(
         .flex_col()
         .gap(px(10.0))
         .child(
-            text(title)
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(title)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(status_badge(
+                    move || {
+                        if s.enabled.get() {
+                            t!("core2_status_enabled")
+                        } else {
+                            t!("core2_status_disabled")
+                        }
+                    },
+                    move || {
+                        if s.enabled.get() {
+                            Tone::Success
+                        } else {
+                            Tone::Warning
+                        }
+                    },
+                )),
         )
         .child(check(t!("settings.ext_auth_enabled"), s.enabled, form.busy))
         .child(grid)
@@ -395,17 +420,22 @@ fn section_view(
             s.auto,
             form.busy,
         ))
-        .child(
-            text(move || {
+        .child(status_badge(
+            move || {
                 if s.has_secret.get() {
                     t!("settings.ext_auth_secret_set")
                 } else {
                     t!("settings.ext_auth_secret_unset")
                 }
-            })
-            .text_size(px(12.0))
-            .text_color(move || theme().muted_foreground),
-        )
+            },
+            move || {
+                if s.has_secret.get() {
+                    Tone::Info
+                } else {
+                    Tone::Muted
+                }
+            },
+        ))
 }
 
 pub(super) fn ext_auth_card() -> View {

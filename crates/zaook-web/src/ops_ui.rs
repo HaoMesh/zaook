@@ -12,7 +12,7 @@ use serde::Deserialize;
 use crate::monitor::fmt_bytes;
 use crate::ui::{
     Tone, button_danger, button_primary, button_secondary, card, filter_chip as ui_filter_chip,
-    inline_alert, text_field, tone_fg,
+    inline_alert, status_badge, text_field,
 };
 
 // ---------------------------------------------------------------------------
@@ -943,7 +943,10 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                     false,
                 ))
                 .child(cell(move || fmt_bytes(item.get().rss_bytes), 76.0, false))
-                .child(cell(move || item.get().state, 84.0, false))
+                .child(view().w(px(104.0)).flex_none().child(status_badge(
+                    move || item.get().state,
+                    move || process_state_tone(&item.get().state),
+                )))
                 .child(
                     button()
                         .h(px(24.0))
@@ -1040,11 +1043,26 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                         nsh_core::t!("ops.sort_pid"),
                         state.clone(),
                     ))
-                    .child(
-                        text(move || nsh_core::t!("ops.proc_total", n = total.get()))
-                            .text_size(px(11.0))
-                            .text_color(move || theme().muted_foreground),
-                    ),
+                    .child(status_badge(
+                        move || nsh_core::t!("ops.proc_total", n = total.get()),
+                        || Tone::Info,
+                    ))
+                    .child(status_badge(
+                        move || {
+                            let count = procs
+                                .with(|list| list.iter().filter(|p| p.state == "running").count());
+                            format!("{} {count}", nsh_core::t!("ops.filter_running"))
+                        },
+                        move || {
+                            let count = procs
+                                .with(|list| list.iter().filter(|p| p.state == "running").count());
+                            if count > 0 {
+                                Tone::Success
+                            } else {
+                                Tone::Muted
+                            }
+                        },
+                    )),
             )
             .child(when(
                 move || error.get().is_some(),
@@ -1059,7 +1077,7 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                 scroll().horizontal().w_full().min_w(px(0.0)).child(
                     view()
                         .w_full()
-                        .min_w(px(760.0))
+                        .min_w(px(780.0))
                         .flex_col()
                         .child(
                             view()
@@ -1074,7 +1092,7 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                                 .child(th(nsh_core::t!("ops.th_user"), 80.0))
                                 .child(th(nsh_core::t!("ops.th_cpu"), 62.0))
                                 .child(th(nsh_core::t!("ops.th_mem"), 76.0))
-                                .child(th(nsh_core::t!("ops.th_state"), 84.0)),
+                                .child(th(nsh_core::t!("ops.th_state"), 104.0)),
                         )
                         .child(
                             scroll()
@@ -1117,13 +1135,21 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                 .py(px(5.0))
                 .border_b_1()
                 .border_color(move || theme().border)
-                .child(cell(move || item.get().proto, 56.0, false))
+                .child(
+                    view()
+                        .w(px(68.0))
+                        .flex_none()
+                        .child(status_badge(move || item.get().proto, || Tone::Info)),
+                )
                 .child(cell(
                     move || format!("{}:{}", item.get().address, item.get().port),
                     210.0,
                     true,
                 ))
-                .child(cell(move || item.get().state, 76.0, false))
+                .child(view().w(px(110.0)).flex_none().child(status_badge(
+                    move || item.get().state,
+                    move || port_state_tone(&item.get().state),
+                )))
                 .child(cell(
                     move || {
                         item.get()
@@ -1177,14 +1203,17 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        text(move || match filter_pid.get() {
+                    .child(status_badge(
+                        move || match filter_pid.get() {
                             Some(pid) => nsh_core::t!("ops.port_filter_pid", pid = pid),
                             None => nsh_core::t!("ops.port_all"),
-                        })
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                    )
+                        },
+                        || Tone::Info,
+                    ))
+                    .child(status_badge(
+                        move || nsh_core::t!("core2_ops_port_count", count = ports.with(Vec::len)),
+                        || Tone::Info,
+                    ))
                     .child(when(
                         move || filter_pid.get().is_some(),
                         move || {
@@ -1213,7 +1242,7 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                 scroll().horizontal().w_full().min_w(px(0.0)).child(
                     view()
                         .w_full()
-                        .min_w(px(710.0))
+                        .min_w(px(760.0))
                         .flex_col()
                         .child(
                             view()
@@ -1223,9 +1252,9 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                                 .gap(px(10.0))
                                 .px(px(10.0))
                                 .py(px(4.0))
-                                .child(th(nsh_core::t!("ops.th_proto"), 56.0))
+                                .child(th(nsh_core::t!("ops.th_proto"), 68.0))
                                 .child(th(nsh_core::t!("ops.th_local"), 210.0))
-                                .child(th(nsh_core::t!("ops.th_state"), 76.0))
+                                .child(th(nsh_core::t!("ops.th_state"), 110.0))
                                 .child(th(nsh_core::t!("ops.th_pid"), 64.0))
                                 .child(th(nsh_core::t!("ops.th_process"), 140.0)),
                         )
@@ -1248,10 +1277,40 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
     )
 }
 
+fn process_state_tone(state: &str) -> Tone {
+    match state {
+        "running" => Tone::Success,
+        "sleeping" | "idle" => Tone::Muted,
+        "disk-sleep" | "stopped" | "zombie" => Tone::Warning,
+        "dead" => Tone::Danger,
+        _ => Tone::Info,
+    }
+}
+
+fn port_state_tone(state: &str) -> Tone {
+    match state {
+        "LISTEN" | "BOUND" | "ESTABLISHED" => Tone::Success,
+        "TIME_WAIT" | "CLOSE_WAIT" | "SYN_SENT" | "SYN_RECV" => Tone::Warning,
+        _ => Tone::Muted,
+    }
+}
+
+fn service_state_label(active: &str) -> String {
+    match active {
+        "active" => nsh_core::t!("ops.filter_running"),
+        "failed" => nsh_core::t!("ops.filter_failed"),
+        "inactive" => nsh_core::t!("ops.filter_stopped"),
+        "activating" => nsh_core::t!("core2_ops_state_activating"),
+        "deactivating" => nsh_core::t!("core2_ops_state_deactivating"),
+        "reloading" => nsh_core::t!("core2_ops_state_reloading"),
+        other => other.to_string(),
+    }
+}
+
 fn tier_for_state(active: &str) -> Tone {
     match active {
         "active" => Tone::Success,
-        "failed" => Tone::Danger,
+        "failed" | "inactive" | "dead" => Tone::Danger,
         "activating" | "deactivating" | "reloading" => Tone::Warning,
         _ => Tone::Muted,
     }
@@ -1307,25 +1366,10 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                         .overflow_hidden()
                         .truncate(),
                 )
-                .child(
-                    view()
-                        .w(px(86.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            view()
-                                .w(px(7.0))
-                                .h(px(7.0))
-                                .rounded(px(999.0))
-                                .bg(move || tone_fg(tier_for_state(&item.get().active))),
-                        )
-                        .child(
-                            text(move || item.get().active)
-                                .text_size(px(11.0))
-                                .text_color(move || tone_fg(tier_for_state(&item.get().active))),
-                        ),
-                )
+                .child(view().w(px(110.0)).flex_none().child(status_badge(
+                    move || service_state_label(&item.get().active),
+                    move || tier_for_state(&item.get().active),
+                )))
                 .child(
                     text(move || item.get().description)
                         .flex_1()
@@ -1407,6 +1451,61 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                 .child(
                     view()
                         .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(status_badge(
+                            move || {
+                                let count = items.with(|list| {
+                                    list.iter().filter(|s| s.active == "active").count()
+                                });
+                                format!("{} {count}", nsh_core::t!("ops.filter_running"))
+                            },
+                            move || {
+                                let count = items.with(|list| {
+                                    list.iter().filter(|s| s.active == "active").count()
+                                });
+                                if count > 0 {
+                                    Tone::Success
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        ))
+                        .child(status_badge(
+                            move || {
+                                let count = items.with(|list| {
+                                    list.iter().filter(|s| s.active == "failed").count()
+                                });
+                                format!("{} {count}", nsh_core::t!("ops.filter_failed"))
+                            },
+                            move || {
+                                let count = items.with(|list| {
+                                    list.iter().filter(|s| s.active == "failed").count()
+                                });
+                                if count > 0 { Tone::Danger } else { Tone::Muted }
+                            },
+                        ))
+                        .child(status_badge(
+                            move || {
+                                let count = items.with(|list| {
+                                    list.iter().filter(|s| s.active == "inactive").count()
+                                });
+                                format!("{} {count}", nsh_core::t!("ops.filter_stopped"))
+                            },
+                            move || {
+                                let count = items.with(|list| {
+                                    list.iter().filter(|s| s.active == "inactive").count()
+                                });
+                                if count > 0 { Tone::Danger } else { Tone::Muted }
+                            },
+                        )),
+                )
+                .child(
+                    view()
+                        .w_full()
                         .flex_row()
                         .flex_wrap()
                         .items_center()
@@ -1445,7 +1544,7 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                     scroll().horizontal().w_full().min_w(px(0.0)).child(
                         view()
                             .w_full()
-                            .min_w(px(820.0))
+                            .min_w(px(860.0))
                             .flex_col()
                             .child(
                                 view()
@@ -1456,7 +1555,7 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                                     .px(px(10.0))
                                     .py(px(4.0))
                                     .child(th(nsh_core::t!("ops.th_unit"), 230.0))
-                                    .child(th(nsh_core::t!("ops.th_state"), 86.0))
+                                    .child(th(nsh_core::t!("ops.th_state"), 110.0))
                                     .child(th(nsh_core::t!("ops.th_desc"), 200.0)),
                             )
                             .child(
@@ -1697,17 +1796,22 @@ pub fn ops_overlays(state: OpsState) -> View {
                             move || j_follow.get(),
                             move || toggle_journal_follow(s_follow.clone()),
                         ))
-                        .child(
-                            text(move || {
+                        .child(status_badge(
+                            move || {
                                 if j_follow.get() {
                                     nsh_core::t!("ops.journal_follow_on").to_string()
                                 } else {
                                     nsh_core::t!("ops.journal_follow_off").to_string()
                                 }
-                            })
-                            .text_size(px(11.0))
-                            .text_color(move || theme().muted_foreground),
-                        ),
+                            },
+                            move || {
+                                if j_follow.get() {
+                                    Tone::Success
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        )),
                 )
                 .child(when(
                     move || j_follow_err.get().is_some(),
