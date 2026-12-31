@@ -20,6 +20,7 @@ use crate::ui_layout::{
 };
 
 mod drill;
+mod targets;
 
 const API: &str = "/api/v1/backups";
 const KINDS: [&str; 3] = ["system", "website", "database"];
@@ -152,6 +153,12 @@ impl CreateForm {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Backups,
+    Targets,
+}
+
 #[derive(Clone, PartialEq)]
 enum Dialog {
     Create(CreateForm),
@@ -166,11 +173,24 @@ enum Dialog {
         detail: Rc<BackupDetail>,
         restore: bool,
     },
+    TargetForm(targets::TargetForm),
+    TargetDelete(targets::RemoteTarget),
+    RemoteObjects {
+        target: targets::RemoteTarget,
+        objects: Rc<Vec<targets::RemoteObject>>,
+    },
+    RemoteUpload {
+        job: BackupJob,
+        target_id: Signal<String>,
+        error: Message,
+    },
 }
 
 #[derive(Clone, Copy)]
 struct BackupState {
+    tab: Signal<Tab>,
     items: Signal<Vec<BackupJob>>,
+    remote_targets: Signal<Vec<targets::RemoteTarget>>,
     targets: Signal<Targets>,
     filter: Signal<String>,
     loading: Signal<bool>,
@@ -251,7 +271,9 @@ fn status_label(status: &str) -> String {
 impl BackupState {
     fn new() -> Self {
         Self {
+            tab: signal(Tab::Backups),
             items: signal(Vec::new()),
+            remote_targets: signal(Vec::new()),
             targets: signal(Targets::default()),
             filter: signal(String::new()),
             loading: signal(false),
@@ -260,6 +282,15 @@ impl BackupState {
             notice: signal(None),
             dialog: signal(None),
         }
+    }
+
+    fn load_remote_targets(self) {
+        spawn(async move {
+            match targets::fetch_targets().await {
+                Ok(list) => self.remote_targets.set(list),
+                Err(e) => self.error.set(Some(e.into())),
+            }
+        });
     }
 
     fn load(self) {
@@ -407,6 +438,7 @@ pub fn backup_page() -> impl IntoElement {
     let state = BackupState::new();
     state.load();
     state.load_targets();
+    state.load_remote_targets();
     page_view(state)
 }
 
@@ -432,6 +464,16 @@ fn page_view(state: BackupState) -> View {
                     detail,
                     restore,
                 } => inspect_modal(state, job, detail, restore).into_element(),
+                Dialog::TargetForm(form) => targets::form_modal(state, form).into_element(),
+                Dialog::TargetDelete(target) => targets::delete_modal(state, target).into_element(),
+                Dialog::RemoteObjects { target, objects } => {
+                    targets::objects_modal(state, target, objects).into_element()
+                }
+                Dialog::RemoteUpload {
+                    job,
+                    target_id,
+                    error,
+                } => targets::upload_modal(state, job, target_id, error).into_element(),
             })
         }))
 }
@@ -451,11 +493,25 @@ fn col() -> View {
 }
 
 fn actions() -> View {
-    action_group().w(px(236.0)).flex_none().justify_end()
+    action_group().w(px(272.0)).flex_none().justify_end()
 }
 
 fn body_view(state: BackupState) -> View {
     let disabled = move || state.loading.get() || state.busy.get() || read_only();
+    let tab_bar = chip_group()
+        .child(filter_chip(
+            nsh_core::t!("backups.tab_backups").to_string(),
+            move || state.tab.get() == Tab::Backups,
+            move || state.tab.set(Tab::Backups),
+        ))
+        .child(filter_chip(
+            nsh_core::t!("backups.tab_targets").to_string(),
+            move || state.tab.get() == Tab::Targets,
+            move || {
+                state.tab.set(Tab::Targets);
+                state.load_remote_targets();
+            },
+        ));
     let chips: [(&'static str, &'static str); 4] = [
         ("", "backups.filter_all"),
         ("system", "backups.kind_system"),
@@ -474,7 +530,7 @@ fn body_view(state: BackupState) -> View {
     }));
 
     let table = table_panel()
-        .min_w(px(992.0))
+        .min_w(px(1028.0))
         .child(
             table_head()
                 .child(col().child(th(nsh_core::t!("backups.th_name"))))
@@ -534,7 +590,7 @@ fn body_view(state: BackupState) -> View {
                 .into_element()
         }));
 
-    view()
+    let local_content = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
@@ -579,7 +635,44 @@ fn body_view(state: BackupState) -> View {
                         .text_color(move || theme().muted_foreground),
                 ),
         )
-        .child(scroll().w_full().min_w(px(0.0)).child(table))
+        .child(scroll().w_full().min_w(px(0.0)).child(table));
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(toolbar(
+            tab_bar,
+            dynamic(move || {
+                (state.tab.get() == Tab::Targets).then(|| {
+                    action_group()
+                        .child(icon_button(
+                            Icon::Refresh,
+                            nsh_core::t!("common.refresh"),
+                            || false,
+                            move || state.loading.get() || state.busy.get(),
+                            move || state.load_remote_targets(),
+                        ))
+                        .child(button_primary_state(
+                            nsh_core::t!("backups.target_create"),
+                            disabled,
+                            move || {
+                                state.dialog.set(Some(Dialog::TargetForm(
+                                    targets::TargetForm::new_create(),
+                                )))
+                            },
+                        ))
+                })
+            }),
+        ))
+        .child(dynamic(move || {
+            if state.tab.get() == Tab::Targets {
+                targets::targets_view(state).into_element()
+            } else {
+                local_content.clone().into_element()
+            }
+        }))
 }
 
 fn backup_row(state: BackupState, job: BackupJob) -> View {
@@ -599,6 +692,7 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
     let tone = status_tone(&status);
     let note = job.note.clone();
     let detail_job = job.clone();
+    let upload_job = job.clone();
     let restore_job = job.clone();
 
     table_row()
@@ -642,6 +736,13 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
                     || false,
                     move || state.busy.get() || read_only(),
                     move || open_url(&download_url),
+                ))
+                .child(icon_button(
+                    Icon::Upload,
+                    nsh_core::t!("backups.upload_action"),
+                    || false,
+                    move || state.busy.get() || read_only(),
+                    move || targets::open_upload(state, upload_job.clone()),
                 ))
                 .child(button_secondary_state(
                     "演练",
@@ -962,6 +1063,18 @@ fn inspect_modal(
                     },
                     move || !can_restore || state.busy.get() || !ack.get() || read_only(),
                     move || state.restore(job.id, &detail, ack),
+                )),
+        );
+    } else {
+        let upload_job = job.clone();
+        frame = frame.footer(
+            action_group()
+                .w_full()
+                .justify_end()
+                .child(button_secondary_state(
+                    nsh_core::t!("backups.upload_title"),
+                    move || state.busy.get() || read_only(),
+                    move || targets::open_upload(state, upload_job.clone()),
                 )),
         );
     }

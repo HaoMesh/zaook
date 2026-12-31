@@ -35,6 +35,7 @@ use crate::{
     website::{self, Website, WebsitePaths, load_website},
 };
 
+mod backup_target;
 mod drill;
 pub(crate) use drill::spawn_drills;
 mod remote;
@@ -58,6 +59,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/backups/{id}/restore", post(restore))
         .route("/backups/{id}/download", get(download))
         .merge(drill::routes())
+        .merge(backup_target::routes())
 }
 
 // ---------------------------------------------------------------------------

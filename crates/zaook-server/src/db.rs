@@ -44,6 +44,8 @@ const FEATURE_SCHEMA: &str = concat!(
     "\n",
     include_str!("backup_center/drills.sql"),
     "\n",
+    include_str!("backup_center/targets.sql"),
+    "\n",
     include_str!("diskscan/retention.sql"),
     "\n",
     include_str!("servers.sql"),
