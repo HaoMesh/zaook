@@ -1065,7 +1065,7 @@ fn overview_firewall(fw: Signal<Option<FirewallStatus>>) -> View {
                     } else if firewall.backend == "none" {
                         Tone::Muted
                     } else {
-                        Tone::Warning
+                        Tone::Danger
                     };
                     view()
                         .flex_row()
@@ -2051,7 +2051,7 @@ fn firewall_view(state: NetState) -> View {
             } else if backend == "none" {
                 Tone::Muted
             } else {
-                Tone::Warning
+                Tone::Danger
             };
             let can_manage = fw.can_manage;
             let message = fw.message;

@@ -3,10 +3,6 @@
 //! 页面自带 [`ProcessState`]，在挂载时创建 Signal 与定时器；所有异步写回统一经
 //! `crate::spawn_root`。终止进程必须二次确认，并把进程原始 `start_ticks` 回传后端，
 //! 由服务端校验，避免 PID 复用造成误杀。
-//!
-//! 本文件由主控在合并时通过 `mod process_ui;` 接入导航，接入前允许整体 dead_code。
-
-#![allow(dead_code)]
 
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -276,12 +272,14 @@ struct ProcessInner {
     procs: Signal<Vec<Rc<ProcessInfo>>>,
     proc_total: Signal<usize>,
     procs_loaded: Signal<bool>,
+    proc_loading: Signal<bool>,
     proc_error: Signal<Option<SharedString>>,
     search: Signal<String>,
     sort: Signal<SortKey>,
     // 端口
     ports: Signal<Vec<Rc<PortInfo>>>,
     ports_loaded: Signal<bool>,
+    port_loading: Signal<bool>,
     port_error: Signal<Option<SharedString>>,
     port_filter: Signal<String>,
     // 跳转高亮
@@ -345,11 +343,13 @@ impl ProcessState {
                 procs: signal(Vec::<Rc<ProcessInfo>>::new()),
                 proc_total: signal(0usize),
                 procs_loaded: signal(false),
+                proc_loading: signal(false),
                 proc_error: signal(None),
                 search: signal(String::new()),
                 sort: signal(SortKey::Cpu),
                 ports: signal(Vec::<Rc<PortInfo>>::new()),
                 ports_loaded: signal(false),
+                port_loading: signal(false),
                 port_error: signal(None),
                 port_filter: signal(String::new()),
                 highlight: signal(None),
@@ -407,6 +407,7 @@ impl ProcessState {
         let sort = self.sort.get_untracked();
         if !silent {
             self.proc_error.set(None);
+            self.proc_loading.set(true);
         }
         let st = self.clone();
         crate::spawn_root(self.owner, async move {
@@ -425,6 +426,7 @@ impl ProcessState {
                     st.proc_total.set(data.total);
                     st.proc_error.set(None);
                     st.procs_loaded.set(true);
+                    st.proc_loading.set(false);
                 }
                 Err(message) => {
                     if st.load_gen.get_untracked() != generation {
@@ -432,6 +434,7 @@ impl ProcessState {
                     }
                     st.proc_error.set(Some(SharedString::from(message)));
                     st.procs_loaded.set(true);
+                    st.proc_loading.set(false);
                 }
             }
         });
@@ -441,6 +444,7 @@ impl ProcessState {
         let generation = self.next_load_generation();
         if !silent {
             self.port_error.set(None);
+            self.port_loading.set(true);
         }
         let st = self.clone();
         crate::spawn_root(self.owner, async move {
@@ -453,6 +457,7 @@ impl ProcessState {
                         .set(data.items.into_iter().map(Rc::new).collect::<Vec<_>>());
                     st.port_error.set(None);
                     st.ports_loaded.set(true);
+                    st.port_loading.set(false);
                 }
                 Err(message) => {
                     if st.load_gen.get_untracked() != generation {
@@ -460,6 +465,7 @@ impl ProcessState {
                     }
                     st.port_error.set(Some(SharedString::from(message)));
                     st.ports_loaded.set(true);
+                    st.port_loading.set(false);
                 }
             }
         });
@@ -555,11 +561,11 @@ impl ProcessState {
                     st.confirm_error.set(None);
                     st.notice.set(Some((
                         Tone::Success,
-                        format!(
-                            "已向进程 {}（{}）发送 SIG{}",
-                            target.pid,
-                            target.name,
-                            target.signal.api_value(),
+                        nsh_core::t!(
+                            "system6_process_signal_sent",
+                            pid = target.pid,
+                            name = target.name,
+                            signal = target.signal.api_value(),
                         ),
                     )));
                     st.load_processes(false);
@@ -628,8 +634,9 @@ impl ProcessState {
             .map(|item| json!({"pid": item.pid, "start_ticks": item.start_ticks}))
             .collect();
         if targets.is_empty() {
-            self.batch_error
-                .set(Some(SharedString::from("没有可操作的已选进程")));
+            self.batch_error.set(Some(SharedString::from(nsh_core::t!(
+                "system6_process_batch_empty"
+            ))));
             return;
         }
         self.batch_busy.set(true);
@@ -648,27 +655,34 @@ impl ProcessState {
                             format!(
                                 "{}: {}",
                                 item["pid"],
-                                item["message"].as_str().unwrap_or("失败")
+                                item["message"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| nsh_core::t!("system6_process_failed"))
                             )
                         })
                         .collect();
-                    let mut text = format!(
-                        "批量 SIG{}：成功 {} / 共 {}",
-                        kind.api_value(),
-                        result.succeeded,
-                        result.total
-                    );
-                    if !failed.is_empty() {
-                        text.push_str("；失败 ");
-                        text.push_str(
-                            &failed
+                    let text = if failed.is_empty() {
+                        nsh_core::t!(
+                            "system6_process_batch_result",
+                            signal = kind.api_value(),
+                            succeeded = result.succeeded,
+                            total = result.total,
+                        )
+                    } else {
+                        nsh_core::t!(
+                            "system6_process_batch_result_failed",
+                            signal = kind.api_value(),
+                            succeeded = result.succeeded,
+                            total = result.total,
+                            failed = failed
                                 .iter()
                                 .take(3)
                                 .cloned()
                                 .collect::<Vec<_>>()
-                                .join("，"),
-                        );
-                    }
+                                .join(", "),
+                        )
+                    };
                     if result.succeeded == 0 {
                         st.batch_error.set(Some(SharedString::from(text)));
                     } else {
@@ -741,13 +755,15 @@ impl ProcessState {
             return;
         };
         let Ok(nice) = self.nice_input.get_untracked().trim().parse::<i32>() else {
-            self.detail_error
-                .set(Some(SharedString::from("nice 值须为 -20 到 19 之间的整数")));
+            self.detail_error.set(Some(SharedString::from(nsh_core::t!(
+                "system6_process_nice_invalid"
+            ))));
             return;
         };
         if !(-20..=19).contains(&nice) {
-            self.detail_error
-                .set(Some(SharedString::from("nice 值须为 -20 到 19 之间的整数")));
+            self.detail_error.set(Some(SharedString::from(nsh_core::t!(
+                "system6_process_nice_invalid"
+            ))));
             return;
         }
         let st = self.clone();
@@ -760,8 +776,10 @@ impl ProcessState {
             let path = format!("/api/v1/processes/{}/nice", detail.info.pid);
             match crate::api_post_ok_authed(&path, &body).await {
                 Ok(()) => {
-                    st.detail_notice
-                        .set(Some(SharedString::from(format!("已将 nice 调整为 {nice}"))));
+                    st.detail_notice.set(Some(SharedString::from(nsh_core::t!(
+                        "system6_process_nice_applied",
+                        nice = nice
+                    ))));
                     st.detail_busy.set(false);
                     st.load_detail();
                     st.load_processes(true);
@@ -782,9 +800,9 @@ impl ProcessState {
             return;
         };
         let Some(cpus) = parse_cpu_input(&self.affinity_input.get_untracked()) else {
-            self.detail_error.set(Some(SharedString::from(
-                "CPU 亲和须为逗号分隔的核心编号，如 0,1",
-            )));
+            self.detail_error.set(Some(SharedString::from(nsh_core::t!(
+                "system6_process_affinity_invalid"
+            ))));
             return;
         };
         let st = self.clone();
@@ -797,9 +815,9 @@ impl ProcessState {
             let path = format!("/api/v1/processes/{}/affinity", detail.info.pid);
             match crate::api_post_ok_authed(&path, &body).await {
                 Ok(()) => {
-                    st.detail_notice.set(Some(SharedString::from(format!(
-                        "已设置 CPU 亲和：{}",
-                        format_cpu_list(&cpus)
+                    st.detail_notice.set(Some(SharedString::from(nsh_core::t!(
+                        "system6_process_affinity_applied",
+                        cpus = format_cpu_list(&cpus)
                     ))));
                     st.detail_busy.set(false);
                     st.load_detail();
@@ -877,7 +895,10 @@ impl ProcessState {
             .await
             {
                 Ok(data) => {
-                    let detail = data["detail"].as_str().unwrap_or("已断开").to_string();
+                    let detail = data["detail"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| nsh_core::t!("system6_process_disconnected"));
                     st.conn_notice.set(Some(SharedString::from(detail)));
                     st.conn_confirm.set(false);
                     st.load_connections();
@@ -893,9 +914,9 @@ impl ProcessState {
     fn search_occupancy(&self) {
         let path = self.occ_path.get_untracked().trim().to_string();
         if path.is_empty() || !path.starts_with('/') {
-            self.occ_error.set(Some(SharedString::from(
-                "请输入绝对路径，如 /var/log/syslog",
-            )));
+            self.occ_error.set(Some(SharedString::from(nsh_core::t!(
+                "system6_process_occ_path_invalid"
+            ))));
             self.occ_items.set(Vec::new());
             self.occ_loaded.set(true);
             return;
@@ -1067,13 +1088,13 @@ fn parse_cpu_input(raw: &str) -> Option<Vec<u32>> {
     }
 }
 
-fn occupant_kind_label(kind: &str) -> &'static str {
+fn occupant_kind_label(kind: &str) -> String {
     match kind {
-        "fd" => "打开文件",
-        "map" => "内存映射",
-        "cwd" => "工作目录",
-        "exe" => "可执行文件",
-        _ => "其他",
+        "fd" => nsh_core::t!("system6_process_kind_fd"),
+        "map" => nsh_core::t!("system6_process_kind_map"),
+        "cwd" => nsh_core::t!("system6_process_kind_cwd"),
+        "exe" => nsh_core::t!("system6_process_kind_exe"),
+        _ => nsh_core::t!("system6_process_kind_other"),
     }
 }
 
@@ -1083,13 +1104,13 @@ fn occupant_kind_label(kind: &str) -> &'static str {
 
 fn state_label(state: &str) -> String {
     match state {
-        "running" => "运行中".to_string(),
-        "sleeping" => "休眠".to_string(),
-        "idle" => "空闲".to_string(),
-        "disk-sleep" => "磁盘休眠".to_string(),
-        "stopped" => "已暂停".to_string(),
-        "zombie" => "僵尸进程".to_string(),
-        "dead" => "已退出".to_string(),
+        "running" => nsh_core::t!("system6_process_state_running"),
+        "sleeping" => nsh_core::t!("system6_process_state_sleeping"),
+        "idle" => nsh_core::t!("system6_process_state_idle"),
+        "disk-sleep" => nsh_core::t!("system6_process_state_disk_sleep"),
+        "stopped" => nsh_core::t!("system6_process_state_stopped"),
+        "zombie" => nsh_core::t!("system6_process_state_zombie"),
+        "dead" => nsh_core::t!("system6_process_state_dead"),
         other => other.to_string(),
     }
 }
@@ -1150,7 +1171,8 @@ fn cell_text(
         .tooltip(text_tooltip(move || SharedString::from(value())))
 }
 
-fn th(label: &'static str, width: f32) -> impl IntoElement {
+fn th(label: impl Into<SharedString>, width: f32) -> impl IntoElement {
+    let label: SharedString = label.into();
     text(label)
         .w(px(width))
         .text_size(px(11.0))
@@ -1158,7 +1180,8 @@ fn th(label: &'static str, width: f32) -> impl IntoElement {
         .text_color(move || theme().muted_foreground)
 }
 
-fn th_flex(label: &'static str) -> impl IntoElement {
+fn th_flex(label: impl Into<SharedString>) -> impl IntoElement {
+    let label: SharedString = label.into();
     text(label)
         .flex_1()
         .min_w(px(180.0))
@@ -1167,7 +1190,8 @@ fn th_flex(label: &'static str) -> impl IntoElement {
         .text_color(move || theme().muted_foreground)
 }
 
-fn small_button(label: &'static str, on_press: impl Fn() + 'static) -> impl IntoElement {
+fn small_button(label: impl Into<SharedString>, on_press: impl Fn() + 'static) -> impl IntoElement {
+    let label: SharedString = label.into();
     button()
         .h(px(26.0))
         .px(px(10.0))
@@ -1188,11 +1212,12 @@ fn small_button(label: &'static str, on_press: impl Fn() + 'static) -> impl Into
 }
 
 fn row_signal_button(
-    label: &'static str,
+    label: impl Into<SharedString>,
     danger: bool,
     disabled: impl Fn() -> bool + Copy + 'static,
     press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let label: SharedString = label.into();
     button()
         .h(px(24.0))
         .px(px(8.0))
@@ -1244,7 +1269,8 @@ pub(super) fn danger_confirm_button(
     .otherwise(move || button_danger(label.clone(), press.clone()))
 }
 
-fn detail_row(label: &'static str, value: impl Fn() -> String + Copy + 'static) -> View {
+fn detail_row(label: impl Into<SharedString>, value: impl Fn() -> String + Copy + 'static) -> View {
+    let label: SharedString = label.into();
     view()
         .w_full()
         .min_w(px(0.0))
@@ -1271,7 +1297,7 @@ fn detail_row(label: &'static str, value: impl Fn() -> String + Copy + 'static) 
 }
 
 fn copy_detail_row(
-    label: &'static str,
+    label: impl Into<SharedString>,
     copy_label: String,
     value: impl Fn() -> String + Copy + 'static,
     feedback: Signal<Option<(Tone, String)>>,
@@ -1294,11 +1320,12 @@ fn copy_detail_row(
 }
 
 fn tab_button(
-    label: &'static str,
+    label: impl Into<SharedString>,
     tab: ProcessTab,
     current: Signal<ProcessTab>,
     on_select: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let label: SharedString = label.into();
     button()
         .h(px(32.0))
         .px(px(14.0))
@@ -1337,10 +1364,11 @@ fn tab_button(
 
 fn sort_chip(
     key: SortKey,
-    label: &'static str,
+    label: impl Into<SharedString>,
     sort: Signal<SortKey>,
     state: ProcessState,
 ) -> impl IntoElement {
+    let label: SharedString = label.into();
     button()
         .h(px(26.0))
         .px(px(10.0))
@@ -1386,19 +1414,19 @@ fn page_header(state: ProcessState) -> impl IntoElement {
     let st_occ = state.clone();
     crate::ui_layout::action_group()
         .child(tab_button(
-            "进程",
+            nsh_core::t!("system6_process_tab_processes"),
             ProcessTab::Processes,
             state.tab,
             move || st_processes.select_tab(ProcessTab::Processes),
         ))
         .child(tab_button(
-            "端口占用",
+            nsh_core::t!("system6_process_tab_ports"),
             ProcessTab::Ports,
             state.tab,
             move || st_ports.select_tab(ProcessTab::Ports),
         ))
         .child(tab_button(
-            "文件占用",
+            nsh_core::t!("system6_process_tab_occupancy"),
             ProcessTab::Occupancy,
             state.tab,
             move || st_occ.select_tab(ProcessTab::Occupancy),
@@ -1414,6 +1442,7 @@ fn processes_toolbar(state: ProcessState) -> impl IntoElement {
     let sort = state.sort;
     let procs = state.procs;
     let total = state.proc_total;
+    let loading = state.proc_loading;
     let selected = state.selected;
     let st_all = state.clone();
     let st_batch_term = state.clone();
@@ -1428,21 +1457,21 @@ fn processes_toolbar(state: ProcessState) -> impl IntoElement {
         .gap(px(8.0))
         .child(icon(Icon::Search).text_color(move || theme().muted_foreground))
         .child(view().flex_1().min_w(px(220.0)).child(text_field(
-            "按 PID / 名称 / 用户 / 命令过滤".to_string(),
+            nsh_core::t!("system6_process_filter_placeholder"),
             search,
             move |value| {
                 st_input.search.set(value);
                 st_input.highlight.set(None);
             },
         )))
-        .child(small_button("搜索", move || {
+        .child(small_button(nsh_core::t!("common.search"), move || {
             st_search.load_processes(false);
         }))
         .child(when(
             move || !search.with(String::is_empty),
             move || {
                 let st_clear_inner = st_clear.clone();
-                small_button("清除", move || {
+                small_button(nsh_core::t!("system6_process_clear"), move || {
                     st_clear_inner.search.set(String::new());
                     st_clear_inner.highlight.set(None);
                     st_clear_inner.load_processes(false);
@@ -1455,44 +1484,49 @@ fn processes_toolbar(state: ProcessState) -> impl IntoElement {
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    text("排序")
+                    text(nsh_core::t!("system6_process_sort"))
                         .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(sort_chip(SortKey::Cpu, "CPU", sort, state.clone()))
-                .child(sort_chip(SortKey::Memory, "内存", sort, state.clone()))
+                .child(sort_chip(
+                    SortKey::Memory,
+                    nsh_core::t!("system6_process_sort_memory"),
+                    sort,
+                    state.clone(),
+                ))
                 .child(sort_chip(SortKey::Rss, "RSS", sort, state.clone())),
         )
         .child(
             text(move || {
-                format!(
-                    "已加载 {} / 共 {} 个进程",
-                    procs.with(Vec::len),
-                    total.get()
+                nsh_core::t!(
+                    "system6_process_loaded_count",
+                    loaded = procs.with(Vec::len),
+                    total = total.get()
                 )
             })
             .text_size(px(11.0))
             .text_color(move || theme().muted_foreground),
         )
         .child(
-            text("每 5 秒自动刷新")
+            text(nsh_core::t!("system6_process_auto_refresh"))
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )
         .child(status_badge(
             move || {
-                format!(
-                    "运行中 {}",
-                    procs.with(|list| list.iter().filter(|p| p.state == "running").count())
+                nsh_core::t!(
+                    "system6_process_running_count",
+                    count = procs.with(|list| list.iter().filter(|p| p.state == "running").count())
                 )
             },
             || Tone::Success,
         ))
         .child(status_badge(
             move || {
-                format!(
-                    "异常 {}",
-                    procs.with(|list| list
+                nsh_core::t!(
+                    "system6_process_abnormal_count",
+                    count = procs.with(|list| list
                         .iter()
                         .filter(|p| matches!(p.state.as_str(), "zombie" | "dead"))
                         .count())
@@ -1509,10 +1543,23 @@ fn processes_toolbar(state: ProcessState) -> impl IntoElement {
                 }
             },
         ))
-        .child(small_button("全选", move || st_all.select_all_visible()))
-        .child(button_secondary("刷新".to_string(), move || {
-            st_refresh.load_processes(false);
-        }))
+        .child(small_button(
+            nsh_core::t!("system6_process_select_all"),
+            move || st_all.select_all_visible(),
+        ))
+        .child(button_secondary_state(
+            move || {
+                if loading.get() {
+                    nsh_core::t!("infra4_processing")
+                } else {
+                    nsh_core::t!("common.refresh")
+                }
+            },
+            move || loading.get(),
+            move || {
+                st_refresh.load_processes(false);
+            },
+        ))
         .child(when(
             move || !selected.with(Vec::is_empty),
             move || {
@@ -1525,19 +1572,31 @@ fn processes_toolbar(state: ProcessState) -> impl IntoElement {
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        text(move || format!("已选 {} 个进程", selected.with(Vec::len)))
-                            .text_size(px(11.0))
-                            .text_color(move || theme().primary),
+                        text(move || {
+                            nsh_core::t!(
+                                "system6_process_selected_count",
+                                count = selected.with(Vec::len)
+                            )
+                        })
+                        .text_size(px(11.0))
+                        .text_color(move || theme().primary),
                     )
-                    .child(small_button("批量终止(TERM)", move || {
-                        st_term.open_batch_confirm(SignalKind::Term);
-                    }))
-                    .child(small_button("批量强杀(KILL)", move || {
-                        st_kill.open_batch_confirm(SignalKind::Kill);
-                    }))
-                    .child(small_button("清空选择", move || {
-                        st_clear.clear_selected()
-                    }))
+                    .child(small_button(
+                        nsh_core::t!("system6_process_batch_term"),
+                        move || {
+                            st_term.open_batch_confirm(SignalKind::Term);
+                        },
+                    ))
+                    .child(small_button(
+                        nsh_core::t!("system6_process_batch_kill"),
+                        move || {
+                            st_kill.open_batch_confirm(SignalKind::Kill);
+                        },
+                    ))
+                    .child(small_button(
+                        nsh_core::t!("system6_process_clear_selection"),
+                        move || st_clear.clear_selected(),
+                    ))
             },
         ))
 }
@@ -1552,15 +1611,15 @@ fn process_table_header() -> impl IntoElement {
         .py(px(4.0))
         .child(th("", 22.0))
         .child(th("PID", W_PID))
-        .child(th("父进程", W_PPID))
-        .child(th("名称", W_NAME))
-        .child(th("用户", W_USER))
-        .child(th("状态", W_STATE))
+        .child(th(nsh_core::t!("system6_process_col_ppid"), W_PPID))
+        .child(th(nsh_core::t!("system6_process_col_name"), W_NAME))
+        .child(th(nsh_core::t!("system6_process_col_user"), W_USER))
+        .child(th(nsh_core::t!("system6_process_col_state"), W_STATE))
         .child(th("CPU%", W_CPU))
-        .child(th("内存%", W_MEM))
+        .child(th(nsh_core::t!("system6_process_col_mem"), W_MEM))
         .child(th("RSS", W_RSS))
-        .child(th_flex("命令"))
-        .child(th("操作", W_ACTIONS))
+        .child(th_flex(nsh_core::t!("system6_process_col_cmdline")))
+        .child(th(nsh_core::t!("system6_process_col_actions"), W_ACTIONS))
 }
 
 fn process_row(state: ProcessState, item: ReadSignal<ProcessRow>) -> impl IntoElement {
@@ -1715,7 +1774,7 @@ fn process_row(state: ProcessState, item: ReadSignal<ProcessRow>) -> impl IntoEl
                 .items_center()
                 .gap(px(6.0))
                 .child(row_signal_button(
-                    "详情",
+                    nsh_core::t!("system6_process_action_detail"),
                     false,
                     || false,
                     move || {
@@ -1724,7 +1783,7 @@ fn process_row(state: ProcessState, item: ReadSignal<ProcessRow>) -> impl IntoEl
                     },
                 ))
                 .child(row_signal_button(
-                    "终止(TERM)",
+                    nsh_core::t!("system6_process_action_term"),
                     false,
                     blocked,
                     move || {
@@ -1735,7 +1794,7 @@ fn process_row(state: ProcessState, item: ReadSignal<ProcessRow>) -> impl IntoEl
                     },
                 ))
                 .child(row_signal_button(
-                    "强杀(KILL)",
+                    nsh_core::t!("system6_process_action_kill"),
                     true,
                     blocked,
                     move || {
@@ -1776,7 +1835,10 @@ fn processes_panel(state: ProcessState) -> impl IntoElement {
         ))
         .child(dynamic(move || {
             if !loaded.get() && error.with(Option::is_none) {
-                return crate::ui_layout::loading_state("正在加载进程列表…").into_element();
+                return crate::ui_layout::loading_state(nsh_core::t!(
+                    "system6_process_loading_processes"
+                ))
+                .into_element();
             }
             if loaded.get() && error.with(Option::is_none) {
                 let query = search.get();
@@ -1784,21 +1846,18 @@ fn processes_panel(state: ProcessState) -> impl IntoElement {
                 if empty {
                     let filtered = !query.trim().is_empty();
                     let title = if filtered {
-                        "没有符合条件的进程"
+                        nsh_core::t!("system6_process_empty_filtered_title")
                     } else {
-                        "未读取到进程"
+                        nsh_core::t!("system6_process_empty_processes_title")
                     };
                     let desc = if filtered {
-                        format!(
-                            "没有匹配「{}」的进程，请调整或清除过滤条件后重试。",
-                            query.trim()
-                        )
+                        nsh_core::t!("system6_process_empty_filtered_desc", query = query.trim())
                     } else {
-                        "系统当前没有可显示的进程，可稍后刷新重试。".to_string()
+                        nsh_core::t!("system6_process_empty_processes_desc")
                     };
                     let action = if filtered {
                         let st = st_clear.clone();
-                        button_secondary("清除过滤".to_string(), move || {
+                        button_secondary(nsh_core::t!("system6_process_clear_filter"), move || {
                             st.search.set(String::new());
                             st.highlight.set(None);
                             st.load_processes(false);
@@ -1806,9 +1865,12 @@ fn processes_panel(state: ProcessState) -> impl IntoElement {
                         .into_element()
                     } else {
                         let st = st_refresh.clone();
-                        button_secondary("刷新进程".to_string(), move || {
-                            st.load_processes(false);
-                        })
+                        button_secondary(
+                            nsh_core::t!("system6_process_refresh_processes"),
+                            move || {
+                                st.load_processes(false);
+                            },
+                        )
                         .into_element()
                     };
                     return crate::ui_layout::empty_state(
@@ -1852,6 +1914,7 @@ fn ports_toolbar(state: ProcessState) -> impl IntoElement {
     let st_refresh = state.clone();
     let filter = state.port_filter;
     let ports = state.ports;
+    let loading = state.port_loading;
 
     view()
         .w_full()
@@ -1861,7 +1924,7 @@ fn ports_toolbar(state: ProcessState) -> impl IntoElement {
         .gap(px(8.0))
         .child(icon(Icon::Search).text_color(move || theme().muted_foreground))
         .child(view().flex_1().min_w(px(220.0)).child(text_field(
-            "按端口 / 进程名 / PID 过滤".to_string(),
+            nsh_core::t!("system6_process_port_filter_placeholder"),
             filter,
             move |value| st_input.port_filter.set(value),
         )))
@@ -1869,21 +1932,21 @@ fn ports_toolbar(state: ProcessState) -> impl IntoElement {
             move || !filter.with(String::is_empty),
             move || {
                 let st_clear_inner = st_clear.clone();
-                small_button("清除", move || {
+                small_button(nsh_core::t!("system6_process_clear"), move || {
                     st_clear_inner.port_filter.set(String::new());
                 })
             },
         ))
         .child(
-            text("点击 PID 可跳转到进程并高亮")
+            text(nsh_core::t!("system6_process_port_jump_hint"))
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )
         .child(status_badge(
             move || {
-                format!(
-                    "监听 {}",
-                    ports.with(|list| list
+                nsh_core::t!(
+                    "system6_process_port_listen_count",
+                    count = ports.with(|list| list
                         .iter()
                         .filter(|p| matches!(p.state.as_str(), "LISTEN" | "UNCONN"))
                         .count())
@@ -1893,21 +1956,32 @@ fn ports_toolbar(state: ProcessState) -> impl IntoElement {
         ))
         .child(status_badge(
             move || {
-                format!(
-                    "已建立 {}",
-                    ports.with(|list| list.iter().filter(|p| p.state == "ESTABLISHED").count())
+                nsh_core::t!(
+                    "system6_process_port_established_count",
+                    count =
+                        ports.with(|list| list.iter().filter(|p| p.state == "ESTABLISHED").count())
                 )
             },
             || Tone::Info,
         ))
         .child(
-            text(move || format!("共 {} 条端口记录", ports.with(Vec::len)))
+            text(move || nsh_core::t!("system6_process_port_total", count = ports.with(Vec::len)))
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )
-        .child(button_secondary("刷新".to_string(), move || {
-            st_refresh.load_ports(false);
-        }))
+        .child(button_secondary_state(
+            move || {
+                if loading.get() {
+                    nsh_core::t!("infra4_processing")
+                } else {
+                    nsh_core::t!("common.refresh")
+                }
+            },
+            move || loading.get(),
+            move || {
+                st_refresh.load_ports(false);
+            },
+        ))
 }
 
 fn port_table_header() -> impl IntoElement {
@@ -1918,12 +1992,12 @@ fn port_table_header() -> impl IntoElement {
         .gap(px(8.0))
         .px(px(10.0))
         .py(px(4.0))
-        .child(th("协议", W_PROTO))
-        .child(th("监听地址", W_ADDRESS))
-        .child(th("端口", W_PORT))
-        .child(th("状态", W_PORT_STATE))
+        .child(th(nsh_core::t!("system6_process_col_proto"), W_PROTO))
+        .child(th(nsh_core::t!("system6_process_col_address"), W_ADDRESS))
+        .child(th(nsh_core::t!("system6_process_col_port"), W_PORT))
+        .child(th(nsh_core::t!("system6_process_col_state"), W_PORT_STATE))
         .child(th("PID", W_PORT_PID))
-        .child(th("进程", W_PROCESS))
+        .child(th(nsh_core::t!("system6_process_col_process"), W_PROCESS))
 }
 
 fn port_row(state: ProcessState, item: ReadSignal<Rc<PortInfo>>) -> impl IntoElement {
@@ -2014,7 +2088,7 @@ fn port_row(state: ProcessState, item: ReadSignal<Rc<PortInfo>>) -> impl IntoEle
             true,
         ))
         .child(row_signal_button(
-            "连接",
+            nsh_core::t!("system6_process_action_connect"),
             false,
             || false,
             move || {
@@ -2050,17 +2124,23 @@ fn ports_panel(state: ProcessState) -> impl IntoElement {
         ))
         .child(dynamic(move || {
             if !loaded.get() && error.with(Option::is_none) {
-                return crate::ui_layout::loading_state("正在加载端口占用…").into_element();
+                return crate::ui_layout::loading_state(nsh_core::t!(
+                    "system6_process_loading_ports"
+                ))
+                .into_element();
             }
             if loaded.get() && error.with(Option::is_none) && ports.with(Vec::is_empty) {
                 let st_refresh = st_refresh.clone();
                 return crate::ui_layout::empty_state(
-                    SharedString::from("暂无端口占用记录"),
-                    Some("当前系统没有可读取的监听或已建立端口；可刷新重新检测。".to_string()),
+                    SharedString::from(nsh_core::t!("system6_process_empty_ports_title")),
+                    Some(nsh_core::t!("system6_process_empty_ports_desc")),
                     Some(
-                        button_secondary("刷新端口".to_string(), move || {
-                            st_refresh.load_ports(false);
-                        })
+                        button_secondary(
+                            nsh_core::t!("system6_process_refresh_ports"),
+                            move || {
+                                st_refresh.load_ports(false);
+                            },
+                        )
                         .into_element(),
                     ),
                 )
@@ -2072,15 +2152,20 @@ fn ports_panel(state: ProcessState) -> impl IntoElement {
                 if empty {
                     let st_clear = st_clear.clone();
                     return crate::ui_layout::empty_state(
-                        SharedString::from("没有符合条件的端口"),
-                        Some(format!(
-                            "没有匹配「{}」的端口记录，请调整或清除过滤条件后重试。",
-                            query.trim()
+                        SharedString::from(nsh_core::t!(
+                            "system6_process_empty_port_filtered_title"
+                        )),
+                        Some(nsh_core::t!(
+                            "system6_process_empty_port_filtered_desc",
+                            query = query.trim()
                         )),
                         Some(
-                            button_secondary("清除过滤".to_string(), move || {
-                                st_clear.port_filter.set(String::new());
-                            })
+                            button_secondary(
+                                nsh_core::t!("system6_process_clear_filter"),
+                                move || {
+                                    st_clear.port_filter.set(String::new());
+                                },
+                            )
                             .into_element(),
                         ),
                     )
@@ -2134,8 +2219,13 @@ fn confirm_modal(state: ProcessState) -> impl IntoElement {
             let signal = target.with(|item| item.as_ref().map(|item| item.signal));
             let is_kill = signal == Some(SignalKind::Kill);
             let title = match signal {
-                Some(kind) => format!("终止进程（SIG{}）", kind.api_value()),
-                None => "终止进程".to_string(),
+                Some(kind) => {
+                    nsh_core::t!(
+                        "system6_process_confirm_title_sig",
+                        signal = kind.api_value()
+                    )
+                }
+                None => nsh_core::t!("system6_process_confirm_title"),
             };
             let signal_label = if is_kill { "SIGKILL" } else { "SIGTERM" };
             let signal_tone = if is_kill { Tone::Danger } else { Tone::Warning };
@@ -2162,9 +2252,9 @@ fn confirm_modal(state: ProcessState) -> impl IntoElement {
                         .child(status_badge(signal_label, move || signal_tone))
                         .child(
                             text(if is_kill {
-                                "强制结束进程，未保存的数据会丢失。"
+                                nsh_core::t!("system6_process_confirm_desc_kill")
                             } else {
-                                "请求进程正常退出并释放资源。"
+                                nsh_core::t!("system6_process_confirm_desc_term")
                             })
                             .text_size(px(12.0))
                             .text_color(move || theme().muted_foreground),
@@ -2176,30 +2266,31 @@ fn confirm_modal(state: ProcessState) -> impl IntoElement {
                         .map(|item| item.pid.to_string())
                         .unwrap_or_default()
                 }))
-                .child(detail_row("名称", move || {
-                    target.get().map(|item| item.name).unwrap_or_default()
-                }))
-                .child(detail_row("用户", move || {
-                    target.get().map(|item| item.user).unwrap_or_default()
-                }))
-                .child(detail_row("命令", move || {
-                    target.get().map(|item| item.cmdline).unwrap_or_default()
-                }))
+                .child(detail_row(
+                    nsh_core::t!("system6_process_col_name"),
+                    move || target.get().map(|item| item.name).unwrap_or_default(),
+                ))
+                .child(detail_row(
+                    nsh_core::t!("system6_process_col_user"),
+                    move || target.get().map(|item| item.user).unwrap_or_default(),
+                ))
+                .child(detail_row(
+                    nsh_core::t!("system6_process_col_cmdline"),
+                    move || target.get().map(|item| item.cmdline).unwrap_or_default(),
+                ))
                 .child(
                     text(move || match target.get().map(|item| item.signal) {
                         Some(SignalKind::Kill) => {
-                            "SIGKILL 会立即强制结束进程，进程无法保存数据或清理资源，未保存的内容会丢失。"
+                            nsh_core::t!("system6_process_confirm_impact_kill")
                         }
-                        _ => {
-                            "SIGTERM 请求进程正常退出，进程可以保存数据并释放资源；若进程未响应仍可使用「强杀」。"
-                        }
+                        _ => nsh_core::t!("system6_process_confirm_impact_term"),
                     })
                     .text_size(px(12.0))
                     .line_height(px(19.0))
                     .text_color(move || theme().muted_foreground),
                 )
                 .child(
-                    text("服务端会校验进程启动时间（start_ticks）；PID 已被复用时操作会被拒绝，不会误杀新进程。")
+                    text(nsh_core::t!("system6_process_confirm_ticks_hint"))
                         .text_size(px(11.0))
                         .line_height(px(17.0))
                         .text_color(move || theme().muted_foreground),
@@ -2226,16 +2317,18 @@ fn confirm_modal(state: ProcessState) -> impl IntoElement {
                 .justify_end()
                 .gap(px(8.0))
                 .child(button_secondary_state(
-                    "取消",
+                    nsh_core::t!("common.cancel"),
                     move || busy.get(),
                     move || st_cancel_button.close_confirm(),
                 ))
-                .child(danger_confirm_button("确认终止", busy, move || {
-                    st_confirm_button.submit_signal()
-                }));
+                .child(danger_confirm_button(
+                    nsh_core::t!("system6_process_confirm_action"),
+                    busy,
+                    move || st_confirm_button.submit_signal(),
+                ));
             modal_frame(
                 ModalFrame::new(title, 480.0, on_close, body)
-                    .subtitle("向目标进程发送终止信号，请核对 PID、名称与命令行。")
+                    .subtitle(nsh_core::t!("system6_process_confirm_subtitle"))
                     .footer(footer),
             )
         },
@@ -2263,17 +2356,22 @@ fn occupancy_panel(state: ProcessState) -> impl IntoElement {
                 .gap(px(8.0))
                 .child(icon(Icon::Search).text_color(move || theme().muted_foreground))
                 .child(view().flex_1().min_w(px(240.0)).child(text_field(
-                    "输入文件或目录绝对路径，如 /var/log/syslog".to_string(),
+                    nsh_core::t!("system6_process_occ_placeholder"),
                     path,
                     move |value| st_input.occ_path.set(value),
                 )))
                 .child(button_secondary_state(
-                    "查询",
+                    nsh_core::t!("system6_process_occ_query"),
                     move || busy.get(),
                     move || st_search.search_occupancy(),
                 ))
                 .child(status_badge(
-                    move || format!("占用进程 {}", items_sig.with(Vec::len)),
+                    move || {
+                        nsh_core::t!(
+                            "system6_process_occ_count",
+                            count = items_sig.with(Vec::len)
+                        )
+                    },
                     move || {
                         if items_sig.with(Vec::len) > 0 {
                             Tone::Info
@@ -2283,7 +2381,7 @@ fn occupancy_panel(state: ProcessState) -> impl IntoElement {
                     },
                 ))
                 .child(
-                    text("扫描 /proc/*/{fd,cwd,exe,maps} 找出占用进程")
+                    text(nsh_core::t!("system6_process_occ_scan_hint"))
                         .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground),
                 ),
@@ -2308,11 +2406,8 @@ fn occupancy_panel(state: ProcessState) -> impl IntoElement {
             }
             if !loaded.get() {
                 return crate::ui_layout::empty_state(
-                    SharedString::from("等待查询文件占用"),
-                    Some(
-                        "在上方输入文件或目录的绝对路径并点击「查询」，即可列出占用该路径的进程。"
-                            .to_string(),
-                    ),
+                    SharedString::from(nsh_core::t!("system6_process_occ_wait_title")),
+                    Some(nsh_core::t!("system6_process_occ_wait_desc")),
                     None,
                 )
                 .into_element();
@@ -2320,10 +2415,10 @@ fn occupancy_panel(state: ProcessState) -> impl IntoElement {
             if items_sig.with(Vec::is_empty) {
                 let st = st_requery.clone();
                 return crate::ui_layout::empty_state(
-                    SharedString::from("没有进程占用该路径"),
-                    Some("确认路径存在且服务有权限读取 /proc；可检查路径后重新查询。".to_string()),
+                    SharedString::from(nsh_core::t!("system6_process_occ_empty_title")),
+                    Some(nsh_core::t!("system6_process_occ_empty_desc")),
                     Some(
-                        button_secondary("重新查询".to_string(), move || {
+                        button_secondary(nsh_core::t!("system6_process_occ_requery"), move || {
                             st.search_occupancy();
                         })
                         .into_element(),
@@ -2380,7 +2475,7 @@ fn occupancy_panel(state: ProcessState) -> impl IntoElement {
                                     .text_color(move || theme().muted_foreground),
                             )
                             .child(row_signal_button(
-                                "查看进程",
+                                nsh_core::t!("system6_process_action_view_process"),
                                 false,
                                 || false,
                                 move || {
@@ -2416,8 +2511,10 @@ fn batch_modal(state: ProcessState) -> impl IntoElement {
             let signal_label = if is_kill { "SIGKILL" } else { "SIGTERM" };
             let signal_tone = if is_kill { Tone::Danger } else { Tone::Warning };
             let title = match current {
-                Some(item) => format!("批量终止进程（SIG{}）", item.api_value()),
-                None => "批量终止进程".to_string(),
+                Some(item) => {
+                    nsh_core::t!("system6_process_batch_title_sig", signal = item.api_value())
+                }
+                None => nsh_core::t!("system6_process_batch_title"),
             };
             let cancel = st_cancel.clone();
             let confirm = st_confirm.clone();
@@ -2441,16 +2538,21 @@ fn batch_modal(state: ProcessState) -> impl IntoElement {
                         .gap(px(8.0))
                         .child(status_badge(signal_label, move || signal_tone))
                         .child(status_badge(
-                            move || format!("已选 {} 个进程", selected.with(Vec::len)),
+                            move || {
+                                nsh_core::t!(
+                                    "system6_process_selected_count",
+                                    count = selected.with(Vec::len)
+                                )
+                            },
                             || Tone::Info,
                         )),
                 )
                 .child(
                     text(move || {
-                        format!(
-                            "将对已选的 {} 个进程发送 SIG{}；服务端逐个校验启动时间，PID 已变化的进程会被跳过并在结果中列出。",
-                            selected.with(Vec::len),
-                            kind.get().map(|item| item.api_value()).unwrap_or("")
+                        nsh_core::t!(
+                            "system6_process_batch_impact",
+                            count = selected.with(Vec::len),
+                            signal = kind.get().map(|item| item.api_value()).unwrap_or("")
                         )
                     })
                     .text_size(px(12.0))
@@ -2479,23 +2581,26 @@ fn batch_modal(state: ProcessState) -> impl IntoElement {
                 .justify_end()
                 .gap(px(8.0))
                 .child(button_secondary_state(
-                    "取消",
+                    nsh_core::t!("common.cancel"),
                     move || busy.get(),
                     move || cancel.close_batch_confirm(),
                 ))
-                .child(danger_confirm_button("确认终止", busy, move || {
-                    confirm.submit_batch()
-                }));
+                .child(danger_confirm_button(
+                    nsh_core::t!("system6_process_confirm_action"),
+                    busy,
+                    move || confirm.submit_batch(),
+                ));
             modal_frame(
                 ModalFrame::new(title, 460.0, on_close, body)
-                    .subtitle("对所选进程批量发送同一终止信号，请确认数量与信号强度。")
+                    .subtitle(nsh_core::t!("system6_process_batch_subtitle"))
                     .footer(footer),
             )
         },
     )
 }
 
-fn section_hint(label: &'static str) -> impl IntoElement {
+fn section_hint(label: impl Into<SharedString>) -> impl IntoElement {
+    let label: SharedString = label.into();
     text(label)
         .text_size(px(11.0))
         .font_weight(FontWeight::MEDIUM)
@@ -2537,7 +2642,10 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                     close_state.close_detail();
                 }
             });
-            let title = format!("进程详情 #{}", pid_sig.get().unwrap_or_default());
+            let title = nsh_core::t!(
+                "system6_process_detail_title",
+                pid = pid_sig.get().unwrap_or_default()
+            );
             let copied = signal(None);
             let body = view()
                 .w_full()
@@ -2600,17 +2708,18 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                 ))
                 .child(when(
                     move || detail.get().is_none() && error.with(Option::is_none),
-                    || crate::ui_layout::loading_state("正在加载进程详情…"),
+                    || {
+                        crate::ui_layout::loading_state(nsh_core::t!(
+                            "system6_process_detail_loading"
+                        ))
+                    },
                 ))
                 .child(when(
                     move || detail.get().is_none() && error.with(Option::is_some),
                     || {
                         crate::ui_layout::empty_state(
-                            SharedString::from("无法加载进程详情"),
-                            Some(
-                                "请确认进程仍在运行且服务有权限读取，然后点击底部「刷新」重试。"
-                                    .to_string(),
-                            ),
+                            SharedString::from(nsh_core::t!("system6_process_detail_error_title")),
+                            Some(nsh_core::t!("system6_process_detail_error_desc")),
                             None,
                         )
                     },
@@ -2626,97 +2735,287 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                             .flex_col()
                             .gap(px(4.0))
                             .child(
-                                scroll()
-                                    .w_full()
-                                    .min_w(px(0.0))
-                                    .max_h(px(440.0))
-                                    .child(
-                                        view()
-                                            .w_full()
-                                            .min_w(px(0.0))
-                                            .flex_col()
-                                            .gap(px(4.0))
-                                            .child(detail_row("名称", move || {
-                                                detail.get().map(|d| d.info.name).unwrap_or_default()
-                                            }))
-                                            .child(copy_detail_row("PID", nsh_core::t!("system5_copy_id"), move || {
-                                                pid_sig.get().map(|pid| pid.to_string()).unwrap_or_default()
-                                            }, copied))
-                                            .child(detail_row("用户", move || {
-                                                detail.get().map(|d| format!("{} · PPID {}", d.info.user, d.info.ppid)).unwrap_or_default()
-                                            }))
-                                            .child(detail_row("优先级", move || {
-                                                detail.get().map(|d| format!("nice {}", d.info.nice)).unwrap_or_default()
-                                            }))
-                                            .child(detail_row("线程", move || {
-                                                detail.get().map(|d| format!("{} 个（列表显示 {}）", d.info.threads, d.threads.len())).unwrap_or_default()
-                                            }))
-                                            .child(detail_row("句柄", move || {
-                                                detail.get().map(|d| format!("{} 个（列表明细 {}）", d.info.fds, d.fds_total)).unwrap_or_default()
-                                            }))
-                                            .child(detail_row("启动", move || {
-                                                detail.get().map(|d| crate::pages::format_datetime_utc8(d.info.started_at.saturating_mul(1000))).unwrap_or_default()
-                                            }))
-                                            .child(detail_row("资源", move || {
-                                                detail.get().map(|d| format!("CPU {:.1}% · 内存 {:.1}% · RSS {}", d.info.cpu_pct, d.info.mem_pct, fmt_bytes(d.info.rss_bytes))).unwrap_or_default()
-                                            }))
-                                            .child(detail_row("IO", move || {
-                                                detail.get().map(|d| format!("读 {} · 写 {}", fmt_bytes(d.info.io_read_bytes), fmt_bytes(d.info.io_write_bytes))).unwrap_or_default()
-                                            }))
-                                            .child(detail_row("亲和", move || {
-                                                detail.get().map(|d| format_cpu_list(&d.cpus_allowed)).unwrap_or_default()
-                                            }))
-                                            .child(detail_row("命令行", move || {
-                                                detail.get().map(|d| d.info.cmdline).unwrap_or_default()
-                                            }))
-                                            .child(copy_detail_row("可执行", nsh_core::t!("files_ui.copy_path"), move || {
-                                                detail.with(|d| d.as_ref().map(|d| d.info.exe.clone()).unwrap_or_default())
-                                            }, copied))
-                                            .child(copy_detail_row("工作目录", nsh_core::t!("files_ui.copy_path"), move || {
-                                                detail.with(|d| d.as_ref().map(|d| d.info.cwd.clone()).unwrap_or_default())
-                                            }, copied))
-                                            .child(section_hint("环境变量（最多显示 12 项）"))
-                                            .child(mono_block(move || {
-                                                detail.get().map(|d| {
+                                scroll().w_full().min_w(px(0.0)).max_h(px(440.0)).child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(detail_row(
+                                            nsh_core::t!("system6_process_col_name"),
+                                            move || {
+                                                detail
+                                                    .get()
+                                                    .map(|d| d.info.name)
+                                                    .unwrap_or_default()
+                                            },
+                                        ))
+                                        .child(copy_detail_row(
+                                            "PID",
+                                            nsh_core::t!("system5_copy_id"),
+                                            move || {
+                                                pid_sig
+                                                    .get()
+                                                    .map(|pid| pid.to_string())
+                                                    .unwrap_or_default()
+                                            },
+                                            copied,
+                                        ))
+                                        .child(detail_row(
+                                            nsh_core::t!("system6_process_col_user"),
+                                            move || {
+                                                detail
+                                                    .get()
+                                                    .map(|d| {
+                                                        format!(
+                                                            "{} · PPID {}",
+                                                            d.info.user, d.info.ppid
+                                                        )
+                                                    })
+                                                    .unwrap_or_default()
+                                            },
+                                        ))
+                                        .child(detail_row(
+                                            nsh_core::t!("system6_process_detail_priority"),
+                                            move || {
+                                                detail
+                                                    .get()
+                                                    .map(|d| format!("nice {}", d.info.nice))
+                                                    .unwrap_or_default()
+                                            },
+                                        ))
+                                        .child(detail_row(
+                                            nsh_core::t!("system6_process_detail_threads"),
+                                            move || {
+                                                detail
+                                                    .get()
+                                                    .map(|d| {
+                                                        nsh_core::t!(
+                                                            "system6_process_detail_threads_value",
+                                                            total = d.info.threads,
+                                                            listed = d.threads.len()
+                                                        )
+                                                    })
+                                                    .unwrap_or_default()
+                                            },
+                                        ))
+                                        .child(detail_row(
+                                            nsh_core::t!("system6_process_detail_fds"),
+                                            move || {
+                                                detail
+                                                    .get()
+                                                    .map(|d| {
+                                                        nsh_core::t!(
+                                                            "system6_process_detail_fds_value",
+                                                            total = d.info.fds,
+                                                            listed = d.fds_total
+                                                        )
+                                                    })
+                                                    .unwrap_or_default()
+                                            },
+                                        ))
+                                        .child(detail_row(
+                                            nsh_core::t!("system6_process_detail_started"),
+                                            move || {
+                                                detail
+                                                    .get()
+                                                    .map(|d| {
+                                                        crate::pages::format_datetime_utc8(
+                                                            d.info.started_at.saturating_mul(1000),
+                                                        )
+                                                    })
+                                                    .unwrap_or_default()
+                                            },
+                                        ))
+                                        .child(detail_row(
+                                            nsh_core::t!("system6_process_detail_resource"),
+                                            move || {
+                                                detail
+                                                    .get()
+                                                    .map(|d| {
+                                                        nsh_core::t!(
+                                                            "system6_process_detail_resource_value",
+                                                            cpu = format!("{:.1}", d.info.cpu_pct),
+                                                            mem = format!("{:.1}", d.info.mem_pct),
+                                                            rss = fmt_bytes(d.info.rss_bytes)
+                                                        )
+                                                    })
+                                                    .unwrap_or_default()
+                                            },
+                                        ))
+                                        .child(detail_row("IO", move || {
+                                            detail
+                                                .get()
+                                                .map(|d| {
+                                                    nsh_core::t!(
+                                                        "system6_process_detail_io_value",
+                                                        read = fmt_bytes(d.info.io_read_bytes),
+                                                        write = fmt_bytes(d.info.io_write_bytes)
+                                                    )
+                                                })
+                                                .unwrap_or_default()
+                                        }))
+                                        .child(detail_row(
+                                            nsh_core::t!("system6_process_detail_affinity"),
+                                            move || {
+                                                detail
+                                                    .get()
+                                                    .map(|d| format_cpu_list(&d.cpus_allowed))
+                                                    .unwrap_or_default()
+                                            },
+                                        ))
+                                        .child(detail_row(
+                                            nsh_core::t!("system6_process_detail_cmdline"),
+                                            move || {
+                                                detail
+                                                    .get()
+                                                    .map(|d| d.info.cmdline)
+                                                    .unwrap_or_default()
+                                            },
+                                        ))
+                                        .child(copy_detail_row(
+                                            nsh_core::t!("system6_process_detail_exe"),
+                                            nsh_core::t!("files_ui.copy_path"),
+                                            move || {
+                                                detail.with(|d| {
+                                                    d.as_ref()
+                                                        .map(|d| d.info.exe.clone())
+                                                        .unwrap_or_default()
+                                                })
+                                            },
+                                            copied,
+                                        ))
+                                        .child(copy_detail_row(
+                                            nsh_core::t!("system6_process_detail_cwd"),
+                                            nsh_core::t!("files_ui.copy_path"),
+                                            move || {
+                                                detail.with(|d| {
+                                                    d.as_ref()
+                                                        .map(|d| d.info.cwd.clone())
+                                                        .unwrap_or_default()
+                                                })
+                                            },
+                                            copied,
+                                        ))
+                                        .child(section_hint(nsh_core::t!(
+                                            "system6_process_detail_env_title"
+                                        )))
+                                        .child(mono_block(move || {
+                                            detail
+                                                .get()
+                                                .map(|d| {
                                                     if d.environ.is_empty() {
-                                                        "（无权限读取或为空）".to_string()
+                                                        nsh_core::t!(
+                                                            "system6_process_detail_env_empty"
+                                                        )
                                                     } else {
-                                                        d.environ.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+                                                        d.environ
+                                                            .iter()
+                                                            .take(12)
+                                                            .cloned()
+                                                            .collect::<Vec<_>>()
+                                                            .join("\n")
                                                     }
-                                                }).unwrap_or_default()
-                                            }))
-                                            .child(section_hint("打开的文件句柄（最多显示 20 个）"))
-                                            .child(mono_block(move || {
-                                                detail.get().map(|d| {
+                                                })
+                                                .unwrap_or_default()
+                                        }))
+                                        .child(section_hint(nsh_core::t!(
+                                            "system6_process_detail_fds_title"
+                                        )))
+                                        .child(mono_block(move || {
+                                            detail
+                                                .get()
+                                                .map(|d| {
                                                     if d.fds.is_empty() {
-                                                        "（无句柄明细或权限不足）".to_string()
+                                                        nsh_core::t!(
+                                                            "system6_process_detail_fds_empty"
+                                                        )
                                                     } else {
-                                                        format!("共 {} 个句柄：\n{}", d.fds_total, d.fds.iter().take(20).map(|f| format!("fd {} [{}] {}", f.fd, f.kind, f.target)).collect::<Vec<_>>().join("\n"))
+                                                        nsh_core::t!(
+                                                            "system6_process_detail_fds_list",
+                                                            total = d.fds_total,
+                                                            items = d
+                                                                .fds
+                                                                .iter()
+                                                                .take(20)
+                                                                .map(|f| format!(
+                                                                    "fd {} [{}] {}",
+                                                                    f.fd, f.kind, f.target
+                                                                ))
+                                                                .collect::<Vec<_>>()
+                                                                .join("\n")
+                                                        )
                                                     }
-                                                }).unwrap_or_default()
-                                            }))
-                                            .child(section_hint("内存映射（Top 12）与 Smaps 摘要"))
-                                            .child(mono_block(move || {
-                                                detail.get().map(|d| {
+                                                })
+                                                .unwrap_or_default()
+                                        }))
+                                        .child(section_hint(nsh_core::t!(
+                                            "system6_process_detail_maps_title"
+                                        )))
+                                        .child(mono_block(move || {
+                                            detail
+                                                .get()
+                                                .map(|d| {
                                                     let maps = if d.maps.is_empty() {
-                                                        "（无权限读取）".to_string()
+                                                        nsh_core::t!(
+                                                            "system6_process_detail_maps_empty"
+                                                        )
                                                     } else {
-                                                        d.maps.iter().take(12).map(|m| format!("{:>8} KB  {}  {}", m.size_kb, m.perms, m.path)).collect::<Vec<_>>().join("\n")
+                                                        d.maps
+                                                            .iter()
+                                                            .take(12)
+                                                            .map(|m| {
+                                                                format!(
+                                                                    "{:>8} KB  {}  {}",
+                                                                    m.size_kb, m.perms, m.path
+                                                                )
+                                                            })
+                                                            .collect::<Vec<_>>()
+                                                            .join("\n")
                                                     };
-                                                    format!("{} 个映射路径\n{}\nSmaps: Pss {} kB · Rss {} kB · Shared_Clean {} kB · Private_Dirty {} kB", d.maps_total, maps, d.smaps.pss_kb, d.smaps.rss_kb, d.smaps.shared_clean_kb, d.smaps.private_dirty_kb)
-                                                }).unwrap_or_default()
-                                            }))
-                                            .child(section_hint("线程（最多显示 16 个）"))
-                                            .child(mono_block(move || {
-                                                detail.get().map(|d| {
+                                                    nsh_core::t!(
+                                                        "system6_process_detail_maps_list",
+                                                        total = d.maps_total,
+                                                        maps = maps,
+                                                        pss = d.smaps.pss_kb,
+                                                        rss = d.smaps.rss_kb,
+                                                        shared = d.smaps.shared_clean_kb,
+                                                        dirty = d.smaps.private_dirty_kb
+                                                    )
+                                                })
+                                                .unwrap_or_default()
+                                        }))
+                                        .child(section_hint(nsh_core::t!(
+                                            "system6_process_detail_threads_title"
+                                        )))
+                                        .child(mono_block(move || {
+                                            detail
+                                                .get()
+                                                .map(|d| {
                                                     if d.threads.is_empty() {
-                                                        "（无线程信息）".to_string()
+                                                        nsh_core::t!(
+                                                            "system6_process_detail_threads_empty"
+                                                        )
                                                     } else {
-                                                        format!("共 {} 个线程：\n{}", d.threads_total, d.threads.iter().take(16).map(|t| format!("{}  {}  {}", t.tid, t.name, t.state)).collect::<Vec<_>>().join("\n"))
+                                                        nsh_core::t!(
+                                                            "system6_process_detail_threads_list",
+                                                            total = d.threads_total,
+                                                            items = d
+                                                                .threads
+                                                                .iter()
+                                                                .take(16)
+                                                                .map(|t| format!(
+                                                                    "{}  {}  {}",
+                                                                    t.tid, t.name, t.state
+                                                                ))
+                                                                .collect::<Vec<_>>()
+                                                                .join("\n")
+                                                        )
                                                     }
-                                                }).unwrap_or_default()
-                                            })),
-                                    ),
+                                                })
+                                                .unwrap_or_default()
+                                        })),
+                                ),
                             )
                             .child(
                                 view()
@@ -2726,16 +3025,42 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
-                                        view().flex_row().items_center().gap(px(4.0))
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
                                             .child(section_hint("nice"))
-                                            .child(view().w(px(64.0)).child(text_field("0".to_string(), nice, move |value| nice.set(value))))
-                                            .child(button_secondary_state("应用 nice", move || busy.get(), move || apply_nice.detail_renice())),
+                                            .child(view().w(px(64.0)).child(text_field(
+                                                "0".to_string(),
+                                                nice,
+                                                move |value| nice.set(value),
+                                            )))
+                                            .child(button_secondary_state(
+                                                nsh_core::t!("system6_process_detail_apply_nice"),
+                                                move || busy.get(),
+                                                move || apply_nice.detail_renice(),
+                                            )),
                                     )
                                     .child(
-                                        view().flex_row().items_center().gap(px(4.0))
-                                            .child(section_hint("CPU 亲和"))
-                                            .child(view().w(px(130.0)).child(text_field("0,1".to_string(), affinity, move |value| affinity.set(value))))
-                                            .child(button_secondary_state("应用亲和", move || busy.get(), move || apply_aff.detail_affinity())),
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(section_hint(nsh_core::t!(
+                                                "system6_process_detail_affinity"
+                                            )))
+                                            .child(view().w(px(130.0)).child(text_field(
+                                                "0,1".to_string(),
+                                                affinity,
+                                                move |value| affinity.set(value),
+                                            )))
+                                            .child(button_secondary_state(
+                                                nsh_core::t!(
+                                                    "system6_process_detail_apply_affinity"
+                                                ),
+                                                move || busy.get(),
+                                                move || apply_aff.detail_affinity(),
+                                            )),
                                     ),
                             )
                     },
@@ -2748,18 +3073,18 @@ fn detail_modal(state: ProcessState) -> impl IntoElement {
                 .justify_end()
                 .gap(px(8.0))
                 .child(button_secondary_state(
-                    "刷新",
+                    nsh_core::t!("common.refresh"),
                     move || busy.get(),
                     move || refresh.load_detail(),
                 ))
                 .child(button_secondary_state(
-                    "关闭",
+                    nsh_core::t!("common.close"),
                     move || busy.get(),
                     move || close.close_detail(),
                 ));
             modal_frame(
                 ModalFrame::new(title, 660.0, on_close, body)
-                    .subtitle("查看进程属性、资源占用与句柄信息，并调整 nice / CPU 亲和。")
+                    .subtitle(nsh_core::t!("system6_process_detail_subtitle"))
                     .footer(footer),
             )
         },
@@ -2870,7 +3195,12 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                         .items_center()
                         .gap(px(8.0))
                         .child(status_badge(
-                            move || format!("连接 {} 条", items.with(Vec::len)),
+                            move || {
+                                nsh_core::t!(
+                                    "system6_process_conn_count",
+                                    count = items.with(Vec::len)
+                                )
+                            },
                             move || {
                                 if items.with(Vec::len) > 0 {
                                     Tone::Info
@@ -2880,9 +3210,14 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                             },
                         ))
                         .child(
-                            text(move || format!("端口 {}", port.get().unwrap_or_default()))
-                                .text_size(px(12.0))
-                                .text_color(move || theme().muted_foreground),
+                            text(move || {
+                                nsh_core::t!(
+                                    "system6_process_conn_port",
+                                    port = port.get().unwrap_or_default()
+                                )
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || theme().muted_foreground),
                         ),
                 )
                 .child(when(
@@ -2913,26 +3248,27 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                         )
                     },
                 ))
+                .child(when(busy, move || {
+                    crate::ui_layout::loading_state(if confirming.get() {
+                        nsh_core::t!("infra4_processing")
+                    } else {
+                        nsh_core::t!("system6_process_conn_loading")
+                    })
+                }))
                 .child(when(
-                    busy,
-                    move || crate::ui_layout::loading_state(if confirming.get() { nsh_core::t!("infra4_processing") } else { "正在读取端口连接…".to_string() }),
-                ))
-                .child(when(
-                    move || {
-                        !busy.get() && error.with(Option::is_none) && items.with(Vec::is_empty)
-                    },
+                    move || !busy.get() && error.with(Option::is_none) && items.with(Vec::is_empty),
                     move || {
                         let st = st_empty.clone();
                         crate::ui_layout::empty_state(
-                            SharedString::from("该端口当前没有连接记录"),
+                            SharedString::from(nsh_core::t!("system6_process_conn_empty_title")),
+                            Some(nsh_core::t!("system6_process_conn_empty_desc")),
                             Some(
-                                "可先刷新查看最新连接，或确认端口仍在监听且具有读取权限。"
-                                    .to_string(),
-                            ),
-                            Some(
-                                button_secondary("刷新连接".to_string(), move || {
-                                    st.load_connections();
-                                })
+                                button_secondary(
+                                    nsh_core::t!("system6_process_conn_refresh"),
+                                    move || {
+                                        st.load_connections();
+                                    },
+                                )
                                 .into_element(),
                             ),
                         )
@@ -2949,10 +3285,9 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                 .child(when(
                     move || confirming.get(),
                     || {
-                        inline_alert(
-                            "再次点击红色按钮确认：将通过 ss -K 断开该端口当前已建立的 TCP 连接（sport/dport），需要 root 或 CAP_NET_ADMIN。",
-                            || Tone::Warning,
-                        )
+                        inline_alert(nsh_core::t!("system6_process_conn_confirm_hint"), || {
+                            Tone::Warning
+                        })
                     },
                 ))
                 .child(
@@ -2964,7 +3299,7 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                         .justify_end()
                         .gap(px(8.0))
                         .child(button_secondary_state(
-                            "刷新",
+                            nsh_core::t!("common.refresh"),
                             move || busy.get(),
                             move || refresh.load_connections(),
                         ))
@@ -2973,7 +3308,7 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                             move || {
                                 let disconnect = disconnect.clone();
                                 danger_confirm_button(
-                                    "确认断开",
+                                    nsh_core::t!("system6_process_conn_confirm"),
                                     busy,
                                     move || disconnect.disconnect_connections(),
                                 )
@@ -2984,7 +3319,7 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                             move || {
                                 let toggle = toggle.clone();
                                 row_signal_button(
-                                    "断开全部连接",
+                                    nsh_core::t!("system6_process_conn_disconnect_all"),
                                     true,
                                     move || busy.get(),
                                     move || toggle.toggle_conn_confirm(),
@@ -2992,15 +3327,18 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                             },
                         ))
                         .child(button_secondary_state(
-                            "关闭",
+                            nsh_core::t!("common.close"),
                             move || busy.get(),
                             move || close.close_connections(),
                         )),
                 );
-            let title = format!("端口 {} 的连接", port.get().unwrap_or_default());
+            let title = nsh_core::t!(
+                "system6_process_conn_title",
+                port = port.get().unwrap_or_default()
+            );
             modal_frame(
                 ModalFrame::new(title, 620.0, on_close, content)
-                    .subtitle("查看该端口连接，并在确认后一次断开已建立的 TCP 连接。"),
+                    .subtitle(nsh_core::t!("system6_process_conn_subtitle")),
             )
         },
     )
@@ -3098,17 +3436,19 @@ mod tests {
 
     #[test]
     fn process_search_matches_exe_and_occupant_kinds() {
-        let mut info = Rc::try_unwrap(sample(9, 1, "nginx", "root", "nginx -g", 0.0, 0))
-            .ok()
-            .unwrap();
-        info.exe = "/usr/sbin/nginx".to_string();
-        assert!(matches_process(&info, "sbin"));
-        assert!(matches_process(&info, "nginx"));
-        assert!(!matches_process(&info, "postgres"));
-        assert_eq!(occupant_kind_label("fd"), "打开文件");
-        assert_eq!(occupant_kind_label("map"), "内存映射");
-        assert_eq!(occupant_kind_label("cwd"), "工作目录");
-        assert_eq!(occupant_kind_label("exe"), "可执行文件");
+        crate::hub_ui::test_locale::run(|| {
+            let mut info = Rc::try_unwrap(sample(9, 1, "nginx", "root", "nginx -g", 0.0, 0))
+                .ok()
+                .unwrap();
+            info.exe = "/usr/sbin/nginx".to_string();
+            assert!(matches_process(&info, "sbin"));
+            assert!(matches_process(&info, "nginx"));
+            assert!(!matches_process(&info, "postgres"));
+            assert_eq!(occupant_kind_label("fd"), "打开文件");
+            assert_eq!(occupant_kind_label("map"), "内存映射");
+            assert_eq!(occupant_kind_label("cwd"), "工作目录");
+            assert_eq!(occupant_kind_label("exe"), "可执行文件");
+        });
     }
 
     fn port_entry(

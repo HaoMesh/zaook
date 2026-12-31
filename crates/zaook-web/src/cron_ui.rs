@@ -845,7 +845,7 @@ fn cron_row(st: CronState, job: ManagedJob) -> View {
                     nsh_core::t!("cron.disabled")
                 }
             },
-            move || if enabled { Tone::Success } else { Tone::Muted },
+            move || if enabled { Tone::Success } else { Tone::Danger },
         )))
         .child(
             view()
@@ -1045,7 +1045,7 @@ fn crontab_card(st: CronState) -> View {
                                         } else {
                                             nsh_core::t!("cron.disabled")
                                         },
-                                        move || if enabled { Tone::Success } else { Tone::Muted },
+                                        move || if enabled { Tone::Success } else { Tone::Danger },
                                     ))
                                     .child(td_mono(move || {
                                         let job = item.get();

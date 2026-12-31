@@ -380,12 +380,12 @@ pub(super) enum Operation {
 }
 
 impl Operation {
-    pub(super) fn title(&self) -> &'static str {
+    pub(super) fn title(&self) -> String {
         match self {
-            Self::Put(..) => "移入本地隔离区",
-            Self::Restore(..) => "恢复到原路径",
-            Self::Purge(..) => "永久清除",
-            Self::Retention(_) => "更改过期计划",
+            Self::Put(..) => nsh_core::t!("system6_files_cleanup_op_put_title"),
+            Self::Restore(..) => nsh_core::t!("system6_files_cleanup_op_restore_title"),
+            Self::Purge(..) => nsh_core::t!("system6_files_cleanup_op_purge_title"),
+            Self::Retention(_) => nsh_core::t!("system6_files_cleanup_op_retention_title"),
         }
     }
 
@@ -393,26 +393,27 @@ impl Operation {
         match self {
             Self::Put(plan, size) => {
                 let retention = if plan.days == 0 {
-                    "不会自动清除。".into()
+                    nsh_core::t!("system6_files_cleanup_put_keep")
                 } else {
-                    format!("确认后，这批对象将在 {} 天后由计划永久清除。", plan.days)
+                    nsh_core::t!("system6_files_cleanup_put_expire", days = plan.days)
                 };
-                format!(
-                    "共 {} 项，扫描占用约 {}。同盘隔离不会立即释放空间；目录会整体移入。{retention}",
-                    plan.items.len(),
-                    fmt_bytes(*size)
+                nsh_core::t!(
+                    "system6_files_cleanup_put_desc",
+                    count = plan.items.len(),
+                    size = fmt_bytes(*size),
+                    retention = retention
                 )
             }
-            Self::Restore(_, path) => format!("恢复到 {path}。原目录必须存在，不会覆盖同名对象。"),
-            Self::Purge(_, path) => format!(
-                "永久清除隔离区内来自 {path} 的对象及其全部内容。不可恢复，不影响原路径的新文件。"
-            ),
-            Self::Retention(0) => {
-                "关闭自动清除，并取消当前所有隔离对象的过期时间。重新启用不会追溯旧对象。".into()
+            Self::Restore(_, path) => {
+                nsh_core::t!("system6_files_cleanup_restore_desc", path = path)
             }
-            Self::Retention(days) => format!(
-                "此后确认移入的对象将保留 {days} 天，到期后永久清除，每小时检查一次。已有对象的过期时间不变。"
-            ),
+            Self::Purge(_, path) => {
+                nsh_core::t!("system6_files_cleanup_purge_desc", path = path)
+            }
+            Self::Retention(0) => nsh_core::t!("system6_files_cleanup_retention_off_desc"),
+            Self::Retention(days) => {
+                nsh_core::t!("system6_files_cleanup_retention_on_desc", days = days)
+            }
         }
     }
 }
@@ -443,14 +444,14 @@ impl BinItem {
         !matches!(self.status.as_str(), "restored" | "purged" | "expired")
     }
 
-    fn label(&self) -> &'static str {
+    fn label(&self) -> String {
         match self.status.as_str() {
-            "stored" => "已隔离",
-            "restored" => "已恢复",
-            "purged" => "已清除",
-            "expired" => "已过期清除",
-            "failed" => "操作失败，已暂停自动清除",
-            _ => "操作中或已中断，请刷新核对",
+            "stored" => nsh_core::t!("system6_files_cleanup_status_stored"),
+            "restored" => nsh_core::t!("system6_files_cleanup_status_restored"),
+            "purged" => nsh_core::t!("system6_files_cleanup_status_purged"),
+            "expired" => nsh_core::t!("system6_files_cleanup_status_expired"),
+            "failed" => nsh_core::t!("system6_files_cleanup_status_failed"),
+            _ => nsh_core::t!("system6_files_cleanup_status_other"),
         }
     }
 
@@ -466,17 +467,24 @@ impl BinItem {
 
 fn verification(before: Option<u64>, after: Option<u64>) -> String {
     let (Some(before), Some(after)) = (before, after) else {
-        return "可用空间未能完整测量".into();
+        return nsh_core::t!("system6_files_cleanup_unmeasured");
     };
     let delta = match after.cmp(&before) {
-        std::cmp::Ordering::Greater => format!("增加 {}", fmt_bytes(after - before)),
-        std::cmp::Ordering::Less => format!("减少 {}", fmt_bytes(before - after)),
-        std::cmp::Ordering::Equal => "无变化".into(),
+        std::cmp::Ordering::Greater => nsh_core::t!(
+            "system6_files_cleanup_delta_up",
+            size = fmt_bytes(after - before)
+        ),
+        std::cmp::Ordering::Less => nsh_core::t!(
+            "system6_files_cleanup_delta_down",
+            size = fmt_bytes(before - after)
+        ),
+        std::cmp::Ordering::Equal => nsh_core::t!("system6_files_cleanup_delta_same"),
     };
-    format!(
-        "实测可用空间 {} → {}（{delta}）",
-        fmt_bytes(before),
-        fmt_bytes(after)
+    nsh_core::t!(
+        "system6_files_cleanup_verification",
+        before = fmt_bytes(before),
+        after = fmt_bytes(after),
+        delta = delta
     )
 }
 
@@ -513,7 +521,7 @@ pub(super) fn review(state: Files) {
                         plan, total,
                     )))));
             }
-            Ok(_) => state.error("扫描已更改，请重新选择。".into()),
+            Ok(_) => state.error(nsh_core::t!("system6_files_cleanup_scan_changed")),
             Err(err) => state.error(err),
         }
     });
@@ -524,7 +532,10 @@ async fn refresh_bin(state: &Files) {
         Ok(items) => state.scan.bin.set(Some(Rc::new(items))),
         Err(e) => {
             state.scan.bin.set(None);
-            state.error(format!("无法读取隔离区：{e}"));
+            state.error(nsh_core::t!(
+                "system6_files_cleanup_bin_read_failed",
+                reason = e
+            ));
         }
     }
 }
@@ -543,7 +554,7 @@ pub(super) fn submit(state: Files, op: &Operation, error: Signal<Option<String>>
         Operation::Purge(id, _) => ("quarantine/purge", json!({"confirm":true,"id":id})),
         Operation::Retention(days) => ("quarantine/retention", json!({"confirm":true,"days":days})),
     };
-    let message = format!("{}已完成。", op.title());
+    let message = nsh_core::t!("system6_files_cleanup_done", op = op.title());
     let changed = matches!(op, Operation::Put(..) | Operation::Restore(..));
     crate::spawn_root(state.owner, async move {
         let result = request::<Value>("POST", endpoint, Some(&body)).await;
@@ -595,7 +606,7 @@ fn bin_row(state: &Files, item: &BinItem, can_write: bool) -> View {
         let purge = restore.clone();
         line = line
             .child(button_secondary_state(
-                "恢复",
+                nsh_core::t!("system6_files_cleanup_restore"),
                 move || busy.get(),
                 move || {
                     action.set(Some(Rc::new(Action::Quarantine(Operation::Restore(
@@ -605,7 +616,7 @@ fn bin_row(state: &Files, item: &BinItem, can_write: bool) -> View {
                 },
             ))
             .child(button_danger_outline(
-                "永久清除",
+                nsh_core::t!("system6_files_cleanup_purge"),
                 move || busy.get(),
                 move || {
                     action.set(Some(Rc::new(Action::Quarantine(Operation::Purge(
@@ -616,10 +627,15 @@ fn bin_row(state: &Files, item: &BinItem, can_write: bool) -> View {
             ));
     }
     let timing = if item.status == "stored" {
-        item.expires_at
-            .map_or_else(|| "手动保留".to_owned(), |t| format!("到期 {}", stamp(t)))
+        item.expires_at.map_or_else(
+            || nsh_core::t!("system6_files_cleanup_manual_keep"),
+            |t| nsh_core::t!("system6_files_cleanup_expires_at", time = stamp(t)),
+        )
     } else {
-        format!("更新 {}", stamp(item.updated_at))
+        nsh_core::t!(
+            "system6_files_cleanup_updated_at",
+            time = stamp(item.updated_at)
+        )
     };
     let mut entry = nsh_core::prelude::view()
         .w_full()
@@ -631,9 +647,10 @@ fn bin_row(state: &Files, item: &BinItem, can_write: bool) -> View {
         .border_color(move || theme().border)
         .child(line)
         .child(paragraph(item.original.clone()))
-        .child(muted_text(format!(
-            "移入 {} · {timing}",
-            stamp(item.created_at)
+        .child(muted_text(nsh_core::t!(
+            "system6_files_cleanup_moved_at",
+            time = stamp(item.created_at),
+            timing = timing
         )))
         .child(muted_text(verification(
             item.before_bytes,
@@ -647,8 +664,15 @@ fn bin_row(state: &Files, item: &BinItem, can_write: bool) -> View {
 
 fn inventory(state: Files, list: Rc<Inventory>) -> View {
     let active = list.items.iter().filter(|i| i.active()).count();
-    let mut panel = nsh_core::prelude::view().w_full().min_w(px(0.0)).flex_col().gap(px(8.0))
-        .child(hint(format!("保留 {active} 项 · 下方含最近 20 条完成记录。空间变化以所在文件系统为准，可能受并发写入影响。")));
+    let mut panel = nsh_core::prelude::view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(hint(nsh_core::t!(
+            "system6_files_cleanup_inventory_summary",
+            active = active
+        )));
     if list.can_write {
         let input = signal(list.days.to_string());
         let action = state.action;
@@ -658,14 +682,14 @@ fn inventory(state: Files, list: Rc<Inventory>) -> View {
             row()
                 .w_full()
                 .flex_wrap()
-                .child(hint("自动清除：保留天数（1–365，0 关闭）"))
+                .child(hint(nsh_core::t!("system6_files_cleanup_retention_hint")))
                 .child(nsh_core::prelude::view().w(px(88.0)).child(text_field(
-                    "天数".into(),
+                    nsh_core::t!("system6_files_cleanup_days"),
                     input,
                     move |v| input.set(v),
                 )))
                 .child(button_secondary_state(
-                    "更改计划",
+                    nsh_core::t!("system6_files_cleanup_change_retention"),
                     move || {
                         busy.get()
                             || input
@@ -714,14 +738,14 @@ pub(super) fn quarantine_panel(state: Files) -> View {
             row()
                 .w_full()
                 .flex_wrap()
-                .child(heading("本地隔离区"))
-                .child(hint("隔离不释放空间。恢复不覆盖，默认不自动清除。"))
+                .child(heading(nsh_core::t!("system6_files_cleanup_bin_title")))
+                .child(hint(nsh_core::t!("system6_files_cleanup_bin_hint")))
                 .child(button_secondary_state(
                     move || {
                         if bin.with(Option::is_some) {
-                            "刷新清单"
+                            nsh_core::t!("system6_files_cleanup_refresh_bin")
                         } else {
-                            "清单与过期计划"
+                            nsh_core::t!("system6_files_cleanup_open_bin")
                         }
                     },
                     move || busy.get(),
@@ -737,7 +761,11 @@ pub(super) fn quarantine_panel(state: Files) -> View {
                 ))
                 .child(when(
                     move || bin.with(Option::is_some),
-                    move || small_button("收起", move || bin.set(None)),
+                    move || {
+                        small_button(nsh_core::t!("system6_files_cleanup_collapse"), move || {
+                            bin.set(None)
+                        })
+                    },
                 )),
         )
         .child(dynamic(move || {
@@ -838,10 +866,12 @@ mod tests {
 
     #[test]
     fn verification_does_not_claim_estimated_savings() {
-        assert!(verification(Some(1024), Some(1024)).contains("无变化"));
-        assert!(verification(Some(1024), Some(512)).contains("减少"));
-        assert!(verification(Some(0), Some(512)).contains("增加"));
-        assert!(verification(Some(1024), None).contains("未能"));
+        crate::hub_ui::test_locale::run(|| {
+            assert!(verification(Some(1024), Some(1024)).contains("无变化"));
+            assert!(verification(Some(1024), Some(512)).contains("减少"));
+            assert!(verification(Some(0), Some(512)).contains("增加"));
+            assert!(verification(Some(1024), None).contains("未能"));
+        });
     }
 
     #[test]
