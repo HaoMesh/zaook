@@ -1080,8 +1080,9 @@ pub fn unified_page(
 
 fn page_view(state: State) -> View {
     let tabs = chip_group()
-        .flex_1()
-        .min_w(px(240.0))
+        .flex_auto()
+        .min_w(px(0.0))
+        .max_w_full()
         .child(filter_chip(
             t!("firewall.tab_rules"),
             move || state.tab.get() == Tab::Rules,
@@ -1135,6 +1136,7 @@ fn page_view(state: State) -> View {
         .child(toolbar(
             tabs,
             action_group()
+                .max_w_full()
                 .child(dynamic(move || {
                     state.status.get().map(|status| badges(&status))
                 }))
@@ -1203,11 +1205,11 @@ fn active(state: State) -> bool {
 }
 
 fn badges(status: &Status) -> View {
-    let name = match status.backend.as_str() {
-        "ufw" => t!("firewall.ufw"),
-        "firewalld" => t!("firewall.firewalld"),
-        "nftables" => t!("firewall.nftables"),
-        _ => t!("firewall.none"),
+    let (name, backend_tone) = match status.backend.as_str() {
+        "ufw" => (t!("firewall.ufw"), Tone::Info),
+        "firewalld" => (t!("firewall.firewalld"), Tone::Info),
+        "nftables" => (t!("firewall.nftables"), Tone::Info),
+        _ => (t!("firewall.none"), Tone::Muted),
     };
     let (label, tone) = if !status.available {
         (t!("firewall.unavailable"), Tone::Warning)
@@ -1223,7 +1225,7 @@ fn badges(status: &Status) -> View {
         (t!("firewall.inactive"), Tone::Danger)
     };
     action_group()
-        .child(status_badge(name, || Tone::Info))
+        .child(status_badge(name, move || backend_tone))
         .child(status_badge(label, move || tone))
 }
 
@@ -1443,10 +1445,11 @@ fn rule_row(state: State, rule: &Rule, narrow: bool) -> View {
         .tooltip(tip(t!("firewall.delete"))),
     );
     let badge = status_badge(label, move || tone);
+    let source_badge = status_badge(source, move || source_tone);
     let source_view = if source_tone == Tone::Info {
-        copyable(td_mono(source), t!("firewall.source"), rule.source.clone())
+        copyable(source_badge, t!("firewall.source"), rule.source.clone())
     } else {
-        status_badge(source, move || source_tone)
+        source_badge
     };
     let destination_tip = destination.clone();
     let comment_tip = comment.clone();
@@ -1461,9 +1464,9 @@ fn rule_row(state: State, rule: &Rule, narrow: bool) -> View {
                         action_group()
                             .child(badge)
                             .child(status_badge(protocol, move || protocol_tone))
-                            .child(source_view)
                             .child(with_tip(td(destination), destination_tip)),
                     )
+                    .child(action_group().child(source_view))
                     .child(with_tip(td_muted(comment), comment_tip)),
             )
             .child(delete);
@@ -1708,11 +1711,7 @@ fn forwards_view(state: State) -> View {
                     .child(status_badge(
                         format!("{} {planned}", t!("firewall.fwd_planned")),
                         move || {
-                            if planned > 0 {
-                                Tone::Warning
-                            } else {
-                                Tone::Muted
-                            }
+                            if planned > 0 { Tone::Info } else { Tone::Muted }
                         },
                     ))
             }),
@@ -1774,14 +1773,17 @@ fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
     let (label, tone) = if forward.applied {
         (t!("firewall.fwd_applied"), Tone::Success)
     } else {
-        (t!("firewall.fwd_planned"), Tone::Warning)
+        (t!("firewall.fwd_planned"), Tone::Info)
     };
     let badge = status_badge(label, move || tone);
     let listen = forward.listen_port.to_string();
     let target = forward.target_host.clone();
     let target_port = forward.target_port.to_string();
-    let proto = forward.protocol.to_ascii_uppercase();
-    let proto_tone = Tone::Info;
+    let protocol = if forward.protocol.is_empty() {
+        status_badge(t!("common.unknown"), || Tone::Muted)
+    } else {
+        status_badge(forward.protocol.to_ascii_uppercase(), || Tone::Info)
+    };
     let id = forward.id;
     let disabled = move || state.write_disabled();
     let desc = format!(
@@ -1804,14 +1806,19 @@ fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
         .tooltip(tip(t!("firewall.fwd_delete"))),
     );
     if narrow {
-        let summary = format!("{proto} · {target}:{target_port}");
+        let summary = format!("{target}:{target_port}");
         return table_row()
             .flex_wrap()
             .child(
                 col()
                     .min_w(px(140.0))
                     .gap(px(4.0))
-                    .child(action_group().child(td_mono(listen)).child(badge))
+                    .child(
+                        action_group()
+                            .child(td_mono(listen))
+                            .child(protocol)
+                            .child(badge),
+                    )
                     .child(copyable(
                         td_muted(summary),
                         t!("firewall.fwd_target_host"),
@@ -1828,7 +1835,7 @@ fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
             target,
         )))
         .child(fixed(90.0).child(td_muted(target_port)))
-        .child(fixed(76.0).child(status_badge(proto, move || proto_tone)))
+        .child(fixed(76.0).child(protocol))
         .child(fixed(110.0).child(badge))
         .child(actions)
 }

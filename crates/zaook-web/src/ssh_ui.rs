@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use crate::icons::{Icon, ui_icon};
 use crate::ui::{
-    ModalFrame, Tone, button_primary_state, button_secondary_state, field_group,
-    icon_button_danger, inline_alert, modal_frame, status_badge, text_field,
+    ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
+    field_group, icon_button_danger, inline_alert, modal_frame, status_badge, text_field,
 };
 use crate::ui_layout::{
     PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
@@ -271,7 +271,7 @@ impl SshState {
         let body = json!({
             "ip": ip,
             "source": "ssh",
-            "reason": format!("SSH 登录失败 {failed} 次，疑似爆破"),
+            "reason": t!("infra6_ssh_ban_reason", failed = failed),
             "failed_count": failed,
             "confirm": self.ban_confirm.get_untracked(),
         });
@@ -538,7 +538,13 @@ fn page_view(state: SshState) -> View {
 fn login_stats_section(state: SshState) -> View {
     let retry = move || {
         button_secondary_state(
-            t!("common.refresh"),
+            move || {
+                if state.login_loading.get() {
+                    t!("infra5_ssh_login_loading")
+                } else {
+                    t!("common.refresh")
+                }
+            },
             move || state.login_loading.get() || state.busy.get(),
             move || state.load_login_failures(),
         )
@@ -580,7 +586,7 @@ fn login_stats_section(state: SshState) -> View {
             summary = summary
                 .child(td_muted(t!("ssh.login_source")))
                 .child(copyable(
-                    td_muted(data.source.clone()),
+                    status_badge(data.source.clone(), || Tone::Info),
                     t!("ssh.login_source"),
                     data.source.clone(),
                 ));
@@ -652,7 +658,7 @@ fn login_row(state: SshState, item: &SshIpStat, narrow: bool) -> View {
     };
     let blocked = item.banned || item.pending;
     let ip_action = ip.clone();
-    let action = fixed(96.0).justify_end().child(button_secondary_state(
+    let action = fixed(96.0).justify_end().child(button_danger_outline(
         t!("ssh.login_ban"),
         move || blocked || state.disabled(),
         move || state.open_ban(ip_action.clone()),
@@ -665,6 +671,7 @@ fn login_row(state: SshState, item: &SshIpStat, narrow: bool) -> View {
         item.last_seen.clone()
     };
     let ip = copyable(td_mono(ip.clone()), t!("ssh.login_top_ips"), ip);
+    let last_seen = with_tip(td_muted(last.clone()), last);
     if narrow {
         return table_row()
             .flex_wrap()
@@ -678,7 +685,7 @@ fn login_row(state: SshState, item: &SshIpStat, narrow: bool) -> View {
                             .child(status_badge(label, move || tone))
                             .child(td_muted(format!("{failed} / {success}"))),
                     )
-                    .child(td_muted(last)),
+                    .child(last_seen),
             )
             .child(action);
     }
@@ -686,9 +693,19 @@ fn login_row(state: SshState, item: &SshIpStat, narrow: bool) -> View {
         .child(fixed(140.0).child(ip))
         .child(fixed(64.0).child(td_muted(failed)))
         .child(fixed(64.0).child(td_muted(success)))
-        .child(fixed(140.0).child(td_muted(last)))
+        .child(fixed(140.0).child(last_seen))
         .child(fixed(96.0).child(status_badge(label, move || tone)))
         .child(action)
+}
+
+fn login_policy_badge(label: SharedString, value: &str) -> View {
+    let tone = match value {
+        "yes" => Tone::Success,
+        "no" => Tone::Danger,
+        "prohibit-password" | "forced-commands-only" => Tone::Warning,
+        _ => Tone::Muted,
+    };
+    status_badge(label, move || tone)
 }
 
 fn settings_section(state: SshState) -> View {
@@ -731,13 +748,14 @@ fn settings_section(state: SshState) -> View {
             .border_1()
             .border_color(move || theme().input)
             .bg(move || theme().background)
-            .child(col().child(td(move || {
+            .child(col().items_start().child(dynamic(move || {
                 value.with(|v| {
-                    titles
+                    let label = titles
                         .iter()
                         .find(|item| item.value.as_ref() == v.as_str())
                         .map(|item| item.title.clone())
-                        .unwrap_or_else(|| v.clone().into())
+                        .unwrap_or_else(|| t!("common.unknown").into());
+                    login_policy_badge(label, v)
                 })
             })))
             .child(ui_icon(Icon::ChevronDown, 15.0));
@@ -753,7 +771,9 @@ fn settings_section(state: SshState) -> View {
                 .item_class(
                     "rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent selected:bg-muted",
                 )
-                .render_item(|entry: &SelectEntry| td(entry.title.clone()))
+                .render_item(|entry: &SelectEntry| {
+                    login_policy_badge(entry.title.clone(), &entry.value)
+                })
                 .disabled(move || state.disabled())
                 .value(move || value.get())
                 .on_change(move |selected: &Option<SharedString>| {

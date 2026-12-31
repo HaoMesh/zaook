@@ -1413,14 +1413,20 @@ fn read_only() -> bool {
 fn status_code_tone(code: u16) -> Tone {
     match code {
         200..=299 => Tone::Success,
-        300..=399 => Tone::Info,
-        _ => Tone::Danger,
+        100..=199 | 300..=399 => Tone::Info,
+        400..=599 => Tone::Danger,
+        _ => Tone::Muted,
     }
 }
 
 fn status_code_badge(code: u16) -> View {
     let tone = status_code_tone(code);
-    status_badge(code.to_string(), move || tone)
+    let label = if tone == Tone::Muted {
+        t!("common.unknown")
+    } else {
+        code.to_string()
+    };
+    status_badge(label, move || tone)
 }
 
 fn blocked_ips_view(
@@ -1613,7 +1619,7 @@ fn logs_tab(ed: WebsiteEditor) -> View {
         crate::spawn_root(owner, async move {
             let payload = json!({
                 "ip": ip,
-                "reason": "WAF 命中封禁",
+                "reason": t!("infra6_website_waf_ban_reason"),
                 "source": "firewall",
                 "confirm": confirm,
             });
@@ -1692,12 +1698,11 @@ fn logs_tab(ed: WebsiteEditor) -> View {
     });
     controls
         .child(hint(t!("website.log_hint")))
+        .child(dynamic(move || failure.get().map(error_state)))
         .child(dynamic(move || {
-            logs.with(|data| {
-                let hits = data.blocked_hits();
-                status_badge(t!("website.waf_blocked_hits", n = hits), move || {
-                    if hits > 0 { Tone::Danger } else { Tone::Muted }
-                })
+            let hits = logs.with(Logs::blocked_hits);
+            status_badge(t!("website.waf_blocked_hits", n = hits), move || {
+                if hits > 0 { Tone::Danger } else { Tone::Muted }
             })
         }))
         .child(dynamic(move || ban_error.get().map(error_state)))
@@ -1726,13 +1731,15 @@ fn logs_tab(ed: WebsiteEditor) -> View {
             },
         ))
         .child(dynamic(move || {
-            logs.with(|data| {
-                blocked_ips_view(
-                    &data.blocked_ips,
-                    move |ip: String| request_ban(ip, false),
-                    ban_busy.get(),
-                    read_only(),
-                )
+            loaded.get().then(|| {
+                logs.with(|data| {
+                    blocked_ips_view(
+                        &data.blocked_ips,
+                        move |ip: String| request_ban(ip, false),
+                        ban_busy.get(),
+                        read_only(),
+                    )
+                })
             })
         }))
         .child(when(
@@ -1843,7 +1850,9 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                 )
             },
         ))
-        .child(dynamic(move || logs.with(traffic_table)))
+        .child(dynamic(move || {
+            loaded.get().then(|| logs.with(traffic_table))
+        }))
         .child(toolbar(
             chip_group()
                 .child(dynamic(move || {
@@ -1884,7 +1893,6 @@ fn logs_tab(ed: WebsiteEditor) -> View {
         .child(text_field(t!("website.filter"), query, move |v| {
             query.set(v)
         }))
-        .child(dynamic(move || failure.get().map(error_state)))
         .child(dynamic(move || {
             if !loaded.get() {
                 return if loading.get() {

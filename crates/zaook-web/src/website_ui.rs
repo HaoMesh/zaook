@@ -356,6 +356,13 @@ impl WebsiteState {
         }
     }
 
+    fn page_busy(self) -> bool {
+        self.loading.get()
+            || self.busy_id.get() != 0
+            || self.app_busy.get() != 0
+            || self.nginx_busy.get()
+    }
+
     fn nginx_action(self, action: &'static str) {
         if self.nginx_busy.get_untracked() {
             return;
@@ -625,13 +632,14 @@ impl Default for WebsiteState {
 fn kind_label(kind: &str) -> SharedString {
     let key = match kind {
         "traditional" => "website.kind_traditional",
+        "static" => "website.kind_static",
         "php" => "website.kind_php",
         "proxy" => "website.kind_proxy",
         "node" => "website.kind_node",
         "python" => "website.kind_python",
         "go" => "website.kind_go",
         "other" => "website.kind_other",
-        _ => "website.kind_static",
+        _ => "common.unknown",
     };
     SharedString::from(nsh_core::t!(key))
 }
@@ -680,11 +688,6 @@ fn kind_description(kind: &str) -> SharedString {
         _ => "website.kind_desc_static",
     };
     SharedString::from(nsh_core::t!(key))
-}
-
-fn kind_tone(kind: &str) -> Tone {
-    let _ = kind;
-    Tone::Info
 }
 
 fn kind_tabs(state: WebsiteState) -> View {
@@ -743,12 +746,12 @@ fn app_state_tone(state: &str) -> Tone {
     }
 }
 
-fn runtime_placeholder(kind: &str) -> &'static str {
+fn runtime_placeholder(kind: &str) -> String {
     match kind {
-        "node" => "/usr/bin/node",
-        "python" => "/usr/bin/python3",
-        "go" => "/usr/bin/go",
-        _ => "可选的解释器路径或版本标识",
+        "node" => "/usr/bin/node".into(),
+        "python" => "/usr/bin/python3".into(),
+        "go" => "/usr/bin/go".into(),
+        _ => t!("infra6_website_runtime_placeholder"),
     }
 }
 
@@ -872,8 +875,12 @@ fn body_view(state: WebsiteState) -> View {
     let error = state.error;
     let notice = state.notice;
     let loaded = state.loaded;
+    let busy = move || state.page_busy();
 
     let nginx_strip = dynamic(move || {
+        if !loaded.get() {
+            return view();
+        }
         let info = state.nginx.get();
         if info.available {
             let version = format!("Nginx {}", info.version);
@@ -892,13 +899,7 @@ fn body_view(state: WebsiteState) -> View {
                     } else {
                         nsh_core::t!("website.nginx_stopped")
                     },
-                    move || {
-                        if running {
-                            Tone::Success
-                        } else {
-                            Tone::Warning
-                        }
-                    },
+                    move || if running { Tone::Success } else { Tone::Danger },
                 ))
         } else {
             inline_alert(
@@ -1035,7 +1036,7 @@ fn body_view(state: WebsiteState) -> View {
                     Some(
                         button_primary_state(
                             nsh_core::t!("website.create_for_kind", kind = kind_label(&kind)),
-                            move || loading.get() || state.busy_id.get() != 0,
+                            busy,
                             move || state.open_create(),
                         )
                         .into_element(),
@@ -1045,7 +1046,11 @@ fn body_view(state: WebsiteState) -> View {
             return view()
                 .py(px(12.0))
                 .items_center()
-                .child(button_secondary(t!("common.refresh"), move || state.load()));
+                .child(button_secondary_state(
+                    t!("common.refresh"),
+                    busy,
+                    move || state.load(),
+                ));
         }
         let apps = state.apps.get();
         view()
@@ -1065,22 +1070,15 @@ fn body_view(state: WebsiteState) -> View {
         .gap(px(12.0))
         .child(kind_tabs(state))
         .child(summary)
+        .child(nginx_strip)
         .child(toolbar(
-            view()
-                .flex_1()
-                .min_w(px(240.0))
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(nginx_strip)
-                .child(
-                    text_field(t!("website.search_placeholder"), state.search, move |v| {
-                        state.search.set(v)
-                    })
-                    .w(px(210.0)),
-                ),
+            text_field(t!("website.search_placeholder"), state.search, move |v| {
+                state.search.set(v)
+            })
+            .w(px(210.0))
+            .max_w_full(),
             action_group()
+                .max_w_full()
                 .child(button_secondary_state(
                     move || {
                         if state.nginx_busy.get() {
@@ -1089,7 +1087,7 @@ fn body_view(state: WebsiteState) -> View {
                             t!("website.nginx_test_btn")
                         }
                     },
-                    move || state.nginx_busy.get(),
+                    busy,
                     move || state.nginx_action("test"),
                 ))
                 .child(button_secondary_state(
@@ -1100,7 +1098,7 @@ fn body_view(state: WebsiteState) -> View {
                             t!("website.nginx_reload_btn")
                         }
                     },
-                    move || state.nginx_busy.get(),
+                    busy,
                     move || state.ask_confirm(ConfirmAction::Reload),
                 ))
                 .child(button_secondary_state(
@@ -1111,17 +1109,19 @@ fn body_view(state: WebsiteState) -> View {
                             t!("common.refresh")
                         }
                     },
-                    move || loading.get() || state.busy_id.get() != 0 || state.nginx_busy.get(),
+                    busy,
                     move || state.load(),
                 ))
-                .child(dynamic(move || {
-                    let kind = state.kind_filter.get();
-                    button_secondary(
-                        nsh_core::t!("website.create_for_kind", kind = kind_label(&kind)),
-                        move || state.open_create(),
-                    )
-                    .into_element()
-                })),
+                .child(button_primary_state(
+                    move || {
+                        t!(
+                            "website.create_for_kind",
+                            kind = kind_label(&state.kind_filter.get())
+                        )
+                    },
+                    busy,
+                    move || state.open_create(),
+                )),
         ))
         .child(when(
             move || error.get().is_some(),
@@ -1161,37 +1161,37 @@ fn site_row(
             open_url(&url)
         }));
     }
-    actions = actions.child(button_secondary(t!("website.btn_logs"), move || {
-        state.open_logs(logs_item.clone())
-    }));
+    let site_busy = move || state.page_busy();
+    actions = actions.child(button_secondary_state(
+        t!("website.btn_logs"),
+        site_busy,
+        move || state.open_logs(logs_item.clone()),
+    ));
     if !item.root_dir.is_empty() && normalize_kind(&item.kind) != "proxy" {
         let dir = item.root_dir.clone();
         actions = actions.child(button_secondary(t!("website.btn_files"), move || {
             open_files_at(dir.clone())
         }));
     }
-    let disable_target = target.clone();
-    let site_busy =
-        move || state.busy_id.get() != 0 || state.app_busy.get() != 0 || state.loading.get();
-    actions = actions.child(button_secondary_state(
-        move || {
-            if state.busy_id.get() == id {
-                t!("infra4_processing")
-            } else if enabled {
-                t!("website.btn_disable")
-            } else {
-                t!("website.btn_enable")
-            }
-        },
-        site_busy,
-        move || {
-            if enabled {
-                state.ask_confirm(ConfirmAction::Disable(disable_target.clone()));
-            } else {
-                state.toggle(id, true);
-            }
-        },
-    ));
+    let toggle_label = move || {
+        if state.busy_id.get() == id {
+            t!("infra4_processing")
+        } else if enabled {
+            t!("website.btn_disable")
+        } else {
+            t!("website.btn_enable")
+        }
+    };
+    if enabled {
+        let disable_target = target.clone();
+        actions = actions.child(button_danger_outline(toggle_label, site_busy, move || {
+            state.ask_confirm(ConfirmAction::Disable(disable_target.clone()));
+        }));
+    } else {
+        actions = actions.child(button_secondary_state(toggle_label, site_busy, move || {
+            state.toggle(id, true);
+        }));
+    }
     if runtime && enabled {
         let restart_target = target.clone();
         actions = actions.child(button_secondary_state(
@@ -1207,9 +1207,11 @@ fn site_row(
         ));
     }
     let actions = actions
-        .child(button_secondary(t!("website.btn_edit"), move || {
-            state.open_edit(edit_item.clone())
-        }))
+        .child(button_secondary_state(
+            t!("website.btn_edit"),
+            site_busy,
+            move || state.open_edit(edit_item.clone()),
+        ))
         .child(button_danger_outline(
             t!("website.btn_delete"),
             site_busy,
@@ -1223,9 +1225,10 @@ fn site_row(
         },
         move || if enabled { Tone::Success } else { Tone::Danger },
     );
-    let app_badge = app_state.as_deref().map(|st| {
-        let tone = app_state_tone(st);
-        status_badge(app_state_label(st), move || tone)
+    let app_badge = (app_state.is_some() || (runtime && enabled)).then(|| {
+        let state = app_state.as_deref().unwrap_or("unknown");
+        let tone = app_state_tone(state);
+        status_badge(app_state_label(state), move || tone)
     });
     let domains = item.domains.join(", ");
     let root_hint = match item.kind.as_str() {
@@ -1258,24 +1261,21 @@ fn site_row(
     } else {
         domains.as_str()
     };
-    let kind_tone_value = kind_tone(&item.kind);
-    let kind_badge = Some(status_badge(site_kind_label(&item), move || {
-        kind_tone_value
-    }));
+    let known_kind = is_traditional_kind(&item.kind) || WEBSITE_KINDS.contains(&item.kind.as_str());
+    let kind_badge = status_badge(site_kind_label(&item), move || {
+        if known_kind { Tone::Info } else { Tone::Muted }
+    });
     let waf_badge = item
         .settings
         .as_ref()
         .is_some_and(|settings| settings.waf.enabled)
         .then(|| status_badge(t!("infra2_waf_on"), || Tone::Success));
     if compact {
-        let mut badges = action_group().child(status);
-        if let Some(badge) = kind_badge.clone() {
+        let mut badges = action_group().child(status).child(kind_badge);
+        if let Some(badge) = app_badge {
             badges = badges.child(badge);
         }
-        if let Some(badge) = app_badge.clone() {
-            badges = badges.child(badge);
-        }
-        if let Some(badge) = waf_badge.clone() {
+        if let Some(badge) = waf_badge {
             badges = badges.child(badge);
         }
         let domains_line = format!("{} · :{}", domains_display, item.listen_port);
@@ -1308,10 +1308,8 @@ fn site_row(
         .flex_none()
         .flex_col()
         .gap(px(4.0))
-        .child(status);
-    if let Some(badge) = kind_badge {
-        status_col = status_col.child(badge);
-    }
+        .child(status)
+        .child(kind_badge);
     if let Some(badge) = app_badge {
         status_col = status_col.child(badge);
     }
@@ -1583,7 +1581,7 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                 col = col
                     .child(text_input_hint(
                         t!("website.field_app_runtime"),
-                        runtime_placeholder(kind).into(),
+                        runtime_placeholder(kind),
                         draft.app_runtime,
                         t!("website.field_app_runtime_hint"),
                     ))

@@ -1,5 +1,5 @@
 use super::*;
-use crate::hub_ui::{muted_text, paragraph, run_status, stamp};
+use crate::hub_ui::{muted_text, paragraph, stamp};
 use nsh_core::t;
 
 #[derive(Deserialize, PartialEq)]
@@ -41,10 +41,8 @@ fn verdict(status: &str) -> (String, Tone) {
             Tone::Warning,
         ),
         "succeeded" => (t!("infra3_backup_drill_verdict_passed"), Tone::Success),
-        _ => {
-            let (label, tone) = run_status(status);
-            (label.to_string(), tone)
-        }
+        "failed" => (t!("backups.status_failed"), Tone::Danger),
+        _ => (t!("common.unknown"), Tone::Muted),
     }
 }
 
@@ -144,7 +142,10 @@ fn controls(state: BackupState, id: i64, history: &History) -> View {
         },
     );
     let disabled = move || state.busy.get() || read_only();
-    let mut controls = card().child(muted_text(next));
+    let scheduled = schedule.is_some();
+    let mut controls = card().child(status_badge(next, move || {
+        if scheduled { Tone::Info } else { Tone::Muted }
+    }));
     if !read_only() {
         controls = controls
             .child(choice_field(
@@ -271,11 +272,6 @@ pub(super) fn modal(
         } else {
             t!("infra3_backup_drill_manual")
         };
-        let mode_tone = if item.scheduled {
-            Tone::Info
-        } else {
-            Tone::Muted
-        };
         count += 1;
         let reports = history.clone();
         let title = format!("#{}  {}", item.job_id, item.name);
@@ -285,8 +281,8 @@ pub(super) fn modal(
                     col().child(with_tip(td(title.clone()), title)).child(
                         action_group()
                             .child(td_muted(stamp(item.finished_at)))
-                            .child(status_badge(mode.clone(), move || mode_tone))
-                            .child(status_badge(kind_label(&item.kind), || Tone::Info)),
+                            .child(status_badge(mode, || Tone::Info))
+                            .child(kind_badge(&item.kind)),
                     ),
                 )
                 .child(status_badge(label, move || tone))
@@ -342,12 +338,6 @@ pub(super) fn report_modal(state: BackupState, report: Rc<Report>) -> impl IntoE
     } else {
         t!("infra3_backup_drill_manual")
     };
-    let mode_tone = if report.scheduled {
-        Tone::Info
-    } else {
-        Tone::Muted
-    };
-    let kind = kind_label(&report.kind);
     let mut body = view()
         .w_full()
         .min_w(px(0.0))
@@ -356,8 +346,8 @@ pub(super) fn report_modal(state: BackupState, report: Rc<Report>) -> impl IntoE
         .child(
             chip_group()
                 .child(status_badge(label, move || tone))
-                .child(status_badge(kind, || Tone::Info))
-                .child(status_badge(mode.clone(), move || mode_tone)),
+                .child(kind_badge(&report.kind))
+                .child(status_badge(mode.clone(), || Tone::Info)),
         )
         .child(paragraph(format!("#{}  {}", report.job_id, report.name)))
         .child(muted_text(t!(

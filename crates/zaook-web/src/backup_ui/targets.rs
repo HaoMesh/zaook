@@ -233,13 +233,9 @@ fn target_kind_label(kind: &str) -> String {
     match kind {
         "s3" => nsh_core::t!("backups.target_kind_s3").to_string(),
         "webdav" => nsh_core::t!("backups.target_kind_webdav").to_string(),
+        "" => nsh_core::t!("common.unknown"),
         other => other.to_string(),
     }
-}
-
-fn target_kind_tone(kind: &str) -> Tone {
-    let _ = kind;
-    Tone::Info
 }
 
 fn target_location(target: &RemoteTarget) -> String {
@@ -473,70 +469,68 @@ fn submit_upload(state: BackupState, job_id: i64, target_id: Signal<String>, err
 }
 
 pub(super) fn targets_view(state: BackupState) -> View {
-    let table = table_panel()
-        .min_w(px(900.0))
-        .child(
-            table_head()
-                .child(
-                    view()
-                        .w(px(160.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("backups.target_th_name"))),
-                )
-                .child(
-                    view()
-                        .w(px(120.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("backups.target_th_kind"))),
-                )
-                .child(col().child(th(nsh_core::t!("backups.target_th_location"))))
-                .child(
-                    view()
-                        .w(px(200.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("backups.target_th_check"))),
-                )
-                .child(
-                    action_group()
-                        .w(px(240.0))
-                        .flex_none()
-                        .justify_end()
-                        .child(th(nsh_core::t!("backups.target_th_actions"))),
+    let table = dynamic(move || {
+        let rows = state.remote_targets.get();
+        if rows.is_empty() {
+            if state.remote_loading.get() {
+                return table_panel().child(loading_state(nsh_core::t!("infra3_targets_loading")));
+            }
+            if state.remote_error.with(Option::is_some) {
+                return view();
+            }
+            return table_panel().child(empty_state(
+                nsh_core::t!("infra3_target_empty_title"),
+                Some(nsh_core::t!("backups.target_empty_desc")),
+                Some(
+                    button_primary_state(
+                        nsh_core::t!("backups.target_create"),
+                        move || state.remote_loading.get() || state.busy.get() || read_only(),
+                        move || {
+                            state
+                                .dialog
+                                .set(Some(Dialog::TargetForm(TargetForm::new_create())))
+                        },
+                    )
+                    .into_element(),
                 ),
+            ));
+        }
+        let header = table_head()
+            .child(
+                view()
+                    .w(px(160.0))
+                    .flex_none()
+                    .child(th(nsh_core::t!("backups.target_th_name"))),
+            )
+            .child(
+                view()
+                    .w(px(120.0))
+                    .flex_none()
+                    .child(th(nsh_core::t!("backups.target_th_kind"))),
+            )
+            .child(col().child(th(nsh_core::t!("backups.target_th_location"))))
+            .child(
+                view()
+                    .w(px(200.0))
+                    .flex_none()
+                    .child(th(nsh_core::t!("backups.target_th_check"))),
+            )
+            .child(
+                action_group()
+                    .w(px(240.0))
+                    .flex_none()
+                    .justify_end()
+                    .child(th(nsh_core::t!("backups.target_th_actions"))),
+            );
+        view().w_full().min_w(px(0.0)).child(
+            scroll().horizontal().w_full().min_w(px(0.0)).child(
+                table_panel()
+                    .min_w(px(900.0))
+                    .child(header)
+                    .children(rows.into_iter().map(|target| target_row(state, target))),
+            ),
         )
-        .child(dynamic(move || {
-            if state.remote_loading.get() && state.remote_targets.with(Vec::is_empty) {
-                return loading_state(nsh_core::t!("infra3_targets_loading")).into_element();
-            }
-            let rows = state.remote_targets.get();
-            if rows.is_empty() {
-                if state.remote_error.with(Option::is_some) {
-                    return view().into_element();
-                }
-                return empty_state(
-                    nsh_core::t!("infra3_target_empty_title"),
-                    Some(nsh_core::t!("backups.target_empty_desc")),
-                    Some(
-                        button_primary_state(
-                            nsh_core::t!("backups.target_create"),
-                            move || state.remote_loading.get() || state.busy.get() || read_only(),
-                            move || {
-                                state
-                                    .dialog
-                                    .set(Some(Dialog::TargetForm(TargetForm::new_create())))
-                            },
-                        )
-                        .into_element(),
-                    ),
-                )
-                .into_element();
-            }
-            view()
-                .w_full()
-                .flex_col()
-                .children(rows.into_iter().map(|target| target_row(state, target)))
-                .into_element()
-        }));
+    });
 
     view()
         .w_full()
@@ -571,14 +565,18 @@ pub(super) fn targets_view(state: BackupState) -> View {
                     move || if error > 0 { Tone::Danger } else { Tone::Muted },
                 ))
         })))
-        .child(scroll().horizontal().w_full().min_w(px(0.0)).child(table))
+        .child(table)
 }
 
 fn target_row(state: BackupState, target: RemoteTarget) -> View {
     let name = target.name.clone();
     let enabled = target.enabled;
-    let kind = target.kind.clone();
-    let kind_badge_tone = target_kind_tone(&kind);
+    let kind = target_kind_label(&target.kind);
+    let kind_tone = if matches!(target.kind.as_str(), "s3" | "webdav") {
+        Tone::Info
+    } else {
+        Tone::Muted
+    };
     let location = target_location(&target);
     let check_tone = check_status_tone(target.last_check_status.as_deref());
     let check_label = check_status_label(target.last_check_status.as_deref());
@@ -616,9 +614,7 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
             view()
                 .w(px(120.0))
                 .flex_none()
-                .child(status_badge(target_kind_label(&kind), move || {
-                    kind_badge_tone
-                })),
+                .child(status_badge(kind, move || kind_tone)),
         )
         .child(col().child(copyable(
             td_muted(location.clone()),

@@ -328,37 +328,31 @@ fn f2b_body(st: F2b, data: Rc<F2bStatus>, disabled: impl Fn() -> bool + Copy + '
 }
 
 fn jail_view(st: F2b, jail: &Jail, disabled: impl Fn() -> bool + Copy + 'static) -> View {
-    let failed_now = jail.currently_failed;
-    let banned_now = jail.currently_banned;
-    let stats = chip_group()
-        .child(status_badge(
-            t!("firewall.f2b_currently_failed", n = failed_now),
-            move || {
-                if failed_now > 0 {
-                    Tone::Warning
-                } else {
-                    Tone::Muted
-                }
-            },
-        ))
-        .child(status_badge(
+    let counts = [
+        (
+            t!("firewall.f2b_currently_failed", n = jail.currently_failed),
+            jail.currently_failed,
+            Tone::Warning,
+        ),
+        (
             t!("firewall.f2b_total_failed", n = jail.total_failed),
-            || Tone::Muted,
-        ))
-        .child(status_badge(
-            t!("firewall.f2b_currently_banned", n = banned_now),
-            move || {
-                if banned_now > 0 {
-                    Tone::Danger
-                } else {
-                    Tone::Muted
-                }
-            },
-        ))
-        .child(status_badge(
+            jail.total_failed,
+            Tone::Info,
+        ),
+        (
+            t!("firewall.f2b_currently_banned", n = jail.currently_banned),
+            jail.currently_banned,
+            Tone::Danger,
+        ),
+        (
             t!("firewall.f2b_total_banned", n = jail.total_banned),
-            || Tone::Muted,
-        ));
+            jail.total_banned,
+            Tone::Info,
+        ),
+    ];
+    let stats = chip_group().children(counts.map(|(label, count, tone)| {
+        status_badge(label, move || if count > 0 { tone } else { Tone::Muted })
+    }));
     let mut body = view()
         .w_full()
         .min_w(px(0.0))
