@@ -271,6 +271,7 @@ struct ToolboxState {
     sup_error: Message,
     sup_notice: Message,
     sup_busy: Signal<bool>,
+    sup_confirm: Signal<Option<(String, &'static str)>>,
     install_plan: Signal<Option<AppPlanView>>,
 }
 
@@ -312,6 +313,7 @@ impl ToolboxState {
             sup_error: signal(None),
             sup_notice: signal(None),
             sup_busy: signal(false),
+            sup_confirm: signal(None),
             install_plan: signal(None),
         }
     }
@@ -638,6 +640,14 @@ impl ToolboxState {
         if self.sup_busy.get_untracked() || read_only() {
             return;
         }
+        if action != "start" {
+            self.sup_confirm.set(Some((name, action)));
+            return;
+        }
+        self.execute_program_action(name, action);
+    }
+
+    fn execute_program_action(self, name: String, action: &'static str) {
         self.sup_busy.set(true);
         self.sup_error.set(None);
         self.sup_notice.set(None);
@@ -752,6 +762,12 @@ fn page_view(state: ToolboxState) -> View {
                 .install_plan
                 .get()
                 .map(|plan| install_plan_modal(state, plan).into_element())
+        }))
+        .child(dynamic(move || {
+            state
+                .sup_confirm
+                .get()
+                .map(|_| supervisor_confirm_modal(state).into_element())
         }))
 }
 
@@ -1666,6 +1682,63 @@ fn cleanup_result_view(result: CleanupRunResult) -> View {
         )
 }
 
+fn supervisor_confirm_modal(state: ToolboxState) -> AnyElement {
+    let Some((name, action)) = state.sup_confirm.get_untracked() else {
+        return view().into_element();
+    };
+    let on_close: Rc<dyn Fn()> = Rc::new(move || {
+        if !state.sup_busy.get_untracked() {
+            state.sup_confirm.set(None);
+        }
+    });
+    let cancel = on_close.clone();
+    let st_exec = state;
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(
+            text(nsh_core::t!(
+                "toolbox.supervisor_confirm_desc",
+                action = action_label(action),
+                name = name.clone()
+            ))
+            .text_size(px(13.0))
+            .text_color(move || theme().foreground),
+        )
+        .child(inline_alert(
+            nsh_core::t!("toolbox.supervisor_confirm_warning"),
+            || Tone::Danger,
+        ));
+    let footer = action_group()
+        .w_full()
+        .justify_end()
+        .child(button_secondary_state(
+            nsh_core::t!("common.cancel"),
+            move || state.sup_busy.get(),
+            move || cancel(),
+        ))
+        .child(button_danger_outline(
+            nsh_core::t!("toolbox.supervisor_confirm_btn"),
+            move || state.sup_busy.get() || read_only(),
+            move || {
+                state.sup_confirm.set(None);
+                st_exec.execute_program_action(name.clone(), action);
+            },
+        ));
+    modal_frame(
+        ModalFrame::new(
+            nsh_core::t!("toolbox.supervisor_confirm_title"),
+            480.0,
+            on_close,
+            body,
+        )
+        .footer(footer),
+    )
+    .into_element()
+}
+
 fn cleanup_confirm_modal(state: ToolboxState) -> impl IntoElement {
     let on_close: Rc<dyn Fn()> = Rc::new(move || {
         if !state.cleanup_busy.get_untracked() {
@@ -2347,6 +2420,10 @@ mod tests {
         assert!(has(&mounted, "toolbox.supervisor_start"));
         assert!(has(&mounted, "toolbox.supervisor_stop"));
         assert!(has(&mounted, "toolbox.supervisor_restart"));
+        press_text(&mut core, &mounted, "toolbox.supervisor_stop");
+        let changes = core.commit().unwrap().items;
+        assert!(has(&changes, "toolbox.supervisor_confirm_title"));
+        assert!(has(&changes, "toolbox.supervisor_confirm_btn"));
     }
 
     #[test]

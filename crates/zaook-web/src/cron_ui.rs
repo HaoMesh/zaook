@@ -470,9 +470,7 @@ impl CronState {
     }
 
     fn open_form(self, job: Option<ManagedJob>) {
-        if job.is_none() {
-            self.clone().load_targets();
-        }
+        self.clone().load_targets();
         let form = FormState::new(job.as_ref().map(|j| j.id), job.as_ref());
         self.dialog.set(Some(CronDialog::Form(form)));
     }
