@@ -6,7 +6,7 @@ use serde::Deserialize;
 use crate::{
     hub_ui::stamp,
     icons::Icon,
-    ui::{Tone, icon_button, status_badge},
+    ui::{Tone, button_secondary_state, icon_button, status_badge},
     ui_layout::{action_group, empty_state, error_state, loading_state, page_shell, toolbar},
 };
 
@@ -237,7 +237,14 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                 return empty_state(
                     SharedString::from("暂无可执行的检查"),
                     Some("请为当前角色授予读取权限后刷新。".into()),
-                    None,
+                    Some(
+                        button_secondary_state(
+                            nsh_core::t!("common.refresh"),
+                            move || state.loading.get(),
+                            move || state.load(),
+                        )
+                        .into_element(),
+                    ),
                 )
                 .into_element();
             }

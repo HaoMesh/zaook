@@ -16,7 +16,7 @@ use crate::ui::{
     button_secondary_state, card, field_group, filter_chip, inline_alert, modal_frame,
     password_field, status_badge, text_field, tone_fg,
 };
-use crate::ui_layout;
+use crate::ui_layout::{self, empty_state, loading_state};
 use serde_json::json;
 
 const HISTORY_POINTS: usize = 60;
@@ -2527,23 +2527,49 @@ fn gpu_card(wide: Memo<bool>) -> impl IntoElement {
     poll_gpu(state);
     dynamic(move || {
         let title = section_title("monitor.gpu.title");
-        let (hint, hint_tone) = match state.get() {
-            GpuState::Loading => ("monitor.gpu.loading", Tone::Warning),
-            GpuState::Unavailable => ("monitor.gpu.empty", Tone::Muted),
-            GpuState::Failed => ("monitor.gpu.error", Tone::Danger),
+        let (hint, hint_tone, desc_key) = match state.get() {
+            GpuState::Loading => (
+                "monitor.gpu.loading",
+                Tone::Warning,
+                "core3_monitor_gpu_loading_desc",
+            ),
+            GpuState::Unavailable => (
+                "monitor.gpu.empty",
+                Tone::Muted,
+                "core3_monitor_gpu_empty_desc",
+            ),
+            GpuState::Failed => (
+                "monitor.gpu.error",
+                Tone::Danger,
+                "core3_monitor_gpu_error_desc",
+            ),
             GpuState::Ready(data) => {
                 let wide = wide.get();
                 let mut panel = card().w_full().gap(px(14.0)).child(title);
+                if data.devices.is_empty() {
+                    return panel.child(empty_state(
+                        t!("monitor.gpu.empty"),
+                        Some(t!("core3_monitor_gpu_empty_desc")),
+                        None,
+                    ));
+                }
                 for device in &data.devices {
                     panel = panel.child(gpu_row(device, wide));
                 }
                 return panel;
             }
         };
-        card().w_full().child(ui_layout::toolbar(
-            title,
-            status_badge(t!(hint).to_string(), move || hint_tone),
-        ))
+        card()
+            .w_full()
+            .child(ui_layout::toolbar(
+                title,
+                status_badge(t!(hint).to_string(), move || hint_tone),
+            ))
+            .child(
+                text(t!(desc_key))
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+            )
     })
 }
 
@@ -2587,16 +2613,23 @@ fn td_cell(
         })
 }
 
-fn empty_hint(text_fn: impl Fn() -> bool + Copy + 'static, key: &'static str) -> impl IntoElement {
-    text(move || {
-        if text_fn() {
-            nsh_core::t!(key)
-        } else {
-            String::new()
-        }
-    })
-    .text_size(px(12.0))
-    .text_color(move || theme().muted_foreground)
+fn card_placeholder(
+    loading: impl Fn() -> bool + Copy + 'static,
+    empty: impl Fn() -> bool + Copy + 'static,
+    loading_key: &'static str,
+    title_key: &'static str,
+    desc_key: &'static str,
+) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .child(when(loading, move || {
+            loading_state(nsh_core::t!(loading_key))
+        }))
+        .child(when(empty, move || {
+            empty_state(nsh_core::t!(title_key), Some(nsh_core::t!(desc_key)), None)
+        }))
 }
 
 fn disks_card(latest: Signal<Option<Sample>>) -> View {
@@ -2673,9 +2706,12 @@ fn disks_card(latest: Signal<Option<Sample>>) -> View {
                     .children(rows),
             ),
         )
-        .child(empty_hint(
-            move || latest.get().map(|s| s.disks.is_empty()).unwrap_or(true),
+        .child(card_placeholder(
+            move || latest.get().is_none(),
+            move || latest.get().map(|s| s.disks.is_empty()).unwrap_or(false),
+            "core3_monitor_disks_loading",
             "monitor.disks_empty",
+            "core3_monitor_disks_empty_desc",
         ))
 }
 
@@ -2761,14 +2797,17 @@ fn filesystems_card(latest: Signal<Option<Sample>>) -> View {
         .overflow_hidden()
         .child(section_title("monitor.fs_title"))
         .children(rows)
-        .child(empty_hint(
+        .child(card_placeholder(
+            move || latest.get().is_none(),
             move || {
                 latest
                     .get()
                     .map(|s| s.filesystems.is_empty())
-                    .unwrap_or(true)
+                    .unwrap_or(false)
             },
+            "core3_monitor_fs_loading",
             "monitor.fs_empty",
+            "core3_monitor_fs_empty_desc",
         ))
 }
 
@@ -2851,9 +2890,12 @@ fn networks_card(latest: Signal<Option<Sample>>) -> View {
                 .min_w(px(0.0))
                 .child(view().min_w(px(550.0)).w_full().flex_col().children(rows)),
         )
-        .child(empty_hint(
-            move || latest.get().map(|s| s.networks.is_empty()).unwrap_or(true),
+        .child(card_placeholder(
+            move || latest.get().is_none(),
+            move || latest.get().map(|s| s.networks.is_empty()).unwrap_or(false),
+            "core3_monitor_nets_loading",
             "monitor.nets_empty",
+            "core3_monitor_nets_empty_desc",
         ))
 }
 
@@ -3116,6 +3158,7 @@ fn history_section(state: MonitorState) -> View {
     let st4 = state.clone();
     let st5 = state.clone();
     let cfg_state = state.clone();
+    let st_refresh = state.clone();
     view()
         .w_full()
         .min_w(px(0.0))
@@ -3194,20 +3237,24 @@ fn history_section(state: MonitorState) -> View {
         ))
         .child(when(
             move || loading.get() && hist.get().is_empty() && herror.get().is_none(),
-            move || {
-                text(t!("monitor.history_loading"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
-            },
+            move || loading_state(t!("monitor.history_loading")),
         ))
         .child(when(
             move || !loading.get() && hist.get().is_empty(),
             move || {
-                card().child(
-                    text(t!("monitor.history_empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                )
+                let refresh_state = st_refresh.clone();
+                card().child(empty_state(
+                    t!("monitor.history_empty"),
+                    Some(t!("core3_monitor_history_empty_desc")),
+                    Some(
+                        button_secondary_state(
+                            nsh_core::t!("common.refresh"),
+                            move || loading.get(),
+                            move || refresh_state.refresh_history(),
+                        )
+                        .into_element(),
+                    ),
+                ))
             },
         ))
         .child(when(
@@ -3373,9 +3420,11 @@ fn alerts_modal(state: MonitorState) -> impl IntoElement {
         .child(when(
             move || alerts.get().map(|a| a.recent.is_empty()).unwrap_or(true),
             move || {
-                text(t!("monitor.alerts_recent_empty"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
+                empty_state(
+                    t!("monitor.alerts_recent_empty"),
+                    Some(t!("core3_monitor_alerts_recent_desc")),
+                    None,
+                )
             },
         ))
         .children(recent_rows);
@@ -3673,9 +3722,11 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                         .child(when(
                             move || channels.get().is_empty(),
                             move || {
-                                text(t!("monitor.notify_channels_empty"))
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground)
+                                empty_state(
+                                    t!("monitor.notify_channels_empty"),
+                                    Some(t!("core3_monitor_notify_channels_empty_desc")),
+                                    None,
+                                )
                             },
                         ))
                         .child(dynamic(move || {
@@ -3813,9 +3864,11 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
         .child(when(
             move || events.get().is_empty(),
             move || {
-                text(t!("monitor.notify_events_empty"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
+                empty_state(
+                    t!("monitor.notify_events_empty"),
+                    Some(t!("core3_monitor_notify_events_empty_desc")),
+                    None,
+                )
             },
         ))
         .child(dynamic(move || {
@@ -4281,6 +4334,7 @@ fn rule_row(state: MonitorState, rule: AlertRuleItem) -> View {
 
 fn rules_tab(state: MonitorState, _wide: Memo<bool>) -> View {
     let new_state = state.clone();
+    let empty_new_state = state.clone();
     let list_state = state.clone();
     let rules = state.rules;
     let loading = state.rules_loading;
@@ -4357,20 +4411,24 @@ fn rules_tab(state: MonitorState, _wide: Memo<bool>) -> View {
         ))
         .child(when(
             move || loading.get() && rules.get().is_empty(),
-            move || {
-                text(t!("monitor.rules_loading"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
-            },
+            move || loading_state(t!("monitor.rules_loading")),
         ))
         .child(when(
             move || !loading.get() && rules.get().is_empty(),
             move || {
-                card().child(
-                    text(t!("monitor.rules_empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                )
+                let create_state = empty_new_state.clone();
+                card().child(empty_state(
+                    t!("monitor.rules_empty"),
+                    Some(t!("core3_monitor_rules_empty_desc")),
+                    Some(
+                        button_primary_state(
+                            t!("monitor.rules_new"),
+                            || false,
+                            move || create_state.open_rule_modal(None),
+                        )
+                        .into_element(),
+                    ),
+                ))
             },
         ))
         .child(dynamic(move || {
@@ -4497,6 +4555,7 @@ fn alert_channel_row(state: MonitorState, channel: AlertChannelItem) -> View {
 
 fn channels_tab(state: MonitorState, _wide: Memo<bool>) -> View {
     let new_state = state.clone();
+    let empty_new_state = state.clone();
     let list_state = state.clone();
     let channels = state.channels;
     let loading = state.channels_loading;
@@ -4590,20 +4649,24 @@ fn channels_tab(state: MonitorState, _wide: Memo<bool>) -> View {
         ))
         .child(when(
             move || loading.get() && channels.get().is_empty(),
-            move || {
-                text(t!("monitor.channels_loading"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
-            },
+            move || loading_state(t!("monitor.channels_loading")),
         ))
         .child(when(
             move || !loading.get() && channels.get().is_empty(),
             move || {
-                card().child(
-                    text(t!("monitor.channels_empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                )
+                let create_state = empty_new_state.clone();
+                card().child(empty_state(
+                    t!("monitor.channels_empty"),
+                    Some(t!("core3_monitor_channels_empty_desc")),
+                    Some(
+                        button_primary_state(
+                            t!("monitor.channels_new"),
+                            || false,
+                            move || create_state.open_channel_modal(None),
+                        )
+                        .into_element(),
+                    ),
+                ))
             },
         ))
         .child(dynamic(move || {
@@ -4754,6 +4817,7 @@ fn events_tab(state: MonitorState, _wide: Memo<bool>) -> View {
     let notice = state.events_notice;
     let list_state = state.clone();
     let refresh_state = state.clone();
+    let empty_refresh_state = state.clone();
 
     let mut status_row = view()
         .flex_row()
@@ -4904,20 +4968,24 @@ fn events_tab(state: MonitorState, _wide: Memo<bool>) -> View {
         ))
         .child(when(
             move || loading.get() && events.get().is_empty(),
-            move || {
-                text(t!("monitor.events_loading"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
-            },
+            move || loading_state(t!("monitor.events_loading")),
         ))
         .child(when(
             move || !loading.get() && events.get().is_empty(),
             move || {
-                card().child(
-                    text(t!("monitor.events_empty"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                )
+                let refresh = empty_refresh_state.clone();
+                card().child(empty_state(
+                    t!("monitor.events_empty"),
+                    Some(t!("core3_monitor_events_empty_desc")),
+                    Some(
+                        button_secondary_state(
+                            t!("monitor.events_refresh"),
+                            move || loading.get(),
+                            move || refresh.refresh_events(),
+                        )
+                        .into_element(),
+                    ),
+                ))
             },
         ))
         .child(dynamic(move || {
@@ -4935,6 +5003,7 @@ fn snapshots_card(state: MonitorState) -> View {
     let loading = state.snapshots_loading;
     let error = state.snapshots_error;
     let refresh_state = state.clone();
+    let empty_refresh_state = state.clone();
     card()
         .w_full()
         .min_w(px(0.0))
@@ -4971,11 +5040,25 @@ fn snapshots_card(state: MonitorState) -> View {
             },
         ))
         .child(when(
+            move || loading.get() && snapshots.get().is_empty() && error.get().is_none(),
+            move || loading_state(t!("core3_monitor_snapshots_loading")),
+        ))
+        .child(when(
             move || !loading.get() && snapshots.get().is_empty(),
             move || {
-                text(t!("monitor.snapshots_empty"))
-                    .text_size(px(12.0))
-                    .text_color(move || theme().muted_foreground)
+                let refresh = empty_refresh_state.clone();
+                empty_state(
+                    t!("monitor.snapshots_empty"),
+                    Some(t!("core3_monitor_snapshots_empty_desc")),
+                    Some(
+                        button_secondary_state(
+                            t!("monitor.snapshots_refresh"),
+                            move || loading.get(),
+                            move || refresh.refresh_snapshots(),
+                        )
+                        .into_element(),
+                    ),
+                )
             },
         ))
         .child(dynamic(move || {
@@ -5718,7 +5801,13 @@ fn delete_confirm_modal(state: MonitorState) -> impl IntoElement {
         .w_full()
         .flex_col()
         .gap(px(8.0))
-        .child(text(t!("monitor.delete_confirm_desc")).text_size(px(13.0)))
+        .child(status_badge(t!("chrome2_command_danger"), || Tone::Danger))
+        .child(
+            text(t!("monitor.delete_confirm_desc"))
+                .text_size(px(12.0))
+                .line_height(px(19.0))
+                .text_color(move || theme().foreground),
+        )
         .child(inline_alert(t!("monitor.delete_confirm_warning"), || {
             Tone::Danger
         }));
@@ -5734,7 +5823,9 @@ fn delete_confirm_modal(state: MonitorState) -> impl IntoElement {
             st_exec.execute_delete()
         }));
     modal_frame(
-        ModalFrame::new(t!("monitor.delete_confirm_title"), 440.0, on_close, body).footer(footer),
+        ModalFrame::new(t!("monitor.delete_confirm_title"), 440.0, on_close, body)
+            .subtitle(t!("core3_monitor_delete_subtitle"))
+            .footer(footer),
     )
 }
 

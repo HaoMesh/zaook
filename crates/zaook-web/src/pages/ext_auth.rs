@@ -454,6 +454,11 @@ pub(super) fn ext_auth_card() -> View {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
         )
+        .child(
+            text(t!("core3_ext_auth_desc"))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        )
         .child(section_view(
             form,
             form.oidc,
