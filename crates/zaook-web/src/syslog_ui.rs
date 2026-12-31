@@ -18,7 +18,7 @@ use crate::{
     },
     ui_layout::{
         BODY_SIZE, SECTION_GAP, action_group, chip_group, empty_state, error_state, loading_state,
-        page_shell, table_head, table_panel, table_row, td_mono, text_tooltip, th, toolbar,
+        page_shell, table_head, table_panel, table_row, td_mono, th, toolbar,
     },
 };
 
@@ -52,7 +52,7 @@ impl Source {
     fn label(&self) -> String {
         match self {
             Self::Journal => t!("syslog.journald"),
-            Self::File(name) => t!("syslog.file", name = name.clone()),
+            Self::File(name) => t!("syslog.file", name = name),
         }
     }
 
@@ -209,24 +209,39 @@ pub(crate) fn syslog_page(wide: Memo<bool>) -> View {
 
 pub(crate) fn page_view(state: SyslogState, wide: Memo<bool>) -> View {
     let busy = move || state.loading();
-    let disabled = move || busy() || state.sources.with(Vec::is_empty);
+    let has_source = move || {
+        state
+            .sources
+            .with(|items| items.get(state.selected.get()).is_some())
+    };
+    let disabled = move || busy() || !has_source();
     let source_label = move || {
         state
             .sources
             .with(|items| items.get(state.selected.get()).map(Source::label))
             .unwrap_or_else(|| t!("common.unknown"))
     };
-    let source = button_secondary_state(
-        move || {
-            t!(
-                "syslog.source",
-                name = crate::hub_ui::clip(&source_label(), 22)
-            )
-        },
-        disabled,
-        move || state.dialog.set(Some(Dialog::Sources)),
-    )
-    .tooltip(text_tooltip(source_label));
+    let source_badge = with_text_tooltip(
+        status_badge(
+            move || {
+                t!(
+                    "syslog.source",
+                    name = crate::hub_ui::clip(&source_label(), 22)
+                )
+            },
+            move || {
+                if has_source() {
+                    Tone::Info
+                } else {
+                    Tone::Muted
+                }
+            },
+        ),
+        source_label,
+    );
+    let select_source = button_secondary_state(t!("syslog.select_source"), disabled, move || {
+        state.dialog.set(Some(Dialog::Sources))
+    });
     let search = text_field(t!("syslog.keyword"), state.keyword, move |mut value| {
         if let Some((end, _)) = value.char_indices().nth(128) {
             value.truncate(end);
@@ -274,7 +289,8 @@ pub(crate) fn page_view(state: SyslogState, wide: Memo<bool>) -> View {
         .child(toolbar(
             action_group()
                 .max_w_full()
-                .child(source)
+                .child(source_badge)
+                .child(select_source)
                 .child(view().w(px(206.0)).max_w_full().child(search))
                 .child(counts),
             action_group()
@@ -371,16 +387,20 @@ fn source_dialog(state: SyslogState) -> impl IntoElement {
         chip_group()
             .w_full()
             .children(sources.iter().enumerate().map(|(i, source)| {
-                filter_chip(
-                    source.label(),
-                    move || state.selected.get() == i,
-                    move || {
-                        state.dialog.set(None);
-                        if state.selected.get_untracked() != i {
-                            state.selected.set(i);
-                            state.load(false);
-                        }
-                    },
+                let label = source.label();
+                with_text_tooltip(
+                    filter_chip(
+                        crate::hub_ui::clip(&label, 22),
+                        move || state.selected.get() == i,
+                        move || {
+                            state.dialog.set(None);
+                            if state.selected.get_untracked() != i {
+                                state.selected.set(i);
+                                state.load(false);
+                            }
+                        },
+                    ),
+                    label,
                 )
             }))
     });
@@ -409,7 +429,7 @@ fn detail_dialog(state: SyslogState, line: &Line) -> impl IntoElement {
     };
     let mut unit_row = action_group()
         .w_full()
-        .child(kv_row(t!("syslog.unit"), unit));
+        .child(with_text_tooltip(kv_row(t!("syslog.unit"), unit.clone()), unit).flex_1());
     if !line.unit.is_empty() {
         let unit = SharedString::from(line.unit.clone());
         unit_row = unit_row.child(copy_button(t!("syslog.unit"), move || unit.clone()));
@@ -474,7 +494,8 @@ fn level_label(level: &str) -> String {
         "warning" => t!("core4_syslog_level_warning").to_string(),
         "notice" => t!("core4_syslog_level_notice").to_string(),
         "info" => t!("core4_syslog_level_info").to_string(),
-        "debug" => t!("core4_syslog_level_debug").to_string(),
+        "debug" => t!("core4_syslog_level_debug"),
+        "" | "unknown" => t!("servers_ui.status_unknown"),
         other => other.to_string(),
     }
 }
@@ -483,7 +504,7 @@ fn badge(level: &str) -> View {
     let tone = match level {
         "emerg" | "alert" | "crit" | "err" => Tone::Danger,
         "warning" => Tone::Warning,
-        "notice" | "info" => Tone::Info,
+        "notice" | "info" | "debug" => Tone::Info,
         _ => Tone::Muted,
     };
     status_badge(level_label(level), move || tone)
@@ -697,6 +718,7 @@ mod tests {
                 "2023-11-15 06:13:20",
                 "Dec 29 07:55:01",
                 "app.service",
+                "syslog.source",
                 "retrying",
                 "syslog.truncated",
             ] {

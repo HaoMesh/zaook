@@ -89,7 +89,7 @@ struct Form {
     new_id: Signal<String>,
     new_manage: Signal<bool>,
     busy: Signal<bool>,
-    message: Signal<Option<(bool, String)>>,
+    message: Signal<Option<(Tone, String)>>,
 }
 
 impl Form {
@@ -111,7 +111,7 @@ impl Form {
                         .filter(|u| u.role != "admin")
                         .collect(),
                 ),
-                Err(error) => self.message.set(Some((true, error))),
+                Err(error) => self.message.set(Some((Tone::Danger, error))),
             }
         });
     }
@@ -144,7 +144,7 @@ impl Form {
                 }
                 Err(error) => {
                     self.rows.set(Vec::new());
-                    self.message.set(Some((true, error)));
+                    self.message.set(Some((Tone::Danger, error)));
                 }
             }
         });
@@ -156,7 +156,8 @@ impl Form {
         }
         let id = self.new_id.get_untracked().trim().to_string();
         if id.is_empty() {
-            self.message.set(Some((true, t!("settings.scope_error"))));
+            self.message
+                .set(Some((Tone::Danger, t!("settings.scope_error"))));
             return;
         }
         let row = (
@@ -168,13 +169,14 @@ impl Form {
             .rows
             .with_untracked(|rows| rows.iter().any(|r| r.0 == row.0 && r.1 == row.1))
         {
-            self.message.set(Some((true, t!("core5_scope_duplicate"))));
+            self.message
+                .set(Some((Tone::Warning, t!("core5_scope_duplicate"))));
             return;
         }
         self.rows.update(|rows| rows.push(row));
         self.new_id.set(String::new());
         self.message
-            .set(Some((false, t!("core5_scope_draft_added"))));
+            .set(Some((Tone::Warning, t!("core5_scope_draft_added"))));
     }
 
     fn remove(self, index: usize) {
@@ -184,7 +186,7 @@ impl Form {
             }
         });
         self.message
-            .set(Some((false, t!("core5_scope_draft_removed"))));
+            .set(Some((Tone::Warning, t!("core5_scope_draft_removed"))));
     }
 
     fn save(self) {
@@ -200,7 +202,7 @@ impl Form {
         let body = match self.rows.with_untracked(|rows| payload(rows)) {
             Ok(body) => body,
             Err(error) => {
-                self.message.set(Some((true, error)));
+                self.message.set(Some((Tone::Danger, error)));
                 return;
             }
         };
@@ -213,9 +215,10 @@ impl Form {
             match result {
                 Ok(_) => {
                     self.confirm_open.set(false);
-                    self.message.set(Some((false, t!("settings.scope_ok"))));
+                    self.message
+                        .set(Some((Tone::Success, t!("settings.scope_ok"))));
                 }
-                Err(error) => self.message.set(Some((true, error))),
+                Err(error) => self.message.set(Some((Tone::Danger, error))),
             }
         });
     }
@@ -306,7 +309,7 @@ pub(super) fn scopes_card() -> View {
                     && form.users.with(Vec::is_empty)
                     && form
                         .message
-                        .with(|message| message.as_ref().map(|(error, _)| !*error).unwrap_or(true))
+                        .with(|message| !matches!(message, Some((Tone::Danger, _))))
             },
             move || {
                 empty_state(
@@ -356,7 +359,7 @@ pub(super) fn scopes_card() -> View {
                     && !form.busy.get()
                     && form
                         .message
-                        .with(|message| message.as_ref().is_some_and(|(error, _)| *error))
+                        .with(|message| matches!(message, Some((Tone::Danger, _))))
                     && (form.users.with(Vec::is_empty) || !form.scopes_loaded.get())
             },
             move || {
@@ -385,11 +388,11 @@ pub(super) fn scopes_card() -> View {
                         let mut list = view().w_full().flex_col().gap(px(6.0));
                         let rows = form.rows.get();
                         if rows.is_empty() {
-                            list = list.child(
-                                text(t!("settings.scope_unrestricted"))
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground),
-                            );
+                            list =
+                                list.child(action_group().child(status_badge(
+                                    t!("settings.scope_unrestricted"),
+                                    || Tone::Muted,
+                                )));
                         }
                         for (i, (ty, id, manage)) in rows.into_iter().enumerate() {
                             let action = if manage {
@@ -397,7 +400,7 @@ pub(super) fn scopes_card() -> View {
                             } else {
                                 t!("settings.scope_read")
                             };
-                            let action_tone = if manage { Tone::Warning } else { Tone::Info };
+                            let action_tone = if manage { Tone::Success } else { Tone::Info };
                             let type_label = scope_type_label(&ty);
                             list = list.child(
                                 view()
@@ -427,7 +430,7 @@ pub(super) fn scopes_card() -> View {
                         let mut types = chip_group();
                         for ty in TYPES {
                             types = types.child(filter_chip(
-                                ty.to_string(),
+                                scope_type_label(ty),
                                 move || form.new_type.get() == ty,
                                 move || form.new_type.set(ty.to_string()),
                             ));
@@ -476,12 +479,9 @@ pub(super) fn scopes_card() -> View {
             if form.confirm_open.get() {
                 return None;
             }
-            form.message.get().map(|(error, msg)| {
-                inline_alert(
-                    msg,
-                    move || if error { Tone::Danger } else { Tone::Success },
-                )
-            })
+            form.message
+                .get()
+                .map(|(tone, msg)| inline_alert(msg, move || tone))
         }))
         .child(when(
             move || form.confirm_open.get(),

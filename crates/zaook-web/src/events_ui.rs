@@ -10,7 +10,7 @@ use crate::{
     hub_ui::{muted_text, stamp},
     icons::{Icon, ui_icon},
     pages::feedback::{busy_label, copy_button, labeled_icon_button, with_text_tooltip},
-    ui::{Tone, button_secondary_state, filter_chip, inline_alert, status_badge},
+    ui::{Tone, button_secondary_state, filter_chip, inline_alert, status_badge, tone_fg},
     ui_layout::{
         action_group, chip_group, empty_state, error_state, loading_state, page_shell, table_panel,
         table_row, toolbar,
@@ -53,35 +53,25 @@ fn is_read<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error>
 }
 
 impl Event {
-    fn destination(&self) -> Option<(&'static str, &'static str)> {
+    fn presentation(&self) -> (&'static str, Option<(&'static str, &'static str)>) {
         if self.approval_id.is_some() || self.kind.starts_with("approval.") {
-            Some(("approvals", "审批中心"))
+            (
+                "core6_events_kind_approval",
+                Some(("approvals", "nav.approvals")),
+            )
         } else if self.connection_id.is_some() || self.kind.starts_with("connection.") {
-            Some(("connections", "服务账号"))
+            ("nav.connections", Some(("connections", "nav.connections")))
         } else if self.kind == "daily.report" {
-            Some(("resources", "资源中心"))
+            (
+                "servers_ui.tab_report",
+                Some(("resources", "nav.resources")),
+            )
         } else if self.kind.starts_with("backup.") {
-            Some(("backups", "备份中心"))
+            ("core6_kind_backup", Some(("backups", "nav.backups")))
         } else if self.bot_id.is_some() || self.run_id.is_some() || self.trigger_id.is_some() {
-            Some(("bots", "运维 Bot"))
+            ("nav.bots", Some(("bots", "nav.bots")))
         } else {
-            None
-        }
-    }
-
-    fn kind_badge(&self) -> (&'static str, Tone) {
-        if self.approval_id.is_some() || self.kind.starts_with("approval.") {
-            ("审批", Tone::Info)
-        } else if self.connection_id.is_some() || self.kind.starts_with("connection.") {
-            ("服务账号", Tone::Info)
-        } else if self.kind == "daily.report" {
-            ("运维日报", Tone::Info)
-        } else if self.kind.starts_with("backup.") {
-            ("备份", Tone::Info)
-        } else if self.bot_id.is_some() || self.run_id.is_some() || self.trigger_id.is_some() {
-            ("运维 Bot", Tone::Info)
-        } else {
-            ("系统", Tone::Muted)
+            ("nav.section_system", None)
         }
     }
 }
@@ -257,13 +247,13 @@ impl Inbox {
                             view()
                                 .px(px(4.0))
                                 .rounded(px(7.0))
-                                .bg(move || theme().primary)
+                                .bg(move || tone_fg(Tone::Warning).opacity(0.14))
                                 .child(
                                     text(move || match self.count.get() {
                                         100.. => "99+".to_string(),
                                         n => n.to_string(),
                                     })
-                                    .text_color(move || theme().primary_foreground)
+                                    .text_color(move || tone_fg(Tone::Warning))
                                     .text_size(px(11.0)),
                                 )
                         },
@@ -274,18 +264,20 @@ impl Inbox {
 
     fn row(self, item: &Event) -> View {
         let unread = !item.read;
-        let (label, tone) = match item.level.as_str() {
-            "error" => ("异常", Tone::Danger),
-            "warning" => ("需关注", Tone::Warning),
-            _ => ("消息", Tone::Info),
+        let (level, tone) = match item.level.as_str() {
+            "error" => ("servers_ui.status_error", Tone::Danger),
+            "warning" => ("core6_status_attention", Tone::Warning),
+            "info" => ("syslog.message", Tone::Info),
+            _ => ("servers_ui.status_unknown", Tone::Muted),
         };
-        let (kind_label, kind_tone) = item.kind_badge();
+        let (kind, destination) = item.presentation();
         let id = item.id;
         let mut heading = action_group()
-            .child(status_badge(kind_label, move || kind_tone))
-            .child(status_badge(label, move || tone));
+            .max_w_full()
+            .child(status_badge(t!(kind), || Tone::Info))
+            .child(status_badge(t!(level), move || tone));
         if unread {
-            heading = heading.child(status_badge("未读", || Tone::Warning));
+            heading = heading.child(status_badge(t!("core6_events_unread"), || Tone::Warning));
         }
         let mut actions = action_group()
             .child(copy_button(nsh_core::t!("core5_event_id"), move || {
@@ -294,15 +286,15 @@ impl Inbox {
         if unread {
             actions = actions.child(labeled_icon_button(
                 Icon::Check,
-                "标为已读".into(),
+                t!("core6_events_mark_read"),
                 || false,
                 move || self.pending.get(),
                 move || self.mark(Some(id)),
             ));
         }
-        if let Some((page, label)) = item.destination() {
+        if let Some((page, label)) = destination {
             actions = actions.child(button_secondary_state(
-                label,
+                t!(label),
                 || false,
                 move || crate::navigate(page),
             ));
@@ -331,33 +323,30 @@ impl Inbox {
 
     pub(crate) fn page(self) -> View {
         if !crate::hub_ui::permitted("bots.read") {
-            return page_shell(error_state("当前角色无权查看站内通知"));
+            return page_shell(error_state(t!("core6_events_denied")));
         }
         self.load(self.only_unread.get_untracked(), false);
         let busy = move || self.pending.get();
-        let tabs = dynamic(move || {
-            let unread = self.count.get();
-            chip_group()
-                .child(filter_chip(
-                    "全部".to_string(),
-                    move || !self.only_unread.get(),
-                    move || self.load(false, false),
-                ))
-                .child(filter_chip(
-                    format!("未读 {unread}"),
-                    move || self.only_unread.get(),
-                    move || self.load(true, false),
-                ))
-        });
+        let tabs = chip_group()
+            .child(filter_chip(
+                t!("ops.filter_all"),
+                move || !self.only_unread.get(),
+                move || self.load(false, false),
+            ))
+            .child(filter_chip(
+                t!("core6_events_unread_filter"),
+                move || self.only_unread.get(),
+                move || self.load(true, false),
+            ));
         let actions = action_group()
             .child(button_secondary_state(
-                "全部标为已读",
+                t!("core6_events_read_all"),
                 move || busy() || self.count.get() == 0 || self.items.with(Vec::is_empty),
                 move || self.mark(None),
             ))
             .child(labeled_icon_button(
                 Icon::Refresh,
-                "刷新通知".into(),
+                t!("core6_events_refresh"),
                 || false,
                 busy,
                 move || self.load(self.only_unread.get_untracked(), false),
@@ -368,7 +357,19 @@ impl Inbox {
                 .min_w(px(0.0))
                 .flex_col()
                 .gap(px(12.0))
-                .child(toolbar(tabs, actions))
+                .child(toolbar(
+                    action_group().max_w_full().child(tabs).child(status_badge(
+                        move || t!("core6_events_unread_count", count = self.count.get()),
+                        move || {
+                            if self.count.get() > 0 {
+                                Tone::Warning
+                            } else {
+                                Tone::Muted
+                            }
+                        },
+                    )),
+                    actions,
+                ))
                 .child(when(
                     move || busy() && !self.items.with(Vec::is_empty),
                     || status_badge(nsh_core::t!("infra4_processing"), || Tone::Info),
@@ -383,14 +384,14 @@ impl Inbox {
                     self.items.with(|items| {
                         if items.is_empty() {
                             if busy() {
-                                return loading_state("正在读取通知…");
+                                return loading_state(t!("core6_events_loading"));
                             }
                             if self.error.with(Option::is_some) {
                                 return view();
                             }
                             if self.only_unread.get() {
                                 return empty_state(
-                                    "没有未读通知",
+                                    t!("core6_events_unread_empty"),
                                     Some(nsh_core::t!("core3_events_unread_empty_desc")),
                                     Some(
                                         button_secondary_state(
@@ -403,7 +404,7 @@ impl Inbox {
                                 );
                             }
                             return empty_state(
-                                "暂无通知",
+                                t!("core6_events_empty"),
                                 Some(nsh_core::t!("core3_events_empty_desc")),
                                 Some(
                                     button_secondary_state(
@@ -423,7 +424,7 @@ impl Inbox {
                     move || {
                         button_secondary_state(
                             busy_label(
-                                "加载更早通知".into(),
+                                t!("core6_events_older"),
                                 nsh_core::t!("infra4_processing"),
                                 busy,
                             ),

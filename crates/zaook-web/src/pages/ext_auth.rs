@@ -325,11 +325,8 @@ impl Form {
 fn check(label: String, value: Signal<bool>, busy: Signal<bool>) -> impl IntoElement {
     checkbox()
         .checked(move || value.get())
-        .on_change(move |c: &bool| {
-            if !busy.get_untracked() {
-                value.set(*c)
-            }
-        })
+        .disabled(move || busy.get())
+        .on_change(move |c: &bool| value.set(*c))
         .flex_row()
         .items_center()
         .gap(px(8.0))
@@ -416,12 +413,7 @@ fn section_view(
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    text(title)
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
-                )
+                .child(status_badge(title, || Tone::Info))
                 .child(status_badge(
                     move || {
                         if s.enabled.get() {

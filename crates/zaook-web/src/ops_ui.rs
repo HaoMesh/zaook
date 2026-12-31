@@ -14,11 +14,12 @@ use crate::pages::feedback::{
     busy_label, copy_button, copyable_row, danger_confirm_button, with_text_tooltip,
 };
 use crate::ui::{
-    Tone, button_danger_outline, button_primary_state, button_secondary, button_secondary_state,
-    card, filter_chip as ui_filter_chip, inline_alert, mono_font, status_badge, text_field,
-    tone_fg,
+    Tone, button_danger_outline, button_secondary, button_secondary_state, card,
+    filter_chip as ui_filter_chip, inline_alert, mono_font, status_badge, text_field, tone_fg,
 };
-use crate::ui_layout::{empty_state, error_state, loading_state};
+use crate::ui_layout::{
+    action_group, chip_group, empty_state, error_state, loading_state, page_shell, toolbar,
+};
 
 // ---------------------------------------------------------------------------
 // API 数据类型
@@ -102,8 +103,6 @@ pub struct OkResult {
 pub struct UnitSaveResult {
     pub content: String,
     pub sha256: String,
-    #[allow(dead_code)]
-    pub backup_path: Option<String>,
     pub verified: bool,
     pub backups: Vec<String>,
 }
@@ -153,12 +152,10 @@ fn service_action_label(action: &str) -> String {
 impl ConfirmAction {
     fn title(&self) -> String {
         match self {
-            Self::ProcessSignal { signal, .. } => format!("终止进程（SIG{signal}）"),
-            Self::ServiceAction { action, .. } => {
-                format!("服务操作：{}", service_action_label(action))
-            }
-            Self::UnitSave { unit, .. } => format!("保存单元文件：{unit}"),
-            Self::UnitRollback { unit, .. } => format!("回滚单元文件：{unit}"),
+            Self::ProcessSignal { signal, .. } => t!("core6_ops_confirm_signal", signal = signal),
+            Self::ServiceAction { action, .. } => service_action_label(action),
+            Self::UnitSave { unit, .. } => t!("core6_ops_confirm_save", unit = unit),
+            Self::UnitRollback { unit, .. } => t!("core6_ops_confirm_rollback", unit = unit),
         }
     }
     fn detail(&self) -> String {
@@ -224,10 +221,12 @@ pub struct OpsInner {
     pub proc_sort: Signal<SharedString>,
     pub proc_error: Signal<Option<SharedString>>,
     pub proc_loaded: Signal<bool>,
+    proc_loading: Signal<bool>,
     // 端口
     pub ports: Signal<Vec<PortInfoData>>,
     pub port_error: Signal<Option<SharedString>>,
     pub port_loaded: Signal<bool>,
+    port_loading: Signal<bool>,
     pub port_pid_filter: Signal<Option<u32>>,
     // 服务
     pub svc_available: Signal<bool>,
@@ -236,6 +235,7 @@ pub struct OpsInner {
     pub svc_filter: Signal<SharedString>,
     pub svc_error: Signal<Option<SharedString>>,
     pub svc_loaded: Signal<bool>,
+    svc_loading: Signal<bool>,
     // 日志弹窗
     pub journal_unit: Signal<Option<SharedString>>,
     pub journal_text: Signal<String>,
@@ -281,9 +281,11 @@ impl OpsState {
                 proc_sort: signal(SharedString::from("cpu")),
                 proc_error: signal(None),
                 proc_loaded: signal(false),
+                proc_loading: signal(false),
                 ports: signal(Vec::<PortInfoData>::new()),
                 port_error: signal(None),
                 port_loaded: signal(false),
+                port_loading: signal(false),
                 port_pid_filter: signal(None),
                 svc_available: signal(true),
                 svc_reason: signal(None),
@@ -291,6 +293,7 @@ impl OpsState {
                 svc_filter: signal(SharedString::from("all")),
                 svc_error: signal(None),
                 svc_loaded: signal(false),
+                svc_loading: signal(false),
                 journal_unit: signal(None),
                 journal_text: signal(String::new()),
                 journal_error: signal(None),
@@ -310,6 +313,31 @@ impl OpsState {
             }),
         }
     }
+
+    fn loading(&self, tab: OpsTab) -> Signal<bool> {
+        match tab {
+            OpsTab::Processes => self.proc_loading,
+            OpsTab::Ports => self.port_loading,
+            OpsTab::Services => self.svc_loading,
+        }
+    }
+
+    fn load(&self, tab: OpsTab) {
+        let loading = self.loading(tab);
+        if loading.get_untracked() {
+            return;
+        }
+        loading.set(true);
+        let state = self.clone();
+        crate::spawn_root(self.owner, async move {
+            match tab {
+                OpsTab::Processes => load_procs(state).await,
+                OpsTab::Ports => load_ports(state).await,
+                OpsTab::Services => load_services(state).await,
+            }
+            loading.set(false);
+        });
+    }
 }
 
 impl Default for OpsState {
@@ -323,6 +351,7 @@ impl Default for OpsState {
 // ---------------------------------------------------------------------------
 
 async fn load_procs(st: OpsState) {
+    st.proc_error.set(None);
     let search = st.proc_search.get_untracked();
     let sort = st.proc_sort.get_untracked();
     let path = format!(
@@ -334,7 +363,6 @@ async fn load_procs(st: OpsState) {
         Ok(data) => {
             st.procs.set(data.items);
             st.proc_total.set(data.total as u32);
-            st.proc_error.set(None);
             st.proc_loaded.set(true);
         }
         Err(e) => st.proc_error.set(Some(SharedString::from(e))),
@@ -342,10 +370,10 @@ async fn load_procs(st: OpsState) {
 }
 
 async fn load_ports(st: OpsState) {
+    st.port_error.set(None);
     match crate::api_get_authed::<PortsData>("/api/v1/ports").await {
         Ok(data) => {
             st.ports.set(data.items);
-            st.port_error.set(None);
             st.port_loaded.set(true);
         }
         Err(e) => st.port_error.set(Some(SharedString::from(e))),
@@ -353,12 +381,12 @@ async fn load_ports(st: OpsState) {
 }
 
 async fn load_services(st: OpsState) {
+    st.svc_error.set(None);
     match crate::api_get_authed::<ServiceListData>("/api/v1/services").await {
         Ok(data) => {
             st.svc_available.set(data.available);
             st.svc_reason.set(data.reason.map(SharedString::from));
             st.svc_items.set(data.items);
-            st.svc_error.set(None);
             st.svc_loaded.set(true);
         }
         Err(e) => st.svc_error.set(Some(SharedString::from(e))),
@@ -610,10 +638,14 @@ fn open_unit_editor(st: OpsState, unit: String) {
                 st.unit_data.set(Some(data));
             }
             Err(e) => {
-                st.toast.set(Some(SharedString::from(format!(
-                    "{}：{e}",
-                    nsh_core::t!("ops.failed")
-                ))));
+                st.toast.set(Some(
+                    t!(
+                        "core6_ops_action_error",
+                        label = t!("ops.failed"),
+                        error = e
+                    )
+                    .into(),
+                ));
             }
         }
     });
@@ -651,7 +683,7 @@ async fn run_confirm(st: OpsState, action: ConfirmAction) {
                 &body,
             )
             .await
-            .map(|_| format!("已向进程 {pid} 发送 SIG{signal}"))
+            .map(|_| t!("core6_ops_signal_sent", pid = pid, signal = signal))
         }
         ConfirmAction::ServiceAction { unit, action } => {
             let body = serde_json::json!({ "action": action, "confirm": true });
@@ -660,7 +692,13 @@ async fn run_confirm(st: OpsState, action: ConfirmAction) {
                 &body,
             )
             .await
-            .map(|_| format!("{unit}：{action} 已执行"))
+            .map(|_| {
+                t!(
+                    "core6_ops_service_done",
+                    unit = unit,
+                    action = service_action_label(action)
+                )
+            })
         }
         ConfirmAction::UnitSave { unit, sha256 } => {
             let content = st.unit_draft.get_untracked();
@@ -681,11 +719,14 @@ async fn run_confirm(st: OpsState, action: ConfirmAction) {
                     st.unit_data.set(Some(cur));
                 }
                 st.unit_preview_diff.set(false);
-                if res.verified {
-                    format!("{unit} 已保存并通过 systemd-analyze 校验")
-                } else {
-                    format!("{unit} 已保存（当前环境无 systemd-analyze，未执行校验）")
-                }
+                t!(
+                    if res.verified {
+                        "core6_ops_unit_saved_verified"
+                    } else {
+                        "core6_ops_unit_saved_unverified"
+                    },
+                    unit = unit
+                )
             })
         }
         ConfirmAction::UnitRollback { unit, backup } => {
@@ -711,7 +752,7 @@ async fn run_confirm(st: OpsState, action: ConfirmAction) {
                         st.unit_data.set(Some(cur));
                     }
                 }
-                format!("{unit} 已回滚到所选备份")
+                t!("core6_ops_unit_rolled_back", unit = unit)
             })
         }
     };
@@ -723,18 +764,7 @@ async fn run_confirm(st: OpsState, action: ConfirmAction) {
             match action {
                 ConfirmAction::ProcessSignal { .. } | ConfirmAction::ServiceAction { .. } => {
                     st.toast.set(Some(message));
-                    let tab = st.tab.get_untracked();
-                    match tab {
-                        OpsTab::Processes => {
-                            spawn(load_procs(st.clone()));
-                        }
-                        OpsTab::Ports => {
-                            spawn(load_ports(st.clone()));
-                        }
-                        OpsTab::Services => {
-                            spawn(load_services(st.clone()));
-                        }
-                    }
+                    st.load(st.tab.get_untracked());
                 }
                 ConfirmAction::UnitSave { .. } | ConfirmAction::UnitRollback { .. } => {
                     st.unit_notice.set(Some(message))
@@ -744,17 +774,7 @@ async fn run_confirm(st: OpsState, action: ConfirmAction) {
         Err(e) => {
             st.confirm_error.set(Some(e.into()));
             // 刷新当前列表，避免界面停留在过期数据上
-            match st.tab.get_untracked() {
-                OpsTab::Processes => {
-                    spawn(load_procs(st.clone()));
-                }
-                OpsTab::Ports => {
-                    spawn(load_ports(st.clone()));
-                }
-                OpsTab::Services => {
-                    spawn(load_services(st.clone()));
-                }
-            };
+            st.load(st.tab.get_untracked());
         }
     }
 }
@@ -768,7 +788,7 @@ fn line_diff(old: &str, new: &str) -> Vec<String> {
     let b: Vec<&str> = new.lines().collect();
     let (n, m) = (a.len(), b.len());
     if n * m > 4_000_000 {
-        return vec!["（内容过大，跳过 diff 预览）".to_string()];
+        return vec![t!("core6_ops_diff_too_large")];
     }
     let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
@@ -805,7 +825,7 @@ fn line_diff(old: &str, new: &str) -> Vec<String> {
     }
     if out.len() > 400 {
         out.truncate(400);
-        out.push("…（预览截断）".to_string());
+        out.push(t!("core6_ops_diff_truncated"));
     }
     out
 }
@@ -813,65 +833,6 @@ fn line_diff(old: &str, new: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // 页面：服务（进程 / 端口 / 服务 三标签）
 // ---------------------------------------------------------------------------
-
-fn tab_button(
-    label: String,
-    tab: OpsTab,
-    state: OpsState,
-    on_select: impl Fn() + 'static,
-) -> impl IntoElement {
-    let tab_sig = state.tab;
-    button()
-        .h(px(32.0))
-        .px(px(14.0))
-        .flex_row()
-        .items_center()
-        .rounded(px(8.0))
-        .bg(move || {
-            if tab_sig.get() == tab {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .border_1()
-        .border_color(move || {
-            if tab_sig.get() == tab {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .on_press(on_select)
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if tab_sig.get() == tab {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-}
-
-/// 页内工具栏行：页面标题与副标题由顶栏统一展示，页内不再重复。
-fn page_header(
-    _title_key: &'static str,
-    _subtitle_key: &'static str,
-    right: impl IntoElement,
-) -> View {
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.0))
-        .child(right)
-}
 
 fn cell(value: impl Fn() -> String + Copy + 'static, width: f32, mono: bool) -> impl IntoElement {
     text(value)
@@ -923,8 +884,10 @@ fn sort_chip(key: &'static str, label: String, state: OpsState) -> impl IntoElem
         label,
         move || sig.get().as_ref() == key,
         move || {
-            state.proc_sort.set(SharedString::from(key));
-            spawn(load_procs(state.clone()));
+            if !state.proc_loading.get_untracked() {
+                state.proc_sort.set(SharedString::from(key));
+                state.load(OpsTab::Processes);
+            }
         },
     )
 }
@@ -946,6 +909,8 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
     let total = state.proc_total;
     let error = state.proc_error;
     let loaded = state.proc_loaded;
+    let loading = state.proc_loading;
+    let busy = state.busy;
     let search_sig = state.proc_search;
 
     let state_rows = state.clone();
@@ -1014,7 +979,7 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                             let pid = item.get().pid;
                             st_ports.tab.set(OpsTab::Ports);
                             st_ports.port_pid_filter.set(Some(pid));
-                            spawn(load_ports(st_ports.clone()));
+                            st_ports.load(OpsTab::Ports);
                         })
                         .child(
                             text(nsh_core::t!("ops.view_ports"))
@@ -1022,35 +987,22 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                                 .text_color(move || theme().foreground),
                         ),
                 )
-                .child(
-                    button()
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .flex_row()
-                        .items_center()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(move || theme().destructive.opacity(0.4))
-                        .bg(move || theme().destructive.opacity(0.08))
-                        .on_press(move || {
-                            let p = item.get();
-                            st_kill.confirm.set(Some(ConfirmAction::ProcessSignal {
-                                pid: p.pid,
-                                name: p.name,
-                                start_ticks: p.start_ticks,
-                                signal: "TERM".to_string(),
-                            }));
-                        })
-                        .child(
-                            text(nsh_core::t!("ops.terminate"))
-                                .text_size(px(11.0))
-                                .text_color(move || theme().destructive),
-                        ),
-                )
+                .child(button_danger_outline(
+                    t!("ops.terminate"),
+                    move || busy.get() || loading.get(),
+                    move || {
+                        let p = item.get();
+                        st_kill.confirm.set(Some(ConfirmAction::ProcessSignal {
+                            pid: p.pid,
+                            name: p.name,
+                            start_ticks: p.start_ticks,
+                            signal: "TERM".to_string(),
+                        }));
+                    },
+                ))
         },
     );
 
-    let st_refresh = state.clone();
     view().w_full().flex_col().gap(px(12.0)).child(
         card()
             .child(
@@ -1060,28 +1012,33 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
-                    .child(view().flex_1().min_w(px(160.0)).child(text_field(
-                        nsh_core::t!("ops.proc_search_placeholder"),
-                        search_sig,
-                        {
-                            let st_ch = st_search.clone();
-                            move |value| {
-                                st_ch.proc_search.set(value);
-                            }
+                    .child(
+                        view().flex_1().min_w(px(160.0)).max_w_full().child(
+                            text_field(
+                                t!("ops.proc_search_placeholder"),
+                                search_sig,
+                                move |value| search_sig.set(value),
+                            )
+                            .readonly(move || loading.get())
+                            .on_submit({
+                                let state = st_search.clone();
+                                move |_: &str| state.load(OpsTab::Processes)
+                            }),
+                        ),
+                    )
+                    .child(button_secondary_state(
+                        t!("ops.search"),
+                        move || loading.get(),
+                        move || st_search.load(OpsTab::Processes),
+                    ))
+                    .child(button_secondary_state(
+                        t!("ops.clear"),
+                        move || loading.get(),
+                        move || {
+                            st_clear.proc_search.set(String::new());
+                            st_clear.load(OpsTab::Processes);
                         },
-                    )))
-                    .child(small_button(nsh_core::t!("ops.search"), move || {
-                        let s = st_search.clone();
-                        spawn(load_procs(s));
-                    }))
-                    .child(small_button(nsh_core::t!("ops.clear"), move || {
-                        st_clear.proc_search.set(String::new());
-                        spawn(load_procs(st_clear.clone()));
-                    }))
-                    .child(small_button(nsh_core::t!("common.refresh"), move || {
-                        let s = st_refresh.clone();
-                        spawn(load_procs(s));
-                    }))
+                    ))
                     .child(sort_chip(
                         "cpu",
                         nsh_core::t!("ops.sort_cpu"),
@@ -1157,11 +1114,16 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                 ),
             )
             .child(when(
-                move || !loaded.get() && procs.with(Vec::is_empty) && error.get().is_none(),
+                move || loading.get() && procs.with(Vec::is_empty),
                 move || loading_state(nsh_core::t!("core3_ops_loading_processes")),
             ))
             .child(when(
-                move || loaded.get() && procs.with(Vec::is_empty),
+                move || {
+                    loaded.get()
+                        && !loading.get()
+                        && procs.with(Vec::is_empty)
+                        && error.with(Option::is_none)
+                },
                 move || {
                     let label_state = st_empty.clone();
                     let press_state = st_empty.clone();
@@ -1180,7 +1142,7 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                                         nsh_core::t!("common.refresh")
                                     }
                                 },
-                                || false,
+                                move || loading.get(),
                                 move || {
                                     if !press_state
                                         .proc_search
@@ -1188,7 +1150,7 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                                     {
                                         press_state.proc_search.set(String::new());
                                     }
-                                    spawn(load_procs(press_state.clone()));
+                                    press_state.load(OpsTab::Processes);
                                 },
                             )
                             .into_element(),
@@ -1200,12 +1162,13 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
 }
 
 fn ports_panel(state: OpsState) -> impl IntoElement {
-    let st_refresh = state.clone();
     let st_clear = state.clone();
     let st_empty = state.clone();
     let ports = state.ports;
     let error = state.port_error;
     let loaded = state.port_loaded;
+    let loading = state.port_loading;
+    let proc_loading = state.proc_loading;
     let filter_pid = state.port_pid_filter;
 
     let rows = each(
@@ -1281,11 +1244,13 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                             .rounded(px(6.0))
                             .border_1()
                             .border_color(move || theme().border)
+                            .disabled(move || proc_loading.get())
+                            .disabled_style(|s| s.opacity(0.5))
                             .on_press(move || {
                                 if let Some(pid) = item.get().pid {
                                     st_jump_in.tab.set(OpsTab::Processes);
                                     st_jump_in.proc_search.set(pid.to_string());
-                                    spawn(load_procs(st_jump_in.clone()));
+                                    st_jump_in.load(OpsTab::Processes);
                                 }
                             })
                             .child(
@@ -1322,16 +1287,16 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                         move || filter_pid.get().is_some(),
                         move || {
                             let st_cl = st_clear.clone();
-                            small_button(nsh_core::t!("ops.clear_filter"), move || {
-                                st_cl.port_pid_filter.set(None);
-                                spawn(load_ports(st_cl.clone()));
-                            })
+                            button_secondary_state(
+                                t!("ops.clear_filter"),
+                                move || loading.get(),
+                                move || {
+                                    st_cl.port_pid_filter.set(None);
+                                    st_cl.load(OpsTab::Ports);
+                                },
+                            )
                         },
-                    ))
-                    .child(small_button(nsh_core::t!("common.refresh"), move || {
-                        let s = st_refresh.clone();
-                        spawn(load_ports(s));
-                    })),
+                    )),
             )
             .child(when(
                 move || error.get().is_some(),
@@ -1371,11 +1336,16 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                 ),
             )
             .child(when(
-                move || !loaded.get() && ports.with(Vec::is_empty) && error.get().is_none(),
+                move || loading.get() && ports.with(Vec::is_empty),
                 move || loading_state(nsh_core::t!("core3_ops_loading_ports")),
             ))
             .child(when(
-                move || loaded.get() && ports.with(Vec::is_empty),
+                move || {
+                    loaded.get()
+                        && !loading.get()
+                        && ports.with(Vec::is_empty)
+                        && error.with(Option::is_none)
+                },
                 move || {
                     let label_state = st_empty.clone();
                     let press_state = st_empty.clone();
@@ -1391,12 +1361,12 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                                         nsh_core::t!("common.refresh")
                                     }
                                 },
-                                || false,
+                                move || loading.get(),
                                 move || {
                                     if press_state.port_pid_filter.get_untracked().is_some() {
                                         press_state.port_pid_filter.set(None);
                                     }
-                                    spawn(load_ports(press_state.clone()));
+                                    press_state.load(OpsTab::Ports);
                                 },
                             )
                             .into_element(),
@@ -1411,9 +1381,9 @@ fn process_state_tone(state: &str) -> Tone {
     match state {
         "running" => Tone::Success,
         "sleeping" | "idle" => Tone::Muted,
-        "disk-sleep" | "stopped" | "zombie" => Tone::Warning,
-        "dead" => Tone::Danger,
-        _ => Tone::Info,
+        "disk-sleep" | "stopped" => Tone::Warning,
+        "dead" | "zombie" => Tone::Danger,
+        _ => Tone::Muted,
     }
 }
 
@@ -1456,7 +1426,6 @@ fn tier_for_state(active: &str) -> Tone {
 }
 
 fn services_panel(state: OpsState) -> impl IntoElement {
-    let st_refresh = state.clone();
     let st_alert = state.clone();
     let st_empty_services = state.clone();
     let st_empty_filtered = state.clone();
@@ -1467,7 +1436,10 @@ fn services_panel(state: OpsState) -> impl IntoElement {
     let error = state.svc_error;
     let filter = state.svc_filter;
     let loaded = state.svc_loaded;
+    let loading = state.svc_loading;
     let unit_loading = state.unit_loading;
+    let busy = state.busy;
+    let action_disabled = move || busy.get() || loading.get();
 
     let state_svc_rows = state.clone();
     let rows = each(
@@ -1524,7 +1496,7 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                     move || item.get().active == "active",
                     move || {
                         let st_in = st_act.clone();
-                        small_button(nsh_core::t!("ops.svc_stop"), move || {
+                        button_danger_outline(t!("ops.svc_stop"), action_disabled, move || {
                             let unit = item.get().unit;
                             st_in.confirm.set(Some(ConfirmAction::ServiceAction {
                                 unit,
@@ -1537,7 +1509,7 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                     move || item.get().active != "active",
                     move || {
                         let st_in = st_act2.clone();
-                        small_button(nsh_core::t!("ops.svc_start"), move || {
+                        button_secondary_state(t!("ops.svc_start"), action_disabled, move || {
                             let unit = item.get().unit;
                             st_in.confirm.set(Some(ConfirmAction::ServiceAction {
                                 unit,
@@ -1546,13 +1518,17 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                         })
                     },
                 ))
-                .child(small_button(nsh_core::t!("ops.svc_restart"), move || {
-                    let unit = item.get().unit;
-                    st_act3.confirm.set(Some(ConfirmAction::ServiceAction {
-                        unit,
-                        action: "restart".to_string(),
-                    }));
-                }))
+                .child(button_danger_outline(
+                    t!("ops.svc_restart"),
+                    action_disabled,
+                    move || {
+                        let unit = item.get().unit;
+                        st_act3.confirm.set(Some(ConfirmAction::ServiceAction {
+                            unit,
+                            action: "restart".to_string(),
+                        }));
+                    },
+                ))
         },
     );
 
@@ -1561,7 +1537,7 @@ fn services_panel(state: OpsState) -> impl IntoElement {
         .flex_col()
         .gap(px(12.0))
         .child(when(
-            move || !available.get(),
+            move || !available.get() && !loading.get(),
             move || {
                 let st = st_alert.clone();
                 card()
@@ -1569,17 +1545,14 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                         move || reason.get().map(|r| r.to_string()).unwrap_or_default(),
                         || Tone::Warning,
                     ))
-                    .child(view().flex_row().gap(px(8.0)).child(small_button(
-                        nsh_core::t!("common.retry"),
-                        move || {
-                            let s = st.clone();
-                            spawn(load_services(s));
-                        },
+                    .child(action_group().child(button_secondary_state(
+                        t!("common.retry"),
+                        move || loading.get(),
+                        move || st.load(OpsTab::Services),
                     )))
             },
         ))
         .child({
-            let _ = available;
             card()
                 .child(
                     view()
@@ -1658,11 +1631,7 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                             "stopped",
                             nsh_core::t!("ops.filter_stopped"),
                             filter,
-                        ))
-                        .child(small_button(nsh_core::t!("common.refresh"), move || {
-                            let s = st_refresh.clone();
-                            spawn(load_services(s));
-                        })),
+                        )),
                 )
                 .child(when(
                     move || error.get().is_some(),
@@ -1700,11 +1669,17 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                     ),
                 )
                 .child(when(
-                    move || !loaded.get() && items.with(Vec::is_empty) && error.get().is_none(),
+                    move || loading.get() && items.with(Vec::is_empty),
                     move || loading_state(nsh_core::t!("core3_ops_loading_services")),
                 ))
                 .child(when(
-                    move || loaded.get() && items.with(Vec::is_empty),
+                    move || {
+                        loaded.get()
+                            && !loading.get()
+                            && available.get()
+                            && items.with(Vec::is_empty)
+                            && error.with(Option::is_none)
+                    },
                     move || {
                         let press_state = st_empty_services.clone();
                         empty_state(
@@ -1713,10 +1688,8 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                             Some(
                                 button_secondary_state(
                                     nsh_core::t!("common.refresh"),
-                                    || false,
-                                    move || {
-                                        spawn(load_services(press_state.clone()));
-                                    },
+                                    move || loading.get(),
+                                    move || press_state.load(OpsTab::Services),
                                 )
                                 .into_element(),
                             ),
@@ -1726,6 +1699,8 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                 .child(when(
                     move || {
                         loaded.get()
+                            && !loading.get()
+                            && error.with(Option::is_none)
                             && !items.with(Vec::is_empty)
                             && !items.with(|list| {
                                 let f = filter.get();
@@ -1752,111 +1727,58 @@ fn services_panel(state: OpsState) -> impl IntoElement {
         })
 }
 
-pub fn services_page(state: OpsState, wide: Memo<bool>) -> impl IntoElement {
-    let _ = wide;
-    let st_tab_p = state.clone();
-    let st_tab_ports = state.clone();
-    let st_tab_svc = state.clone();
-    let st_refresh = state.clone();
-    let st_w_proc = state.clone();
-    let st_w_ports = state.clone();
-    let st_w_svc = state.clone();
+pub fn services_page(state: OpsState, _wide: Memo<bool>) -> impl IntoElement {
     let tab = state.tab;
-    // This component is mounted for #/services; do not show the legacy
-    // processes tab inherited from shared OpsState.
-    if tab.get_untracked() != OpsTab::Services {
-        tab.set(OpsTab::Services);
+    tab.set(OpsTab::Services);
+    if !state.svc_loaded.get_untracked() {
+        state.load(OpsTab::Services);
     }
-
-    // 进入页面时按当前标签加载一次
-    match tab.get_untracked() {
-        OpsTab::Processes => {
-            if !state.proc_loaded.get_untracked() {
-                spawn(load_procs(state.clone()));
-            }
-        }
-        OpsTab::Ports => {
-            if !state.port_loaded.get_untracked() {
-                spawn(load_ports(state.clone()));
-            }
-        }
-        OpsTab::Services => {
-            if !state.svc_loaded.get_untracked() {
-                spawn(load_services(state.clone()));
-            }
-        }
-    }
-
-    crate::ui_layout::page_shell(
+    let loading = computed({
+        let state = state.clone();
+        move || state.loading(tab.get()).get()
+    });
+    let tabs = chip_group().children(
+        [
+            (OpsTab::Processes, "ops.tab_processes"),
+            (OpsTab::Ports, "ops.tab_ports"),
+            (OpsTab::Services, "ops.tab_services"),
+        ]
+        .map(|(target, key)| {
+            let state = state.clone();
+            ui_filter_chip(
+                t!(key),
+                move || tab.get() == target,
+                move || {
+                    tab.set(target);
+                    if target != OpsTab::Processes || !state.proc_loaded.get_untracked() {
+                        state.load(target);
+                    }
+                },
+            )
+        }),
+    );
+    let refresh = state.clone();
+    page_shell(
         view()
             .w_full()
             .min_w(px(0.0))
             .flex_col()
             .gap(px(12.0))
-            .child(page_header(
-                "pages.services.title",
-                "pages.services.subtitle",
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(tab_button(
-                        nsh_core::t!("ops.tab_processes"),
-                        OpsTab::Processes,
-                        state.clone(),
-                        move || {
-                            st_tab_p.tab.set(OpsTab::Processes);
-                            if !st_tab_p.proc_loaded.get_untracked() {
-                                spawn(load_procs(st_tab_p.clone()));
-                            }
-                        },
-                    ))
-                    .child(tab_button(
-                        nsh_core::t!("ops.tab_ports"),
-                        OpsTab::Ports,
-                        state.clone(),
-                        move || {
-                            st_tab_ports.tab.set(OpsTab::Ports);
-                            spawn(load_ports(st_tab_ports.clone()));
-                        },
-                    ))
-                    .child(tab_button(
-                        nsh_core::t!("ops.tab_services"),
-                        OpsTab::Services,
-                        state.clone(),
-                        move || {
-                            st_tab_svc.tab.set(OpsTab::Services);
-                            spawn(load_services(st_tab_svc.clone()));
-                        },
-                    ))
-                    .child(small_button(nsh_core::t!("common.refresh"), move || {
-                        let s = st_refresh.clone();
-                        match s.tab.get_untracked() {
-                            OpsTab::Processes => {
-                                spawn(load_procs(s));
-                            }
-                            OpsTab::Ports => {
-                                spawn(load_ports(s));
-                            }
-                            OpsTab::Services => {
-                                spawn(load_services(s));
-                            }
-                        }
-                    })),
+            .child(toolbar(
+                tabs,
+                action_group().child(button_secondary_state(
+                    busy_label(t!("common.refresh"), t!("core5_refreshing"), move || {
+                        loading.get()
+                    }),
+                    move || loading.get(),
+                    move || refresh.load(tab.get_untracked()),
+                )),
             ))
-            .child(when(
-                move || tab.get() == OpsTab::Processes,
-                move || processes_panel(st_w_proc.clone()),
-            ))
-            .child(when(
-                move || tab.get() == OpsTab::Ports,
-                move || ports_panel(st_w_ports.clone()),
-            ))
-            .child(when(
-                move || tab.get() == OpsTab::Services,
-                move || services_panel(st_w_svc.clone()),
-            )),
+            .child(dynamic(move || match tab.get() {
+                OpsTab::Processes => processes_panel(state.clone()).into_element(),
+                OpsTab::Ports => ports_panel(state.clone()).into_element(),
+                OpsTab::Services => services_panel(state.clone()).into_element(),
+            })),
     )
 }
 
@@ -2207,6 +2129,11 @@ pub fn ops_overlays(state: OpsState) -> View {
                                 .line_numbers(true)
                                 .soft_wrap(false)
                                 .value(move || SharedString::from(draft_ed.get()))
+                                .read_only(move || {
+                                    busy.get()
+                                        || !unit_open
+                                            .with(|unit| unit.as_ref().is_some_and(|u| u.editable))
+                                })
                                 .on_change(move |value: &SharedString| {
                                     draft_ed.set(value.to_string());
                                 }),
@@ -2221,9 +2148,7 @@ pub fn ops_overlays(state: OpsState) -> View {
                 .gap(px(8.0))
                 .child(dynamic(move || match unit_open.get() {
                     Some(u) if !u.editable => {
-                        Some(status_badge(nsh_core::t!("ops.unit_readonly_hint"), || {
-                            Tone::Warning
-                        }))
+                        Some(status_badge(t!("ops.unit_readonly_hint"), || Tone::Info))
                     }
                     Some(u) if !u.backups.is_empty() => Some(status_badge(
                         nsh_core::t!("ops.unit_backups", n = u.backups.len()),
@@ -2267,7 +2192,7 @@ pub fn ops_overlays(state: OpsState) -> View {
                         .child(button_secondary(nsh_core::t!("ops.close"), move || {
                             s_close.unit_data.set(None);
                         }))
-                        .child(button_primary_state(
+                        .child(button_danger_outline(
                             nsh_core::t!("ops.unit_save"),
                             move || {
                                 busy.get()

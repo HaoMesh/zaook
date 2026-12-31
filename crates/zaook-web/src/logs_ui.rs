@@ -6,8 +6,8 @@ use crate::{
     modules_ui::ModulesState,
     pages::{AuditPageState, audit_logs_page},
     syslog_ui,
-    ui::{button_secondary_state, filter_chip},
-    ui_layout::{chip_group, empty_state},
+    ui::{Tone, button_secondary_state, filter_chip, status_badge},
+    ui_layout::{PAGE_PAD_X, PAGE_PAD_Y, action_group, chip_group, empty_state},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -83,29 +83,54 @@ pub fn logs_page(
         .flex_col()
         .bg(move || theme().background)
         .child(
-            view().w_full().px(px(16.0)).pt(px(12.0)).child(
-                chip_group()
-                    .child(when(
-                        move || syslog_enabled.get(),
-                        move || {
-                            filter_chip(
-                                nsh_core::t!("nav.syslog"),
-                                move || tab.get() == Some(LogTab::System),
-                                move || requested.set(LogTab::System),
-                            )
-                        },
-                    ))
-                    .child(when(
-                        move || can_audit.get(),
-                        move || {
-                            filter_chip(
-                                nsh_core::t!("nav.audit_logs"),
-                                move || tab.get() == Some(LogTab::Audit),
-                                move || requested.set(LogTab::Audit),
-                            )
-                        },
-                    )),
-            ),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .px(px(PAGE_PAD_X))
+                .pt(px(PAGE_PAD_Y))
+                .child(
+                    action_group()
+                        .max_w_full()
+                        .child(
+                            chip_group()
+                                .child(when(
+                                    move || syslog_enabled.get(),
+                                    move || {
+                                        filter_chip(
+                                            t!("nav.syslog"),
+                                            move || tab.get() == Some(LogTab::System),
+                                            move || requested.set(LogTab::System),
+                                        )
+                                    },
+                                ))
+                                .child(when(
+                                    move || can_audit.get(),
+                                    move || {
+                                        filter_chip(
+                                            t!("nav.audit_logs"),
+                                            move || tab.get() == Some(LogTab::Audit),
+                                            move || requested.set(LogTab::Audit),
+                                        )
+                                    },
+                                )),
+                        )
+                        .child(status_badge(
+                            move || {
+                                t!(
+                                    "core6_log_views",
+                                    count =
+                                        u8::from(syslog_enabled.get()) + u8::from(can_audit.get())
+                                )
+                            },
+                            move || {
+                                if tab.get().is_some() {
+                                    Tone::Info
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        )),
+                ),
         )
         .child(body)
 }
