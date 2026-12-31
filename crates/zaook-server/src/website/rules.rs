@@ -179,6 +179,58 @@ pub struct Access {
     pub deny: Vec<String>,
 }
 
+/// Built-in lightweight WAF baseline; rendered as fixed Nginx rules without
+/// any user-supplied pattern injection.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Waf {
+    pub enabled: bool,
+    /// `normal` or `strict`.
+    pub level: String,
+    pub block_scanners: bool,
+    /// Maximum query string length; 0 disables the check.
+    pub max_query_len: u16,
+    /// `large_client_header_buffers 4 <N>k`; 0 keeps the Nginx default.
+    pub max_header_kb: u16,
+}
+
+impl Default for Waf {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            level: "normal".into(),
+            block_scanners: false,
+            max_query_len: 0,
+            max_header_kb: 0,
+        }
+    }
+}
+
+/// Standard security response headers; switches only apply while enabled.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SecHeaders {
+    pub enabled: bool,
+    pub nosniff: bool,
+    pub frame: bool,
+    pub referrer: bool,
+    pub permissions: bool,
+    pub csp: bool,
+}
+
+impl Default for SecHeaders {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            nosniff: true,
+            frame: true,
+            referrer: true,
+            permissions: true,
+            csp: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
@@ -222,6 +274,12 @@ pub struct Settings {
     /// Structured IP allow/deny access rules; empty means no directives.
     #[serde(default)]
     pub access: Access,
+    /// Built-in WAF baseline.
+    #[serde(default)]
+    pub waf: Waf,
+    /// Security response headers.
+    #[serde(default)]
+    pub security_headers: SecHeaders,
 }
 
 impl Default for Settings {
@@ -247,6 +305,8 @@ impl Default for Settings {
             app: App::default(),
             auth: Auth::default(),
             access: Access::default(),
+            waf: Waf::default(),
+            security_headers: SecHeaders::default(),
         }
     }
 }
@@ -514,6 +574,32 @@ impl Settings {
         }
         normalize_access(&mut self.access.allow)?;
         normalize_access(&mut self.access.deny)?;
+        if self.waf.enabled {
+            self.waf.level = self.waf.level.trim().to_string();
+            if !matches!(self.waf.level.as_str(), "normal" | "strict") {
+                return Err(invalid(
+                    "website_waf_level",
+                    "WAF 级别仅支持 normal 或 strict",
+                ));
+            }
+            if self.waf.max_query_len != 0 && !(64..=8192).contains(&self.waf.max_query_len) {
+                return Err(invalid(
+                    "website_waf_query_len",
+                    "查询串长度上限需为 0（不限制）或 64-8192",
+                ));
+            }
+            if self.waf.max_header_kb != 0 && !(4..=64).contains(&self.waf.max_header_kb) {
+                return Err(invalid(
+                    "website_waf_header_kb",
+                    "请求头缓冲区需为 0（不额外设置）或 4-64 KiB",
+                ));
+            }
+        } else {
+            self.waf = Waf::default();
+        }
+        if !self.security_headers.enabled {
+            self.security_headers = SecHeaders::default();
+        }
         Ok(())
     }
 }
@@ -534,6 +620,59 @@ fn proxy(out: &mut String, target: &str, host: &str, websocket: bool) {
 fn snippet(out: &mut String, code: &str, indent: &str) {
     for line in code.lines().map(str::trim).filter(|s| !s.is_empty()) {
         writeln!(out, "{indent}{line}").unwrap();
+    }
+}
+
+/// Built-in WAF baseline and security response headers. All rules are fixed
+/// strings; no user input is interpolated except validated numeric limits.
+fn render_protection(out: &mut String, waf: &Waf, headers: &SecHeaders) {
+    if waf.enabled {
+        out.push_str("    server_tokens off;\n");
+        out.push_str("    if ($request_uri ~* \"(\\.\\./|\\.%2e|%2e%2e|/etc/passwd|/proc/self)\") { return 403; }\n");
+        out.push_str("    if ($query_string ~* \"(union[\\+]?select|sleep\\(|benchmark\\(|<script|javascript:|into[\\+]?outfile)\") { return 403; }\n");
+        if waf.level == "strict" {
+            out.push_str("    if ($request_method !~ ^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$) { return 405; }\n");
+        }
+        if waf.block_scanners {
+            out.push_str("    if ($http_user_agent ~* \"(sqlmap|nikto|masscan|acunetix|nessus|nmap|wpscan|dirbuster|gobuster|hydra)\") { return 403; }\n");
+        }
+        if waf.max_query_len > 0 {
+            writeln!(
+                out,
+                "    if ($query_string ~ \".{{{}}}\") {{ return 414; }}",
+                waf.max_query_len
+            )
+            .unwrap();
+        }
+        if waf.max_header_kb > 0 {
+            writeln!(
+                out,
+                "    large_client_header_buffers 4 {}k;",
+                waf.max_header_kb
+            )
+            .unwrap();
+        }
+    }
+    if headers.enabled {
+        if headers.nosniff {
+            out.push_str("    add_header X-Content-Type-Options \"nosniff\" always;\n");
+        }
+        if headers.frame {
+            out.push_str("    add_header X-Frame-Options \"SAMEORIGIN\" always;\n");
+        }
+        if headers.referrer {
+            out.push_str(
+                "    add_header Referrer-Policy \"strict-origin-when-cross-origin\" always;\n",
+            );
+        }
+        if headers.permissions {
+            out.push_str(
+                "    add_header Permissions-Policy \"camera=(), microphone=(), geolocation=()\" always;\n",
+            );
+        }
+        if headers.csp {
+            out.push_str("    add_header Content-Security-Policy \"default-src 'self' 'unsafe-inline' 'unsafe-eval' data: https:;\" always;\n");
+        }
     }
 }
 
@@ -562,6 +701,7 @@ pub(super) fn render(out: &mut String, site: &Website, htpasswd_dir: &Path) {
             out.push_str("    allow all;\n");
         }
     }
+    render_protection(out, &s.waf, &s.security_headers);
     if s.access_log {
         writeln!(
             out,

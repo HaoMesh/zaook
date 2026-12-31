@@ -54,6 +54,53 @@ pub(crate) struct AccessCfg {
     pub(super) deny: Vec<String>,
 }
 
+/// Built-in WAF baseline; the server normalizes values while disabled.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default)]
+pub(crate) struct WafCfg {
+    pub(super) enabled: bool,
+    pub(super) level: String,
+    pub(super) block_scanners: bool,
+    pub(super) max_query_len: u16,
+    pub(super) max_header_kb: u16,
+}
+
+impl Default for WafCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            level: "normal".into(),
+            block_scanners: false,
+            max_query_len: 0,
+            max_header_kb: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default)]
+pub(crate) struct SecHeadersCfg {
+    pub(super) enabled: bool,
+    pub(super) nosniff: bool,
+    pub(super) frame: bool,
+    pub(super) referrer: bool,
+    pub(super) permissions: bool,
+    pub(super) csp: bool,
+}
+
+impl Default for SecHeadersCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            nosniff: true,
+            frame: true,
+            referrer: true,
+            permissions: true,
+            csp: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct Settings {
     #[serde(default)]
@@ -96,6 +143,10 @@ pub(crate) struct Settings {
     pub(super) auth: AuthCfg,
     #[serde(default)]
     pub(super) access: AccessCfg,
+    #[serde(default)]
+    pub(super) waf: WafCfg,
+    #[serde(default)]
+    pub(super) security_headers: SecHeadersCfg,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -193,6 +244,17 @@ pub(super) struct Draft {
     pub(super) auth_has_hash: Signal<bool>,
     pub(super) access_allow: Signal<String>,
     pub(super) access_deny: Signal<String>,
+    pub(super) waf_enabled: Signal<bool>,
+    pub(super) waf_level: Signal<String>,
+    pub(super) waf_block_scanners: Signal<bool>,
+    pub(super) waf_query_len: Signal<String>,
+    pub(super) waf_header_kb: Signal<String>,
+    pub(super) headers_enabled: Signal<bool>,
+    pub(super) headers_nosniff: Signal<bool>,
+    pub(super) headers_frame: Signal<bool>,
+    pub(super) headers_referrer: Signal<bool>,
+    pub(super) headers_permissions: Signal<bool>,
+    pub(super) headers_csp: Signal<bool>,
 }
 
 fn tokens(input: String) -> Vec<String> {
@@ -232,6 +294,8 @@ impl Draft {
             app: AppCfg::default(),
             auth: AuthCfg::default(),
             access: AccessCfg::default(),
+            waf: WafCfg::default(),
+            security_headers: SecHeadersCfg::default(),
         });
         Self {
             owner: Owner::current(),
@@ -271,6 +335,17 @@ impl Draft {
             auth_has_hash: signal(!s.auth.password_hash.is_empty()),
             access_allow: signal(s.access.allow.join(", ")),
             access_deny: signal(s.access.deny.join(", ")),
+            waf_enabled: signal(s.waf.enabled),
+            waf_level: signal(s.waf.level),
+            waf_block_scanners: signal(s.waf.block_scanners),
+            waf_query_len: signal(s.waf.max_query_len.to_string()),
+            waf_header_kb: signal(s.waf.max_header_kb.to_string()),
+            headers_enabled: signal(s.security_headers.enabled),
+            headers_nosniff: signal(s.security_headers.nosniff),
+            headers_frame: signal(s.security_headers.frame),
+            headers_referrer: signal(s.security_headers.referrer),
+            headers_permissions: signal(s.security_headers.permissions),
+            headers_csp: signal(s.security_headers.csp),
         }
     }
 
@@ -316,6 +391,21 @@ impl Draft {
             "access":{
                 "allow":tokens(self.access_allow.get_untracked()),
                 "deny":tokens(self.access_deny.get_untracked()),
+            },
+            "waf":{
+                "enabled":self.waf_enabled.get_untracked(),
+                "level":self.waf_level.get_untracked(),
+                "block_scanners":self.waf_block_scanners.get_untracked(),
+                "max_query_len":self.waf_query_len.get_untracked().trim().parse::<u16>().unwrap_or(0),
+                "max_header_kb":self.waf_header_kb.get_untracked().trim().parse::<u16>().unwrap_or(0),
+            },
+            "security_headers":{
+                "enabled":self.headers_enabled.get_untracked(),
+                "nosniff":self.headers_nosniff.get_untracked(),
+                "frame":self.headers_frame.get_untracked(),
+                "referrer":self.headers_referrer.get_untracked(),
+                "permissions":self.headers_permissions.get_untracked(),
+                "csp":self.headers_csp.get_untracked(),
             },
         })
     }
@@ -912,9 +1002,132 @@ fn config_tab(ed: WebsiteEditor) -> View {
             None,
         ))
         .child(hint(t!("website.access_hint")));
+    let waf = stack()
+        .child(
+            text(nsh_core::t!("website.waf_title"))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .child(
+            chip_group()
+                .child(toggle(
+                    nsh_core::t!("website.waf_enable"),
+                    draft.waf_enabled,
+                ))
+                .child(toggle(
+                    nsh_core::t!("website.waf_block_scanners"),
+                    draft.waf_block_scanners,
+                )),
+        )
+        .child(field_group(
+            t!("website.waf_level"),
+            chip_group().children(["normal", "strict"].into_iter().map(move |level| {
+                let label = if level == "normal" {
+                    nsh_core::t!("website.waf_level_normal").to_string()
+                } else {
+                    nsh_core::t!("website.waf_level_strict").to_string()
+                };
+                filter_chip(
+                    label,
+                    move || draft.waf_level.get() == level,
+                    move || draft.waf_level.set(level.into()),
+                )
+            })),
+            None,
+        ))
+        .child(field_group(
+            t!("website.waf_max_query_len"),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    chip_group().children([0u16, 1024, 4096, 8192].into_iter().map(move |n| {
+                        let label = if n == 0 {
+                            nsh_core::t!("website.waf_unlimited").to_string()
+                        } else {
+                            nsh_core::t!("website.waf_query_chars", n = n).to_string()
+                        };
+                        filter_chip(
+                            label,
+                            move || {
+                                draft.waf_query_len.get().trim().parse::<u16>().unwrap_or(0) == n
+                            },
+                            move || draft.waf_query_len.set(n.to_string()),
+                        )
+                    })),
+                )
+                .child(text_field("0".into(), draft.waf_query_len, move |v| {
+                    draft.waf_query_len.set(v)
+                })),
+            Some(t!("website.waf_max_query_hint")),
+        ))
+        .child(field_group(
+            t!("website.waf_max_header_kb"),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    chip_group().children([0u16, 8, 16, 32, 64].into_iter().map(move |kb| {
+                        let label = if kb == 0 {
+                            nsh_core::t!("website.waf_header_default").to_string()
+                        } else {
+                            nsh_core::t!("website.waf_header_kb", kb = kb).to_string()
+                        };
+                        filter_chip(
+                            label,
+                            move || {
+                                draft.waf_header_kb.get().trim().parse::<u16>().unwrap_or(0) == kb
+                            },
+                            move || draft.waf_header_kb.set(kb.to_string()),
+                        )
+                    })),
+                )
+                .child(text_field("0".into(), draft.waf_header_kb, move |v| {
+                    draft.waf_header_kb.set(v)
+                })),
+            Some(t!("website.waf_max_header_hint")),
+        ))
+        .child(
+            text(nsh_core::t!("website.headers_title"))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .child(
+            chip_group()
+                .child(toggle(
+                    nsh_core::t!("website.headers_enable"),
+                    draft.headers_enabled,
+                ))
+                .child(toggle(
+                    nsh_core::t!("website.headers_nosniff"),
+                    draft.headers_nosniff,
+                ))
+                .child(toggle(
+                    nsh_core::t!("website.headers_frame"),
+                    draft.headers_frame,
+                ))
+                .child(toggle(
+                    nsh_core::t!("website.headers_referrer"),
+                    draft.headers_referrer,
+                ))
+                .child(toggle(
+                    nsh_core::t!("website.headers_permissions"),
+                    draft.headers_permissions,
+                ))
+                .child(toggle(
+                    nsh_core::t!("website.headers_csp"),
+                    draft.headers_csp,
+                )),
+        )
+        .child(hint(t!("website.waf_hint")));
     stack()
         .child(perf)
         .child(access)
+        .child(waf)
         .child(field_group(
             t!("website.extra"),
             text_field("client_max_body_size 64m;".into(), extra, move |v| {
@@ -1218,6 +1431,63 @@ mod tests {
             );
             let settings: Settings = serde_json::from_value(payload.clone()).unwrap();
             assert_eq!(Draft::new(Some(&settings)).payload(), payload);
+        });
+    }
+
+    #[test]
+    fn waf_and_headers_draft_payload_and_roundtrip() {
+        crate::with_page_owner(|| {
+            let draft = Draft::new(None);
+            let payload = draft.payload();
+            assert_eq!(
+                payload["waf"],
+                json!({
+                    "enabled": false,
+                    "level": "normal",
+                    "block_scanners": false,
+                    "max_query_len": 0,
+                    "max_header_kb": 0,
+                })
+            );
+            assert_eq!(
+                payload["security_headers"],
+                json!({
+                    "enabled": false,
+                    "nosniff": true,
+                    "frame": true,
+                    "referrer": true,
+                    "permissions": true,
+                    "csp": false,
+                })
+            );
+            draft.waf_enabled.set(true);
+            draft.waf_level.set("strict".into());
+            draft.waf_block_scanners.set(true);
+            draft.waf_query_len.set("2048".into());
+            draft.waf_header_kb.set("16".into());
+            draft.headers_enabled.set(true);
+            draft.headers_nosniff.set(false);
+            draft.headers_csp.set(true);
+            let payload = draft.payload();
+            assert_eq!(payload["waf"]["enabled"], true);
+            assert_eq!(payload["waf"]["level"], "strict");
+            assert_eq!(payload["waf"]["block_scanners"], true);
+            assert_eq!(payload["waf"]["max_query_len"], 2048);
+            assert_eq!(payload["waf"]["max_header_kb"], 16);
+            assert_eq!(payload["security_headers"]["enabled"], true);
+            assert_eq!(payload["security_headers"]["nosniff"], false);
+            assert_eq!(payload["security_headers"]["csp"], true);
+            let settings: Settings = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(Draft::new(Some(&settings)).payload(), payload);
+
+            // Older server responses without these blocks fall back to defaults.
+            let legacy: Settings =
+                serde_json::from_value(json!({"template": "", "access_log": true})).unwrap();
+            let reopened = Draft::new(Some(&legacy)).payload();
+            assert_eq!(reopened["waf"]["level"], "normal");
+            assert_eq!(reopened["waf"]["max_query_len"], 0);
+            assert_eq!(reopened["security_headers"]["nosniff"], true);
+            assert_eq!(reopened["security_headers"]["csp"], false);
         });
     }
 }

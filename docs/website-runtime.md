@@ -70,6 +70,63 @@ Nginx 渲染顺序（紧跟 `auth_basic` 之后、正文 location 之前）：�
 
 `settings.access` 为推荐配置方式；`settings.extra` 仍使用既有的指令白名单校验，不解析、不合并 allow/deny，若通过其他方式手写相关指令由用户自行负责。
 
+## `settings.waf` 与 `settings.security_headers`（内置 WAF 基线与安全响应头）
+
+对标 Nginx 安全基线（`server_tokens off`、安全响应头、常见攻击特征拦截），在站点 server 块内提供**固定、无用户正则注入**的轻量 WAF 与标准响应头；不引入额外依赖，也不替换 Nginx，可与外部 WAF 生态叠加使用。网页端位于「配置」标签的「WAF 与安全响应头」区块。
+
+| 字段（`settings.waf`） | 类型 | 默认 | 说明 / 校验 |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | 开启后注入 `server_tokens off;` 与基础特征拦截规则 |
+| `level` | string | `"normal"` | 仅 `normal` / `strict`（trim 后精确匹配），`strict` 额外限制请求方法；非法返回 400 `website_waf_level` |
+| `block_scanners` | bool | `false` | 默认关闭，避免误伤 `curl`、监控探针等正常客户端；开启后按 UA 特征返回 403 |
+| `max_query_len` | u16 | `0` | `0` 不限制；启用时须为 `64..=8192`，越界返回 400 `website_waf_query_len` |
+| `max_header_kb` | u16 | `0` | `0` 不额外设置；启用时须为 `4..=64`，越界返回 400 `website_waf_header_kb` |
+
+| 字段（`settings.security_headers`） | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | 总开关；仅在开启时按下列开关输出响应头 |
+| `nosniff` | bool | `true` | `X-Content-Type-Options: nosniff` |
+| `frame` | bool | `true` | `X-Frame-Options: SAMEORIGIN` |
+| `referrer` | bool | `true` | `Referrer-Policy: strict-origin-when-cross-origin` |
+| `permissions` | bool | `true` | `Permissions-Policy: camera=(), microphone=(), geolocation=()` |
+| `csp` | bool | `false` | `Content-Security-Policy: default-src 'self' 'unsafe-inline' 'unsafe-eval' data: https:;`，默认关闭以免破坏内联脚本 |
+
+关闭时的归一化：`waf.enabled == false` 时 `waf` 重置为默认值（`level = "normal"`、`block_scanners = false`、两个上限归 `0`），`security_headers.enabled == false` 时重置为默认值（除 `enabled`/`csp` 外各开关为 `true`），不因禁用状态残留脏配置报错或渲染。
+
+Nginx 渲染顺序与规则（位于 `auth_basic` / `allow` / `deny` 之后、正文 location 之前，全部为固定字符串）：
+
+- `waf.enabled`：`server_tokens off;`；
+- 基础特征拦截（`normal` 与 `strict` 均输出）：
+  - `if ($request_uri ~* "(\.\./|\.%2e|%2e%2e|/etc/passwd|/proc/self)") { return 403; }`
+  - `if ($query_string ~* "(union[\+]?select|sleep\(|benchmark\(|<script|javascript:|into[\+]?outfile)") { return 403; }`
+- `level == "strict"`：`if ($request_method !~ ^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$) { return 405; }`；
+- `block_scanners`：`if ($http_user_agent ~* "(sqlmap|nikto|masscan|acunetix|nessus|nmap|wpscan|dirbuster|gobuster|hydra)") { return 403; }`；
+- `max_query_len > 0`：`if ($query_string ~ ".{<N>}") { return 414; }`；
+- `max_header_kb > 0`：`large_client_header_buffers 4 <N>k;`；
+- `security_headers.enabled`：按开关输出（均带 `always`）：
+  - `add_header X-Content-Type-Options "nosniff" always;`
+  - `add_header X-Frame-Options "SAMEORIGIN" always;`
+  - `add_header Referrer-Policy "strict-origin-when-cross-origin" always;`
+  - `add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;`
+  - `add_header Content-Security-Policy "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: https:;" always;`
+
+误报与注意事项：
+
+- `max_query_len` 基于 Nginx 原始 `$query_string` 字节长度匹配（`{N}` 为重复次数），不解析解码后的参数；URL 百分号编码会使实际字符膨胀（单个中文或特殊字符可占 3-9 字节），请为真实业务参数预留余量，避免误伤正常长查询串。
+- 基础特征对 `union select`、`sleep(`、`<script`、`javascript:` 等做宽松大小写不敏感匹配，正常业务若在查询串中合法传递这些字面量（如代码搜索、富文本预览）会被拦截，此时可关闭 WAF 或改用外部 WAF 的定制规则。
+- 扫描器 UA 拦截默认关闭，避免误伤 `curl`、健康检查与自动化脚本；开启后仅按 UA 关键字匹配，不能替代基于行为的反爬方案。
+- CSP 默认关闭；开启的预设允许 `'unsafe-inline'`、`'unsafe-eval'`、`data:` 与 `https:` 以兼容常见站点，但若站点仅自托管脚本可进一步收紧（通过 `settings.extra` 追加更严格的 `add_header` 时请注意 Nginx `add_header` 在子级 location 声明后会覆盖继承语义）。
+- 启用 WAF 会输出 `server_tokens off;`，请勿在 `settings.extra` 中再写 `server_tokens`，避免 Nginx 报重复指令错误。
+- 内置规则是站点级基线防护，不替代应用自身鉴权、输入校验与补丁管理。
+
+外部 WAF / 反爬生态参考（可作为独立服务或 Nginx 模块与本站点配置配合）：
+
+- [CrowdSec](https://github.com/crowdsecurity/crowdsec)：Coraza/OWASP CRS AppSec 组件与众包 IP 情报
+- [BunkerWeb](https://github.com/bunkerity/bunkerweb)：面向 Nginx 的安全 Web 服务器封装
+- [Coraza](https://github.com/corazawaf/coraza)：Go 实现的 OWASP CRS 兼容 WAF 引擎
+- [SafeLine](https://github.com/chaitin/SafeLine)：自托管 Web 应用防火墙
+- [Anubis](https://github.com/TecharoHQ/anubis)：基于工作量证明（PoW）的 AI 爬虫防护
+
 htpasswd 文件与环境变量：
 
 - 目录：`ZAOOK_WEBSITE_HTPASSWD_DIR`，默认 `/etc/nginx/zaook-htpasswd`；文件路径 `<dir>/<name>.htpasswd`，权限 `0644`（仅保存 APR1 哈希、无明文密码，需供 nginx worker 读取），内容 `<username>:<password_hash>\n`，拒绝软链接。
@@ -146,6 +203,9 @@ export KEY='VALUE'
 | `website_auth_hash_failed` | OpenSSL APR1 调用失败或输出不是 `$apr1$` 形式 |
 | `website_auth_path` | htpasswd 目录或文件路径为软链接/非普通文件 |
 | `website_access_rule` | IP 访问规则不是合法 IPv4/IPv6/CIDR、前缀越界、含空格/控制字符/通配符，或单列表超过 64 条 |
+| `website_waf_level` | WAF 级别不是 `normal` 或 `strict` |
+| `website_waf_query_len` | 查询串长度上限不是 `0` 且不在 `64..=8192` |
+| `website_waf_header_kb` | 请求头缓冲区不是 `0` 且不在 `4..=64` |
 | `app_invalid_action` | 应用操作不是 start/stop/restart |
 | `website_not_runtime` | 对非托管应用站点执行应用操作或读取应用日志 |
 | `website_disabled` | 站点已禁用时执行应用启停 |
