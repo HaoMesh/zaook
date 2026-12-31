@@ -302,11 +302,11 @@ impl WebsiteState {
             self.nginx_busy.set(false);
             match res {
                 Ok(body) => {
-                    let message = body["data"]["message"]
+                    let message = body["message"]
                         .as_str()
-                        .unwrap_or("website.nginx_action_ok");
-                    self.notice
-                        .set(Some(SharedString::from(message.to_string())));
+                        .map(str::to_string)
+                        .unwrap_or_else(|| t!("website.nginx_action_ok").to_string());
+                    self.notice.set(Some(SharedString::from(message)));
                 }
                 Err(e) => self.error.set(Some(SharedString::from(e))),
             }

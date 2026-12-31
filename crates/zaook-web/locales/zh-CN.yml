@@ -1934,6 +1934,7 @@ website:
   nginx_missing: "未检测到 Nginx：请先在宿主机安装 nginx，安装后刷新本页。"
   nginx_test_btn: "校验配置"
   nginx_reload_btn: "重载 Nginx"
+  nginx_action_ok: "操作成功"
   editor_create: "新建站点"
   editor_edit: "编辑站点"
   editor_create_title: "新建 %{kind}"

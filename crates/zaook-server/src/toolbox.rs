@@ -400,31 +400,44 @@ async fn run_command(
     args: &[&str],
     timeout_secs: u64,
 ) -> Result<CmdOutput, String> {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    match timeout(Duration::from_secs(timeout_secs), command.output()).await {
-        Ok(Ok(output)) => Ok(CmdOutput {
+    // Concurrent test runs may fork while a fake script is being rewritten;
+    // ETXTBSY (26) is transient and safe to retry before executing.
+    let mut attempt = 0;
+    let outcome = loop {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        match timeout(Duration::from_secs(timeout_secs), command.output()).await {
+            Ok(Ok(output)) => break Ok(output),
+            Ok(Err(error)) if error.raw_os_error() == Some(26) && attempt < 10 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            Ok(Err(error)) => break Err(error),
+            Err(_) => return Err(format!("命令执行超时（{timeout_secs} 秒）")),
+        }
+    };
+    match outcome {
+        Ok(output) => Ok(CmdOutput {
             ok: output.status.success(),
             code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
             missing: false,
         }),
-        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => Ok(CmdOutput {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(CmdOutput {
             ok: false,
             code: None,
             stdout: String::new(),
             stderr: format!("{}: command not found", program.display()),
             missing: true,
         }),
-        Ok(Err(error)) => Err(format!("执行 {} 失败：{error}", program.display())),
-        Err(_) => Err(format!("命令执行超时（{timeout_secs} 秒）")),
+        Err(error) => Err(format!("执行 {} 失败：{error}", program.display())),
     }
 }
 
