@@ -471,6 +471,25 @@ fn app_state_tone(state: &str) -> Tone {
     }
 }
 
+fn runtime_placeholder(kind: &str) -> &'static str {
+    match kind {
+        "node" => "/usr/bin/node",
+        "python" => "/usr/bin/python3",
+        "go" => "/usr/bin/go",
+        _ => "可选的解释器路径或版本标识",
+    }
+}
+
+fn command_placeholder(kind: &str) -> &'static str {
+    match kind {
+        "node" => "npm start / node server.js",
+        "python" => "uvicorn main:app --host 127.0.0.1 --port 3000",
+        "go" => "go run .",
+        "other" => "/usr/local/bin/my-service --port 3000",
+        _ => "npm start",
+    }
+}
+
 fn runtime_presets(kind: &str) -> Vec<(&'static str, &'static str)> {
     match kind {
         "node" => vec![
@@ -1015,15 +1034,17 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                 col = col
                     .child(text_input_hint(
                         t!("website.field_app_runtime"),
-                        "/usr/bin/node".into(),
+                        runtime_placeholder(kind).into(),
                         draft.app_runtime,
                         t!("website.field_app_runtime_hint"),
                     ))
                     .child(field_group(
                         t!("website.field_app_command"),
-                        text_field("npm start".into(), draft.app_command, move |v| {
-                            draft.app_command.set(v)
-                        })
+                        text_field(
+                            command_placeholder(kind).into(),
+                            draft.app_command,
+                            move |v| draft.app_command.set(v),
+                        )
                         .multiline(true)
                         .h(px(64.0)),
                         Some(t!("website.field_app_command_hint")),

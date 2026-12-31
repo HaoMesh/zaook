@@ -1893,7 +1893,7 @@ apps_ui:
 website:
   loading: "正在加载站点…"
   empty_title: "还没有站点"
-  empty_desc: "点击右上角「新建站点」创建静态站点或反向代理"
+  empty_desc: "点击右上角「新建站点」创建 HTML、PHP、Node.js、Python、Go 项目或反向代理"
   create: "新建站点"
   col_name: "站点名称"
   col_domains: "域名"

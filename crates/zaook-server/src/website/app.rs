@@ -57,6 +57,12 @@ fn systemd_escape(value: &str) -> String {
         .replace('"', "\\\"")
 }
 
+/// Path-valued systemd directives (such as `WorkingDirectory`) do not support
+/// quoting; quotes become part of the path and fail unit verification.
+fn systemd_path_escape(value: &str) -> String {
+    value.replace('%', "%%")
+}
+
 pub(super) fn render_script(site: &Website) -> String {
     let app = &site.settings.app;
     let mut out = String::new();
@@ -101,7 +107,7 @@ After=network-online.target\n\
 Wants=network-online.target\n\n\
 [Service]\n\
 Type=simple\n\
-WorkingDirectory=\"{root}\"\n\
+WorkingDirectory={root}\n\
 ExecStart=/bin/sh \"{script}\"\n\
 Restart={restart}\n\
 RestartSec=3\n\
@@ -109,7 +115,7 @@ KillMode=mixed\n\n\
 [Install]\n\
 WantedBy=multi-user.target\n",
         name = site.name,
-        root = systemd_escape(&site.root_dir),
+        root = systemd_path_escape(&site.root_dir),
         script = systemd_escape(&script.to_string_lossy()),
     )
 }
@@ -468,7 +474,8 @@ mod tests {
         let p = paths(&dir, 0, 0);
         let unit = render_unit(&p, &site);
         assert!(unit.contains("Description=zaook application: app\n"));
-        assert!(unit.contains("WorkingDirectory=\""));
+        assert!(unit.contains("WorkingDirectory=/tmp/"));
+        assert!(!unit.contains("WorkingDirectory=\""));
         assert!(unit.contains("100%%"));
         assert!(unit.contains("ExecStart=/bin/sh \""));
         assert!(unit.contains("zaook-app-app.sh\""));
