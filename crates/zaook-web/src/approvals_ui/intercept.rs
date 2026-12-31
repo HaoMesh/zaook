@@ -227,15 +227,24 @@ impl State {
                         badges
                     })),
                 action_group()
-                    .child(icon_button(
-                        Icon::Refresh,
-                        t!("intercept.refresh"),
-                        || false,
-                        move || {
-                            self.rules.with(Option::is_none) || self.history.with(Option::is_none)
-                        },
-                        move || self.refresh(),
-                    ))
+                    .child(
+                        icon_button(
+                            Icon::Refresh,
+                            t!("intercept.refresh"),
+                            || false,
+                            move || {
+                                self.saving.get()
+                                    || self.rules.with(Option::is_none)
+                                    || self.history.with(Option::is_none)
+                            },
+                            move || self.refresh(),
+                        )
+                        .disabled(move || {
+                            self.saving.get()
+                                || self.rules.with(Option::is_none)
+                                || self.history.with(Option::is_none)
+                        }),
+                    )
                     .child(dynamic(move || {
                         self.rules.with(|rules| {
                             matches!(rules, Some(Ok(list)) if list.can_manage).then(|| {
@@ -333,7 +342,7 @@ impl State {
                     .child(if spec.enabled {
                         status_badge(t!("intercept.enabled"), || Tone::Success)
                     } else {
-                        status_badge(t!("intercept.disabled"), || Tone::Muted)
+                        status_badge(t!("intercept.disabled"), || Tone::Danger)
                     });
             if wide {
                 title = title.flex_1();
@@ -653,8 +662,8 @@ fn decision_badge(decision: &str) -> View {
 fn decision_row(item: &Decision) -> View {
     let (source, source_tone) = match item.decided_by.as_str() {
         "human" => (t!("intercept.human").to_string(), Tone::Info),
-        "rule" => (t!("intercept.rule").to_string(), Tone::Warning),
-        "system" => (t!("intercept.system").to_string(), Tone::Muted),
+        "rule" => (t!("intercept.rule"), Tone::Info),
+        "system" => (t!("intercept.system"), Tone::Info),
         other => (other.to_owned(), Tone::Muted),
     };
     let mut badges = action_group()

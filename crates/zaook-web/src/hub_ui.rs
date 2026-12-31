@@ -98,59 +98,41 @@ pub(crate) fn is_write(tool: &Tool) -> bool {
     matches!(tool.classification.as_str(), "write" | "sensitive_write")
 }
 
-pub(crate) fn classification_label(class: &str) -> &'static str {
+pub(crate) fn classification_view(class: &str) -> (String, Tone) {
     match class {
-        "read" => "只读",
-        "write" => "写入",
-        "sensitive_write" => "敏感写入",
-        _ => "工具",
+        "read" => (t!("platform6_read_only"), Tone::Info),
+        "write" => (t!("platform6_write"), Tone::Warning),
+        "sensitive_write" => (t!("platform6_sensitive_write"), Tone::Danger),
+        _ => (t!("platform6_unknown_risk"), Tone::Muted),
     }
 }
 
-pub(crate) fn classification_tone(class: &str) -> Tone {
-    match class {
-        "read" => Tone::Info,
-        "write" => Tone::Warning,
-        "sensitive_write" => Tone::Danger,
-        _ => Tone::Muted,
-    }
-}
-
-pub(crate) fn classification_view(class: &str) -> (&'static str, Tone) {
-    match class {
-        "read" => ("只读", Tone::Info),
-        "write" => ("写入", Tone::Warning),
-        "sensitive_write" => ("敏感写入", Tone::Danger),
-        _ => ("未知风险", Tone::Muted),
-    }
-}
-
-pub(crate) fn run_status(status: &str) -> (&'static str, Tone) {
+pub(crate) fn run_status(status: &str) -> (String, Tone) {
     match status {
-        "queued" => ("排队中", Tone::Info),
-        "running" => ("运行中", Tone::Info),
-        "waiting_approval" => ("待授权", Tone::Warning),
-        "succeeded" => ("已完成", Tone::Success),
-        "failed" => ("失败", Tone::Danger),
-        "cancelled" => ("已取消", Tone::Muted),
-        "needs_attention" => ("需关注", Tone::Warning),
-        _ => ("未知状态", Tone::Muted),
+        "queued" => (t!("platform6_status_queued"), Tone::Warning),
+        "running" => (t!("platform6_status_running"), Tone::Success),
+        "waiting_approval" => (t!("platform6_status_waiting_approval"), Tone::Warning),
+        "succeeded" => (t!("platform6_status_completed"), Tone::Success),
+        "failed" => (t!("platform6_status_failed"), Tone::Danger),
+        "cancelled" => (t!("platform6_status_canceled"), Tone::Muted),
+        "needs_attention" => (t!("platform6_status_attention"), Tone::Warning),
+        _ => (t!("platform6_status_unknown"), Tone::Muted),
     }
 }
 
-pub(crate) fn approval_status(status: &str) -> (&'static str, Tone) {
+pub(crate) fn approval_status(status: &str) -> (String, Tone) {
     match status {
-        "pending" => ("待处理", Tone::Warning),
-        "approved" => ("已批准", Tone::Success),
-        "denied" => ("已拒绝", Tone::Danger),
-        "expired" => ("已过期", Tone::Danger),
-        _ => ("未知状态", Tone::Muted),
+        "pending" => (t!("platform6_status_pending"), Tone::Warning),
+        "approved" => (t!("platform6_status_approved"), Tone::Success),
+        "denied" => (t!("platform6_status_denied"), Tone::Danger),
+        "expired" => (t!("platform6_status_expired"), Tone::Danger),
+        _ => (t!("platform6_status_unknown"), Tone::Muted),
     }
 }
 
 pub(crate) fn stamp(ts: i64) -> String {
     if ts <= 0 {
-        return "时间未知".into();
+        return t!("platform6_hub_stamp");
     }
     format_datetime_utc8(ts.saturating_mul(1000) as u64)
 }
@@ -287,4 +269,78 @@ pub(crate) fn muted_text(value: impl IntoReactive<SharedString> + 'static) -> Vi
             .text_size(px(BODY_SIZE))
             .text_color(move || theme().muted_foreground),
     )
+}
+
+#[cfg(test)]
+pub(crate) mod test_locale {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+
+    use nsh_core::{
+        ApproxTextEngine, Core, Points, Size,
+        element::{Environment, Root},
+        i18n::Translations,
+        platform::{Locale, Os},
+        prelude::*,
+    };
+
+    pub(crate) fn core(size: Size<Points>) -> Core<ApproxTextEngine> {
+        // The isolated Rust test roots do not receive the packaged locale.
+        // UI captions use quoted scalars in the locale file.
+        let mut sections = Vec::new();
+        let mut messages = HashMap::new();
+        for line in include_str!("../locales/zh-CN.yml").lines() {
+            let trimmed = line.trim_start();
+            let Some((key, value)) = trimmed.split_once(':') else {
+                continue;
+            };
+            if key.starts_with('#') {
+                continue;
+            }
+            sections.truncate((line.len() - trimmed.len()) / 2);
+            if value.is_empty() {
+                sections.push(key);
+            } else if let Ok(value) = serde_json::from_str::<String>(value.trim()) {
+                let key = sections
+                    .iter()
+                    .copied()
+                    .chain([key])
+                    .collect::<Vec<_>>()
+                    .join(".");
+                messages.insert(key, value);
+            }
+        }
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            locale: Locale::parse("zh-CN").unwrap(),
+            ..Default::default()
+        });
+        core.set_translations(Translations::from_map(HashMap::from([(
+            "zh-CN".to_owned(),
+            messages,
+        )])));
+        core
+    }
+
+    thread_local! {
+        static CURRENT: Cell<Option<fn()>> = Cell::new(None);
+    }
+
+    #[component]
+    fn LocalizedTest() -> impl IntoElement {
+        CURRENT.with(|test| {
+            if let Some(test) = test.get() {
+                test();
+            }
+        });
+        view()
+    }
+
+    pub(crate) fn run(test: fn()) {
+        CURRENT.with(|slot| slot.set(Some(test)));
+        core(Size::new(Points(800.0), Points(600.0)))
+            .mount_root(&Root::new::<LocalizedTest>(|| ()));
+    }
 }

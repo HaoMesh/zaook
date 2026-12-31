@@ -23,12 +23,46 @@ use crate::{
 
 const API: &str = "/api/v1/connections";
 const KINDS: [(&str, &str); 4] = [
-    ("cloudflare", "Cloudflare"),
-    ("muse", "Muse"),
-    ("bot", "其他 Bot"),
-    ("llm", "模型服务"),
+    ("cloudflare", "platform6_connection_cloudflare"),
+    ("muse", "platform6_connection_muse"),
+    ("bot", "platform6_connection_bot"),
+    ("llm", "platform6_connection_llm"),
 ];
-const UNITS: [&str; 8] = ["次", "积分", "Token", "MB", "GB", "分钟", "个", "%"];
+// Preserve saved unit values while translating the display labels.
+const UNITS: [(&str, Option<&str>); 8] = [
+    ("次", Some("platform6_unit_count")),
+    ("积分", Some("platform6_unit_credits")),
+    ("Token", None),
+    ("MB", None),
+    ("GB", None),
+    ("分钟", Some("platform6_unit_minutes")),
+    ("个", Some("platform6_unit_items")),
+    ("%", None),
+];
+
+fn service_label(kind: &str) -> (String, Tone) {
+    KINDS.iter().find(|(value, _)| *value == kind).map_or_else(
+        || (t!("platform6_connection_service"), Tone::Muted),
+        |(_, key)| (t!(*key), Tone::Info),
+    )
+}
+
+fn unit_label(unit: &str) -> String {
+    UNITS
+        .iter()
+        .find(|(value, _)| *value == unit)
+        .and_then(|(_, key)| *key)
+        .map_or_else(|| unit.to_owned(), |key| t!(key))
+}
+
+fn unit_choices() -> Vec<SelectItem> {
+    UNITS
+        .into_iter()
+        .map(|(value, key)| {
+            SelectItem::new(value, key.map_or_else(|| value.to_owned(), |key| t!(key)))
+        })
+        .collect()
+}
 
 #[derive(Deserialize, PartialEq)]
 struct Data {
@@ -278,9 +312,9 @@ fn summary_badges(state: State) -> AnyElement {
     dynamic(move || {
         let Some(data) = state.data.get() else {
             return view().child(td_muted(if state.busy.get() {
-                "正在读取连接概览…"
+                t!("platform6_connections_summary_badges")
             } else {
-                "连接概览待加载，请刷新重试。"
+                t!("platform6_connections_summary_badges_2")
             }));
         };
         let total = data.items.len();
@@ -313,19 +347,34 @@ fn summary_badges(state: State) -> AnyElement {
             .flex_wrap()
             .items_center()
             .gap(px(6.0))
-            .child(status_badge(format!("连接 {total}"), || Tone::Info))
-            .child(status_badge(format!("已连接 {connected}"), || {
-                Tone::Success
-            }));
+            .child(status_badge(
+                t!("platform6_connections_summary_badges_3", total = total),
+                || Tone::Info,
+            ))
+            .child(status_badge(
+                t!(
+                    "platform6_connections_summary_badges_4",
+                    connected = connected
+                ),
+                || Tone::Success,
+            ));
         if attention > 0 {
-            row = row.child(status_badge(format!("需关注 {attention}"), || {
-                Tone::Warning
-            }));
+            row = row.child(status_badge(
+                t!(
+                    "platform6_connections_summary_badges_5",
+                    attention = attention
+                ),
+                || Tone::Warning,
+            ));
         }
         if disabled > 0 {
-            row = row.child(status_badge(format!("已停用 {disabled}"), || {
-                Tone::Muted
-            }));
+            row = row.child(status_badge(
+                t!(
+                    "platform6_connections_summary_badges_6",
+                    disabled = disabled
+                ),
+                || Tone::Danger,
+            ));
         }
         row
     })
@@ -349,49 +398,51 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         checks_request: signal(0),
     };
     state.refresh();
-    let filters =
-        dynamic(move || {
-            let count = |kind: &'static str| {
-                state.data.with(|data| {
-                    data.as_ref().map_or(0, |data| {
-                        if kind.is_empty() {
-                            data.items.len()
-                        } else {
-                            data.items.iter().filter(|item| item.kind == kind).count()
-                        }
-                    })
+    let filters = dynamic(move || {
+        let count = |kind: &'static str| {
+            state.data.with(|data| {
+                data.as_ref().map_or(0, |data| {
+                    if kind.is_empty() {
+                        data.items.len()
+                    } else {
+                        data.items.iter().filter(|item| item.kind == kind).count()
+                    }
                 })
-            };
-            let loaded = state.data.with(Option::is_some);
-            chip_group().children(std::iter::once(("", "全部")).chain(KINDS).map(
-                |(kind, title)| {
+            })
+        };
+        let loaded = state.data.with(Option::is_some);
+        chip_group().children(
+            std::iter::once(("", "platform6_connections_all"))
+                .chain(KINDS)
+                .map(|(kind, key)| {
+                    let title = t!(key);
                     let label = if loaded {
                         format!("{title} {}", count(kind))
                     } else {
-                        title.to_string()
+                        title
                     };
                     filter_chip(
                         label,
                         move || state.filter.get() == kind,
                         move || state.filter.set(kind),
                     )
-                },
-            ))
-        });
+                }),
+        )
+    });
     let actions = action_group()
         .child(
             icon_button(
                 Icon::Refresh,
-                "刷新连接".into(),
+                t!("platform6_connections_page"),
                 || false,
                 move || state.busy.get(),
                 move || state.refresh(),
             )
             .disabled(move || state.busy.get())
-            .tooltip(text_tooltip("刷新连接")),
+            .tooltip(text_tooltip(t!("platform6_connections_page"))),
         )
         .child(button_primary_state(
-            "添加连接",
+            t!("platform6_connections_page_2"),
             move || {
                 state.busy.get()
                     || !state
@@ -415,9 +466,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                 .child(filters),
             actions,
         ))
-        .child(muted_text(
-            "每个账号单独记录验证状态、额度与到期日；凭据仅在本机加密保存，不会回显。",
-        ))
+        .child(muted_text(t!("platform6_connections_page_3")))
         .child(when(
             move || state.dialog.get().is_none() && !state.error.with(String::is_empty),
             move || error_state(move || state.error.get()),
@@ -434,7 +483,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                     && state.dialog.with(Option::is_none)
                     && state.checking.with(Option::is_none)
             },
-            || loading_state("正在读取连接…"),
+            || loading_state(t!("platform6_connections_page_4")),
         ))
         .child(dynamic(move || {
             let data = state.data.get()?;
@@ -486,10 +535,10 @@ fn account_table(state: State, data: &Data, filter: &str, wide: bool) -> View {
     if rows.peek().is_none() {
         if !filter.is_empty() {
             return panel.child(empty_state(
-                "该类型暂无连接",
-                Some("切换其他服务类型，或查看全部连接。".into()),
+                t!("platform6_connections_account_table"),
+                Some(t!("platform6_connections_account_table_2")),
                 Some(
-                    button_secondary("查看全部连接".to_string(), move || {
+                    button_secondary(t!("platform6_connections_account_table_3"), move || {
                         state.filter.set("")
                     })
                     .into_element(),
@@ -498,54 +547,64 @@ fn account_table(state: State, data: &Data, filter: &str, wide: bool) -> View {
         }
         let action = data.can_manage.then(|| {
             button_primary_state(
-                "添加连接",
+                t!("platform6_connections_page_2"),
                 move || state.busy.get(),
                 move || state.open(Dialog::Edit(None)),
             )
             .into_element()
         });
         let desc = if data.can_manage {
-            "点击“添加连接”，为每个账号单独记录状态、额度和到期日。"
+            t!("platform6_connections_account_table_4")
         } else {
-            "当前账号只有查看权限，请联系管理员开启连接管理权限。"
+            t!("platform6_connections_account_table_5")
         };
-        return panel.child(empty_state("暂无连接", Some(desc.into()), action));
+        return panel.child(empty_state(
+            t!("platform6_connections_account_table_6"),
+            Some(desc),
+            action,
+        ));
     }
     if wide {
         panel = panel.child(
             table_head()
-                .child(column().child(th("服务与账号")))
-                .child(column().child(th("验证状态")))
-                .child(column().child(th("额度与到期日")))
+                .child(column().child(th(t!("platform6_connections_account_table_7"))))
+                .child(column().child(th(t!("platform6_connections_account_table_8"))))
+                .child(column().child(th(t!("platform6_connections_account_table_9"))))
                 .child(
                     view()
                         .w(px(224.0))
                         .flex_none()
                         .items_end()
-                        .child(th("操作")),
+                        .child(th(t!("mail.actions"))),
                 ),
         );
     }
     panel.children(rows.map(|a| account_row(state, a, data.can_manage, wide)))
 }
 
-fn health_badge(health: &str) -> (&'static str, Tone) {
+fn health_badge(health: &str) -> (String, Tone) {
     match health {
-        "ok" => ("正常", Tone::Success),
-        "warning" => ("警告", Tone::Warning),
-        "critical" => ("严重", Tone::Danger),
-        _ => ("未知", Tone::Muted),
+        "ok" => (t!("platform6_connections_health_badge_ok"), Tone::Success),
+        "warning" => (
+            t!("platform6_connections_health_badge_warning"),
+            Tone::Warning,
+        ),
+        "critical" => (
+            t!("platform6_connections_health_badge_critical"),
+            Tone::Danger,
+        ),
+        _ => (t!("platform6_unknown"), Tone::Muted),
     }
 }
 
-fn check_status_label(status: &str) -> &'static str {
+fn check_status_label(status: &str) -> String {
     match status {
-        "verified" => "令牌有效",
-        "limited" => "有效·区域受限",
-        "invalid" => "令牌失效",
-        "error" => "验证失败",
-        "manual" => "手动记录",
-        _ => "未验证",
+        "verified" => t!("platform6_connections_check_status_label_verified"),
+        "limited" => t!("platform6_connections_check_status_label_limited"),
+        "invalid" => t!("platform6_connections_check_status_label_invalid"),
+        "error" => t!("platform6_connections_check_status_label_error"),
+        "manual" => t!("platform6_connections_check_status_label_manual"),
+        _ => t!("platform6_connections_check_status_label"),
     }
 }
 
@@ -554,6 +613,7 @@ fn check_status_tone(status: &str) -> Tone {
         "verified" => Tone::Success,
         "limited" => Tone::Warning,
         "invalid" | "error" => Tone::Danger,
+        "manual" => Tone::Info,
         _ => Tone::Muted,
     }
 }
@@ -564,20 +624,20 @@ fn history_panel(state: State) -> View {
             return Some(error_state(move || state.checks_error.get()).into_element());
         }
         match state.checks.get() {
-            None => Some(loading_state("正在读取检查记录…").into_element()),
+            None => Some(loading_state(t!("platform6_connections_history_panel")).into_element()),
             Some(data) => {
                 let mut body = view().w_full().min_w(px(0.0)).flex_col().gap(px(6.0));
                 if data.history.is_empty() {
                     body = body.child(empty_state(
-                        "暂无健康记录",
-                        Some("点击连接上的「测试」或查看记录后，会保留最近 20 条验证结果。".into()),
+                        t!("platform6_connections_history_panel_2"),
+                        Some(t!("platform6_connections_history_panel_3")),
                         None,
                     ));
                 }
                 body = body.children(data.history.iter().map(check_history_row));
                 if !data.items.is_empty() {
                     body = body
-                        .child(td("当前令牌验证（最近 20 条）"))
+                        .child(td(t!("platform6_connections_history_panel_4")))
                         .children(data.items.iter().map(check_history_row));
                 }
                 Some(body.into_element())
@@ -595,7 +655,7 @@ fn history_panel(state: State) -> View {
         .border_b_1()
         .border_color(move || theme().border)
         .child(
-            text("健康与到期历史（最近 20 条，含轮换前状态）")
+            text(t!("platform6_connections_history_panel_5"))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().muted_foreground),
@@ -624,10 +684,7 @@ fn check_history_row(check: &CheckRow) -> View {
 
 fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
     let id = a.id;
-    let kind = KINDS
-        .iter()
-        .find(|(k, _)| *k == a.kind)
-        .map_or("服务", |(_, label)| *label);
+    let (kind, kind_tone) = service_label(&a.kind);
     let mut identity = column()
         .child(
             view()
@@ -638,7 +695,7 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
                 .items_center()
                 .gap(px(6.0))
                 .child(td(a.name.clone()))
-                .child(status_badge(kind, || Tone::Info)),
+                .child(status_badge(kind, move || kind_tone)),
         )
         .child(copyable_value(id.to_string(), &t!("platform5_id")));
     if !a.account.is_empty() {
@@ -649,29 +706,42 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
     }
     if !a.resource_scope.is_empty() {
         identity = identity.child(
-            text(format!("范围：{}", a.resource_scope))
-                .max_w_full()
-                .truncate()
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground)
-                .tooltip(text(a.resource_scope.clone())),
+            text(t!(
+                "platform6_connections_account_row",
+                resource_scope = a.resource_scope
+            ))
+            .max_w_full()
+            .truncate()
+            .text_size(px(12.0))
+            .text_color(move || theme().muted_foreground)
+            .tooltip(text(a.resource_scope.clone())),
         );
     }
     let (label, tone) = match a.status.as_str() {
-        _ if !a.enabled => ("已停用", Tone::Danger),
-        "manual" => ("手动记录 · 未验证", Tone::Muted),
-        "verified" => ("令牌有效", Tone::Success),
-        "limited" => ("有效 · 区域读取受限", Tone::Warning),
-        "invalid" => ("令牌失效或被拒绝", Tone::Danger),
-        "error" => ("验证失败，请重试", Tone::Danger),
-        _ => ("未验证", Tone::Muted),
+        _ if !a.enabled => (t!("intercept.disabled"), Tone::Danger),
+        "manual" => (t!("platform6_connections_account_row_manual"), Tone::Muted),
+        "verified" => (
+            t!("platform6_connections_check_status_label_verified"),
+            Tone::Success,
+        ),
+        "limited" => (
+            t!("platform6_connections_account_row_limited"),
+            Tone::Warning,
+        ),
+        "invalid" => (
+            t!("platform6_connections_account_row_invalid"),
+            Tone::Danger,
+        ),
+        "error" => (t!("platform6_connections_account_row_error"), Tone::Danger),
+        _ => (t!("platform6_connections_check_status_label"), Tone::Muted),
     };
     let mut status = column().child(status_badge(label, move || tone));
     if a.enabled {
         let (label, tone) = health_badge(&a.health);
-        status = status.child(status_badge(format!("当前健康：{label}"), move || {
-            tone
-        }));
+        status = status.child(status_badge(
+            t!("platform6_connections_account_row_2", label = label),
+            move || tone,
+        ));
     }
     if let Some(ts) = a.token_expires_at {
         let tone = match a.token_days_left {
@@ -680,14 +750,20 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
             _ => Tone::Muted,
         };
         status = status.child(status_badge(
-            format!("令牌到期 {}", stamp(ts)),
+            t!("platform6_connections_account_row_3", time = stamp(ts)),
             move || tone,
         ));
     }
     if let Some(total) = a.zone_count {
         let zones = a.active_zones.map_or_else(
-            || format!("可见区域 {total} 个"),
-            |active| format!("活跃区域 {active} / {total}"),
+            || t!("platform6_connections_account_row_4", total = total),
+            |active| {
+                t!(
+                    "platform6_connections_account_row_5",
+                    active = active,
+                    total = total
+                )
+            },
         );
         status = status.child(td_muted(zones));
     }
@@ -706,9 +782,10 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
     }
     if let Some(check) = &a.latest_check {
         let (label, tone) = health_badge(&check.health);
-        status = status.child(status_badge(format!("最近检查：{label}"), move || {
-            tone
-        }));
+        status = status.child(status_badge(
+            t!("platform6_connections_account_row_6", label = label),
+            move || tone,
+        ));
         if !check.detail.is_empty() {
             status = status.child(td_muted(check.detail.clone()));
         }
@@ -733,9 +810,9 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
         actions = actions.child(button_secondary_state(
             move || {
                 if state.checking.get() == Some(id) {
-                    "测试中"
+                    t!("platform6_connections_account_row_7")
                 } else {
-                    "测试"
+                    t!("agents_ui.role_tester")
                 }
             },
             move || !enabled || !manage || state.busy.get(),
@@ -745,9 +822,9 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
     actions = actions.child(button_secondary_state(
         move || {
             if state.expanded.get() == Some(id) {
-                "收起记录"
+                t!("platform6_connections_account_row_8")
             } else {
-                "查看记录"
+                t!("platform6_connections_account_row_9")
             }
         },
         move || false,
@@ -757,26 +834,26 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
     if manage {
         if matches!(a.kind.as_str(), "cloudflare" | "llm") {
             actions = actions.child(button_secondary_state(
-                "轮换令牌",
+                t!("platform6_connections_account_row_10"),
                 disabled,
                 move || state.open(Dialog::Rotate(id)),
             ));
         }
         if a.kind == "muse" && a.enabled {
             actions = actions.child(button_secondary_state(
-                "Muse Code 用量",
+                t!("platform6_connections_account_row_11"),
                 disabled,
                 move || state.open(Dialog::Muse(id)),
             ));
         }
         actions = actions.child(button_secondary_state(
-            "导入额度",
+            t!("platform6_connections_account_row_12"),
             disabled,
             move || state.open(Dialog::Import(id)),
         ));
     }
-    let edit = format!("编辑 {}", a.name);
-    let delete = format!("删除 {}", a.name);
+    let edit = t!("platform6_connections_account_row_13", name = a.name);
+    let delete = t!("platform6_connections_account_row_14", name = a.name);
     actions = actions
         .child(
             icon_button(
@@ -830,106 +907,160 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
 
 fn quota_suffix(a: &Account) -> Option<String> {
     if let Some(date) = a.quota_reset_on.as_deref().filter(|s| !s.is_empty()) {
-        return Some(format!("重置 {date}"));
+        return Some(t!("platform6_connections_quota_suffix", date = date));
     }
     match a.quota_period.as_str() {
-        "day" => Some("每日重置".into()),
-        "month" => Some("每月重置".into()),
-        "one_time" => Some("一次性".into()),
+        "day" => Some(t!("platform6_connections_quota_suffix_2")),
+        "month" => Some(t!("platform6_connections_quota_suffix_3")),
+        "one_time" => Some(t!("platform6_connections_quota_suffix_4")),
         _ => None,
     }
 }
 
 fn quota_column(a: &Account) -> View {
-    let unit = &a.quota_unit;
+    let unit = unit_label(&a.quota_unit);
     let suffix = quota_suffix(a);
     let (quota, tone) = match (a.quota_used, a.quota_limit) {
-        (Some(u), Some(l)) if u >= l => (format!("已用尽 · {u} / {l} {unit}"), Tone::Danger),
-        (Some(u), Some(l)) if i128::from(u) * 10 >= i128::from(l) * 9 => {
-            (format!("剩余 {} {unit}", l - u), Tone::Warning)
-        }
-        (Some(u), Some(l)) => (format!("已用 {u} / {l} {unit}"), Tone::Info),
-        (Some(u), None) => (format!("已用 {u} {unit}"), Tone::Muted),
-        (None, Some(l)) => (format!("上限 {l} {unit}"), Tone::Muted),
-        _ => ("未记录额度".to_string(), Tone::Muted),
+        (Some(u), Some(l)) if u >= l => (
+            t!(
+                "platform6_connections_quota_column",
+                u = u,
+                l = l,
+                unit = unit
+            ),
+            Tone::Danger,
+        ),
+        (Some(u), Some(l)) if i128::from(u) * 10 >= i128::from(l) * 9 => (
+            t!(
+                "platform6_connections_quota_column_2",
+                value = l - u,
+                unit = unit
+            ),
+            Tone::Warning,
+        ),
+        (Some(u), Some(l)) => (
+            t!(
+                "platform6_connections_quota_column_3",
+                u = u,
+                l = l,
+                unit = unit
+            ),
+            Tone::Info,
+        ),
+        (Some(u), None) => (
+            t!("platform6_connections_quota_column_4", u = u, unit = unit),
+            Tone::Muted,
+        ),
+        (None, Some(l)) => (
+            t!("platform6_connections_quota_column_5", l = l, unit = unit),
+            Tone::Muted,
+        ),
+        _ => (t!("platform6_connections_quota_column_6"), Tone::Muted),
     };
     let mut col = column().child(status_badge(quota, move || tone));
     if let Some(ts) = a.imported_at {
-        col = col.child(crate::hub_ui::muted_text(format!(
-            "手动导入 · {}",
-            stamp(ts)
-        )));
+        col = col
+            .child(action_group().child(status_badge(
+                t!("platform6_connections_quota_column_7"),
+                || Tone::Info,
+            )))
+            .child(td_muted(stamp(ts)));
     } else if a.quota_used.is_some() || a.quota_limit.is_some() {
-        col = col.child(td_muted("手动记录"));
+        col = col.child(action_group().child(status_badge(
+            t!("platform6_connections_check_status_label_manual"),
+            || Tone::Info,
+        )));
     }
     if let Some(usage) = &a.muse_allowance {
         let source = if a.muse_source.as_deref() == Some("file") {
-            "文件同步"
+            t!("platform6_connections_quota_column_8")
         } else {
-            "手动导入"
+            t!("platform6_connections_quota_column_7")
         };
-        col =
-            col.child(td_muted(format!("Muse Code · {source}")))
-                .child(crate::hub_ui::muted_text(format!(
-                    "采集 {}",
-                    stamp(usage.as_of_ms / 1000)
-                )));
+        col = col
+            .child(
+                action_group().child(status_badge(format!("Muse Code · {source}"), || {
+                    Tone::Info
+                })),
+            )
+            .child(crate::hub_ui::muted_text(t!(
+                "platform6_connections_quota_column_9",
+                time = stamp(usage.as_of_ms / 1000)
+            )));
         for (name, period, active) in [
-            ("5 小时", &usage.window, a.muse_window_active),
-            ("本周", &usage.weekly, a.muse_weekly_active),
+            (
+                t!("platform6_connections_quota_column_10"),
+                &usage.window,
+                a.muse_window_active,
+            ),
+            (
+                t!("platform6_connections_quota_column_11"),
+                &usage.weekly,
+                a.muse_weekly_active,
+            ),
         ] {
             if active {
-                col = col.child(td_muted(format!("{name}已用 {}%", period.used_percent)));
+                col = col.child(td_muted(t!(
+                    "platform6_connections_quota_column_12",
+                    name = name,
+                    used_percent = period.used_percent
+                )));
             } else {
-                col = col.child(status_badge(format!("{name}快照已过期"), || {
-                    Tone::Danger
-                }));
+                col = col.child(status_badge(
+                    t!("platform6_connections_quota_column_13", name = name),
+                    || Tone::Danger,
+                ));
             }
-            col = col.child(crate::hub_ui::muted_text(format!(
-                "重置 {}",
-                stamp(period.resets_at_ms / 1000)
+            col = col.child(crate::hub_ui::muted_text(t!(
+                "platform6_connections_quota_column_14",
+                time = stamp(period.resets_at_ms / 1000)
             )));
         }
     }
     if let Some(r) = &a.api_rate {
         col = col
-            .child(crate::hub_ui::muted_text(format!(
-                "Cloudflare API 窗口（{} 秒）· 快照剩余 {}/{} 次",
-                r.window, r.remaining, r.limit
+            .child(crate::hub_ui::muted_text(t!(
+                "platform6_connections_quota_column_15",
+                window = r.window,
+                remaining = r.remaining,
+                limit = r.limit
             )))
-            .child(crate::hub_ui::muted_text(format!(
-                "窗口重置 {} · 非套餐额度",
-                stamp(r.resets_at)
+            .child(crate::hub_ui::muted_text(t!(
+                "platform6_connections_quota_column_16",
+                time = stamp(r.resets_at)
             )));
     }
     if let Some(s) = suffix {
         col = col.child(td_muted(s));
     }
     match (&a.expires_on, a.days_left) {
-        (Some(date), Some(d)) if d < 0 => col
-            .child(status_badge(format!("已过期 · {date}"), || {
-                Tone::Danger
-            })),
-        (Some(_), Some(0)) => col.child(status_badge("即将到期 · 今天", || Tone::Warning)),
-        (Some(_), Some(d)) if d <= 7 => col
-            .child(status_badge(format!("即将到期 · {d} 天后"), || {
-                Tone::Warning
-            })),
-        (Some(date), _) => col.child(td_muted(format!("{date} 到期"))),
-        _ => col.child(td_muted("未设置到期日")),
+        (Some(date), Some(d)) if d < 0 => col.child(status_badge(
+            t!("platform6_connections_quota_column_17", date = date),
+            || Tone::Danger,
+        )),
+        (Some(_), Some(0)) => col.child(status_badge(
+            t!("platform6_connections_quota_column_18"),
+            || Tone::Warning,
+        )),
+        (Some(_), Some(d)) if d <= 7 => col.child(status_badge(
+            t!("platform6_connections_quota_column_19", d = d),
+            || Tone::Warning,
+        )),
+        (Some(date), _) => col.child(td_muted(t!(
+            "platform6_connections_quota_column_20",
+            date = date
+        ))),
+        _ => col.child(td_muted(t!("platform6_connections_quota_column_21"))),
     }
 }
 
 fn account_header(item: &Account) -> View {
     let id = item.id;
-    let kind = KINDS
-        .iter()
-        .find(|(k, _)| *k == item.kind)
-        .map_or("服务", |(_, label)| *label);
+    let (kind, kind_tone) = service_label(&item.kind);
     let (state_label, state_tone) = if item.enabled {
         health_badge(&item.health)
     } else {
-        ("已停用", Tone::Muted)
+        (t!("intercept.disabled"), Tone::Danger)
     };
     view()
         .w_full()
@@ -939,7 +1070,7 @@ fn account_header(item: &Account) -> View {
         .items_center()
         .gap(px(6.0))
         .child(td(format!("{} · #{id}", item.name)))
-        .child(status_badge(kind, || Tone::Info))
+        .child(status_badge(kind, move || kind_tone))
         .child(status_badge(state_label, move || state_tone))
 }
 
@@ -947,17 +1078,17 @@ fn mail_table(accounts: &[Mailbox], wide: bool) -> View {
     let mut panel = table_panel();
     if accounts.is_empty() {
         panel = panel.child(empty_state(
-            "暂未关联邮箱",
-            Some("在邮局添加账号后，邮箱会自动显示在这里。".into()),
+            t!("platform6_connections_mail_table"),
+            Some(t!("platform6_connections_mail_table_2")),
             None,
         ));
     }
     panel = panel.children(accounts.iter().map(|m| {
         let (label, tone) = match m.status.as_str() {
-            "disabled" => ("已停用", Tone::Danger),
-            "synced" => ("同步成功", Tone::Success),
-            "error" => ("同步失败", Tone::Danger),
-            _ => ("等待同步", Tone::Muted),
+            "disabled" => (t!("intercept.disabled"), Tone::Danger),
+            "synced" => (t!("platform6_connections_mail_table_synced"), Tone::Success),
+            "error" => (t!("mailagg_ui.sync_error"), Tone::Danger),
+            _ => (t!("platform6_connections_mail_table_3"), Tone::Warning),
         };
         let identity = column()
             .child(
@@ -977,7 +1108,10 @@ fn mail_table(accounts: &[Mailbox], wide: bool) -> View {
             ));
         let mut status = column().child(status_badge(label, move || tone));
         if let Some(ts) = m.last_sync_at {
-            status = status.child(td_muted(format!("最近同步 {}", stamp(ts))));
+            status = status.child(td_muted(t!(
+                "platform6_connections_mail_table_4",
+                time = stamp(ts)
+            )));
         }
         if wide {
             table_row().child(identity).child(status)
@@ -990,8 +1124,13 @@ fn mail_table(accounts: &[Mailbox], wide: bool) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            status_badge(format!("邮局账号 {}", accounts.len()), || Tone::Info),
-            button_secondary("管理邮箱".into(), || crate::navigate("mail/accounts")),
+            status_badge(
+                t!("platform6_connections_mail_table_5", count = accounts.len()),
+                || Tone::Info,
+            ),
+            button_secondary(t!("rbac.perm_mail_manage"), || {
+                crate::navigate("mail/accounts")
+            }),
         ))
         .child(panel)
 }
@@ -1049,7 +1188,7 @@ impl Form {
                     .map(|n| n.to_string())
                     .unwrap_or_default(),
             ),
-            unit: signal(item.map_or("次", |a| &a.quota_unit).to_owned()),
+            unit: signal(item.map_or(UNITS[0].0, |a| &a.quota_unit).to_owned()),
             period: signal(item.map_or("none", |a| a.quota_period.as_str()).to_owned()),
             reset: signal(
                 item.and_then(|a| a.quota_reset_on.clone())
@@ -1069,7 +1208,7 @@ impl Form {
                 raw.trim()
                     .parse::<i64>()
                     .map(Some)
-                    .map_err(|_| "额度请输入整数".to_string())
+                    .map_err(|_| t!("platform6_connections_payload"))
             }
         };
         let expires = self.expires.get_untracked();
@@ -1132,63 +1271,156 @@ fn editor(state: State, item: Option<&Account>) -> impl IntoElement {
             None,
         )
     };
-    let body = view().w_full().flex_col().gap(px(SECTION_GAP))
+    let body = view()
+        .w_full()
+        .flex_col()
+        .gap(px(SECTION_GAP))
         .child(dialog_error(state))
-        .child(form_grid()
-            .child(form_cell(choice_field("服务类型".into(), form.kind,
-                KINDS.into_iter().map(|(k,v)| SelectItem::new(k,v)).collect(),
-                move || busy() || editing, move |_| {
-                    form.token.set(String::new()); form.model.set(String::new()); state.error.set(String::new());
-                })))
-            .child(form_cell(choice_field("使用状态".into(), form.enabled,
-                vec![SelectItem::new("on","启用"), SelectItem::new("off","停用")], busy, |_| {}))))
-        .child(form_grid()
-            .child(form_cell(field("连接名称", "例如，个人站点", form.name)))
-            .child(form_cell(field("账号标识（可选）", "公开 ID 或别名，勿填密钥", form.account))))
+        .child(
+            form_grid()
+                .child(form_cell(choice_field(
+                    t!("platform6_connections_editor"),
+                    form.kind,
+                    KINDS
+                        .into_iter()
+                        .map(|(k, key)| SelectItem::new(k, t!(key)))
+                        .collect(),
+                    move || busy() || editing,
+                    move |_| {
+                        form.token.set(String::new());
+                        form.model.set(String::new());
+                        state.error.set(String::new());
+                    },
+                )))
+                .child(form_cell(choice_field(
+                    t!("platform6_connections_editor_2"),
+                    form.enabled,
+                    vec![
+                        SelectItem::new("on", t!("mail.enabled")),
+                        SelectItem::new("off", t!("mail.disabled")),
+                    ],
+                    busy,
+                    |_| {},
+                ))),
+        )
+        .child(
+            form_grid()
+                .child(form_cell(field(
+                    &t!("platform6_connections_editor_3"),
+                    &t!("platform6_connections_editor_name"),
+                    form.name,
+                )))
+                .child(form_cell(field(
+                    &t!("platform6_connections_editor_4"),
+                    &t!("platform6_connections_editor_account"),
+                    form.account,
+                ))),
+        )
         .child(dynamic(move || {
             let kind = form.kind.get();
             let mut group = view().w_full().flex_col().gap(px(SECTION_GAP));
             let hint = match kind.as_str() {
-                "cloudflare" => "仅支持 Cloudflare 用户 API 令牌。测试时读取可用的令牌到期时间与 API 限流窗口。区域统计需 Zone Read 权限，不代表套餐额度。",
+                "cloudflare" => t!("platform6_connections_editor_cloudflare"),
                 "llm" => {
-                    group = group.child(field("模型 ID", "服务商提供的模型名称", form.model));
-                    "令牌仅用于服务器配置的模型服务。保存时不调用模型，调用前需在 Bot 中批准。"
+                    group = group.child(field(
+                        &t!("platform6_connections_editor_5"),
+                        &t!("platform6_connections_editor_model"),
+                        form.model,
+                    ));
+                    t!("platform6_connections_editor_6")
                 }
-                _ => return Some(inline_alert("仅手动记录或离线导入用量，不在线验证。请勿填写凭据。", || Tone::Info).into_element()),
+                _ => {
+                    return Some(
+                        inline_alert(t!("platform6_connections_editor_7"), || Tone::Info)
+                            .into_element(),
+                    );
+                }
             };
-            if editing {return Some(group.child(td_muted("更换凭据请使用列表中的“轮换令牌”。")).into_element());}
-            Some(group.child(field_group("API 令牌".into(),
-                password_field("输入 API 令牌".into(), form.token, move |v| form.token.set(v))
-                    .on_submit(move |_: &str| save()), Some(hint.into()))).into_element())
+            if editing {
+                return Some(
+                    group
+                        .child(td_muted(t!("platform6_connections_editor_8")))
+                        .into_element(),
+                );
+            }
+            Some(
+                group
+                    .child(field_group(
+                        t!("platform6_connections_editor_9"),
+                        password_field(
+                            t!("platform6_connections_editor_10"),
+                            form.token,
+                            move |v| form.token.set(v),
+                        )
+                        .on_submit(move |_: &str| save()),
+                        Some(hint),
+                    ))
+                    .into_element(),
+            )
         }))
-        .child(td_muted("额度与到期日留空表示未知。启用时到期前 7 天、到期及已用达 90% 或用尽会提醒；周期仅作记录，不自动清零。"))
-        .child(form_grid()
-            .child(form_cell(field("已用额度", "非负整数", form.used)))
-            .child(form_cell(field("额度上限", "正整数", form.limit))))
-        .child(form_grid()
-            .child(form_cell(choice_field("单位".into(), form.unit,
-                UNITS.into_iter().map(|u| SelectItem::new(u,u)).collect(), busy, |_| {})))
-            .child(form_cell(choice_field("额度周期".into(), form.period,
-                period_choices(), busy, |_| {}))))
-        .child(form_grid()
-            .child(form_cell(field("下次额度重置日（可选）", "YYYY-MM-DD", form.reset)))
-            .child(form_cell(field("到期日（UTC）", "YYYY-MM-DD", form.expires))))
-        .child(form_grid()
-            .child(form_cell(field("资源范围（可选）", "如：允许的域名/项目备注", form.scope))));
+        .child(td_muted(t!("platform6_connections_editor_11")))
+        .child(
+            form_grid()
+                .child(form_cell(field(
+                    &t!("platform6_connections_editor_12"),
+                    &t!("platform6_connections_editor_used"),
+                    form.used,
+                )))
+                .child(form_cell(field(
+                    &t!("platform6_connections_editor_13"),
+                    &t!("platform6_connections_editor_limit"),
+                    form.limit,
+                ))),
+        )
+        .child(
+            form_grid()
+                .child(form_cell(choice_field(
+                    t!("platform6_connections_editor_14"),
+                    form.unit,
+                    unit_choices(),
+                    busy,
+                    |_| {},
+                )))
+                .child(form_cell(choice_field(
+                    t!("platform6_connections_editor_15"),
+                    form.period,
+                    period_choices(),
+                    busy,
+                    |_| {},
+                ))),
+        )
+        .child(
+            form_grid()
+                .child(form_cell(field(
+                    &t!("platform6_connections_editor_16"),
+                    "YYYY-MM-DD",
+                    form.reset,
+                )))
+                .child(form_cell(field(
+                    &t!("platform6_connections_editor_17"),
+                    "YYYY-MM-DD",
+                    form.expires,
+                ))),
+        )
+        .child(form_grid().child(form_cell(field(
+            &t!("platform6_connections_editor_18"),
+            &t!("platform6_connections_editor_scope"),
+            form.scope,
+        ))));
     let title = if editing {
-        "编辑连接"
+        t!("platform6_connections_editor_19")
     } else {
-        "添加连接"
+        t!("platform6_connections_page_2")
     };
     modal_frame(
         ModalFrame::new(title, 580.0, Rc::new(move || state.close()), body)
-            .subtitle("保存后加密存储凭据；令牌不会回显，保存时不会主动联网验证。")
+            .subtitle(t!("platform6_connections_editor_subtitle"))
             .footer(dialog_actions(state).child(button_primary_state(
                 move || {
                     if busy() {
-                        "保存中…".to_string()
+                        t!("common.saving")
                     } else {
-                        "保存连接".to_string()
+                        t!("platform6_connections_editor_20")
                     }
                 },
                 busy,
@@ -1206,7 +1438,7 @@ fn dialog_error(state: State) -> impl IntoElement {
 
 fn dialog_actions(state: State) -> View {
     action_group().justify_end().child(button_secondary_state(
-        "取消",
+        t!("common.cancel"),
         move || state.busy.get(),
         move || state.close(),
     ))
@@ -1221,7 +1453,9 @@ fn rotate_dialog(state: State, item: &Account) -> impl IntoElement {
         }
         let new_token = token.get_untracked();
         if new_token.is_empty() {
-            state.error.set("请输入新令牌".into());
+            state
+                .error
+                .set(t!("platform6_connections_rotate_dialog_error"));
             return;
         }
         state.busy.set(true);
@@ -1236,25 +1470,51 @@ fn rotate_dialog(state: State, item: &Account) -> impl IntoElement {
         });
     };
     let note = if item.kind == "cloudflare" {
-        "替换后需重新测试，原令牌的验证与限流快照将清除。"
+        t!("platform6_connections_rotate_dialog")
     } else {
-        "绑定此连接的 Bot 后续将使用新令牌。本操作不调用模型。"
+        t!("platform6_connections_rotate_dialog_2")
     };
-    let body=view().w_full().min_w(px(0.0)).flex_col().gap(px(SECTION_GAP))
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
         .child(account_header(item))
         .child(dialog_error(state))
-        .child(inline_alert("请先在服务商创建新令牌。这里只替换本地加密凭据，不会撤销远端旧令牌，也不会修改手动到期日。",||Tone::Warning))
-        .child(field_group("新 API 令牌".into(),password_field("仅写入，不回显".into(),token,move |v|token.set(v)),Some(note.into())));
+        .child(inline_alert(
+            t!("platform6_connections_rotate_dialog_3"),
+            || Tone::Warning,
+        ))
+        .child(field_group(
+            t!("platform6_connections_rotate_dialog_4"),
+            password_field(
+                t!("platform6_connections_rotate_dialog_5"),
+                token,
+                move |v| token.set(v),
+            ),
+            Some(note),
+        ));
     modal_frame(
-        ModalFrame::new("轮换令牌", 460.0, Rc::new(move || state.close()), body)
-            .subtitle("替换后需重新测试；原令牌的验证与限流快照将清除。")
-            .footer(dialog_actions(state).child(dynamic(move || {
-                if !state.busy.get() && token.with(String::is_empty) {
-                    button_secondary_state("确认替换", || true, || {}).into_element()
-                } else {
-                    danger_confirmation("确认替换", move || state.busy.get(), save).into_element()
-                }
-            }))),
+        ModalFrame::new(
+            t!("platform6_connections_account_row_10"),
+            460.0,
+            Rc::new(move || state.close()),
+            body,
+        )
+        .subtitle(t!("platform6_connections_rotate_dialog_subtitle"))
+        .footer(dialog_actions(state).child(dynamic(move || {
+            if !state.busy.get() && token.with(String::is_empty) {
+                button_secondary_state(t!("platform6_connections_rotate_dialog_6"), || true, || {})
+                    .into_element()
+            } else {
+                danger_confirmation(
+                    t!("platform6_connections_rotate_dialog_6"),
+                    move || state.busy.get(),
+                    save,
+                )
+                .into_element()
+            }
+        }))),
     )
 }
 
@@ -1267,9 +1527,10 @@ fn mapped_usage(
     percent: bool,
 ) -> Result<(i64, i64), String> {
     if document.len() > 128 * 1024 {
-        return Err("JSON 最多 128 KiB".into());
+        return Err(t!("platform6_connections_mapped_usage"));
     }
-    let data: Value = serde_json::from_str(document).map_err(|_| "请输入有效的 JSON")?;
+    let data: Value =
+        serde_json::from_str(document).map_err(|_| t!("platform6_connections_mapped_usage_2"))?;
     let number = |path: &str| -> Result<i64, String> {
         if !path.starts_with('/')
             || path.len() > 256
@@ -1278,20 +1539,20 @@ fn mapped_usage(
                 .skip(1)
                 .any(|part| !part.starts_with(['0', '1']))
         {
-            return Err("字段路径应为以 / 开头的 JSON Pointer，最多 256 字节".into());
+            return Err(t!("platform6_connections_mapped_usage_3"));
         }
         data.pointer(path)
             .and_then(Value::as_i64)
             .filter(|n| (0..=9_007_199_254_740_991).contains(n))
-            .ok_or_else(|| "字段不存在或不是有效的非负整数，请核对路径".to_string())
+            .ok_or_else(|| t!("platform6_connections_mapped_usage_4"))
     };
     if !percent && used == limit {
-        return Err("已用量和上限不能选择同一字段".into());
+        return Err(t!("platform6_connections_mapped_usage_5"));
     }
     let used = number(used)?;
     let limit = if percent { 100 } else { number(limit)? };
     if limit == 0 {
-        return Err("额度上限须为正整数".into());
+        return Err(t!("platform6_connections_mapped_usage_6"));
     }
     Ok((used, limit))
 }
@@ -1304,14 +1565,16 @@ fn muse_export(raw: &str) -> Result<Allowance, String> {
         allowance: Option<Allowance>,
     }
     if raw.len() > 128 * 1024 {
-        return Err("用量文件超过 128 KiB".into());
+        return Err(t!("platform6_connections_muse_export"));
     }
     let export: Export =
-        serde_json::from_str(raw).map_err(|_| "请粘贴 muse usage --json 的输出")?;
+        serde_json::from_str(raw).map_err(|_| t!("platform6_connections_muse_export_2"))?;
     if export.schema_version != 1 {
-        return Err("仅支持用量格式 v1".into());
+        return Err(t!("platform6_connections_muse_export_3"));
     }
-    let usage = export.allowance.ok_or("未返回订阅额度，不会记为零用量")?;
+    let usage = export
+        .allowance
+        .ok_or(t!("platform6_connections_muse_export_4"))?;
     if !(1_000_000_000_000..=9_999_999_999_999).contains(&usage.as_of_ms)
         || [&usage.window, &usage.weekly].into_iter().any(|p| {
             !(0.0..=100.0).contains(&p.used_percent)
@@ -1319,7 +1582,7 @@ fn muse_export(raw: &str) -> Result<Allowance, String> {
                 || p.resets_at_ms > usage.as_of_ms + 8 * 86_400_000
         })
     {
-        return Err("请核对百分比和毫秒重置时间".into());
+        return Err(t!("platform6_connections_muse_export_5"));
     }
     Ok(usage)
 }
@@ -1348,26 +1611,65 @@ fn muse_dialog(state: State, item: &Account) -> impl IntoElement {
             );
         });
     };
-    let body=view().w_full().min_w(px(0.0)).flex_col().gap(px(SECTION_GAP))
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
         .child(account_header(item))
         .child(dialog_error(state))
-        .child(inline_alert("CLI 不返回账号标识，请核对目标。这里只导入 Muse Code 的两段用量和时间，不覆盖个人助手额度。",||Tone::Info))
-        .child(crate::hub_ui::muted_text(format!("定时同步：让各账号将 CLI 用量导出至 ZAOOK_MUSE_USAGE_DIR 下的 {}（面板每 5 分钟读取）。",item.muse_filename.as_deref().unwrap_or_default())))
-        .child(field_group("muse usage --json".into(),text_field("粘贴 CLI 输出，请勿输入登录凭据".into(),raw,move|text|raw.set(text)).multiline(true).h(px(104.0)),None))
-        .child(dynamic(move||raw.with(|text|muse_export(text).ok().map(|v|column()
-            .child(td_muted(format!("采集于 {}",stamp(v.as_of_ms/1000))))
-            .child(td(format!("5 小时已用 {}% · 重置 {}",v.window.used_percent,stamp(v.window.resets_at_ms/1000))))
-            .child(td(format!("本周已用 {}% · 重置 {}",v.weekly.used_percent,stamp(v.weekly.resets_at_ms/1000))))))));
+        .child(inline_alert(
+            t!("platform6_connections_muse_dialog"),
+            || Tone::Info,
+        ))
+        .child(crate::hub_ui::muted_text(t!(
+            "platform6_connections_muse_dialog_2",
+            value = item.muse_filename.as_deref().unwrap_or_default()
+        )))
+        .child(field_group(
+            "muse usage --json".into(),
+            text_field(
+                t!("platform6_connections_muse_dialog_3"),
+                raw,
+                move |text| raw.set(text),
+            )
+            .multiline(true)
+            .h(px(104.0)),
+            None,
+        ))
+        .child(dynamic(move || {
+            raw.with(|text| {
+                muse_export(text).ok().map(|v| {
+                    column()
+                        .child(td_muted(t!(
+                            "platform6_connections_muse_dialog_4",
+                            time = stamp(v.as_of_ms / 1000)
+                        )))
+                        .child(td(t!(
+                            "platform6_connections_muse_dialog_5",
+                            used_percent = v.window.used_percent,
+                            time = stamp(v.window.resets_at_ms / 1000)
+                        )))
+                        .child(td(t!(
+                            "platform6_connections_muse_dialog_6",
+                            used_percent = v.weekly.used_percent,
+                            time = stamp(v.weekly.resets_at_ms / 1000)
+                        )))
+                })
+            })
+        }));
     modal_frame(
         ModalFrame::new(
-            "导入 Muse Code 用量",
+            t!("platform6_connections_muse_dialog_7"),
             540.0,
             Rc::new(move || state.close()),
             body,
         )
-        .subtitle("仅导入 CLI 返回的两段用量快照，不覆盖个人助手额度。")
+        .subtitle(t!("platform6_connections_muse_dialog_subtitle"))
         .footer(dialog_actions(state).child(button_primary_state(
-            working_label("确认导入", move || state.busy.get()),
+            working_label(t!("platform6_connections_muse_dialog_8"), move || {
+                state.busy.get()
+            }),
             move || state.busy.get() || raw.with(String::is_empty),
             save,
         ))),
@@ -1422,36 +1724,88 @@ fn import_dialog(state: State, item: &Account) -> impl IntoElement {
             None,
         )
     };
-    let body=view().w_full().min_w(px(0.0)).flex_col().gap(px(SECTION_GAP))
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
         .child(account_header(item))
         .child(dialog_error(state))
-        .child(inline_alert("手动导入会覆盖此连接的额度和周期，不联网、不验证账号。仅发送映射后的数值、单位、周期与重置日。",||Tone::Info))
-        .child(field_group("供应商导出的用量 JSON（请勿粘贴密钥）".into(),
-            text_field(r#"{"used":90,"limit":100}"#.into(),document,move |v|document.set(v)).multiline(true).h(px(90.0)),
-            Some("使用 JSON Pointer 指定整数字段，例如 /data/used。单位为 % 时上限固定为 100。".into())))
-        .child(form_grid().child(form_cell(field("已用量路径","/used",used_path)))
-            .child(when(move || unit.get()!="%",move || form_cell(field("额度上限路径","/limit",limit_path)))))
-        .child(form_grid()
-            .child(form_cell(choice_field("单位".into(),unit,UNITS.into_iter().map(|u|SelectItem::new(u,u)).collect(),busy,|_|{})))
-            .child(form_cell(choice_field("额度周期".into(),period,period_choices(),busy,|_|{}))))
-        .child(field("下次重置日（可选）","YYYY-MM-DD",reset));
+        .child(inline_alert(
+            t!("platform6_connections_import_dialog"),
+            || Tone::Info,
+        ))
+        .child(field_group(
+            t!("platform6_connections_import_dialog_2"),
+            text_field(r#"{"used":90,"limit":100}"#.into(), document, move |v| {
+                document.set(v)
+            })
+            .multiline(true)
+            .h(px(90.0)),
+            Some(t!("platform6_connections_import_dialog_3")),
+        ))
+        .child(
+            form_grid()
+                .child(form_cell(field(
+                    &t!("platform6_connections_import_dialog_4"),
+                    "/used",
+                    used_path,
+                )))
+                .child(when(
+                    move || unit.get() != "%",
+                    move || {
+                        form_cell(field(
+                            &t!("platform6_connections_import_dialog_5"),
+                            "/limit",
+                            limit_path,
+                        ))
+                    },
+                )),
+        )
+        .child(
+            form_grid()
+                .child(form_cell(choice_field(
+                    t!("platform6_connections_editor_14"),
+                    unit,
+                    unit_choices(),
+                    busy,
+                    |_| {},
+                )))
+                .child(form_cell(choice_field(
+                    t!("platform6_connections_editor_15"),
+                    period,
+                    period_choices(),
+                    busy,
+                    |_| {},
+                ))),
+        )
+        .child(field(
+            &t!("platform6_connections_import_dialog_6"),
+            "YYYY-MM-DD",
+            reset,
+        ));
     modal_frame(
-        ModalFrame::new("离线导入额度", 560.0, Rc::new(move || state.close()), body)
-            .subtitle("从供应商导出的 JSON 映射额度字段；仅发送数值、单位、周期与重置日。")
-            .footer(dialog_actions(state).child(button_primary_state(
-                working_label("确认导入", busy),
-                busy,
-                save,
-            ))),
+        ModalFrame::new(
+            t!("platform6_connections_import_dialog_7"),
+            560.0,
+            Rc::new(move || state.close()),
+            body,
+        )
+        .subtitle(t!("platform6_connections_import_dialog_subtitle"))
+        .footer(dialog_actions(state).child(button_primary_state(
+            working_label(t!("platform6_connections_muse_dialog_8"), busy),
+            busy,
+            save,
+        ))),
     )
 }
 
 fn period_choices() -> Vec<SelectItem> {
     vec![
-        SelectItem::new("none", "无"),
-        SelectItem::new("day", "每日"),
-        SelectItem::new("month", "每月"),
-        SelectItem::new("one_time", "一次性"),
+        SelectItem::new("none", t!("platform6_connections_period_choices")),
+        SelectItem::new("day", t!("platform6_connections_period_choices_2")),
+        SelectItem::new("month", t!("platform6_connections_period_choices_3")),
+        SelectItem::new("one_time", t!("platform6_connections_quota_suffix_4")),
     ]
 }
 
@@ -1465,17 +1819,22 @@ fn confirm_remove(state: State, item: &Account) -> impl IntoElement {
         .child(account_header(item))
         .child(dialog_error(state))
         .child(inline_alert(
-            "将永久删除本地记录和保存的凭据。此操作不会删除远端账号或撤销令牌。",
+            t!("platform6_connections_confirm_remove"),
             || Tone::Danger,
         ));
     modal_frame(
-        ModalFrame::new("删除连接", 420.0, Rc::new(move || state.close()), body)
-            .subtitle("删除后无法恢复，请确认连接名称与类型。")
-            .footer(dialog_actions(state).child(danger_confirmation(
-                "删除连接",
-                move || state.busy.get(),
-                move || state.remove(id),
-            ))),
+        ModalFrame::new(
+            t!("platform6_connections_confirm_remove_2"),
+            420.0,
+            Rc::new(move || state.close()),
+            body,
+        )
+        .subtitle(t!("platform6_connections_confirm_remove_subtitle"))
+        .footer(dialog_actions(state).child(danger_confirmation(
+            t!("platform6_connections_confirm_remove_2"),
+            move || state.busy.get(),
+            move || state.remove(id),
+        ))),
     )
 }
 
@@ -1485,40 +1844,44 @@ mod tests {
 
     #[test]
     fn muse_periods_are_independent_and_private_metadata_stays_local() {
-        let src = r#"{"schemaVersion":1,"allowance":{"asOfMs":1794636810548,"tier":"private-value","window":{"usedPercent":1.25,"resetsAtMs":1794651434000},"weekly":{"usedPercent":91,"resetsAtMs":1794787200000}}}"#;
-        let usage = muse_export(src).unwrap();
-        assert_eq!(usage.window.used_percent, 1.25);
-        assert_eq!(usage.weekly.used_percent, 91.0);
-        assert!(
-            !serde_json::to_string(&usage)
-                .unwrap()
-                .contains("private-value")
-        );
-        assert!(muse_export(&src.replace("1.25", "114")).is_err());
-        assert!(muse_export(&src.replace("1794651434000", "1794651434")).is_err());
-        assert!(muse_export(r#"{"schemaVersion":1,"allowance":null}"#).is_err());
+        crate::hub_ui::test_locale::run(|| {
+            let src = r#"{"schemaVersion":1,"allowance":{"asOfMs":1794636810548,"tier":"private-value","window":{"usedPercent":1.25,"resetsAtMs":1794651434000},"weekly":{"usedPercent":91,"resetsAtMs":1794787200000}}}"#;
+            let usage = muse_export(src).unwrap();
+            assert_eq!(usage.window.used_percent, 1.25);
+            assert_eq!(usage.weekly.used_percent, 91.0);
+            assert!(
+                !serde_json::to_string(&usage)
+                    .unwrap()
+                    .contains("private-value")
+            );
+            assert!(muse_export(&src.replace("1.25", "114")).is_err());
+            assert!(muse_export(&src.replace("1794651434000", "1794651434")).is_err());
+            assert!(muse_export(r#"{"schemaVersion":1,"allowance":null}"#).is_err());
+        });
     }
 
     #[test]
     fn maps_only_explicit_integer_quota_fields() {
-        let data = r#"{"data":[{"a/b":92,"cap":120}],"float":2.5,"string":"100","big":9007199254740992,"zero":0}"#;
-        assert_eq!(
-            mapped_usage(data, "/data/0/a~1b", "/data/0/cap", false).unwrap(),
-            (92, 120)
-        );
-        assert_eq!(
-            mapped_usage(data, "/data/0/a~1b", "", true).unwrap(),
-            (92, 100)
-        );
-        for path in [
-            "/missing",
-            "/float",
-            "/string",
-            "/big",
-            "/zero",
-            "/data/0/a~1b",
-        ] {
-            assert!(mapped_usage(data, "/data/0/a~1b", path, false).is_err());
-        }
+        crate::hub_ui::test_locale::run(|| {
+            let data = r#"{"data":[{"a/b":92,"cap":120}],"float":2.5,"string":"100","big":9007199254740992,"zero":0}"#;
+            assert_eq!(
+                mapped_usage(data, "/data/0/a~1b", "/data/0/cap", false).unwrap(),
+                (92, 120)
+            );
+            assert_eq!(
+                mapped_usage(data, "/data/0/a~1b", "", true).unwrap(),
+                (92, 100)
+            );
+            for path in [
+                "/missing",
+                "/float",
+                "/string",
+                "/big",
+                "/zero",
+                "/data/0/a~1b",
+            ] {
+                assert!(mapped_usage(data, "/data/0/a~1b", path, false).is_err());
+            }
+        });
     }
 }

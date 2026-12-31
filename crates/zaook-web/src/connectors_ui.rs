@@ -81,61 +81,49 @@ impl State {
     }
 }
 
-fn approval_view(approval: &str) -> (&'static str, Tone) {
+fn approval_view(approval: &str) -> (String, Tone) {
     match approval {
-        "never" => ("无需审批", Tone::Muted),
-        "ask_first" => ("首次审批", Tone::Info),
-        "always" => ("每次审批", Tone::Warning),
-        _ => ("未知策略", Tone::Muted),
+        "never" => (t!("platform6_connectors_approval_view_never"), Tone::Muted),
+        "ask_first" => (
+            t!("platform6_connectors_approval_view_ask_first"),
+            Tone::Info,
+        ),
+        "always" => (
+            t!("platform6_connectors_approval_view_always"),
+            Tone::Warning,
+        ),
+        _ => (t!("platform6_connectors_approval_view"), Tone::Muted),
     }
 }
 
 fn availability_badge(available: bool) -> View {
     status_badge(
-        if available { "可用" } else { "权限不足" },
+        if available {
+            t!("platform6_status_available")
+        } else {
+            t!("platform6_permission_missing")
+        },
         move || {
             if available {
                 Tone::Success
             } else {
-                Tone::Warning
+                Tone::Danger
             }
         },
     )
 }
 
-fn stat_tile(label: &'static str, value: usize) -> View {
-    view()
-        .flex_1()
-        .min_w(px(110.0))
-        .flex_col()
-        .gap(px(2.0))
-        .px(px(12.0))
-        .py(px(8.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().card)
-        .child(
-            text(value.to_string())
-                .text_size(px(18.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(move || theme().foreground),
-        )
-        .child(
-            text(label)
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
-        )
-}
-
 fn param_row(param: &Param) -> View {
     let kind = match param.kind.as_str() {
-        "enum" => "枚举",
-        "string" => "文本",
-        "" => "",
-        other => other,
+        "enum" => t!("platform6_connectors_param_row_enum"),
+        "string" => t!("platform6_connectors_param_row_string"),
+        other => other.to_owned(),
     };
-    let requirement = if param.required { "必填" } else { "可选" };
+    let requirement = if param.required {
+        t!("platform6_connectors_param_row")
+    } else {
+        t!("platform6_connectors_param_row_2")
+    };
     let requirement_tone = if param.required {
         Tone::Warning
     } else {
@@ -143,7 +131,7 @@ fn param_row(param: &Param) -> View {
     };
     let mut badges = action_group();
     if !kind.is_empty() {
-        badges = badges.child(status_badge(kind.to_string(), || Tone::Info));
+        badges = badges.child(status_badge(kind, || Tone::Info));
     }
     badges = badges.child(status_badge(requirement, move || requirement_tone));
     let mut body = view()
@@ -170,12 +158,15 @@ fn param_row(param: &Param) -> View {
         );
     if !param.options.is_empty() {
         body = body.child(
-            text(format!("可选值：{}", param.options.join(" / ")))
-                .w_full()
-                .min_w(px(0.0))
-                .text_size(px(11.0))
-                .line_height(px(17.0))
-                .text_color(move || theme().muted_foreground),
+            text(t!(
+                "platform6_connectors_param_row_3",
+                values = param.options.join(" / ")
+            ))
+            .w_full()
+            .min_w(px(0.0))
+            .text_size(px(11.0))
+            .line_height(px(17.0))
+            .text_color(move || theme().muted_foreground),
         );
     }
     if !param.description.trim().is_empty() {
@@ -248,18 +239,14 @@ fn tool_row(tool: &Tool, last: bool) -> View {
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    text("所需权限")
+                    text(t!("platform6_connectors_tool_row"))
                         .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(
-                    text(tool.permission.clone())
+                    status_badge(tool.permission.clone(), || Tone::Info)
                         .max_w_full()
-                        .truncate()
-                        .font_family(mono_font)
-                        .text_size(px(11.0))
-                        .text_color(move || theme().foreground)
-                        .tooltip(text(tool.permission.clone())),
+                        .tooltip(text_tooltip(tool.permission.clone())),
                 ),
         );
     }
@@ -271,10 +258,13 @@ fn tool_row(tool: &Tool, last: bool) -> View {
                 .flex_col()
                 .gap(px(4.0))
                 .child(
-                    text(format!("参数（{}）", tool.parameters.len()))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().muted_foreground),
+                    text(t!(
+                        "platform6_connectors_tool_row_2",
+                        count = tool.parameters.len()
+                    ))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().muted_foreground),
                 )
                 .children(tool.parameters.iter().map(param_row)),
         );
@@ -345,7 +335,10 @@ fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> View {
                 .child(title_row)
                 .child(
                     action_group()
-                        .child(td_muted(format!("{count} 个工具")))
+                        .child(td_muted(t!(
+                            "platform6_connectors_connector_card",
+                            count = count
+                        )))
                         .child(dynamic(move || {
                             if wide.get() {
                                 return None;
@@ -356,9 +349,9 @@ fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> View {
                             let press_id = toggle_press_id.clone();
                             Some(view().flex_none().child(button_secondary_state(
                                 if open {
-                                    "收起工具".to_string()
+                                    t!("platform6_connectors_connector_card_2")
                                 } else {
-                                    format!("展开工具（{count}）")
+                                    t!("platform6_connectors_connector_card_3", count = count)
                                 },
                                 || false,
                                 move || st.toggle(press_id.clone()),
@@ -417,21 +410,26 @@ fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> View {
 fn summary_badges(st: State) -> AnyElement {
     dynamic(move || {
         if !st.loaded.get() {
-            return view().child(td_muted("正在读取连接器目录…"));
+            return view().child(td_muted(t!("platform6_connectors_summary_badges")));
         }
-        let items = st.items.get();
-        let total = items.len();
-        let available = items.iter().filter(|connector| connector.available).count();
-        let approval_count = items
-            .iter()
-            .flat_map(|connector| connector.tools.iter())
-            .filter(|tool| tool.approval != "never")
-            .count();
-        let unavailable_count = items
-            .iter()
-            .flat_map(|connector| connector.tools.iter())
-            .filter(|tool| !tool.available)
-            .count();
+        let (total, available, tools, approval_count, unavailable_count) = st.items.with(|items| {
+            let mut tools = 0;
+            let mut approval_count = 0;
+            let mut unavailable_count = 0;
+            for tool in items.iter().flat_map(|connector| &connector.tools) {
+                tools += 1;
+                approval_count += usize::from(tool.approval != "never");
+                unavailable_count += usize::from(!tool.available);
+            }
+            let available = items.iter().filter(|connector| connector.available).count();
+            (
+                items.len(),
+                available,
+                tools,
+                approval_count,
+                unavailable_count,
+            )
+        });
         view()
             .w_full()
             .min_w(px(0.0))
@@ -439,15 +437,30 @@ fn summary_badges(st: State) -> AnyElement {
             .flex_wrap()
             .items_center()
             .gap(px(6.0))
-            .child(status_badge(format!("连接器 {total}"), || Tone::Info))
-            .child(status_badge(format!("可用 {available}"), || {
-                Tone::Success
-            }))
-            .child(status_badge(format!("需审批 {approval_count}"), || {
-                Tone::Warning
-            }))
             .child(status_badge(
-                format!("无权限 {unavailable_count}"),
+                t!("platform6_connectors_summary_badges_2", total = total),
+                || Tone::Info,
+            ))
+            .child(status_badge(
+                t!("platform6_connectors_tools_count", count = tools),
+                || Tone::Info,
+            ))
+            .child(status_badge(
+                t!("platform6_agents_subpage_summary_7", available = available),
+                || Tone::Success,
+            ))
+            .child(status_badge(
+                t!(
+                    "platform6_connectors_summary_badges_3",
+                    approval_count = approval_count
+                ),
+                || Tone::Warning,
+            ))
+            .child(status_badge(
+                t!(
+                    "platform6_connectors_summary_badges_4",
+                    unavailable_count = unavailable_count
+                ),
                 || Tone::Danger,
             ))
     })
@@ -455,7 +468,7 @@ fn summary_badges(st: State) -> AnyElement {
 
 fn content(st: State, wide: Memo<bool>) -> AnyElement {
     if !st.loaded.get() {
-        return loading_state("正在读取连接器目录…").into_element();
+        return loading_state(t!("platform6_connectors_summary_badges")).into_element();
     }
     let items = st.items.get();
     if items.is_empty() && st.error.get().is_some() {
@@ -463,11 +476,13 @@ fn content(st: State, wide: Memo<bool>) -> AnyElement {
     }
     if items.is_empty() {
         return empty_state(
-            "暂无连接器目录",
-            Some("请确认当前账号拥有 bots.read 权限，然后刷新重试。".into()),
+            t!("platform6_connectors_content"),
+            Some(t!("platform6_connectors_content_2")),
             Some(
                 button_secondary_state(
-                    working_label("刷新目录", move || st.loading.get()),
+                    working_label(t!("platform6_connectors_content_3"), move || {
+                        st.loading.get()
+                    }),
                     move || st.loading.get(),
                     move || st.refresh(),
                 )
@@ -476,47 +491,15 @@ fn content(st: State, wide: Memo<bool>) -> AnyElement {
         )
         .into_element();
     }
-    let connector_count = items.len();
-    let tool_count: usize = items.iter().map(|connector| connector.tools.len()).sum();
-    let approval_count: usize = items
-        .iter()
-        .flat_map(|connector| connector.tools.iter())
-        .filter(|tool| tool.approval != "never")
-        .count();
-    let unavailable_count: usize = items
-        .iter()
-        .flat_map(|connector| connector.tools.iter())
-        .filter(|tool| !tool.available)
-        .count();
-    let cards: Vec<View> = items
-        .into_iter()
-        .map(|connector| connector_card(st, connector, wide))
-        .collect();
     view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
-        .gap(px(12.0))
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .flex_wrap()
-                .items_stretch()
-                .gap(px(8.0))
-                .child(stat_tile("连接器数", connector_count))
-                .child(stat_tile("工具数", tool_count))
-                .child(stat_tile("需审批工具数", approval_count))
-                .child(stat_tile("无权限数量", unavailable_count)),
-        )
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(10.0))
-                .children(cards),
+        .gap(px(10.0))
+        .children(
+            items
+                .into_iter()
+                .map(|connector| connector_card(st, connector, wide)),
         )
         .into_element()
 }
@@ -534,22 +517,20 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             action_group().child(
                 icon_button(
                     Icon::Refresh,
-                    "刷新连接器目录".into(),
+                    t!("platform6_connectors_page"),
                     || false,
                     move || st.loading.get(),
                     move || st.refresh(),
                 )
                 .disabled(move || st.loading.get())
-                .tooltip(text_tooltip("刷新连接器目录")),
+                .tooltip(text_tooltip(t!("platform6_connectors_page"))),
             ),
         ))
-        .child(muted_text(
-            "按当前账号权限展示连接器与工具；展开可查看参数、风险分类与审批策略。",
-        ))
+        .child(muted_text(t!("platform6_connectors_page_2")))
         .child(dynamic(move || st.error.get().map(error_state)))
         .child(when(
             move || st.loaded.get() && st.loading.get(),
-            || loading_state("正在读取连接器目录…"),
+            || loading_state(t!("platform6_connectors_summary_badges")),
         ))
         .child(dynamic(move || content(st, wide)));
     page_shell(body)

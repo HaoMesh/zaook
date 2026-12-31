@@ -26,11 +26,11 @@ use crate::{
 
 const API: &str = "/api/v1/connections/channels";
 const PROVIDERS: [(&str, &str); 5] = [
-    ("telegram", "Telegram"),
-    ("feishu", "飞书"),
-    ("slack", "Slack"),
-    ("github", "GitHub"),
-    ("mcp", "MCP 离线清单"),
+    ("telegram", "platform6_channel_telegram"),
+    ("feishu", "platform6_channel_feishu"),
+    ("slack", "platform6_channel_slack"),
+    ("github", "platform6_channel_github"),
+    ("mcp", "platform6_channel_mcp"),
 ];
 
 #[derive(Deserialize, PartialEq)]
@@ -50,10 +50,7 @@ struct Channel {
 
 impl Channel {
     fn label(&self) -> String {
-        let provider = PROVIDERS
-            .iter()
-            .find(|(k, _)| *k == self.kind)
-            .map_or("未知", |(_, v)| *v);
+        let provider = provider_label(&self.kind);
         format!("{} · {provider} · #{}", self.name, self.id)
     }
 }
@@ -210,8 +207,7 @@ impl State {
             match result {
                 Ok(()) => {
                     self.open(None);
-                    self.notice
-                        .set("通知已获平台确认。再次发送须重新选择并批准。".into());
+                    self.notice.set(t!("platform6_channels_send"));
                 }
                 Err(e) => self.error.set(e),
             }
@@ -227,15 +223,15 @@ fn stack() -> View {
         .gap(px(SECTION_GAP))
 }
 
-fn provider_label(kind: &str) -> &'static str {
-    PROVIDERS
+fn provider_label(kind: &str) -> String {
+    t!(PROVIDERS
         .iter()
         .find(|(k, _)| *k == kind)
-        .map_or("未知", |(_, label)| *label)
+        .map_or("platform6_unknown", |(_, key)| *key))
 }
 
 fn provider_tone(kind: &str) -> Tone {
-    if matches!(kind, "telegram" | "feishu" | "slack" | "github") {
+    if PROVIDERS.iter().any(|(provider, _)| *provider == kind) {
         Tone::Info
     } else {
         Tone::Muted
@@ -245,7 +241,7 @@ fn provider_tone(kind: &str) -> Tone {
 fn summary_badges(state: State) -> AnyElement {
     dynamic(move || {
         let Some(data) = state.data.get() else {
-            return view().child(td_muted("个人渠道与只读目录"));
+            return view().child(td_muted(t!("platform6_channels_summary_badges")));
         };
         let total = data.items.len();
         let notify = data
@@ -259,19 +255,27 @@ fn summary_badges(state: State) -> AnyElement {
             .flex_wrap()
             .items_center()
             .gap(px(6.0))
-            .child(status_badge(format!("渠道 {total}"), || Tone::Info));
+            .child(status_badge(
+                t!("platform6_channels_summary_badges_2", total = total),
+                || Tone::Info,
+            ));
         if notify > 0 {
-            row = row.child(status_badge(format!("通知渠道 {notify}"), || {
-                Tone::Info
-            }));
+            row = row.child(status_badge(
+                t!("platform6_channels_summary_badges_3", notify = notify),
+                || Tone::Info,
+            ));
         }
         if readonly > 0 {
-            row = row.child(status_badge(format!("只读目录 {readonly}"), || {
-                Tone::Info
-            }));
+            row = row.child(status_badge(
+                t!("platform6_channels_summary_badges_4", readonly = readonly),
+                || Tone::Info,
+            ));
         }
         if !data.can_manage {
-            row = row.child(status_badge("只读权限", || Tone::Info));
+            row = row.child(status_badge(
+                t!("platform6_channels_summary_badges_5"),
+                || Tone::Info,
+            ));
         }
         row
     })
@@ -291,16 +295,16 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         .child(
             icon_button(
                 Icon::Refresh,
-                "刷新本地列表".into(),
+                t!("platform6_channels_page"),
                 || false,
                 move || state.busy.get(),
                 move || state.refresh(),
             )
             .disabled(move || state.busy.get())
-            .tooltip(text_tooltip("刷新本地列表")),
+            .tooltip(text_tooltip(t!("platform6_channels_page"))),
         )
         .child(button_primary_state(
-            "添加渠道",
+            t!("platform6_channels_page_2"),
             move || {
                 state.busy.get()
                     || !state
@@ -309,35 +313,45 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             },
             move || state.open(Some(Dialog::Edit(None))),
         ));
-    let content = stack().gap(px(PAGE_GAP))
+    let content = stack()
+        .gap(px(PAGE_GAP))
         .child(toolbar(summary_badges(state), actions))
-        .child(muted_text("消息渠道仅发送逐次批准的事件摘要。可按需读取 GitHub 摘要和只读 MCP 目录，或导入离线清单。保存和刷新列表均不联网。"))
-        .child(when(move || state.dialog.get().is_none() && !state.error.with(String::is_empty),move || error_state(move || state.error.get())))
-        .child(when(move || !state.notice.with(String::is_empty),move || inline_alert(move || state.notice.get(),||Tone::Success)))
-        .child(when(move || state.busy.get() && state.dialog.get().is_none(),|| loading_state("正在读取个人渠道…")))
+        .child(muted_text(t!("platform6_channels_page_3")))
+        .child(when(
+            move || state.dialog.get().is_none() && !state.error.with(String::is_empty),
+            move || error_state(move || state.error.get()),
+        ))
+        .child(when(
+            move || !state.notice.with(String::is_empty),
+            move || inline_alert(move || state.notice.get(), || Tone::Success),
+        ))
+        .child(when(
+            move || state.busy.get() && state.dialog.get().is_none(),
+            || loading_state(t!("platform6_channels_page_4")),
+        ))
         .child(dynamic(move || {
             let data = state.data.get()?;
             let wide = wide.get();
             let panel = if data.items.is_empty() {
                 let action = data.can_manage.then(|| {
                     button_primary_state(
-                        "添加渠道",
+                        t!("platform6_channels_page_2"),
                         move || state.busy.get(),
                         move || state.open(Some(Dialog::Edit(None))),
                     )
                     .into_element()
                 });
                 table_panel().child(empty_state(
-                    "暂无个人渠道",
+                    t!("platform6_channels_page_5"),
                     Some(if data.can_manage {
-                        "可添加通知机器人、GitHub 账号或导入 MCP 工具清单。".into()
+                        t!("platform6_channels_page_6")
                     } else {
-                        "当前账号只有查看权限，请联系管理员开启渠道管理权限。".into()
+                        t!("platform6_channels_page_7")
                     }),
                     action,
                 ))
             } else {
-                table_panel().children(data.items.iter().map(|item| row(state,&data,item,wide)))
+                table_panel().children(data.items.iter().map(|item| row(state, &data, item, wide)))
             };
             Some(panel.into_element())
         }));
@@ -360,8 +374,8 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                     let tone = provider_tone(&channel.kind);
                     frame(
                         state,
-                        "删除渠道",
-                        Some("删除后不可恢复，请核对渠道名称与类型。".into()),
+                        t!("platform6_channels_page_8"),
+                        Some(t!("platform6_channels_page_9")),
                         stack()
                             .child(
                                 view()
@@ -374,13 +388,12 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                                     .child(paragraph(channel.label()))
                                     .child(status_badge(provider, move || tone)),
                             )
-                            .child(inline_alert(
-                                "删除本地配置与凭据，未使用的预览也会失效。不会撤销远端授权。",
-                                || Tone::Danger,
-                            )),
+                            .child(inline_alert(t!("platform6_channels_page_10"), || {
+                                Tone::Danger
+                            })),
                         Some(
                             danger_confirmation(
-                                "确认删除",
+                                t!("intercept.delete_confirm"),
                                 move || state.busy.get(),
                                 move || state.remove(id),
                             )
@@ -392,15 +405,15 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                 Dialog::Approve(id, preview) => approve(state, id, preview),
                 Dialog::Github(id, summary) => frame(
                     state,
-                    "GitHub · 只读摘要",
-                    Some("只读摘要 · 不读取仓库内容，也不会执行工具。".into()),
+                    t!("platform6_channels_page_11"),
+                    Some(t!("platform6_channels_page_12")),
                     github(find(id)?, &summary),
                     None,
                 ),
                 Dialog::Mcp(id, catalog) => frame(
                     state,
-                    "MCP · 只读工具清单",
-                    Some("只读工具清单 · 仅展示元数据，不会连接服务或执行工具。".into()),
+                    t!("platform6_channels_page_13"),
+                    Some(t!("platform6_channels_page_14")),
                     tools(find(id)?, &catalog),
                     None,
                 ),
@@ -439,14 +452,17 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
                 .child(status_badge(provider, move || provider_tone_value))
                 .child(copyable_value(id.to_string(), &t!("platform5_id"))),
         )
-        .child(td_muted(format!("配置于 {}", stamp(item.updated_at))));
+        .child(td_muted(t!(
+            "platform6_channels_row",
+            time = stamp(item.updated_at)
+        )));
     let fallback_label = if data.can_manage {
-        "无事件读取权限"
+        t!("platform6_channels_row_2")
     } else {
-        "只读"
+        t!("platform6_read_only")
     };
     let fallback_tone = if data.can_manage {
-        Tone::Warning
+        Tone::Danger
     } else {
         Tone::Info
     };
@@ -455,7 +471,7 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
             // GitHub MCP discovery is a POST, so rbac_guard requires
             // connections.manage in addition to the handler's connections.read.
             let mut buttons = action_group().child(button_secondary_state(
-                "读取 GitHub 摘要",
+                t!("platform6_channels_row_3"),
                 busy,
                 move || {
                     state.show(async move {
@@ -466,7 +482,7 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
             ));
             if can_manage {
                 buttons = buttons.child(button_secondary_state(
-                    "读取 GitHub MCP 目录",
+                    t!("platform6_channels_row_4"),
                     busy,
                     move || {
                         state.show(async move {
@@ -481,7 +497,7 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
             buttons
         }
         "mcp" => action_group().child(button_secondary_state(
-            "查看工具描述",
+            t!("platform6_channels_row_5"),
             busy,
             move || {
                 state.show(async move {
@@ -491,7 +507,7 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
             },
         )),
         _ if data.can_manage && data.can_read_events => action_group().child(
-            button_secondary_state("选择站内事件", busy, move || {
+            button_secondary_state(t!("platform6_channels_row_6"), busy, move || {
                 state.show(async move {
                     let events = api_get_authed("/api/v1/events?limit=200").await?;
                     Ok(Dialog::Choose(id, Rc::new(events)))
@@ -502,12 +518,16 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
     };
     if data.can_manage {
         actions = actions
-            .child(button_secondary_state("重新配置", busy, move || {
-                state.open(Some(Dialog::Edit(Some(id))))
-            }))
-            .child(button_danger_outline("删除", busy, move || {
-                state.open(Some(Dialog::Delete(id)))
-            }));
+            .child(button_secondary_state(
+                t!("platform6_channels_row_7"),
+                busy,
+                move || state.open(Some(Dialog::Edit(Some(id)))),
+            ))
+            .child(button_danger_outline(
+                t!("common.delete"),
+                busy,
+                move || state.open(Some(Dialog::Delete(id))),
+            ));
     }
     if wide {
         table_row().child(identity).child(actions)
@@ -518,7 +538,7 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
 
 fn frame(
     state: State,
-    title: &'static str,
+    title: String,
     subtitle: Option<String>,
     body: View,
     action: Option<AnyElement>,
@@ -535,10 +555,14 @@ fn frame(
         .child(body)
         .child(when(
             move || state.busy.get(),
-            || loading_state("正在处理请求…"),
+            || loading_state(t!("platform6_channels_frame")),
         ));
     let mut footer = action_group().justify_end().child(button_secondary_state(
-        if action.is_some() { "取消" } else { "关闭" },
+        if action.is_some() {
+            t!("common.cancel")
+        } else {
+            t!("common.close")
+        },
         move || state.busy.get(),
         move || state.open(None),
     ));
@@ -561,30 +585,88 @@ fn editor(state: State, item: Option<&Channel>) -> AnyElement {
     let target = signal(String::new());
     let raw = signal(String::new());
     let body = stack()
-        .child(choice_field("类型".into(),kind,PROVIDERS.into_iter().map(|(k,v)|SelectItem::new(k,v)).collect(),
-            move || id.is_some() || state.busy.get(),move |_| {
-                token.set(String::new()); target.set(String::new()); raw.set(String::new()); state.error.set(String::new());
-            }))
-        .child(field_group("本地别名".into(),text_field("例如：值班群（请勿填写凭据）".into(),name,move |v| name.set(v)),None))
+        .child(choice_field(
+            t!("agents_ui.field_memory_kind"),
+            kind,
+            PROVIDERS
+                .into_iter()
+                .map(|(k, key)| SelectItem::new(k, t!(key)))
+                .collect(),
+            move || id.is_some() || state.busy.get(),
+            move |_| {
+                token.set(String::new());
+                target.set(String::new());
+                raw.set(String::new());
+                state.error.set(String::new());
+            },
+        ))
+        .child(field_group(
+            t!("platform6_channels_editor"),
+            text_field(t!("platform6_channels_editor_2"), name, move |v| {
+                name.set(v)
+            }),
+            None,
+        ))
         .child(dynamic(move || {
             let kind = kind.get();
             if kind == "mcp" {
-                return Some(field_group("MCP tools/list 响应 JSON".into(),text_field(r#"{"tools":[{"name":"lookup","description":"查询","inputSchema":{"type":"object"}}]}"#.into(),raw,move |v| raw.set(v)).multiline(true).h(px(138.0)),
-                    Some("粘贴单页结果或 JSON-RPC 2.0 成功响应，最多 256 KiB、100 项。只保留名称、描述和参数名；请移除敏感信息。不会连接 MCP 服务、执行命令或调用工具。".into())).into_element());
+                return Some(
+                    field_group(
+                        t!("platform6_channels_editor_3"),
+                        text_field(t!("platform6_channels_editor_4"), raw, move |v| raw.set(v))
+                            .multiline(true)
+                            .h(px(138.0)),
+                        Some(t!("platform6_channels_editor_5")),
+                    )
+                    .into_element(),
+                );
             }
-            let (label,hint,recipient) = match kind.as_str() {
-                "telegram" => ("Bot Token","仅调用 Telegram Bot API 的 sendMessage。请先确保机器人可以向目标会话发送消息。",Some(("Chat ID","数字，可带负号"))),
-                "feishu" => ("飞书群机器人 Webhook","仅支持 https://open.feishu.cn/open-apis/bot/v2/hook/ 下的自定义机器人，不支持签名校验。若设置关键词，请包含 Zaook。",None),
-                "slack" => ("Slack Bot Token","使用有 chat:write 权限的 xoxb- 令牌，请将机器人加入目标频道。",Some(("频道 ID","以 C、G 或 D 开头"))),
-                _ => ("GitHub 个人访问令牌","建议使用只读细粒度令牌。按按钮分别访问 api.github.com 的用户和仓库摘要，或 api.githubcopilot.com/mcp/readonly 的工具目录，不执行工具。",None),
+            let (label, hint, recipient) = match kind.as_str() {
+                "telegram" => (
+                    "Bot Token".to_owned(),
+                    t!("platform6_channels_editor_6"),
+                    Some(("Chat ID".to_owned(), t!("platform6_channels_editor_7"))),
+                ),
+                "feishu" => (
+                    t!("platform6_channels_editor_feishu"),
+                    t!("platform6_channels_editor_8"),
+                    None,
+                ),
+                "slack" => (
+                    "Slack Bot Token".to_owned(),
+                    t!("platform6_channels_editor_9"),
+                    Some((
+                        t!("platform6_channels_editor_10"),
+                        t!("platform6_channels_editor_11"),
+                    )),
+                ),
+                _ => (
+                    t!("platform6_channels_editor_12"),
+                    t!("platform6_channels_editor_13"),
+                    None,
+                ),
             };
-            let mut fields = stack().child(field_group(label.into(),password_field("输入凭据，不会回显".into(),token,move |v| token.set(v)),Some(hint.into())));
-            if let Some((label,placeholder)) = recipient {
-                fields = fields.child(field_group(label.into(),text_field(placeholder.into(),target,move |v| target.set(v)),None));
+            let mut fields = stack().child(field_group(
+                label,
+                password_field(t!("platform6_channels_editor_14"), token, move |v| {
+                    token.set(v)
+                }),
+                Some(hint),
+            ));
+            if let Some((label, placeholder)) = recipient {
+                fields = fields.child(field_group(
+                    label,
+                    text_field(placeholder, target, move |v| target.set(v)),
+                    None,
+                ));
             }
             Some(fields.into_element())
         }))
-        .child(muted_text(if id.is_some() {"请完整重填。保存后加密替换原配置，旧预览失效。"} else {"配置由服务器加密保存，保存时不会测试凭据或向外发送消息。"}));
+        .child(muted_text(if id.is_some() {
+            t!("platform6_channels_editor_15")
+        } else {
+            t!("platform6_channels_editor_16")
+        }));
     let save = move || {
         if !state.start() {
             return;
@@ -607,23 +689,23 @@ fn editor(state: State, item: Option<&Channel>) -> AnyElement {
     frame(
         state,
         if id.is_some() {
-            "重新配置渠道"
+            t!("platform6_channels_editor_17")
         } else {
-            "添加渠道"
+            t!("platform6_channels_page_2")
         },
         Some(if id.is_some() {
-            "请完整重填并保存；新配置会加密替换原配置，旧预览随之失效。".into()
+            t!("platform6_channels_editor_18")
         } else {
-            "配置由服务器加密保存；保存时不会测试凭据或主动向外发送消息。".into()
+            t!("platform6_channels_editor_19")
         }),
         body,
         Some(
             button_primary_state(
                 move || {
                     if state.busy.get() {
-                        "保存中…".to_string()
+                        t!("common.saving")
                     } else {
-                        "保存配置".to_string()
+                        t!("platform6_channels_editor_20")
                     }
                 },
                 move || state.busy.get(),
@@ -641,17 +723,17 @@ fn choose(state: State, channel: &Channel, events: &Events) -> AnyElement {
     if events.items.is_empty() {
         return frame(
             state,
-            "选择站内事件",
-            Some("从最近 200 条站内事件中选择一条生成预览。".into()),
+            t!("platform6_channels_row_6"),
+            Some(t!("platform6_channels_choose")),
             body.child(empty_state(
-                "尚无可发送的站内事件",
-                Some("请先在事件页确认或产生站内事件，然后重新打开此窗口。".into()),
+                t!("platform6_channels_choose_2"),
+                Some(t!("platform6_channels_choose_3")),
                 None,
             )),
             None,
         );
     }
-    let items = std::iter::once(SelectItem::new("", "请选择一条事件"))
+    let items = std::iter::once(SelectItem::new("", t!("platform6_channels_choose_4")))
         .chain(events.items.iter().map(|e| {
             SelectItem::new(
                 e.id.to_string(),
@@ -666,15 +748,13 @@ fn choose(state: State, channel: &Channel, events: &Events) -> AnyElement {
         .collect();
     body = body
         .child(choice_field(
-            "最近 200 条站内事件".into(),
+            t!("platform6_channels_choose_5"),
             selected,
             items,
             move || state.busy.get(),
             |_| {},
         ))
-        .child(muted_text(
-            "下一步只在本地生成预览，不发送。每个渠道仅最新预览有效。",
-        ));
+        .child(muted_text(t!("platform6_channels_choose_6")));
     let preview = move || {
         if let Ok(event_id) = selected.get_untracked().parse::<i64>() {
             state.show(async move {
@@ -689,12 +769,12 @@ fn choose(state: State, channel: &Channel, events: &Events) -> AnyElement {
     };
     frame(
         state,
-        "选择站内事件",
-        Some("先选择一条事件生成预览，确认后才会发送。".into()),
+        t!("platform6_channels_row_6"),
+        Some(t!("platform6_channels_choose_7")),
         body,
         Some(
             button_primary_state(
-                working_label("预览通知", move || state.busy.get()),
+                working_label(t!("platform6_channels_choose_8"), move || state.busy.get()),
                 move || state.busy.get() || selected.with(String::is_empty),
                 preview,
             )
@@ -711,15 +791,14 @@ fn approve(state: State, id: i64, preview: Rc<Preview>) -> AnyElement {
             "{} · #{id} → {}",
             preview.name, preview.target
         )))
-        .child(muted_text("即将发送以下完整文本，不附带事件详情："))
+        .child(muted_text(t!("platform6_channels_approve")))
         .child(pre_text(preview.text.clone()))
-        .child(inline_alert(
-            "请核对目标与标题，确保不包含敏感信息。批准后将立即发送至外部平台。",
-            || Tone::Warning,
-        ))
-        .child(muted_text(format!(
-            "预览有效至 {}，仅可发送一次。",
-            stamp(preview.expires_at)
+        .child(inline_alert(t!("platform6_channels_approve_2"), || {
+            Tone::Warning
+        }))
+        .child(muted_text(t!(
+            "platform6_channels_approve_3",
+            time = stamp(preview.expires_at)
         )))
         .child(when(
             move || submitted.get() && !busy(),
@@ -727,15 +806,15 @@ fn approve(state: State, id: i64, preview: Rc<Preview>) -> AnyElement {
         ));
     frame(
         state,
-        "批准本次外发",
-        Some("请核对目标与完整文本；批准后立即发送至外部平台，仅可发送一次。".into()),
+        t!("platform6_channels_approve_4"),
+        Some(t!("platform6_channels_approve_5")),
         body,
         Some(
             when(
                 move || !submitted.get() || busy(),
                 move || {
                     let preview = preview.clone();
-                    danger_confirmation("批准并发送一次", busy, move || {
+                    danger_confirmation(t!("platform6_channels_approve_6"), busy, move || {
                         if !submitted.get_untracked() && !state.busy.get_untracked() {
                             submitted.set(true);
                             state.send(id, &preview);
@@ -751,31 +830,32 @@ fn approve(state: State, id: i64, preview: Rc<Preview>) -> AnyElement {
 fn github(channel: &Channel, summary: &Summary) -> View {
     let body = stack()
         .child(paragraph(channel.label()))
-        .child(paragraph(format!(
-            "{} · 公开仓库 {} · 关注者 {}",
-            summary.login, summary.public_repos, summary.followers
+        .child(paragraph(t!(
+            "platform6_channels_github",
+            login = summary.login,
+            public_repos = summary.public_repos,
+            followers = summary.followers
         )))
-        .child(muted_text(
-            "按更新时间列出令牌可见的前 20 个仓库，不读取仓库内容。",
-        ));
+        .child(muted_text(t!("platform6_channels_github_2")));
     if summary.repos.is_empty() {
         return body.child(empty_state(
-            "无可见仓库",
-            Some("当前令牌没有可见仓库；请确认账号授权了至少一个仓库后重新读取。".into()),
+            t!("platform6_channels_github_3"),
+            Some(t!("platform6_channels_github_4")),
             None,
         ));
     }
     body.child(table_panel().children(summary.repos.iter().map(|repo| {
-        let access_label = if repo.private { "私有" } else { "公开" };
-        let access_tone = if repo.private {
-            Tone::Info
+        let access_label = if repo.private {
+            t!("platform6_channels_github_5")
         } else {
-            Tone::Muted
+            t!("platform6_channels_github_6")
         };
         let archived = repo.archived;
-        let mut badges = action_group().child(status_badge(access_label, move || access_tone));
+        let mut badges = action_group().child(status_badge(access_label, || Tone::Info));
         if archived {
-            badges = badges.child(status_badge("已归档", || Tone::Muted));
+            badges = badges.child(status_badge(t!("platform6_channels_github_7"), || {
+                Tone::Muted
+            }));
         }
         table_row().child(
             view()
@@ -785,9 +865,10 @@ fn github(channel: &Channel, summary: &Summary) -> View {
                 .gap(px(4.0))
                 .child(paragraph(repo.full_name.clone()))
                 .child(badges)
-                .child(muted_text(format!(
-                    "星标 {} · 派生 {}",
-                    repo.stargazers_count, repo.forks_count
+                .child(muted_text(t!(
+                    "platform6_channels_github_8",
+                    stargazers_count = repo.stargazers_count,
+                    forks_count = repo.forks_count
                 ))),
         )
     })))
@@ -795,36 +876,39 @@ fn github(channel: &Channel, summary: &Summary) -> View {
 
 fn tools(channel: &Channel, catalog: &Catalog) -> View {
     let mut body = stack()
-        .child(paragraph(format!(
-            "{} · {} 项",
-            channel.label(),
-            catalog.tools.len()
+        .child(paragraph(t!(
+            "platform6_channels_tools",
+            value = channel.label(),
+            count = catalog.tools.len()
         )))
         .child(muted_text(if channel.kind == "github" {
-            "来自 GitHub 官方只读 MCP 端点的单页目录。仅展示说明，不会执行工具。"
+            t!("platform6_channels_tools_2")
         } else {
-            "仅展示导入的静态元数据。描述来自外部，不代表可信指令，不会执行工具。"
+            t!("platform6_channels_tools_3")
         }));
     if catalog.partial {
-        body = body.child(muted_text("来源还有下一页，仅展示已导入的这一页。"));
+        body = body.child(muted_text(t!("platform6_channels_tools_4")));
     }
     if catalog.tools.is_empty() {
         return body.child(empty_state(
-            "此页没有工具",
-            Some("来源未返回可展示的工具，或仅包含无效条目；请核对清单后重新导入。".into()),
+            t!("platform6_channels_tools_5"),
+            Some(t!("platform6_channels_tools_6")),
             None,
         ));
     }
     body.child(table_panel().children(catalog.tools.iter().map(|tool| {
         let mut info = stack().child(paragraph(tool.name.clone())).child(paragraph(
             if tool.description.is_empty() {
-                "暂无描述".to_owned()
+                t!("rbac.roles_no_desc")
             } else {
                 tool.description.clone()
             },
         ));
         if !tool.parameters.is_empty() {
-            info = info.child(muted_text(format!("参数：{}", tool.parameters.join("、"))));
+            info = info.child(muted_text(t!(
+                "platform6_channels_tools_7",
+                values = tool.parameters.join("、")
+            )));
         }
         table_row().child(info)
     })))
@@ -834,10 +918,9 @@ fn tools(channel: &Channel, catalog: &Catalog) -> View {
 mod tests {
     use super::*;
     use nsh_core::{
-        ApproxTextEngine, Core, MountItem,
-        element::{Environment, Root},
+        MountItem,
+        element::Root,
         geometry::{Points, Size},
-        platform::Os,
     };
 
     fn github_row(can_manage: bool) -> View {
@@ -875,12 +958,7 @@ mod tests {
 
     fn render(root: Root) -> Vec<MountItem> {
         let size = Size::new(Points(1280.0), Points(800.0));
-        let mut core = Core::new(ApproxTextEngine, size);
-        core.set_environment(Environment {
-            os: Os::Web,
-            window: size,
-            ..Default::default()
-        });
+        let mut core = crate::hub_ui::test_locale::core(size);
         core.mount_root(&root);
         core.commit().map(|b| b.items).unwrap_or_default()
     }
