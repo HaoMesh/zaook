@@ -97,27 +97,72 @@ pub struct WebsiteListData {
     pub apps: Vec<AppStateItem>,
 }
 
-/// Ordered website categories shown as page-level tabs. Each category is a
-/// dedicated view with its own list, count, create action and editor defaults.
-pub(crate) const WEBSITE_KINDS: [&str; 7] =
-    ["static", "php", "node", "python", "go", "other", "proxy"];
+/// Ordered website categories shown as page-level tabs. HTML static and PHP
+/// sites share the "traditional" category (BT-panel style); adding a site there
+/// lets the user choose pure static or a PHP-FPM version.
+pub(crate) const WEBSITE_KINDS: [&str; 6] =
+    ["traditional", "node", "python", "go", "other", "proxy"];
 
 fn is_runtime_kind(kind: &str) -> bool {
     matches!(kind, "node" | "python" | "go" | "other")
 }
 
+fn is_traditional_kind(kind: &str) -> bool {
+    matches!(kind, "static" | "php" | "traditional")
+}
+
 fn normalize_kind(kind: &str) -> &'static str {
+    if is_traditional_kind(kind) {
+        return "traditional";
+    }
     WEBSITE_KINDS
         .iter()
         .copied()
         .find(|k| *k == kind)
-        .unwrap_or("static")
+        .unwrap_or("traditional")
 }
 
 pub(crate) fn kind_from_url(url: &str) -> Option<&'static str> {
     let fragment = url.split('#').nth(1)?.trim_start_matches('/');
     let kind = fragment.strip_prefix("website/")?;
+    if is_traditional_kind(kind) {
+        return Some("traditional");
+    }
     WEBSITE_KINDS.iter().copied().find(|k| *k == kind)
+}
+
+/// Extracts the PHP version (e.g. "8.3") from a PHP-FPM socket path.
+fn php_version_from_fpm(fpm: &str) -> Option<String> {
+    let lower = fpm.to_ascii_lowercase();
+    let idx = lower.rfind("php")? + 3;
+    let digits: String = lower[idx..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if digits.contains('.') && !digits.starts_with('.') && !digits.ends_with('.') {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+fn site_kind_from_parts(kind: &str, fpm: &str) -> SharedString {
+    if kind == "php"
+        && let Some(version) = php_version_from_fpm(fpm)
+    {
+        SharedString::from(format!("PHP {version}"))
+    } else {
+        kind_label(kind)
+    }
+}
+
+fn site_kind_label(item: &WebsiteItem) -> SharedString {
+    let fpm = item
+        .settings
+        .as_ref()
+        .map(|s| s.php_fpm.as_str())
+        .unwrap_or("");
+    site_kind_from_parts(&item.kind, fpm)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -285,7 +330,7 @@ impl WebsiteState {
             apps: signal(BTreeMap::new()),
             app_busy: signal(0),
             runtimes: signal(RuntimeInventory::default()),
-            kind_filter: signal("static".to_string()),
+            kind_filter: signal("traditional".to_string()),
             nginx_busy: signal(false),
         }
     }
@@ -388,7 +433,13 @@ impl WebsiteState {
     fn open_create(self) {
         self.notice.set(None);
         self.load_runtimes();
-        let kind = normalize_kind(&self.kind_filter.get_untracked()).to_string();
+        let category = normalize_kind(&self.kind_filter.get_untracked());
+        let kind = if category == "traditional" {
+            "static"
+        } else {
+            category
+        }
+        .to_string();
         self.editor.set(Some(Rc::new(WebsiteItem {
             kind,
             ..WebsiteItem::default()
@@ -506,6 +557,7 @@ impl Default for WebsiteState {
 
 fn kind_label(kind: &str) -> SharedString {
     let key = match kind {
+        "traditional" => "website.kind_traditional",
         "php" => "website.kind_php",
         "proxy" => "website.kind_proxy",
         "node" => "website.kind_node",
@@ -519,7 +571,7 @@ fn kind_label(kind: &str) -> SharedString {
 
 fn kind_description(kind: &str) -> SharedString {
     let key = match normalize_kind(kind) {
-        "php" => "website.kind_desc_php",
+        "traditional" => "website.kind_desc_traditional",
         "proxy" => "website.kind_desc_proxy",
         "node" => "website.kind_desc_node",
         "python" => "website.kind_desc_python",
@@ -543,7 +595,10 @@ fn kind_tabs(state: WebsiteState) -> View {
             let list = items.get();
             chip_group().children(WEBSITE_KINDS.iter().map(move |kind| {
                 let kind = *kind;
-                let count = list.iter().filter(|item| item.kind == kind).count();
+                let count = list
+                    .iter()
+                    .filter(|item| normalize_kind(&item.kind) == kind)
+                    .count();
                 let label = if count > 0 {
                     format!("{} ({count})", kind_label(kind))
                 } else {
@@ -933,8 +988,13 @@ fn site_row(
         ),
         _ => item.root_dir.clone(),
     };
+    let kind_badge = (normalize_kind(&item.kind) == "traditional")
+        .then(|| status_badge(site_kind_label(&item), || Tone::Info));
     if compact {
         let mut badges = action_group().child(status);
+        if let Some(badge) = kind_badge.clone() {
+            badges = badges.child(badge);
+        }
         if let Some(badge) = app_badge.clone() {
             badges = badges.child(badge);
         }
@@ -960,6 +1020,9 @@ fn site_row(
         .flex_col()
         .gap(px(4.0))
         .child(status);
+    if let Some(badge) = kind_badge {
+        status_col = status_col.child(badge);
+    }
     if let Some(badge) = app_badge {
         status_col = status_col.child(badge);
     }
@@ -985,7 +1048,7 @@ fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
         }
     });
     let cancel_btn = on_close.clone();
-    let kind = kind_label(&ed.kind.get_untracked());
+    let kind = site_kind_from_parts(&ed.kind.get_untracked(), &ed.draft.php_fpm_value());
     let title = if ed.id.is_some() {
         t!(
             "website.editor_edit_title",
@@ -1057,7 +1120,10 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                         .text_size(px(12.0))
                         .text_color(|| theme().muted_foreground),
                 )
-                .child(status_badge(kind_label(&kind), || Tone::Info))
+                .child(status_badge(
+                    site_kind_from_parts(&kind, &draft.php_fpm_value()),
+                    || Tone::Info,
+                ))
                 .child(
                     text(kind_description(&kind))
                         .flex_1()
@@ -1088,6 +1154,37 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
             ),
             Some(t!("website.field_domains_hint")),
         ))
+        .child(when(
+            move || ed.id.is_none() && normalize_kind(&ed.kind.get()) == "traditional",
+            move || {
+                let st_create = state;
+                let draft_create = draft;
+                let ed_create = ed;
+                field_group(
+                    t!("website.field_kind"),
+                    chip_group()
+                        .child(filter_chip(
+                            t!("website.kind_static").to_string(),
+                            move || ed_create.kind.get() == "static",
+                            move || ed_create.kind.set("static".into()),
+                        ))
+                        .child(filter_chip(
+                            t!("website.kind_php").to_string(),
+                            move || ed_create.kind.get() == "php",
+                            move || {
+                                ed_create.kind.set("php".into());
+                                if draft_create.php_fpm_value().is_empty()
+                                    && let Some(first) =
+                                        runtime_tools(st_create, "php").into_iter().next()
+                                {
+                                    draft_create.php_fpm.set(first.value);
+                                }
+                            },
+                        )),
+                    None,
+                )
+            },
+        ))
         .child(dynamic(move || match ed.kind.get().as_str() {
             "proxy" => view().child(text_input(
                 t!("website.field_upstream"),
@@ -1110,6 +1207,31 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                         t!("website.field_root"),
                         t!("website.field_root_placeholder"),
                         ed.root_dir,
+                    ));
+                if !options.is_empty() {
+                    col = col.child(field_group(
+                        t!("website.php_fpm_detected"),
+                        option_chips(options, draft.php_fpm),
+                        Some(t!("website.php_version_hint")),
+                    ));
+                }
+                let presets = [
+                    ("PHP 8.3", "unix:/run/php/php8.3-fpm.sock"),
+                    ("PHP 8.2", "unix:/run/php/php8.2-fpm.sock"),
+                    ("PHP 8.1", "unix:/run/php/php8.1-fpm.sock"),
+                    ("PHP 7.4", "unix:/run/php/php7.4-fpm.sock"),
+                ];
+                col = col
+                    .child(field_group(
+                        t!("website.php_version_presets"),
+                        chip_group().children(presets.into_iter().map(move |(label, value)| {
+                            filter_chip(
+                                label.to_string(),
+                                move || draft.php_fpm.get() == value,
+                                move || draft.php_fpm.set(value.into()),
+                            )
+                        })),
+                        Some(t!("website.php_version_preset_hint")),
                     ))
                     .child(field_group(
                         t!("website.field_php_fpm"),
@@ -1120,13 +1242,6 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                         ),
                         Some(t!("website.field_php_fpm_hint")),
                     ));
-                if !options.is_empty() {
-                    col = col.child(field_group(
-                        t!("website.php_fpm_detected"),
-                        option_chips(options, draft.php_fpm),
-                        None,
-                    ));
-                }
                 col
             }
             kind if is_runtime_kind(kind) => {
@@ -1479,7 +1594,14 @@ mod tests {
 
     #[test]
     fn kind_routes_and_create_defaults_are_scoped_per_category() {
-        assert_eq!(kind_from_url("#/website/php"), Some("php"));
+        assert_eq!(
+            php_version_from_fpm("unix:/run/php/php8.3-fpm.sock"),
+            Some("8.3".into())
+        );
+        assert_eq!(php_version_from_fpm("unix:/run/php/php-fpm.sock"), None);
+        assert_eq!(kind_from_url("#/website/traditional"), Some("traditional"));
+        assert_eq!(kind_from_url("#/website/static"), Some("traditional"));
+        assert_eq!(kind_from_url("#/website/php"), Some("traditional"));
         assert_eq!(kind_from_url("#/website/python"), Some("python"));
         assert_eq!(kind_from_url("#/website/proxy"), Some("proxy"));
         assert_eq!(kind_from_url("#/website/all"), None);
@@ -1500,6 +1622,21 @@ mod tests {
                     ..WebsiteItem::default()
                 },
             ]);
+            state.kind_filter.set("traditional".into());
+            state.open_create();
+            let item = state.editor.get_untracked().unwrap();
+            assert_eq!(item.kind, "static");
+            let ed = WebsiteEditor::new(None, &item.kind);
+            ed.kind.set("php".into());
+            assert!(ed.payload().is_err(), "php requires php_fpm");
+            ed.name.set("blog".into());
+            ed.domains.set("blog.test".into());
+            ed.root_dir.set("/srv/blog".into());
+            ed.draft.php_fpm.set("unix:/run/php/php8.3-fpm.sock".into());
+            let body = ed.payload().unwrap();
+            assert_eq!(body["kind"], "php");
+            assert_eq!(body["settings"]["php_fpm"], "unix:/run/php/php8.3-fpm.sock");
+
             state.kind_filter.set("python".into());
             state.open_create();
             let item = state.editor.get_untracked().unwrap();

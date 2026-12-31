@@ -3877,6 +3877,16 @@ mod nav_tests {
                 Some(kind)
             );
         }
+        assert_eq!(Page::from_url("#/website/static"), Page::Website);
+        assert_eq!(Page::from_url("#/website/php"), Page::Website);
+        assert_eq!(
+            crate::website_ui::kind_from_url("#/website/static"),
+            Some("traditional")
+        );
+        assert_eq!(
+            crate::website_ui::kind_from_url("#/website/php"),
+            Some("traditional")
+        );
         assert_eq!(Page::from_url("#/website/unknown"), Page::Website);
         assert_eq!(crate::website_ui::kind_from_url("#/website/unknown"), None);
     }

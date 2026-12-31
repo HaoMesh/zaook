@@ -11,7 +11,7 @@
 | `proxy` | 反向代理 | 需要 `upstream`（`host:port`） | `proxy_pass http://<upstream>`，无 `root` |
 | `node` / `python` / `go` / `other` | 面板托管应用进程 + 反向代理 | 需要 `root_dir` 与 `settings.app` | 默认 `location /` 代理到 `http://127.0.0.1:<app.port>`，开启 WebSocket 头；无 `root` |
 
-网页端将 7 种类型拆分为独立分类页（页面顶部切换）：`HTML 静态`、`PHP 项目`、`Node.js 项目`、`Python 项目`、`Go 项目`、`通用进程`、`反向代理`。每个分类只展示本类型站点与数量，右上角「新建」自动锁定当前类型；`#/website/<kind>` 可直接定位分类，编辑对话框内不再切换类型。
+网页端将 7 种底层类型归并为 6 个独立分类页（页面顶部切换）：`传统网站`（`static` 与 `php` 统一管理，列表显示「HTML 静态」或「PHP <版本>」徽章）、`Node.js 项目`、`Python 项目`、`Go 项目`、`通用进程`、`反向代理`。每个分类只展示本分类站点与数量，右上角「新建」自动锁定当前分类；在「传统网站」添加站点时可选择 `HTML 静态` 或 `PHP 项目` 及 PHP-FPM 版本（优先使用本机探测结果，另提供常用版本快捷填入）；`#/website/<kind>` 可直接定位分类（旧 `static`/`php` 地址仍指向「传统网站」），编辑对话框内不再切换底层类型。
 
 自定义 `proxies`（含 `path == "/"` 覆盖默认根代理）、`redirects`、`hotlink`、`extra`、日志开关对全部类型继续生效。
 
