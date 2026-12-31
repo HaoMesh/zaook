@@ -55,7 +55,7 @@
 
 htpasswd 文件与环境变量：
 
-- 目录：`ZAOOK_WEBSITE_HTPASSWD_DIR`，默认 `/etc/nginx/zaook-htpasswd`；文件路径 `<dir>/<name>.htpasswd`，权限 `0600`，内容 `<username>:<password_hash>\n`，拒绝软链接。
+- 目录：`ZAOOK_WEBSITE_HTPASSWD_DIR`，默认 `/etc/nginx/zaook-htpasswd`；文件路径 `<dir>/<name>.htpasswd`，权限 `0644`（仅保存 APR1 哈希、无明文密码，需供 nginx worker 读取），内容 `<username>:<password_hash>\n`，拒绝软链接。
 - OpenSSL 可执行文件：`ZAOOK_OPENSSL_BIN`，默认 `openssl`；密码只经 stdin 传递，不进入 argv 或进程列表，命令失败/输出不符合 `$apr1$` 形式时返回 400 `website_auth_hash_failed`（错误信息经脱敏）。
 - 保存/改名/启用时先捕获原 htpasswd 与 Nginx 配置快照，按需写入新 htpasswd，再 `nginx -t`、`nginx -s reload`；任一失败按快照恢复 htpasswd（或删除新建文件）与 Nginx 配置并回滚数据库事务。停用或关闭 Basic Auth 时可保留 htpasswd 文件但配置不引用；删除站点时删除对应 htpasswd 文件。
 - 渲染接口 `render_config` 通过 `WebsitePaths::from_env().htpasswd_dir` 计算 htpasswd 路径；实际发布使用同一 `WebsitePaths` 实例。

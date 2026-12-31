@@ -701,7 +701,8 @@ impl Snapshot {
     }
 }
 
-/// Snapshot of `<htpasswd_dir>/<name>.htpasswd`, 0600, no symlinks.
+/// Snapshot of `<htpasswd_dir>/<name>.htpasswd`, 0644 (APR1 hash only, nginx
+/// workers must be able to read it), no symlinks.
 struct HtpasswdSnapshot {
     path: PathBuf,
     bytes: Option<Vec<u8>>,
@@ -761,10 +762,10 @@ impl HtpasswdSnapshot {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(0o644)
             .open(&tmp)?;
         let result = file.write_all(bytes).and_then(|_| {
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
             fs::rename(&tmp, &self.path)
         });
         if let Err(err) = result {
@@ -2605,7 +2606,7 @@ mod tests {
         );
         assert_eq!(
             fs::metadata(&hp).unwrap().permissions().mode() & 0o777,
-            0o600
+            0o644
         );
         let conf = fs::read_to_string(p.conf_dir.join("zaook-blog.conf")).unwrap();
         assert!(conf.contains("auth_basic \"zaook protected\";"));
