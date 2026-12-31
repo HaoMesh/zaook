@@ -8,6 +8,7 @@ use super::{
     },
 };
 use crate::icons::ui_icon;
+use crate::ui_layout::text_tooltip;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Edge {
@@ -185,6 +186,7 @@ fn control() -> nsh_base::ButtonElement {
 pub(super) fn close_button(close: impl Fn() + 'static) -> nsh_base::ButtonElement {
     control()
         .accessibility_label(nsh_core::t!("desktop_ui.window_close"))
+        .tooltip(text_tooltip(nsh_core::t!("desktop_ui.window_close")))
         .hover(|s| s.bg(move || theme().destructive.opacity(0.15)))
         .on_press(close)
         .child(
@@ -247,6 +249,7 @@ fn floating_window(desk: Desktop, drag: Drag, id: WindowId, app: AppId, body: An
                         maximize();
                     }
                 })
+                .tooltip(text_tooltip(page.title()))
                 .child(ui_icon(page.icon(), 16.0).text_color(move || theme().primary))
                 .child(
                     text(page.title())
@@ -261,6 +264,7 @@ fn floating_window(desk: Desktop, drag: Drag, id: WindowId, app: AppId, body: An
         .child(
             control()
                 .accessibility_label(nsh_core::t!("desktop_ui.window_minimize"))
+                .tooltip(text_tooltip(nsh_core::t!("desktop_ui.window_minimize")))
                 .on_press(move || {
                     desk.state.update(|st| {
                         st.minimize(id);
@@ -282,6 +286,13 @@ fn floating_window(desk: Desktop, drag: Drag, id: WindowId, app: AppId, body: An
                         nsh_core::t!("desktop_ui.window_maximize")
                     }))
                 })
+                .tooltip(text_tooltip(move || {
+                    if maximized.get() {
+                        nsh_core::t!("desktop_ui.window_restore")
+                    } else {
+                        nsh_core::t!("desktop_ui.window_maximize")
+                    }
+                }))
                 .on_press(maximize)
                 .child(
                     text(move || if maximized.get() { "❐" } else { "□" })

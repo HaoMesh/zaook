@@ -17,6 +17,7 @@ use crate::{
     icons::{Icon, ui_icon},
     monitor::MonitorState,
     ui::{Tone, status_badge, tone_fg},
+    ui_layout::text_tooltip,
 };
 
 pub(crate) use state::{AppId, DesktopState};
@@ -350,6 +351,7 @@ fn menu_item(
         .rounded(px(6.0))
         .hover(|s| s.bg(move || theme().accent))
         .accessibility_label(label.clone())
+        .tooltip(text_tooltip(label.clone()))
         .on_press(move || {
             desk.menu.set(None);
             action();
@@ -639,7 +641,16 @@ pub(crate) fn desktop_page(
                                 .min_w(px(0.0))
                                 .truncate()
                                 .text_size(px(12.0))
-                                .text_color(move || theme().foreground),
+                                .text_color(move || theme().foreground)
+                                .tooltip(text_tooltip(
+                                    move || {
+                                        notice.with(|n| {
+                                            n.as_ref()
+                                                .map(|(message, _)| message.clone())
+                                                .unwrap_or_default()
+                                        })
+                                    },
+                                )),
                             )
                             .child(window::close_button(move || notice.set(None))),
                     )

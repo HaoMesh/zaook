@@ -6,6 +6,7 @@ use crate::{
     icons::Icon,
     monitor::MonitorState,
     ui::{Tone, icon_button, metrics_tone, status_badge, tone_fg},
+    ui_layout::text_tooltip,
 };
 
 fn ratio_tone(ratio: f32) -> Tone {
@@ -117,7 +118,8 @@ pub(super) fn widget(desk: Desktop, monitor: MonitorState) -> View {
                         move || desk.set_widget_visible(false),
                     )
                     .w(px(24.0))
-                    .h(px(24.0)),
+                    .h(px(24.0))
+                    .tooltip(text_tooltip(t!("desktop_ui.widget_hide"))),
                 ),
         )
         .child(usage(

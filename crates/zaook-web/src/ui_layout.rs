@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 
-use nsh_base::{button, theme};
+use nsh_base::{TooltipElement, button, theme, tooltip};
 use nsh_core::prelude::*;
 
 use crate::ui::{Tone, inline_alert, status_badge, tone_dot, tone_fg};
@@ -27,6 +27,26 @@ pub(crate) fn with_page_heading<R>(title: String, subtitle: String, f: impl FnOn
 
 fn take_page_heading() -> Option<(String, String)> {
     PAGE_HEADING.with(|slot| slot.borrow_mut().take())
+}
+
+/// 长名称 / 长路径的悬停提示气泡：截断文本仍可查看完整标题。
+pub fn text_tooltip(label: impl IntoReactive<SharedString> + 'static) -> TooltipElement {
+    tooltip().child(
+        view()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .bg(move || theme().card)
+            .border_1()
+            .border_color(move || theme().border)
+            .shadow_md()
+            .child(
+                text(label)
+                    .max_w(px(280.0))
+                    .text_size(px(11.5))
+                    .text_color(move || theme().foreground),
+            ),
+    )
 }
 
 fn page_heading(title: String, subtitle: String) -> View {
@@ -503,6 +523,7 @@ pub fn empty_state(
         .child(
             text(title)
                 .max_w_full()
+                .text_center()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().foreground),
@@ -513,6 +534,7 @@ pub fn empty_state(
         col = col.child(
             text(SharedString::from(desc))
                 .max_w(px(420.0))
+                .text_center()
                 .text_size(px(SUBTITLE_SIZE))
                 .text_color(move || theme().muted_foreground),
         );

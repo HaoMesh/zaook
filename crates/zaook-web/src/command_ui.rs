@@ -10,6 +10,7 @@ use nsh_core::PointerEvents;
 use nsh_core::prelude::*;
 
 use crate::ui::{Tone, status_badge, tone_fg};
+use crate::ui_layout::text_tooltip;
 
 #[derive(Clone, Copy)]
 pub(super) struct PaletteState {
@@ -116,23 +117,17 @@ pub(super) fn build_items(enabled: impl Fn(&str) -> bool, theme_label: String) -
     items
 }
 
-/// 结果项来源分组的语义色调与文案 key。
-fn command_section(slug: &str) -> (&'static str, Tone) {
+/// 结果项来源分组的文案 key；来源 / 类型标签统一使用信息色。
+fn command_section(slug: &str) -> &'static str {
     match slug {
-        "terminal" | "files" | "processes" | "services" | "cron" => {
-            ("nav.section_system", Tone::Info)
-        }
-        "docker" | "website" | "certificate" | "database" | "ftp" => {
-            ("nav.section_apps", Tone::Success)
-        }
-        "firewall" | "ssh" => ("nav.section_security", Tone::Warning),
-        "logs" | "backups" | "toolbox" => ("nav.section_maint", Tone::Muted),
-        "connectors" | "channels" | "apps" | "settings" => ("nav.section_platform", Tone::Info),
-        "connections" | "bots" | "approvals" => ("nav.section_workspace", Tone::Info),
-        slug if slug.starts_with("agents/") || slug.starts_with("mail/") => {
-            ("nav.section_workspace", Tone::Info)
-        }
-        _ => ("nav.section_core", Tone::Info),
+        "terminal" | "files" | "processes" | "services" | "cron" => "nav.section_system",
+        "docker" | "website" | "certificate" | "database" | "ftp" => "nav.section_apps",
+        "firewall" | "ssh" => "nav.section_security",
+        "logs" | "backups" | "toolbox" => "nav.section_maint",
+        "connectors" | "channels" | "apps" | "settings" => "nav.section_platform",
+        "connections" | "bots" | "approvals" => "nav.section_workspace",
+        slug if slug.starts_with("agents/") || slug.starts_with("mail/") => "nav.section_workspace",
+        _ => "nav.section_core",
     }
 }
 
@@ -157,8 +152,7 @@ fn action_tag(id: &str) -> (&'static str, Tone) {
 fn command_row(entry: &CommandEntry) -> View {
     let id = entry.id.as_ref();
     let (tag_key, tag_tone, risk) = if let Some(slug) = id.strip_prefix("page:") {
-        let (key, tone) = command_section(slug);
-        (key, tone, command_risk(slug))
+        (command_section(slug), Tone::Info, command_risk(slug))
     } else {
         let (key, tone) = action_tag(id);
         (key, tone, None)
@@ -195,6 +189,7 @@ fn command_row(entry: &CommandEntry) -> View {
         .items_center()
         .justify_between()
         .gap(px(8.0))
+        .tooltip(text_tooltip(entry.label.clone()))
         .child(
             text(entry.label.clone())
                 .flex_1()
@@ -420,6 +415,7 @@ pub(super) fn stack(state: ToastState) -> impl IntoElement {
                                         .rounded(px(6.0))
                                         .hover(|s| s.bg(move || theme().accent))
                                         .accessibility_label(nsh_core::t!("common.close"))
+                                        .tooltip(text_tooltip(nsh_core::t!("common.close")))
                                         .on_press(move || dismiss.dismiss(id))
                                         .child(
                                             text("×")

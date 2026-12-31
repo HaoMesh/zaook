@@ -8,6 +8,7 @@ use super::{Desktop, WALLPAPER_KEY, save_flag};
 use crate::{
     icons::{Icon, ui_icon},
     ui::{ModalFrame, Tone, button_primary_state, modal_frame, status_badge},
+    ui_layout::text_tooltip,
 };
 
 pub(crate) const COUNT: u8 = 6;
@@ -144,6 +145,7 @@ fn card(desk: Desktop, kind: u8) -> impl IntoElement {
         })
         .hover(|s| s.bg(move || theme().accent))
         .accessibility_label(label.clone())
+        .tooltip(text_tooltip(label.clone()))
         .selected(selected)
         .on_press(move || {
             desk.wallpaper.set(kind);
@@ -159,6 +161,8 @@ fn card(desk: Desktop, kind: u8) -> impl IntoElement {
                 .justify_between()
                 .child(
                     text(label)
+                        .flex_1()
+                        .min_w(px(0.0))
                         .truncate()
                         .text_size(px(13.0))
                         .text_color(move || theme().foreground),
@@ -167,6 +171,10 @@ fn card(desk: Desktop, kind: u8) -> impl IntoElement {
                     ui_icon(Icon::Check, 16.0).text_color(move || theme().primary)
                 })),
         )
+}
+
+fn picker_cols() -> u16 {
+    if window().width.0 < 480.0 { 2 } else { 3 }
 }
 
 pub(crate) fn picker(desk: Desktop) -> impl IntoElement {
@@ -206,7 +214,7 @@ pub(crate) fn picker(desk: Desktop) -> impl IntoElement {
             view()
                 .w_full()
                 .grid()
-                .grid_cols(3)
+                .grid_cols(picker_cols())
                 .gap(px(14.0))
                 .children((0..COUNT).map(move |kind| card(desk, kind))),
         );

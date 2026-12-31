@@ -7,12 +7,14 @@ use super::{AppId, CHROME_Z, Desktop, TOPBAR_HEIGHT, state::DOCK_RESERVE};
 use crate::{
     icons::{Icon, ui_icon},
     ui::{ModalFrame, Tone, button_secondary_state, modal_frame, status_badge},
-    ui_layout::empty_state,
+    ui_layout::{empty_state, text_tooltip},
 };
 
 fn tile(app: AppId, label_max_w: f32) -> View {
     let page = app.to_page();
     view()
+        .w_full()
+        .min_w(px(0.0))
         .flex_col()
         .items_center()
         .gap(px(5.0))
@@ -29,16 +31,25 @@ fn tile(app: AppId, label_max_w: f32) -> View {
         )
         .child(
             view()
-                .rounded(px(6.0))
-                .px(px(5.0))
-                .py(px(2.0))
-                .bg(move || theme().background.opacity(0.78))
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .justify_center()
                 .child(
-                    text(page.title())
+                    view()
                         .max_w(px(label_max_w))
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground),
+                        .min_w(px(0.0))
+                        .rounded(px(6.0))
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .bg(move || theme().background.opacity(0.78))
+                        .child(
+                            text(page.title())
+                                .max_w_full()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                        ),
                 ),
         )
 }
@@ -54,6 +65,7 @@ pub(super) fn shortcuts(desk: Desktop) -> View {
         .gap(px(6.0))
         .children(AppId::DESKTOP_SHORTCUTS.map(move |app| {
             // 原生 View 保留 clicks，Button 的 Press 事件只有 ()。
+            let page = app.to_page();
             view()
                 .w(px(80.0))
                 .h(px(78.0))
@@ -64,7 +76,8 @@ pub(super) fn shortcuts(desk: Desktop) -> View {
                 .hover(|s| s.bg(move || theme().primary.opacity(0.12)))
                 .active(|s| s.bg(move || theme().primary.opacity(0.2)))
                 .role(AccessibilityRole::Button)
-                .label(app.to_page().title())
+                .label(page.title())
+                .tooltip(text_tooltip(page.title()))
                 .on_press(move |event: &PressEvent| {
                     if event.clicks == 2 || event.clicks == 0 {
                         desk.open(app);
@@ -81,6 +94,16 @@ fn dock_button(desk: Desktop, app: AppId) -> nsh_base::ButtonElement {
     let running = computed(move || desk.state.with(|st| st.is_visible(app)));
     let minimized = computed(move || desk.state.with(|st| st.is_minimized(app)));
     let focused = move || desk.active.get() == Some(app);
+    let status_label = move || {
+        let app = page.title();
+        if minimized.get() {
+            nsh_core::t!("desktop_ui.dock_status_minimized", app = app)
+        } else if running.get() {
+            nsh_core::t!("desktop_ui.dock_status_running", app = app)
+        } else {
+            app
+        }
+    };
     button()
         .w(px(44.0))
         .h(px(44.0))
@@ -90,16 +113,8 @@ fn dock_button(desk: Desktop, app: AppId) -> nsh_base::ButtonElement {
         .pt(px(6.0))
         .gap(px(4.0))
         .rounded(px(12.0))
-        .accessibility_label(move || {
-            let app = page.title();
-            Some(SharedString::from(if minimized.get() {
-                nsh_core::t!("desktop_ui.dock_status_minimized", app = app)
-            } else if running.get() {
-                nsh_core::t!("desktop_ui.dock_status_running", app = app)
-            } else {
-                app
-            }))
-        })
+        .accessibility_label(move || Some(SharedString::from(status_label())))
+        .tooltip(text_tooltip(status_label))
         .style_when(focused, |s| s.bg(move || theme().primary.opacity(0.15)))
         .hover(|s| s.bg(move || theme().primary.opacity(0.22)))
         .on_press(move || {
@@ -160,6 +175,7 @@ pub(super) fn dock(desk: Desktop) -> View {
                         .justify_center()
                         .hover(|s| s.bg(move || theme().accent))
                         .accessibility_label(nsh_core::t!("desktop_ui.launchpad_title"))
+                        .tooltip(text_tooltip(nsh_core::t!("desktop_ui.launchpad_title")))
                         .on_press(move || desk.launchpad.set(true))
                         .child(ui_icon(Icon::LayoutGrid, 23.0).text_color(move || theme().primary)),
                 )
@@ -184,6 +200,17 @@ pub(super) fn dock(desk: Desktop) -> View {
                         }),
                 ),
         )
+}
+
+fn launchpad_cols() -> u16 {
+    let width = window().width.0;
+    if width < 420.0 {
+        2
+    } else if width < 640.0 {
+        3
+    } else {
+        4
+    }
 }
 
 pub(super) fn launchpad(desk: Desktop) -> impl IntoElement {
@@ -238,24 +265,32 @@ pub(super) fn launchpad(desk: Desktop) -> impl IntoElement {
                         .flex_none(),
                     ),
             )
-            .child(view().grid().grid_cols(4).gap(px(6.0)).w_full().children(
-                visible.into_iter().map(move |app| {
-                    button()
-                        .w_full()
-                        .h(px(92.0))
-                        .px(px(4.0))
-                        .rounded(px(12.0))
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(move || theme().primary.opacity(0.12)))
-                        .accessibility_label(app.to_page().title())
-                        .on_press(move || {
-                            close();
-                            desk.open(app);
-                        })
-                        .child(tile(app, 104.0))
-                }),
-            ))
+            .child(
+                view()
+                    .grid()
+                    .grid_cols(launchpad_cols())
+                    .gap(px(6.0))
+                    .w_full()
+                    .children(visible.into_iter().map(move |app| {
+                        let page = app.to_page();
+                        button()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .h(px(92.0))
+                            .px(px(4.0))
+                            .rounded(px(12.0))
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(move || theme().primary.opacity(0.12)))
+                            .accessibility_label(page.title())
+                            .tooltip(text_tooltip(page.title()))
+                            .on_press(move || {
+                                close();
+                                desk.open(app);
+                            })
+                            .child(tile(app, 104.0))
+                    })),
+            )
     };
     modal_frame(
         ModalFrame::new(
