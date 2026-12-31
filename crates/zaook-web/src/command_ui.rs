@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 use crate::ui::{ModalFrame, Tone, button_secondary, modal_frame, status_badge, tone_fg};
 #[cfg(target_arch = "wasm32")]
 use crate::ui_layout::CopyAction;
-use crate::ui_layout::{empty_state, text_tooltip};
+use crate::ui_layout::{action_group, empty_state, text_tooltip};
 
 #[derive(Clone, Copy)]
 pub(super) struct PaletteState {
@@ -117,7 +117,13 @@ pub(super) fn build_items(enabled: impl Fn(&str) -> bool, theme_label: String) -
     }
     items.push(
         CommandItem::new("action:theme", SharedString::from(theme_label))
-            .keywords(["theme", "dark", "light", "外观", "主题"])
+            .keywords([
+                SharedString::from("theme"),
+                SharedString::from("dark"),
+                SharedString::from("light"),
+                nsh_core::t!("chrome6_command_keyword_appearance").into(),
+                nsh_core::t!("chrome6_command_keyword_theme").into(),
+            ])
             .shortcut("mod+shift+t")
             .group(nsh_core::t!("command_palette.group_actions")),
     );
@@ -126,7 +132,12 @@ pub(super) fn build_items(enabled: impl Fn(&str) -> bool, theme_label: String) -
             "action:refresh",
             SharedString::from(nsh_core::t!("command_palette.refresh")),
         )
-        .keywords(["refresh", "reload", "刷新", "重载"])
+        .keywords([
+            SharedString::from("refresh"),
+            SharedString::from("reload"),
+            nsh_core::t!("common.refresh").into(),
+            nsh_core::t!("chrome6_command_keyword_reload").into(),
+        ])
         .group(nsh_core::t!("command_palette.group_actions")),
     );
     items.push(
@@ -134,7 +145,12 @@ pub(super) fn build_items(enabled: impl Fn(&str) -> bool, theme_label: String) -
             "action:desktop",
             SharedString::from(nsh_core::t!("desktop_ui.mode_switch_desktop")),
         )
-        .keywords(["desktop", "webos", "桌面", "实验"])
+        .keywords([
+            SharedString::from("desktop"),
+            SharedString::from("webos"),
+            nsh_core::t!("desktop_ui.desktop_title").into(),
+            nsh_core::t!("desktop_ui.experimental_badge").into(),
+        ])
         .group(nsh_core::t!("command_palette.group_actions")),
     );
     items
@@ -180,11 +196,8 @@ fn command_row(entry: &CommandEntry) -> View {
         let (key, tone) = action_tag(id);
         (key, tone, None)
     };
-    let mut right = view()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
+    let mut right = action_group()
+        .justify_end()
         .child(status_badge(nsh_core::t!(tag_key), move || tag_tone).flex_none());
     if let Some((risk_key, risk_tone)) = risk {
         right = right.child(status_badge(nsh_core::t!(risk_key), move || risk_tone).flex_none());
@@ -209,6 +222,7 @@ fn command_row(entry: &CommandEntry) -> View {
         .w_full()
         .min_w(px(0.0))
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(8.0))
@@ -216,7 +230,7 @@ fn command_row(entry: &CommandEntry) -> View {
         .child(
             text(entry.label.clone())
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(96.0))
                 .truncate()
                 .text_size(px(13.0))
                 .text_color(move || theme().foreground),
@@ -235,6 +249,7 @@ pub(super) fn overlay(
         move || state.open.get(),
         move || {
             let items = state.items.get_untracked();
+            let count = items.len();
             let query = signal(SharedString::from(""));
             let search_label = SharedString::from(nsh_core::t!("command_palette.placeholder"));
             #[cfg(target_arch = "wasm32")]
@@ -296,7 +311,16 @@ pub(super) fn overlay(
                             web_sys::window()?.location().href().ok()
                         }),
                     );
-                    let body = view().flex_1().min_h(px(0.0)).flex_col().child(palette);
+                    let body = view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(action_group().child(status_badge(
+                            nsh_core::t!("chrome3_command_count", count = count),
+                            || Tone::Info,
+                        )))
+                        .child(palette);
                     #[cfg(target_arch = "wasm32")]
                     let body = body.child(copy.feedback());
                     body
@@ -397,7 +421,7 @@ mod tests {
     #[test]
     fn build_items_respects_disabled_modules_and_includes_actions() {
         crate::with_page_owner(|| {
-            let items = build_items(|slug| slug == "overview", "深色".to_string());
+            let items = build_items(|slug| slug == "overview", "Theme".to_string());
             let ids: Vec<String> = items.iter().map(|item| item.id.to_string()).collect();
             assert_eq!(ids.len(), 4);
             assert_eq!(ids[0], "page:overview");
@@ -406,20 +430,20 @@ mod tests {
             assert!(ids.contains(&"action:desktop".to_string()));
             assert!(items[0].keywords.iter().any(|k| k.as_ref() == "overview"));
             assert!(!ids.iter().any(|id| id == "page:database"));
-            let data = build_items(|slug| slug == "database", "深色".to_string());
+            let data = build_items(|slug| slug == "database", "Theme".to_string());
             assert!(data.iter().any(|item| item.id.as_ref() == "page:database"));
             assert!(!ids.iter().any(|id| id == "page:firewall"));
-            let firewall = build_items(|slug| slug == "firewall", "深色".to_string());
+            let firewall = build_items(|slug| slug == "firewall", "Theme".to_string());
             assert!(
                 firewall
                     .iter()
                     .any(|item| item.id.as_ref() == "page:firewall")
             );
             assert!(!ids.iter().any(|id| id == "page:ssh"));
-            let ops = build_items(|slug| slug == "ssh", "深色".to_string());
+            let ops = build_items(|slug| slug == "ssh", "Theme".to_string());
             assert!(ops.iter().any(|item| item.id.as_ref() == "page:ssh"));
             assert!(!ids.iter().any(|id| id == "page:logs"));
-            let logs = build_items(|slug| slug == "logs", "深色".to_string());
+            let logs = build_items(|slug| slug == "logs", "Theme".to_string());
             assert!(logs.iter().any(|item| item.id.as_ref() == "page:logs"));
         });
     }
@@ -446,7 +470,10 @@ mod tests {
             .child(
                 button()
                     .on_press(move || {
-                        state.toggle(build_items(|slug| slug == "overview", "深色".into()));
+                        state.toggle(build_items(
+                            |slug| matches!(slug, "overview" | "firewall"),
+                            "Theme".into(),
+                        ));
                     })
                     .child(text("open palette")),
             )
@@ -494,6 +521,20 @@ mod tests {
         }
         core.component_event(target, EventKind::Press, &EventPayload::None);
         let opened = core.commit().unwrap().items;
+        let command_title = opened
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. }
+                    if text.text.ends_with(crate::Page::Firewall.title_key()) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("risk-marked command remains visible");
+        let title = core.measure(command_title).unwrap();
+        assert!(title.frame.size.width.0 >= 96.0);
+        assert!(title.page.x.0 + title.frame.size.width.0 <= size.width.0);
         let widths: Vec<f32> = opened
             .iter()
             .filter_map(|item| match item {

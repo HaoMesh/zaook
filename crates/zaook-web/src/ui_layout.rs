@@ -43,7 +43,7 @@ pub fn text_tooltip(label: impl IntoReactive<SharedString> + 'static) -> Tooltip
             .shadow_md()
             .child(
                 text(label)
-                    .max_w(px(280.0))
+                    .max_w(move || px((window().width.0 - 32.0).clamp(0.0, 280.0)))
                     .text_size(px(11.5))
                     .text_color(move || theme().foreground),
             ),
@@ -169,7 +169,6 @@ pub const PAGE_GAP: f32 = 14.0;
 /// 同一区块内元素间距。
 pub const SECTION_GAP: f32 = 12.0;
 /// 页头标题字号。
-#[allow(dead_code)]
 pub const TITLE_SIZE: f32 = 18.0;
 /// 页头副标题字号。
 pub const SUBTITLE_SIZE: f32 = 12.0;
@@ -180,7 +179,6 @@ pub const CAPTION_SIZE: f32 = 11.0;
 /// 面板 / 表格圆角。
 pub const PANEL_RADIUS: f32 = 8.0;
 /// 标准控件高度（按钮 / 输入框）。
-#[allow(dead_code)]
 pub const CONTROL_H: f32 = 30.0;
 /// 表格表头高度。
 pub const TABLE_HEAD_H: f32 = 34.0;
@@ -273,7 +271,13 @@ pub fn page_header(
 
 /// 页头 / 工具栏右侧操作组：横向排列、可换行、6px 间距。
 pub fn action_group() -> View {
-    view().flex_row().items_center().flex_wrap().gap(px(6.0))
+    view()
+        .min_w(px(0.0))
+        .max_w_full()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
 }
 
 /// 工具栏行：左侧搜索 / 筛选，右侧刷新 / 操作，窄屏自动换行。
@@ -621,6 +625,7 @@ pub fn empty_state(
     {
         col = col.child(
             text(SharedString::from(desc))
+                .w_full()
                 .max_w(px(420.0))
                 .text_center()
                 .text_size(px(SUBTITLE_SIZE))

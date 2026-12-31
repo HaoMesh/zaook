@@ -20,7 +20,7 @@ use crate::{
         ModalFrame, Tone, button_danger, button_secondary_state, inline_alert, modal_frame,
         status_badge, tone_fg,
     },
-    ui_layout::{error_state, text_tooltip},
+    ui_layout::{action_group, error_state, text_tooltip},
 };
 
 pub(crate) use state::{AppId, DesktopState};
@@ -533,9 +533,8 @@ fn reset_layout_dialog(desk: Desktop) -> impl IntoElement {
             move || error.with(Option::is_some),
             move || error_state(move || error.get().unwrap_or_default()),
         ));
-    let footer = view()
-        .flex_row()
-        .gap(px(8.0))
+    let footer = action_group()
+        .justify_end()
         .child(
             button_secondary_state(t!("common.cancel"), || false, close)
                 .accessibility_label(t!("common.cancel")),
@@ -922,9 +921,15 @@ mod tests {
         );
         let monitor = MonitorState::new();
         let latest = monitor.latest;
+        let connected = monitor.connected;
+        let error = monitor.error;
         view().flex_1()
             .child(widget::widget(desk, monitor))
+            .child(text("sampling error").on_press(move || error.set(Some("sampling failed".into()))))
+            .child(text("disconnect").on_press(move || connected.set(false)))
             .child(text("sample").on_press(move || {
+                connected.set(true);
+                error.set(None);
                 latest.set(Some(serde_json::from_value(serde_json::json!({
                     "timestamp_ms": 1, "uptime_seconds": 5,
                     "cpu": { "usage_pct": 63, "logical_cores": 2 },
@@ -969,6 +974,10 @@ mod tests {
         assert!(init.iter().any(|item| matches!(item,
             MountItem::Text { text, .. } if text.text.ends_with("chrome3_desktop_widget_waiting")
         )));
+        let failed = press(&mut core, trigger("sampling error"));
+        assert!(failed.iter().any(|item| matches!(item,
+            MountItem::Text { text, .. } if text.text == "sampling failed"
+        )));
         let updated = press(&mut core, trigger("sample"));
         for expected in [
             "63%",
@@ -998,6 +1007,10 @@ mod tests {
         for id in fills {
             assert_eq!(core.measure(id).unwrap().frame.size.width.0, 0.);
         }
+        let disconnected = press(&mut core, trigger("disconnect"));
+        assert!(disconnected.iter().any(|item| matches!(item,
+            MountItem::Text { text, .. } if text.text.ends_with("chrome6_desktop_widget_last_sample")
+        )));
     }
 
     #[component]

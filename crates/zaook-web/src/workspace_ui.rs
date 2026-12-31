@@ -47,7 +47,7 @@ use crate::{
     desktop_ui::{load_flag, save_flag},
     icons::{Icon, icon, icon_sized},
     ui::{Tone, filter_chip, status_badge, tone_fg},
-    ui_layout::{chip_group, text_tooltip},
+    ui_layout::{CONTROL_H, chip_group, text_tooltip},
 };
 
 const SPLIT_KEY: &str = "zaook.workspace.split";
@@ -336,25 +336,20 @@ impl WorkspaceState {
     }
 }
 
-fn divider(state: WorkspaceState, kind: DragKind) -> View {
-    let vertical = kind == DragKind::Split;
-    let st = state;
-    let base = view()
+fn divider(state: WorkspaceState) -> View {
+    view()
         .flex_none()
+        .w(px(6.0))
+        .h_full()
         .bg(move || {
-            if st.drag.get() == Some(kind) {
+            if state.drag.get() == Some(DragKind::Split) {
                 tone_fg(Tone::Info)
             } else {
                 theme().border
             }
         })
         .hover(|s| s.bg(move || tone_fg(Tone::Info)))
-        .on_press_down(move |_: &PressEvent| st.start_drag(kind));
-    if vertical {
-        base.w(px(6.0)).h_full()
-    } else {
-        base.w_full().h(px(6.0))
-    }
+        .on_press_down(move |_: &PressEvent| state.start_drag(DragKind::Split))
 }
 
 const SECONDARY_CHOICES: [Page; 6] = [
@@ -690,23 +685,32 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                         let previous = new_tab.tabs.with_untracked(|tabs| tabs[0].page);
                         toasts.push(
                             nsh_core::t!("chrome5_workspace_tab_replaced", page = previous.title()),
-                            Tone::Info,
+                            Tone::Warning,
                         );
                     }
                     new_tab.new_tab();
                     on_select(Page::Overview);
                 })
-                .child(
-                    text("+")
-                        .text_size(px(15.0))
-                        .text_color(move || theme().foreground),
-                ),
+                .child(text("+").text_size(px(15.0)).text_color(move || {
+                    if full() {
+                        tone_fg(Tone::Warning)
+                    } else {
+                        theme().foreground
+                    }
+                })),
         )
 }
 
 /// 合并顶栏右侧的分屏开关（图标按钮，激活时高亮并显示语义状态标签）。
 pub(super) fn split_toggle(state: WorkspaceState) -> impl IntoElement {
     let split = computed(move || state.split.get());
+    let label = move || {
+        if split.get() {
+            nsh_core::t!("workspace_ui.close_split")
+        } else {
+            nsh_core::t!("workspace_ui.split")
+        }
+    };
     view()
         .flex_none()
         .flex_row()
@@ -714,8 +718,8 @@ pub(super) fn split_toggle(state: WorkspaceState) -> impl IntoElement {
         .gap(px(6.0))
         .child(
             button()
-                .h(px(30.0))
-                .w(px(30.0))
+                .h(px(CONTROL_H))
+                .w(px(CONTROL_H))
                 .flex_none()
                 .flex_row()
                 .items_center()
@@ -737,7 +741,7 @@ pub(super) fn split_toggle(state: WorkspaceState) -> impl IntoElement {
                     }
                 })
                 .hover(move |s| s.bg(move || theme().accent))
-                .accessibility_label(nsh_core::t!("workspace_ui.split"))
+                .accessibility_label(move || Some(SharedString::from(label())))
                 .accessibility_state(move || AccessibilityState {
                     pressed: Some(if split.get() {
                         Checked::True
@@ -747,13 +751,7 @@ pub(super) fn split_toggle(state: WorkspaceState) -> impl IntoElement {
                     ..Default::default()
                 })
                 .focus_visible(|s| s.bg(move || theme().accent))
-                .tooltip(text_tooltip(move || {
-                    if split.get() {
-                        nsh_core::t!("workspace_ui.close_split")
-                    } else {
-                        nsh_core::t!("workspace_ui.split")
-                    }
-                }))
+                .tooltip(text_tooltip(label))
                 .on_press(move || state.toggle_split())
                 .child(
                     icon(Icon::Columns)
@@ -770,7 +768,7 @@ pub(super) fn split_toggle(state: WorkspaceState) -> impl IntoElement {
         )
         .child(when(
             move || split.get(),
-            move || status_badge(nsh_core::t!("workspace_ui.split"), || Tone::Info),
+            || status_badge(nsh_core::t!("chrome6_workspace_split_on"), || Tone::Success),
         ))
 }
 
@@ -798,9 +796,11 @@ fn secondary_bar(state: WorkspaceState) -> View {
         .child(
             button()
                 .h(px(24.0))
+                .flex_none()
                 .px(px(9.0))
                 .rounded(px(6.0))
                 .hover(move |s| s.bg(move || theme().accent.opacity(0.6)))
+                .focus_visible(|s| s.bg(move || theme().accent))
                 .active(|s| s.opacity(0.85))
                 .accessibility_label(nsh_core::t!("workspace_ui.close_split"))
                 .tooltip(text_tooltip(nsh_core::t!("workspace_ui.close_split")))
@@ -871,7 +871,7 @@ pub(super) fn page_area(
                                     .overflow_hidden()
                                     .child(main),
                             )
-                            .child(divider(st_divider_split, DragKind::Split))
+                            .child(divider(st_divider_split))
                             .child(
                                 view()
                                     .min_w(px(0.0))

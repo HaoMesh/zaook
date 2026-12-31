@@ -177,10 +177,12 @@ fn control() -> nsh_base::ButtonElement {
     button()
         .w(px(30.0))
         .h(px(24.0))
+        .flex_none()
         .rounded(px(6.0))
         .items_center()
         .justify_center()
         .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.bg(move || theme().accent))
 }
 
 pub(super) fn close_button(close: impl Fn() + 'static) -> nsh_base::ButtonElement {
@@ -229,6 +231,7 @@ fn floating_window(desk: Desktop, drag: Drag, id: WindowId, app: AppId, body: An
         .child(
             view()
                 .flex_1()
+                .min_w(px(0.0))
                 .h_full()
                 .flex_row()
                 .items_center()

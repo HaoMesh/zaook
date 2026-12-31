@@ -10,7 +10,7 @@ use super::{WALLPAPER_KEY, try_save_flag};
 use crate::{
     icons::{Icon, ui_icon},
     ui::{ModalFrame, Tone, button_primary_state, inline_alert, modal_frame, status_badge},
-    ui_layout::{error_state, text_tooltip},
+    ui_layout::{action_group, error_state, text_tooltip},
 };
 
 pub(crate) const COUNT: u8 = 6;
@@ -146,6 +146,7 @@ fn card(desk: Desktop, kind: u8, feedback: Signal<Option<Result<(), String>>>) -
             }
         })
         .hover(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.bg(move || theme().accent))
         .accessibility_label(label.clone())
         .tooltip(text_tooltip(label.clone()))
         .selected(selected)
@@ -196,32 +197,15 @@ pub(crate) fn picker(desk: Desktop) -> impl IntoElement {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(12.0))
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    status_badge(
-                        move || {
-                            t!(
-                                "chrome3_desktop_wallpaper_current",
-                                name = name(desk.wallpaper.get())
-                            )
-                        },
-                        || Tone::Info,
-                    )
-                    .flex_none(),
+        .child(action_group().child(status_badge(
+            move || {
+                t!(
+                    "chrome3_desktop_wallpaper_current",
+                    name = name(desk.wallpaper.get())
                 )
-                .child(
-                    text(t!("chrome3_desktop_wallpaper_hint"))
-                        .max_w(px(420.0))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
+            },
+            || Tone::Info,
+        )))
         .child(
             view()
                 .w_full()
@@ -256,7 +240,7 @@ pub(crate) fn picker(desk: Desktop) -> impl IntoElement {
                         .role(AccessibilityRole::Status)
                 },
             ))
-            .child(view().flex_row().justify_end().child(
+            .child(action_group().justify_end().child(
                 button_primary_state(done.clone(), || false, close).accessibility_label(done),
             ));
     modal_frame(
