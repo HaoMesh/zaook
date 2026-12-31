@@ -28,7 +28,7 @@ impl Action {
             Self::Chmod(..) => nsh_core::t!("files_ui.chmod"),
             Self::Transfer { moving: true, .. } => nsh_core::t!("files_ui.move"),
             Self::Transfer { .. } => nsh_core::t!("files_ui.copy"),
-            Self::Quarantine(op) => op.title().into(),
+            Self::Quarantine(op) => op.title(),
             Self::Delete(_) => nsh_core::t!("files_ui.delete_confirm"),
             Self::Extract(_) => nsh_core::t!("files_ui.extract"),
         }
