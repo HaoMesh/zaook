@@ -85,6 +85,7 @@ impl AppState {
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."));
         db.set_data_dir(data_dir);
+        let diskscan = crate::diskscan::ScanManager::with_data_dir(data_dir)?;
         let secrets = crate::secret::SecretStore::open(data_dir)?;
         crate::database::encrypt_legacy_passwords(&db, &secrets).await?;
         encrypt_legacy_totp(&db, &secrets).await?;
@@ -116,13 +117,17 @@ impl AppState {
             login_limiter: LoginLimiter::new(),
             panel_access,
             metrics,
-            diskscan: crate::diskscan::ScanManager::new(),
+            diskscan,
             terminal,
             tasks: crate::tasks::TaskManager::new(),
             supervisor: crate::apps::supervisor::ModuleSupervisor::new(),
             apps: crate::apps::service::AppService::new(),
         };
         crate::triggers::spawn_scheduler(state.clone());
+        crate::connections::spawn_reminders(state.clone());
+        crate::backup_center::spawn_drills(state.clone());
+        crate::diskscan::spawn_retention(state.clone());
+        crate::resources::spawn_daily(state.clone());
         Ok(state)
     }
 }
@@ -295,7 +300,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     if let Ok(name) = fs::read_to_string("/etc/hostname") {
         let trimmed = name.trim();
         if !trimmed.is_empty() {

@@ -13,7 +13,7 @@ pub(super) enum Action {
         dest: String,
         moving: bool,
     },
-    Review(Vec<(String, u64)>),
+    Quarantine(cleanup::Operation),
     Delete(Vec<Value>),
     Extract(String),
 }
@@ -28,7 +28,7 @@ impl Action {
             Self::Chmod(..) => nsh_core::t!("files_ui.chmod"),
             Self::Transfer { moving: true, .. } => nsh_core::t!("files_ui.move"),
             Self::Transfer { .. } => nsh_core::t!("files_ui.copy"),
-            Self::Review(_) => nsh_core::t!("files_ui.review"),
+            Self::Quarantine(op) => op.title().into(),
             Self::Delete(_) => nsh_core::t!("files_ui.delete_confirm"),
             Self::Extract(_) => nsh_core::t!("files_ui.extract"),
         }
@@ -988,8 +988,8 @@ fn execute(state: Files, action: Rc<Action>, input: String) {
             json!({"items":items, "confirm":true, "recursive":true}),
         ),
         Action::Extract(path) => ("extract", json!({"path": path, "confirm": true})),
-        Action::Review(items) => {
-            plan(state, items.iter().map(|i| i.0.clone()).collect());
+        Action::Quarantine(op) => {
+            cleanup::submit(state, op);
             return;
         }
         Action::Ancestors(..) => return,
@@ -1200,14 +1200,11 @@ fn confirmation(state: Files, action: Rc<Action>) -> View {
                 )))
                 .child(path_list(sources.clone()));
         }
-        Action::Review(rows) => {
-            let size = rows.iter().map(|i| i.1).fold(0, u64::saturating_add);
-            content = content
-                .child(hint(nsh_core::t!(
-                    "files_ui.estimate",
-                    size = fmt_bytes(size)
-                )))
-                .child(path_list(rows.iter().map(|i| i.0.clone()).collect()));
+        Action::Quarantine(op) => {
+            content = content.child(crate::hub_ui::paragraph(op.description()));
+            if let cleanup::Operation::Put(plan, _) = op {
+                content = content.child(path_list(plan.paths()));
+            }
         }
         Action::Delete(items) => {
             let size = items
@@ -1257,17 +1254,13 @@ fn confirmation(state: Files, action: Rc<Action>) -> View {
             execute(submit_state.clone(), confirm.clone(), input.get_untracked());
         }
     };
-    if matches!(&*action, Action::Delete(_)) {
-        buttons = buttons.child(button_danger(
-            nsh_core::t!("files_ui.delete_confirm"),
-            submit,
-        ));
+    if matches!(
+        &*action,
+        Action::Delete(_) | Action::Quarantine(cleanup::Operation::Purge(..))
+    ) {
+        buttons = buttons.child(button_danger(action.title(), submit));
     } else {
-        let label = if matches!(&*action, Action::Review(_)) {
-            nsh_core::t!("files_ui.prepare")
-        } else {
-            nsh_core::t!("files_ui.confirm")
-        };
+        let label = nsh_core::t!("files_ui.confirm");
         let invalid_action = action.clone();
         let invalid = computed(move || input.with(|s| !valid_input(&invalid_action, s)));
         buttons = buttons.child(button_primary_state(

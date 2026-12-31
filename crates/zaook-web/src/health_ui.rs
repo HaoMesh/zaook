@@ -115,7 +115,12 @@ fn module_link(id: &str) -> Option<&'static str> {
     match id {
         "system.health.read" => Some("settings"),
         "metrics.read" | "disk.usage.read" | "disk.inodes.read" => Some("monitor"),
-        "services.list" => Some("services"),
+        "services.list" | "services.dependencies.read" | "service.logs.read" => Some("services"),
+        "processes.list" | "ports.list" => Some("processes"),
+        "website.health.read" => Some("website"),
+        "docker.usage.read" => Some("docker"),
+        "firewall.status.read" => Some("firewall"),
+        "ssh.status.read" => Some("ssh"),
         "backup.status.read" => Some("backups"),
         "certificates.expiry.read" => Some("certificate"),
         "apps.status.read" => Some("apps"),
@@ -128,24 +133,30 @@ fn module_link(id: &str) -> Option<&'static str> {
 fn check_row(item: HealthCheck) -> View {
     let status = Status::parse(&item.status);
     let badge = status_badge(status.label(), move || status.tone());
-    let slug = module_link(&item.id);
-    let jump = slug.map(|target| {
-        let target = target.to_string();
-        move || crate::navigate(&target)
-    });
+    let jump = if status == Status::Disabled && item.id != "connections.status.read" {
+        Some("apps")
+    } else {
+        module_link(&item.id)
+    };
+    let hint = match item.id.as_str() {
+        "ports.list" => "打开进程管理，查看监听端口",
+        "service.logs.read" => "打开服务列表，查看服务日志",
+        "services.dependencies.read" => "打开服务列表，核对失败单元",
+        _ => "打开对应模块",
+    };
     let body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(6.0))
         .child(
-            text(item.title.clone())
+            text(item.title)
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().foreground),
         )
         .child(
-            text(item.detail.clone())
+            text(item.detail)
                 .w_full()
                 .min_w(px(0.0))
                 .text_size(px(12.0))
@@ -177,13 +188,18 @@ fn check_row(item: HealthCheck) -> View {
                 .child(body),
         )
         .child(view().flex_none().child(badge));
-    if let Some(press) = jump {
+    if let Some(target) = jump {
         row = row.child(icon_button(
             Icon::ChevronRight,
-            "打开对应模块".into(),
+            if target == "apps" {
+                "打开应用中心"
+            } else {
+                hint
+            }
+            .into(),
             || false,
             || false,
-            press,
+            move || crate::navigate(target),
         ));
     }
     row
@@ -199,7 +215,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         .flex_col()
         .gap(px(12.0))
         .child(toolbar(
-            text("仅显示已授权的只读检查，数值为当前样本与本地记录。")
+            text("仅检查已授权的本机资源。为减少负载，部分结果会复用最多 60 秒，请留意检查时间。")
                 .text_size(px(12.0))
                 .text_color(move || theme().muted_foreground),
             action_group().child(icon_button(
@@ -224,15 +240,19 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                 )
                 .into_element();
             }
-            let (ok, warn, crit) = items.iter().fold((0, 0, 0), |(ok, warn, crit), item| {
+            let (mut ok, mut warn, mut crit, mut unknown, mut disabled) = (0, 0, 0, 0, 0);
+            for item in &items {
                 match Status::parse(&item.status) {
-                    Status::Ok => (ok + 1, warn, crit),
-                    Status::Warning => (ok, warn + 1, crit),
-                    Status::Critical => (ok, warn, crit + 1),
-                    Status::Disabled | Status::Unknown => (ok, warn, crit),
+                    Status::Ok => ok += 1,
+                    Status::Warning => warn += 1,
+                    Status::Critical => crit += 1,
+                    Status::Disabled => disabled += 1,
+                    Status::Unknown => unknown += 1,
                 }
-            });
-            let summary = format!("正常 {ok} · 需关注 {warn} · 异常 {crit}");
+            }
+            let summary = format!(
+                "正常 {ok} · 需关注 {warn} · 异常 {crit} · 未知 {unknown} · 已停用 {disabled}"
+            );
             let cols = if wide.get() { 2 } else { 1 };
             let mut groups: Vec<Vec<HealthCheck>> = vec![Vec::new(); cols];
             for (index, item) in items.into_iter().enumerate() {
@@ -290,6 +310,8 @@ mod tests {
         assert_eq!(module_link("disk.inodes.read"), Some("monitor"));
         assert_eq!(module_link("backup.status.read"), Some("backups"));
         assert_eq!(module_link("connections.status.read"), Some("connections"));
+        assert_eq!(module_link("ports.list"), Some("processes"));
+        assert_eq!(module_link("service.logs.read"), Some("services"));
         assert_eq!(module_link("not.a.check"), None);
     }
 }

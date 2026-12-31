@@ -76,6 +76,9 @@ nav:
   overview: "概览"
   monitor: "监控"
   health_center: "健康中心"
+  resources: "资源中心"
+  events: "站内通知"
+  channels: "外部渠道"
   connections: "服务账号"
   bots: "运维 Bot"
   approvals: "审批中心"
@@ -137,6 +140,12 @@ common:
 pages:
   health_center:
     subtitle: "查看服务器、应用和账号的检查结果，定位需要处理的问题"
+  resources:
+    subtitle: "查找有权查看的资源，按日回顾告警、备份、运行和账号检查"
+  events:
+    subtitle: "查看审批请求、运行结果、账号提醒与运维日报"
+  channels:
+    subtitle: "管理消息投递和外部只读连接，核对内容后再发送"
   connections:
     subtitle: "按账号管理服务、凭据、免费额度与到期时间"
   bots:
@@ -1023,9 +1032,7 @@ files_ui:
   largest_dirs: "大目录排行 · 前 50"
   check: "✓"
   pending: "已选 %{count} 项"
-  review: "审核待删项"
-  estimate: "扫描时占用合计 %{size}。下一步将获取最新删除计划。"
-  prepare: "获取删除计划"
+  review: "审核隔离项"
   show_hidden: "隐藏文件"
   new_file: "新建文件"
   new_file_name: "输入文件名"

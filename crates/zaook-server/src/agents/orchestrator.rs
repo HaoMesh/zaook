@@ -22,7 +22,10 @@ use crate::{
             AgentRepo, CreateMemoryInput, MessageListData, Room, RoomEvent, RoomMember, RoomMessage,
         },
         store,
-        worktree::{boundary_violations, validate_repo_root, validate_worktree_path},
+        worktree::{
+            boundary_violations, clean_head, isolated_branch_name, validate_repo_root,
+            validate_worktree_path,
+        },
     },
     auth::random_hex,
     db::Db,
@@ -176,15 +179,15 @@ pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 }
 
 #[derive(Debug, Clone)]
-pub struct HandoffTurn {
-    pub role: String,
-    pub content: String,
+pub struct HandoffTurn<'a> {
+    pub role: &'a str,
+    pub content: &'a str,
 }
 
 /// 纯规则打包跨 Harness 交接上下文：16 KB 上限 + 防注入声明 + 首轮锚点 +
 /// 尾部倒序完整轮次 + 中间省略索引 + CLI 回查命令。
 pub fn build_handoff_context(
-    turns: &[HandoffTurn],
+    turns: &[HandoffTurn<'_>],
     source_harness: &str,
     target_harness: &str,
     source_cwd: &str,
@@ -208,7 +211,7 @@ pub fn build_handoff_context(
         body.push_str(&format!(
             "{}: {}\n",
             first.role,
-            truncate_utf8(&first.content, 1200)
+            truncate_utf8(first.content, 1200)
         ));
     }
 
@@ -222,10 +225,10 @@ pub fn build_handoff_context(
                 "\n[TURN {} {}] {}\n",
                 idx,
                 t.role,
-                truncate_utf8(&t.content, 1600)
+                truncate_utf8(t.content, 1600)
             )
         } else {
-            let content = &t.content;
+            let content = t.content;
             let head = truncate_utf8(content, 700);
             let tail_part = if content.len() > 700 {
                 let start = content
@@ -339,6 +342,75 @@ impl RelayBudget {
 
 fn relay_prompt(src: i64, text: &str) -> Arc<str> {
     format!("[relay from @{src}]\n{}", truncate_utf8(text, 2000)).into()
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct Delivery {
+    snapshot: store::DeliverySnapshot,
+    heads: Option<(String, Option<String>)>,
+}
+
+impl Delivery {
+    pub(crate) async fn load(
+        db: &Db,
+        room_id: i64,
+        member_id: Option<i64>,
+    ) -> Result<Self, AppError> {
+        let snapshot = store::delivery_snapshot(db, room_id, member_id).await?;
+        let heads = Self::heads(&snapshot).await.map_err(|_| {
+            AppError::Validation("交接要求成员和房间位于登记分支且工作树干净".into())
+        })?;
+        Ok(Self { snapshot, heads })
+    }
+
+    async fn heads(
+        snapshot: &store::DeliverySnapshot,
+    ) -> Result<Option<(String, Option<String>)>, AgentError> {
+        let Some(member) = &snapshot.member else {
+            return Ok(None);
+        };
+        let room = &snapshot.room;
+        let root = snapshot.repo.worktree_root.as_ref();
+        validate_repo_root(&snapshot.repo.root)?;
+        let cwd = validate_worktree_path(room.worktree_path.as_ref(), root)?;
+        let head = clean_head(&cwd, &room.branch).await?;
+        let isolated = if let Some(path) = &member.isolated_worktree {
+            let cwd = validate_worktree_path(path.as_ref(), root)?;
+            Some(clean_head(&cwd, &isolated_branch_name(room.id, member.id)).await?)
+        } else {
+            None
+        };
+        Ok(Some((head, isolated)))
+    }
+}
+
+fn turn_prompt(
+    room: &Room,
+    member: &RoomMember,
+    text: &str,
+    history: &[RoomMessage],
+    parent_message_id: Option<i64>,
+) -> String {
+    if history.is_empty() || (history.len() == 1 && Some(history[0].id) == parent_message_id) {
+        return text.to_owned();
+    }
+    let turns: Vec<_> = history
+        .iter()
+        .filter(|m| !m.silent && Some(m.id) != parent_message_id)
+        .map(|m| HandoffTurn {
+            role: &m.role,
+            content: &m.content,
+        })
+        .collect();
+    let lookup = format!("grep -R \"room:{}\" .", room.id);
+    let ctx = build_handoff_context(
+        &turns,
+        "room",
+        &member.harness,
+        &room.worktree_path,
+        &lookup,
+    );
+    format!("{ctx}\n\n{text}")
 }
 
 #[derive(Clone)]
@@ -648,6 +720,114 @@ impl RoomOrchestrator {
         }
     }
 
+    async fn member_lock(&self, id: i64) -> Arc<Mutex<()>> {
+        let mut locks = self.member_locks.lock().await;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = locks
+            .get(&id)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_default();
+        locks.insert(id, Arc::downgrade(&lock));
+        lock
+    }
+
+    /// 发消息不解析指令；定向交接与普通用户共用成员锁和执行链，但不允许输出触发下一轮。
+    pub(crate) async fn deliver_approved(
+        &self,
+        state: &crate::api::AppState,
+        target: Delivery,
+        content: &str,
+        actor: Option<i64>,
+    ) -> Result<RoomMessage, AppError> {
+        let unavailable =
+            || AppError::Validation("成员、工作树或 CLI 状态已变化，无法执行交接".into());
+        let denied = || {
+            AppError::forbidden(
+                "tool_forbidden",
+                "当前角色无权执行房间工具，或权限已撤销".into(),
+            )
+        };
+        let snapshot = target.snapshot;
+        if !state.modules.is_enabled("agents") {
+            return Err(unavailable());
+        }
+        if !store::actor_allows(&self.db, actor, "agents.run").await {
+            return Err(denied());
+        }
+        let Some(member) = snapshot.member.as_ref() else {
+            let (_, msg) = store::deliver(&self.db, snapshot, content.to_owned(), actor).await?;
+            self.broadcast(msg.room_id, "message", json!(msg));
+            return Ok(msg);
+        };
+        let lock = self.member_lock(member.id).await;
+        let _guard = lock.lock().await;
+        self.ensure_enabled().await?;
+        if !state.modules.is_enabled("agents") {
+            return Err(unavailable());
+        }
+        // 排队等待成员锁期间角色或权限可能被撤销，必须在启动 CLI 前再次实时复核。
+        if !store::actor_allows(&self.db, actor, "agents.run").await {
+            return Err(denied());
+        }
+        // 前缀也防止 CLI 将正文首字符当作选项或本地文件引用。
+        let text = format!("[Bot 交接]\n{content}");
+        let prompt = turn_prompt(&snapshot.room, member, &text, &snapshot.history, None);
+        let chars = prompt.chars().count() + member.role_prompt.chars().count();
+        if !budget_allows(member, chars) {
+            return Err(AppError::Validation("成员剩余 token 预算不足".into()));
+        }
+        let (harness, handle) = self
+            .start_turn(&snapshot.room, &snapshot.repo, member)
+            .await
+            .map_err(|_| unavailable())?;
+        if Delivery::heads(&snapshot)
+            .await
+            .map_err(|_| unavailable())?
+            != target.heads
+            || !state.modules.is_enabled("agents")
+        {
+            return Err(unavailable());
+        }
+        if !store::actor_allows(&self.db, actor, "agents.run").await {
+            return Err(denied());
+        }
+        let (snapshot, msg) = store::deliver(&self.db, snapshot, content.to_owned(), actor).await?;
+        self.broadcast(msg.room_id, "message", json!(msg));
+        let member = snapshot.member.as_ref().ok_or_else(unavailable)?;
+        let turn = self
+            .execute_turn(
+                &snapshot.room,
+                &snapshot.repo,
+                &[],
+                member,
+                &prompt,
+                chars,
+                Some(msg.id),
+                None,
+                harness,
+                handle,
+            )
+            .await
+            .map_err(|_| {
+                AppError::Validation(format!(
+                    "消息 #{} 已发布，但成员执行失败，请查看房间记录",
+                    msg.id
+                ))
+            })?;
+        if turn.interrupted
+            || turn
+                .events
+                .iter()
+                .any(|e| matches!(e.kind.as_str(), "error" | "boundary_violation"))
+        {
+            return Err(AppError::Validation(format!(
+                "消息 #{} 已发布，但成员中断、出错或越界，请查看房间记录",
+                msg.id
+            )));
+        }
+        Ok(msg)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_turn(
         &self,
@@ -665,16 +845,7 @@ impl RoomOrchestrator {
                 .await
                 .map_err(to_agent_io)?;
         }
-        let lock = {
-            let mut locks = self.member_locks.lock().await;
-            locks.retain(|_, lock| lock.strong_count() > 0);
-            let lock = locks
-                .get(&member.id)
-                .and_then(std::sync::Weak::upgrade)
-                .unwrap_or_default();
-            locks.insert(member.id, Arc::downgrade(&lock));
-            lock
-        };
+        let lock = self.member_lock(member.id).await;
         let _guard = lock.lock().await;
         self.ensure_enabled().await.map_err(to_agent_io)?;
         let member = store::get_member(&self.db, room.id, member.id)
@@ -684,6 +855,41 @@ impl RoomOrchestrator {
         if member.status == "disabled" {
             return Err(AgentError::Unavailable("member is disabled".into()));
         }
+        let history = store::list_messages(&self.db, room.id, 20, None)
+            .await
+            .map_err(to_agent_io)?;
+        let prompt = turn_prompt(room, &member, text, &history, parent_message_id);
+        let chars = prompt.chars().count() + member.role_prompt.chars().count();
+        if !budget_allows(&member, chars) {
+            let note = format!(
+                "成员 {} 已达到 token 预算 {}，跳过本次派发",
+                member.display_name, member.budget_tokens
+            );
+            let _ = self.note(room.id, &note).await;
+            return Ok(AgentTurn::default());
+        }
+        let (harness, handle) = self.start_turn(room, repo, &member).await?;
+        self.execute_turn(
+            room,
+            repo,
+            members,
+            &member,
+            &prompt,
+            chars,
+            parent_message_id,
+            parent_task_id,
+            harness,
+            handle,
+        )
+        .await
+    }
+
+    async fn start_turn(
+        &self,
+        room: &Room,
+        repo: &AgentRepo,
+        member: &RoomMember,
+    ) -> Result<(Harness, AgentHandle), AgentError> {
         let harness = Harness::by_id(&member.harness).ok_or_else(|| {
             AgentError::Validation(format!("unknown harness `{}`", member.harness))
         })?;
@@ -701,48 +907,32 @@ impl RoomOrchestrator {
         }
         validate_repo_root(&repo.root)?;
         let cwd = validate_worktree_path(&cwd, repo.worktree_root.as_ref())?;
-        let mut prompt = text.to_string();
-        let history = store::list_messages(&self.db, room.id, 20, None)
-            .await
-            .map_err(to_agent_io)?;
-        if history.len() > 1 {
-            let turns: Vec<HandoffTurn> = history
-                .into_iter()
-                .filter(|m| !m.silent && Some(m.id) != parent_message_id)
-                .map(|m| HandoffTurn {
-                    role: m.role,
-                    content: m.content,
-                })
-                .collect();
-            let lookup = format!("grep -R \"room:{}\" .", room.id);
-            let ctx = build_handoff_context(
-                &turns,
-                "room",
-                &member.harness,
-                &room.worktree_path,
-                &lookup,
-            );
-            prompt = format!("{ctx}\n\n{text}");
-        }
-
-        let chars = prompt.chars().count() + member.role_prompt.chars().count();
-        if !budget_allows(&member, chars) {
-            let note = format!(
-                "成员 {} 已达到 token 预算 {}，跳过本次派发",
-                member.display_name, member.budget_tokens
-            );
-            let _ = self.note(room.id, &note).await;
-            return Ok(AgentTurn::default());
-        }
         let spec = AgentLaunchSpec {
             member_id: member.id,
             model: member.model.clone(),
-            cwd: cwd.clone(),
+            cwd,
             role_prompt: member.role_prompt.clone(),
             native_session_id: member.native_session_id.clone(),
             timeout: default_timeout(),
         };
         let handle = harness.start(&spec).await?;
+        Ok((harness, handle))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_turn(
+        &self,
+        room: &Room,
+        repo: &AgentRepo,
+        members: &[RoomMember],
+        member: &RoomMember,
+        prompt: &str,
+        chars: usize,
+        parent_message_id: Option<i64>,
+        parent_task_id: Option<&str>,
+        harness: Harness,
+        handle: AgentHandle,
+    ) -> Result<AgentTurn, AgentError> {
         store::update_member_runtime(&self.db, member.id, "running", None, 0)
             .await
             .map_err(to_agent_io)?;
@@ -752,7 +942,7 @@ impl RoomOrchestrator {
             "member_status",
             json!({"member_id": member.id, "status": "running"}),
         );
-        let result = harness.prompt(&handle, &prompt).await;
+        let result = harness.prompt(&handle, prompt).await;
         self.handles.lock().await.remove(&member.id);
 
         let mut turn = match result {
@@ -801,7 +991,7 @@ impl RoomOrchestrator {
         );
 
         if member.isolated_worktree.is_some() {
-            if let Err(err) = self.merge.aggregate_member(repo, room, &member).await {
+            if let Err(err) = self.merge.aggregate_member(repo, room, member).await {
                 let _ = self.note(room.id, &format!("强隔离汇总失败: {err}")).await;
                 return Err(err);
             }
@@ -809,7 +999,7 @@ impl RoomOrchestrator {
             let locks = store::list_locks(&self.db, room.id)
                 .await
                 .map_err(to_agent_io)?;
-            let violations = boundary_violations(&cwd, &locks, member.id).await?;
+            let violations = boundary_violations(&handle.spec.cwd, &locks, member.id).await?;
             if !violations.is_empty() {
                 let msg = format!(
                     "文件所有权越界：成员 {} 修改了未声明所有权的文件: {}",
@@ -1013,22 +1203,23 @@ mod tests {
 
     #[test]
     fn handoff_context_respects_utf8_limit_and_includes_anchor() {
-        let turns = vec![
+        let long = "中".repeat(30000);
+        let turns = [
             HandoffTurn {
-                role: "user".into(),
-                content: "实现登录".into(),
+                role: "user",
+                content: "实现登录",
             },
             HandoffTurn {
-                role: "agent".into(),
-                content: "中".repeat(30000),
+                role: "agent",
+                content: &long,
             },
             HandoffTurn {
-                role: "user".into(),
-                content: "继续".into(),
+                role: "user",
+                content: "继续",
             },
             HandoffTurn {
-                role: "agent".into(),
-                content: "完成".into(),
+                role: "agent",
+                content: "完成",
             },
         ];
         let ctx = build_handoff_context(&turns, "agy", "omp", "/root/zaook", "grep -R room:1 .");

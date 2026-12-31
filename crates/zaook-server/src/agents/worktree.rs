@@ -468,11 +468,30 @@ pub async fn diff_names(cwd: &Path) -> Result<Vec<String>, AgentError> {
 }
 
 pub async fn head_commit(cwd: &Path) -> Result<String, AgentError> {
-    let out = run_git(cwd, &["rev-parse", "--short", "HEAD"]).await?;
+    let out = run_git(
+        cwd,
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "HEAD^{commit}",
+        ],
+    )
+    .await?;
     if !out.ok() {
         return Err(AgentError::Io(format!("git rev-parse: {}", out.combined())));
     }
     Ok(out.stdout.trim().to_string())
+}
+
+pub(super) async fn clean_head(cwd: &Path, branch: &str) -> Result<String, AgentError> {
+    validate_branch_name(branch)?;
+    if current_branch(cwd).await? != branch || !is_clean(cwd).await? {
+        return Err(AgentError::Validation(
+            "工作树已变化或含未提交的改动".into(),
+        ));
+    }
+    head_commit(cwd).await
 }
 
 pub async fn current_branch(cwd: &Path) -> Result<String, AgentError> {
@@ -530,6 +549,7 @@ pub async fn merge_into_main(
     branch: &str,
     base: &str,
     message: &str,
+    approved_base: Option<&str>,
 ) -> Result<(), AgentError> {
     validate_branch_name(branch)?;
     validate_branch_name(base)?;
@@ -539,7 +559,27 @@ pub async fn merge_into_main(
             "main repo HEAD is `{head}`, expected base branch `{base}`"
         )));
     }
-    let out = run_git(repo_root, &["merge", "--no-ff", "-m", message, branch]).await?;
+    let out = if let Some(expected) = approved_base {
+        if current_branch(repo_root).await? != base || head_commit(repo_root).await? != expected {
+            return Err(AgentError::Validation("目标分支提交已变化".into()));
+        }
+        run_git(
+            repo_root,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "--no-replace-objects",
+                "merge",
+                "--no-ff",
+                "-m",
+                message,
+                branch,
+            ],
+        )
+        .await?
+    } else {
+        run_git(repo_root, &["merge", "--no-ff", "-m", message, branch]).await?
+    };
     if !out.ok() {
         let _ = run_git(repo_root, &["merge", "--abort"]).await;
         return Err(AgentError::Io(format!(
@@ -706,6 +746,123 @@ pub async fn run_gate(cwd: &Path, command: &str) -> Result<CmdOutput, AgentError
     run_argv(cwd, &refs, None, Duration::from_secs(1800)).await
 }
 
+/// 门禁脚本必须是工作树内无符号链接的普通文件；返回解析后的路径供执行前复核。
+pub(super) fn gate_script_path(cwd: &Path, command: &str) -> Result<Option<PathBuf>, AgentError> {
+    let parts = parse_gate_command(command)?;
+    if parts[0] != "bash" {
+        return Ok(None);
+    }
+    let script = canonical_no_symlink(&cwd.join(&parts[1]))
+        .map_err(|_| AgentError::Validation("门禁脚本不是受控普通文件".into()))?;
+    if !script.is_file() {
+        return Err(AgentError::Validation("门禁脚本不是受控普通文件".into()));
+    }
+    Ok(Some(script))
+}
+
+/// 校验实际门禁脚本与指定提交中登记的内容一致，拒绝被替换、忽略或符号链接文件。
+pub(super) async fn verify_gate_script(
+    cwd: &Path,
+    head: &str,
+    command: &str,
+) -> Result<(), AgentError> {
+    let Some(_) = gate_script_path(cwd, command)? else {
+        return Ok(());
+    };
+    let parts = parse_gate_command(command)?;
+    let rel = &parts[1];
+    let expected = run_git(
+        cwd,
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            &format!("{head}:{rel}"),
+        ],
+    )
+    .await?;
+    let actual = run_git(cwd, &["hash-object", "--no-filters", "--", rel]).await?;
+    if !expected.ok() || !actual.ok() || actual.stdout != expected.stdout {
+        return Err(AgentError::Validation(
+            "门禁脚本与提交不一致或已被替换".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Bot 门禁使用源提交的独立检出，不从可并发编辑的房间或忽略文件执行脚本。
+pub(super) async fn run_bound_gate(
+    root: &Path,
+    worktree_root: &Path,
+    head: &str,
+    command: &str,
+    state: &crate::api::AppState,
+) -> Result<CmdOutput, AgentError> {
+    let path = validate_worktree_path(
+        &worktree_root.join(format!("gate-{}", crate::auth::random_hex(16))),
+        worktree_root,
+    )?;
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| AgentError::Validation("门禁路径无效".into()))?;
+    let args = [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "--no-replace-objects",
+        "worktree",
+        "add",
+        "--detach",
+        path_str,
+        head,
+    ];
+    if !run_git(root, &args).await?.ok() {
+        return Err(AgentError::Io("无法检出审批提交".into()));
+    }
+    let result = async {
+        let invalid = || AgentError::Validation("待执行的门禁不符合审批版本或工作台已禁用".into());
+        if head_commit(&path).await? != head || !is_clean(&path).await? {
+            return Err(invalid());
+        }
+        // 必须是提交中登记的普通文件；仅检查 status 无法排除 ignored 文件、符号链接或替换。
+        verify_gate_script(&path, head, command)
+            .await
+            .map_err(|_| invalid())?;
+        if !state.modules.is_enabled("agents")
+            || !super::store::enabled(&state.db)
+                .await
+                .map_err(|_| invalid())?
+        {
+            return Err(invalid());
+        }
+        let out = run_gate(&path, command).await?;
+        if out.ok()
+            && (head_commit(&path).await? != head
+                || !is_clean(&path).await?
+                || verify_gate_script(&path, head, command).await.is_err())
+        {
+            return Err(invalid());
+        }
+        Ok(out)
+    }
+    .await;
+    let removed = run_git(
+        root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "remove",
+            "--force",
+            path_str,
+        ],
+    )
+    .await?;
+    if !removed.ok() {
+        return Err(AgentError::Io("无法清理独立门禁工作树".into()));
+    }
+    result
+}
+
 /// 读取流式输出行（供适配器复用）。
 pub async fn read_lines<R: AsyncBufReadExt + Unpin>(reader: &mut R, limit: usize) -> Vec<String> {
     let mut lines = Vec::new();
@@ -830,6 +987,40 @@ mod tests {
         assert!(!write_allowed(&locks, 7, "crates/zaook-web/src/lib.rs"));
         assert!(write_allowed(&[], 7, "README.md"));
         assert!(owned_by_member(&locks, 7, "crates/zaook-server/src/lib.rs"));
+    }
+
+    #[test]
+    fn gate_script_path_rejects_symlink_and_replaced_files() {
+        let temp = TempRoot::new();
+        let cwd = temp.0.join("room");
+        std::fs::create_dir_all(cwd.join("scripts")).unwrap();
+        let script = cwd.join("scripts/check.sh");
+        std::fs::write(&script, "exit 0\n").unwrap();
+        assert_eq!(
+            gate_script_path(&cwd, "bash scripts/check.sh").unwrap(),
+            Some(script.clone())
+        );
+        assert!(
+            gate_script_path(&cwd, "cargo test --locked")
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_file(&script).unwrap();
+        assert!(gate_script_path(&cwd, "bash scripts/check.sh").is_err());
+        std::fs::create_dir_all(&script).unwrap();
+        assert!(gate_script_path(&cwd, "bash scripts/check.sh").is_err());
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&script).unwrap();
+            let outside = temp.0.join("outside.sh");
+            std::fs::write(&outside, "exit 0\n").unwrap();
+            std::os::unix::fs::symlink(&outside, &script).unwrap();
+            assert!(gate_script_path(&cwd, "bash scripts/check.sh").is_err());
+            std::fs::remove_file(&script).unwrap();
+            std::fs::remove_dir(cwd.join("scripts")).unwrap();
+            std::os::unix::fs::symlink(&outside, cwd.join("scripts")).unwrap();
+            assert!(gate_script_path(&cwd, "bash scripts/check.sh").is_err());
+        }
     }
 
     #[test]

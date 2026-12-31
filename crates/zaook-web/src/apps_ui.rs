@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::app_icons;
+use crate::hub_ui::permitted as allowed;
 use crate::icons::{Icon, ui_icon};
 use crate::modules_ui::ModulesState;
 use crate::ui::{
@@ -819,13 +820,6 @@ fn app_icon(app_id: &str, name: &str, category: &str, size: f32) -> View {
         .rounded(px(size * 0.26))
         .bg(move || tone_fg(tone).opacity(0.14))
         .child(ui_icon(category_icon(category), size * 0.62).text_color(move || tone_fg(tone)))
-}
-
-fn allowed(permission: &str) -> bool {
-    crate::auth_signals().is_none_or(|auth| {
-        auth.permissions
-            .with(|permissions| permissions.iter().any(|p| p == "*" || p == permission))
-    })
 }
 
 fn delivery_names(app: &AppSummary) -> String {

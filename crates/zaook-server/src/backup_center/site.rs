@@ -9,7 +9,7 @@ use std::{
 };
 
 pub(super) const PREFIX: &str = "website-files/";
-const TREE: &str = "website-tree.json";
+pub(super) const TREE: &str = "website-tree.json";
 const MAX_DEPTH: usize = 64;
 const MAX_TREE_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -53,15 +53,14 @@ struct Node {
     mode: u32,
 }
 
-struct Collector<'a> {
-    staging: &'a Path,
-    entries: &'a mut Vec<EntrySource>,
+struct Collector<F> {
+    visit: F,
     nodes: Vec<Node>,
     remaining: u64,
     device: u64,
 }
 
-impl Collector<'_> {
+impl<F: FnMut(usize, &str, File, u64) -> Result<(), AppError>> Collector<F> {
     fn walk(&mut self, dir: Directory, relative: &Path, depth: usize) -> Result<(), AppError> {
         if depth > MAX_DEPTH {
             return Err(unsafe_path());
@@ -98,17 +97,8 @@ impl Collector<'_> {
                 {
                     return Err(unsafe_path());
                 }
-                let entry = format!("{PREFIX}{id}");
-                let copy = staged_path(self.staging, &entry);
-                let mut output = private_file(&copy)?;
-                if io::copy(&mut input.take(meta.len() + 1), &mut output)? != meta.len() {
-                    return Err(invalid(
-                        "backup_source_changed",
-                        "站点文件在备份期间发生变更",
-                    ));
-                }
+                (self.visit)(id, text, input, meta.len())?;
                 self.remaining -= meta.len();
-                self.entries.push(EntrySource::from_file(entry, copy)?);
             }
         }
         Ok(())
@@ -134,14 +124,39 @@ pub(super) fn collect(
     if site.kind != "static" {
         return Err(unsafe_path());
     }
+    let nodes = inventory(site, staging, |id, _, input, len| {
+        let entry = format!("{PREFIX}{id}");
+        let copy = staged_path(staging, &entry);
+        let mut output = private_file(&copy)?;
+        if io::copy(&mut input.take(len + 1), &mut output)? != len {
+            return Err(invalid(
+                "backup_source_changed",
+                "站点文件在备份期间发生变更",
+            ));
+        }
+        entries.push(EntrySource::from_file(entry, copy)?);
+        Ok(())
+    })?;
+    let tree = serde_json::to_vec(&nodes).map_err(|_| unsafe_path())?;
+    if tree.len() as u64 > MAX_TREE_BYTES {
+        return Err(unsafe_path());
+    }
+    entries.push(EntrySource::from_bytes(TREE.into(), tree));
+    Ok(())
+}
+
+fn inventory(
+    site: &Website,
+    staging: &Path,
+    visit: impl FnMut(usize, &str, File, u64) -> Result<(), AppError>,
+) -> Result<Vec<Node>, AppError> {
     let root = Path::new(&site.root_dir);
     let parent = parent(root, staging)?;
     let dir = Directory::open(&parent.child(root.file_name().ok_or_else(unsafe_path)?))
         .map_err(|_| invalid("backup_website_root", "静态站点根目录不存在或为符号链接"))?;
     let meta = fs::metadata(dir.path())?;
     let mut collector = Collector {
-        staging,
-        entries,
+        visit,
         nodes: vec![Node {
             path: String::new(),
             directory: true,
@@ -151,12 +166,37 @@ pub(super) fn collect(
         device: meta.dev(),
     };
     collector.walk(dir, Path::new(""), 0)?;
-    let tree = serde_json::to_vec(&collector.nodes).map_err(|_| unsafe_path())?;
-    if tree.len() as u64 > MAX_TREE_BYTES {
-        return Err(unsafe_path());
-    }
-    entries.push(EntrySource::from_bytes(TREE.into(), tree));
-    Ok(())
+    Ok(collector.nodes)
+}
+
+pub(super) fn compare(
+    site: &Website,
+    staging: &Path,
+    mut files: BTreeMap<String, &EntryMeta>,
+) -> Result<String, AppError> {
+    let (mut added, mut changed, mut same) = (0, 0, 0);
+    inventory(site, &staging.canonicalize()?, |_, path, input, len| {
+        match files.remove(path) {
+            None => added += 1,
+            Some(meta) if meta.size_bytes != len => changed += 1,
+            Some(meta) => {
+                let (actual, digest) = hash_reader(input.take(len + 1))?;
+                if actual != len {
+                    return Err(unsafe_path());
+                }
+                if meta.sha256 == digest {
+                    same += 1;
+                } else {
+                    changed += 1;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(format!(
+        "当前站点相对归档：新增 {added}、缺少 {}、内容变化 {changed}、相同 {same} 个文件（不比较权限和空目录）",
+        files.len()
+    ))
 }
 
 fn exchange(left: &Path, right: &Path) -> Result<(), AppError> {
@@ -201,49 +241,12 @@ pub(super) fn restore(
     if !original.is_dir() {
         return Err(unsafe_path());
     }
-    let tree = backup_file(&staging.join(TREE))
-        .map_err(|_| invalid("backup_website_missing", "归档缺少站点文件清单，无法恢复"))?;
-    if tree.metadata()?.len() > MAX_TREE_BYTES {
-        return Err(unsafe_path());
-    }
-    let nodes: Vec<Node> =
-        serde_json::from_reader(BufReader::new(tree)).map_err(|_| unsafe_path())?;
-    if nodes.len() > MAX_ENTRIES
-        || nodes
-            .first()
-            .is_none_or(|n| !n.directory || !n.path.is_empty())
-        || nodes.iter().filter(|n| !n.directory).count()
-            != manifest
-                .entries
-                .iter()
-                .filter(|e| valid_entry(&e.name))
-                .count()
-    {
-        return Err(unsafe_path());
-    }
     let container = parent.child(format!(".zaook-restore-{}", random_hex(12)).as_ref());
     fs::DirBuilder::new().mode(0o700).create(&container)?;
     let guard = StagingGuard(container.clone());
     let private = Directory::open(&container)?;
     let candidate = private.child("root".as_ref());
-    for (id, node) in nodes.iter().enumerate() {
-        if id != 0 && (!safe_relative(&node.path) || node.path.split('/').count() > MAX_DEPTH + 1) {
-            return Err(unsafe_path());
-        }
-        let path = if id == 0 {
-            candidate.clone()
-        } else {
-            candidate.join(&node.path)
-        };
-        if node.directory {
-            fs::DirBuilder::new().mode(0o700).create(&path)?;
-        } else {
-            let mut input = backup_file(&staged_path(staging, &format!("{PREFIX}{id}")))?;
-            let mut out = private_file(&path)?;
-            io::copy(&mut input, &mut out)?;
-            out.set_permissions(fs::Permissions::from_mode(node.mode & 0o777))?;
-        }
-    }
+    let nodes = materialize(staging, manifest, &candidate, false)?;
     for node in nodes.iter().rev().filter(|n| n.directory) {
         fs::set_permissions(
             candidate.join(&node.path),
@@ -267,6 +270,85 @@ pub(super) fn restore(
         return Err(e);
     }
     Ok(())
+}
+
+fn materialize(
+    staging: &Path,
+    manifest: &CenterManifest,
+    candidate: &Path,
+    rehearsal: bool,
+) -> Result<Vec<Node>, AppError> {
+    let tree = backup_file(&staging.join(TREE))
+        .map_err(|_| invalid("backup_website_missing", "归档缺少站点文件清单，无法恢复"))?;
+    if tree.metadata()?.len() > MAX_TREE_BYTES {
+        return Err(unsafe_path());
+    }
+    let nodes: Vec<Node> =
+        serde_json::from_reader(BufReader::new(tree)).map_err(|_| unsafe_path())?;
+    if nodes.len() > MAX_ENTRIES
+        || nodes
+            .first()
+            .is_none_or(|n| !n.directory || !n.path.is_empty())
+        || nodes.iter().filter(|n| !n.directory).count()
+            != manifest
+                .entries
+                .iter()
+                .filter(|e| valid_entry(&e.name))
+                .count()
+    {
+        return Err(unsafe_path());
+    }
+    for (id, node) in nodes.iter().enumerate() {
+        if id != 0 && (!safe_relative(&node.path) || node.path.split('/').count() > MAX_DEPTH + 1) {
+            return Err(unsafe_path());
+        }
+        let path = if id == 0 {
+            candidate.to_owned()
+        } else {
+            candidate.join(&node.path)
+        };
+        if node.directory {
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+        } else {
+            let source = staged_path(staging, &format!("{PREFIX}{id}"));
+            if rehearsal {
+                // Staging and the private candidate share a filesystem. Keep 0600, even for scripts.
+                // A hard link also guarantees exclusive creation and rejects duplicate paths.
+                fs::hard_link(&source, &path)?;
+                fs::remove_file(source)?;
+            } else {
+                let mut input = backup_file(&source)?;
+                let mut out = private_file(&path)?;
+                io::copy(&mut input, &mut out)?;
+                out.set_permissions(fs::Permissions::from_mode(node.mode & 0o777))?;
+            }
+        }
+    }
+    Ok(nodes)
+}
+
+pub(super) fn rehearse<'a>(
+    staging: &Path,
+    manifest: &'a CenterManifest,
+) -> Result<BTreeMap<String, &'a EntryMeta>, AppError> {
+    let candidate = staging.join(".site");
+    let nodes = materialize(staging, manifest, &candidate, true)?;
+    let index: BTreeMap<_, _> = manifest
+        .entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry))
+        .collect();
+    let mut files = BTreeMap::new();
+    for (id, node) in nodes.into_iter().enumerate().filter(|(_, n)| !n.directory) {
+        let entry = format!("{PREFIX}{id}");
+        let meta = *index.get(entry.as_str()).ok_or_else(unsafe_path)?;
+        let (size, digest) = hash_file(&candidate.join(&node.path))?;
+        if size != meta.size_bytes || digest != meta.sha256 {
+            return Err(unsafe_path());
+        }
+        files.insert(node.path, meta);
+    }
+    Ok(files)
 }
 
 #[cfg(test)]

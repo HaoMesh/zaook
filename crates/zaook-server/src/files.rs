@@ -74,7 +74,9 @@ fn checked_path(raw: &str) -> Result<PathBuf, AppError> {
     }
     // 去掉重复分隔符和末尾斜杠，防止 lstat("link/") 跟随链接。
     // 保留 .. 让内核解析中间的符号链接；新目标不要求已存在。
-    Ok(Path::new(raw).components().collect())
+    let path: PathBuf = Path::new(raw).components().collect();
+    crate::diskscan::guard_file_path(&path, false)?;
+    Ok(path)
 }
 
 fn basename(path: &Path) -> Result<&OsStr, AppError> {
@@ -262,7 +264,7 @@ pub fn list(query: ListQuery) -> Result<FileList, AppError> {
         let Some(name) = child.file_name().and_then(OsStr::to_str) else {
             continue;
         };
-        if !show_hidden && name.starts_with('.') {
+        if crate::diskscan::is_vault(&child) || (!show_hidden && name.starts_with('.')) {
             continue;
         }
         let Some(meta) = lstat(&child)? else { continue };
@@ -293,6 +295,7 @@ fn open_file(path: &Path) -> Result<(File, Metadata), AppError> {
     // 文件预览、下载及归档均在打开后按实际路径拒绝读取面板 TLS 私钥，
     // 包括经上层软链接访问的文件；根 CA 的公开证书仍可下载。
     let actual = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(io_error)?;
+    crate::diskscan::guard_file_path(&actual, false)?;
     if actual
         .components()
         .any(|part| part.as_os_str() == crate::certificate::PRIVATE_DIR)
@@ -552,7 +555,7 @@ fn c_path(path: &Path) -> Result<CString, AppError> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| bad("invalid_path"))
 }
 
-fn rename_new(from: &Path, to: &Path) -> Result<(), AppError> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> Result<(), AppError> {
     let from = c_path(from)?;
     let to = c_path(to)?;
     // SAFETY: 两个 C 字符串在调用期间有效。内核在重命名的同时检查目标不存在。
@@ -574,6 +577,7 @@ fn rename_new(from: &Path, to: &Path) -> Result<(), AppError> {
 pub fn rename(body: RenameBody) -> Result<(), AppError> {
     confirm(body.confirm)?;
     let from = checked_path(&body.from)?;
+    crate::diskscan::guard_file_path(&from, true)?;
     let to = checked_path(&body.to)?;
     rename_new(&from, &to)
 }
@@ -706,6 +710,7 @@ pub fn delete(body: DeleteBody) -> Result<(), AppError> {
         let path = checked_path(&item.path)?;
         // 不允许对根目录或末尾为 .. 的目录执行递归删除。
         basename(&path)?;
+        crate::diskscan::guard_file_path(&path, true)?;
         verify_item(&path, item.stamp, body.recursive)?;
         checked.push((path, item.stamp));
     }
@@ -792,12 +797,15 @@ pub fn transfer(body: TransferBody, op: Transfer) -> Result<(), AppError> {
     }
     // 只解析已存在的目录，避免经软链别名把目录复制到自己里面。
     let dest = fs::canonicalize(dest).map_err(io_error)?;
+    crate::diskscan::guard_file_path(&dest, false)?;
     let mut names = HashSet::new();
     let mut plan = Vec::with_capacity(body.sources.len());
     for raw in &body.sources {
         let source = checked_path(raw)?;
+        crate::diskscan::guard_file_path(&source, true)?;
         let name = basename(&source)?;
         let target = dest.join(name);
+        crate::diskscan::guard_file_path(&target, false)?;
         if !names.insert(name.to_owned()) || lstat(&target)?.is_some() {
             return Err(error(StatusCode::CONFLICT, "target_exists"));
         }
@@ -860,6 +868,7 @@ pub fn archive(paths: Vec<String>) -> Result<Archive, AppError> {
     let mut roots = Vec::with_capacity(paths.len());
     for raw in paths {
         let path = checked_path(&raw)?;
+        crate::diskscan::guard_file_path(&path, true)?;
         if !names.insert(basename(&path)?.to_owned()) {
             return Err(error(StatusCode::CONFLICT, "target_exists"));
         }

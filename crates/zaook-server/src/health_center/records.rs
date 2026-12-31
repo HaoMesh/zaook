@@ -100,10 +100,9 @@ pub(super) fn certificates(conn: &Connection, now: i64) -> Finding {
     let mut earliest = i64::MAX;
     for (_, valid_to) in &rows {
         earliest = earliest.min(*valid_to);
-        let days = (valid_to - now) / DAY;
-        if days < 0 {
+        if *valid_to <= now {
             expired += 1;
-        } else if days <= 30 {
+        } else if *valid_to <= now + 30 * DAY {
             soon += 1;
         }
     }
@@ -172,71 +171,38 @@ pub(super) fn apps(conn: &Connection, now: i64) -> Finding {
     (status, detail)
 }
 
-pub(super) fn connections(conn: &Connection, user_id: i64, now: i64) -> Finding {
-    let rows = conn
-        .prepare(
-            "SELECT status, enabled, expires_on, quota_used, quota_limit \
-             FROM connections WHERE user_id = ?1",
-        )
-        .and_then(|mut stmt| {
-            stmt.query_map(params![user_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-        });
-    let Ok(rows) = rows else {
-        return unknown("无法读取连接记录，请检查连接中心。");
-    };
-    if rows.is_empty() {
-        return ("unknown", "尚未配置外部连接，可在连接中心添加。".into());
-    }
-    let today = sql_date(now);
+pub(super) fn connections(conn: &Connection, user_id: i64) -> Finding {
+    use crate::connections::{ACCOUNT_TABLES, SUMMARY, account_health};
     let mut enabled = 0;
     let mut critical = 0;
     let mut warning = 0;
     let mut unverified = 0;
-    for (status, is_enabled, expires_on, used, limit) in &rows {
-        if *is_enabled != 1 {
-            continue;
-        }
-        enabled += 1;
-        let mut rank = match status.as_str() {
-            "invalid" => 2,
-            "limited" | "error" => 1,
-            "verified" => 0,
-            _ => {
-                unverified += 1;
-                0
+    let mut total = 0;
+    let result = (|| -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SUMMARY},enabled FROM {ACCOUNT_TABLES} WHERE user_id=?1"
+        ))?;
+        let mut rows = stmt.query([user_id])?;
+        while let Some(row) = rows.next()? {
+            total += 1;
+            if !row.get::<_, bool>("enabled")? {
+                continue;
             }
-        };
-        if let Some(expiry) = expires_on {
-            if expiry.as_str() < today.as_str() {
-                rank = rank.max(2);
-            } else if expiry.as_str() <= date_plus_days(now, 7).as_str() {
-                rank = rank.max(1);
+            enabled += 1;
+            match account_health(row)? {
+                "critical" => critical += 1,
+                "warning" => warning += 1,
+                "ok" => {}
+                _ => unverified += 1,
             }
         }
-        if let (Some(used), Some(limit)) = (used, limit)
-            && *limit > 0
-        {
-            let pct = *used as f64 * 100.0 / *limit as f64;
-            if pct >= 100.0 {
-                rank = rank.max(2);
-            } else if pct >= 90.0 {
-                rank = rank.max(1);
-            }
-        }
-        match rank {
-            2 => critical += 1,
-            1 => warning += 1,
-            _ => {}
-        }
+        Ok(())
+    })();
+    if result.is_err() {
+        return unknown("无法读取连接记录，请在服务账号中检查。");
+    }
+    if total == 0 {
+        return ("unknown", "尚未配置外部连接，可在服务账号中添加。".into());
     }
     let status = if critical > 0 {
         "critical"
@@ -251,34 +217,12 @@ pub(super) fn connections(conn: &Connection, user_id: i64, now: i64) -> Finding 
     };
     let mut detail = format!(
         "已配置 {} 个连接，启用 {} 个；异常 {} 个，需关注 {} 个，未验证 {} 个。",
-        rows.len(),
-        enabled,
-        critical,
-        warning,
-        unverified,
+        total, enabled, critical, warning, unverified,
     );
     if status != "ok" && enabled > 0 {
         detail.push_str("请在连接中心核对状态、额度与有效期。");
     }
     (status, detail)
-}
-
-fn sql_date(now: i64) -> String {
-    // civil_from_days, days since 1970-01-01 (Howard Hinnant's algorithm).
-    let z = now.div_euclid(DAY) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{:04}-{:02}-{:02}", if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-fn date_plus_days(now: i64, days: i64) -> String {
-    sql_date(now + days * DAY)
 }
 
 #[cfg(test)]
@@ -308,45 +252,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(certificates(&conn, now).0, "warning");
-        conn.execute("INSERT INTO ssl_certificates VALUES ('c', ?1)", [now - DAY])
+        conn.execute("INSERT INTO ssl_certificates VALUES ('c', ?1)", [now - 1])
             .unwrap();
         assert_eq!(certificates(&conn, now).0, "critical");
     }
 
     #[test]
     fn connections_report_expiry_and_quota_without_identity_leakage() {
-        let conn = mem_db(
-            "CREATE TABLE connections (user_id INTEGER, status TEXT, enabled INTEGER, \
-             expires_on TEXT, quota_used INTEGER, quota_limit INTEGER);",
-        );
-        let now = 1_700_000_000;
-        assert_eq!(connections(&conn, 3, now).0, "unknown");
-        conn.execute(
-            "INSERT INTO connections VALUES (3, 'verified', 1, NULL, NULL, NULL)",
-            [],
+        let conn =
+            mem_db("CREATE TABLE users(id INTEGER PRIMARY KEY); INSERT INTO users VALUES(3),(4);");
+        conn.execute_batch(include_str!("../connections.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../connections/extra.sql"))
+            .unwrap();
+        assert_eq!(connections(&conn, 3).0, "unknown");
+        conn.execute_batch(
+            "INSERT INTO connections(user_id,kind,name,status) VALUES
+            (3,'muse','private','verified'),(4,'muse','foreign','invalid');",
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO connections VALUES (4, 'invalid', 1, NULL, NULL, NULL)",
-            [],
-        )
-        .unwrap();
-        let finding = connections(&conn, 3, now);
+        let finding = connections(&conn, 3);
         assert_eq!(finding.0, "ok");
-        assert!(!finding.1.contains("invalid"));
+        assert!(!finding.1.contains("private") && !finding.1.contains("foreign"));
         conn.execute(
-            "UPDATE connections SET expires_on = ?1 WHERE user_id = 3",
-            [date_plus_days(now, 3)],
+            "UPDATE connections SET expires_on=date('now','+3 days') WHERE user_id=3",
+            [],
         )
         .unwrap();
-        assert_eq!(connections(&conn, 3, now).0, "warning");
+        assert_eq!(connections(&conn, 3).0, "warning");
         conn.execute(
-            "UPDATE connections SET expires_on = NULL, quota_used = 95, quota_limit = 100 WHERE user_id = 3",
+            "UPDATE connections SET expires_on=NULL,quota_used=95,quota_limit=100 WHERE user_id=3",
             [],
-        ).unwrap();
-        assert_eq!(connections(&conn, 3, now).0, "warning");
-        assert_eq!(sql_date(now), "2023-11-14");
-        assert_eq!(date_plus_days(now, 7), "2023-11-21");
+        )
+        .unwrap();
+        assert_eq!(connections(&conn, 3).0, "warning");
+        conn.execute("INSERT INTO connection_usage(connection_id,api_remaining,api_limit,api_window,api_resets_at)
+            SELECT id,0,200,300,unixepoch()+300 FROM connections WHERE user_id=3",[]).unwrap();
+        assert_eq!(connections(&conn, 3).0, "critical");
     }
 
     #[test]

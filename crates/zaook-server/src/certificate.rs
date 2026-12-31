@@ -708,6 +708,32 @@ async fn renew_one_with_secrets(
         return Ok(c);
     }
     c.require_renewable()?;
+    let order = renewal_order(db, &c).await?;
+    renew_loaded(db, paths, nginx, c, automatic, secrets, order).await
+}
+
+async fn renewal_order(
+    db: &Db,
+    c: &CertInfo,
+) -> Result<Option<acme_store::AcmeOrderView>, AppError> {
+    if c.source == "acme" {
+        acme_store::latest_order_for_certificate(db, c.id).await
+    } else {
+        Ok(None)
+    }
+}
+
+// 调用方在 RENEWALS 锁内加载并校验库存；不得重新按名称查找或改用另一个订单。
+async fn renew_loaded(
+    db: &Db,
+    paths: CertPaths,
+    nginx: WebsitePaths,
+    c: CertInfo,
+    automatic: bool,
+    secrets: Option<&SecretStore>,
+    order: Option<acme_store::AcmeOrderView>,
+) -> Result<CertInfo, AppError> {
+    let id = c.id;
     if c.managed {
         let input = IssueInput {
             days: ((c.valid_to - c.valid_from) / DAY) as u32,
@@ -719,11 +745,14 @@ async fn renew_one_with_secrets(
         };
         return sign(db, paths, nginx, input, Some(id)).await;
     }
-    if c.source == "acme"
-        && let Some(order) = acme_store::latest_order_for_certificate(db, id).await?
-        && let Some(secrets) = secrets
-    {
+    if let (Some(order), Some(secrets)) = (order, secrets) {
         return acme::renew_builtin(db, paths, nginx, id, order, secrets).await;
+    }
+    if c.name.trim().is_empty() {
+        return Err(invalid(
+            "certificate_invalid_target",
+            "单张证书续签目标不能为空",
+        ));
     }
     let output = external_renew(&c.name, !automatic).await?;
     if !output.ok {
@@ -927,7 +956,249 @@ async fn created(
     Ok(Json(ApiResponse { data }))
 }
 
+struct RenewalSnapshot {
+    cert: CertInfo,
+    order: Option<acme_store::AcmeOrderView>,
+    binding: String,
+}
+
+async fn can_manage_domain(access: &FileAccess, name: &str) -> Result<bool, AppError> {
+    crate::resource_scope::is_resource_allowed(
+        &access.state.db,
+        access.user_id,
+        &access.role,
+        "website",
+        name,
+        "manage",
+    )
+    .await
+}
+
+async fn renewal_snapshot(access: &FileAccess, id: i64) -> Result<RenewalSnapshot, AppError> {
+    use crate::{auth::sha256_hex, hub_common::encode};
+    let db = &access.state.db;
+    let (cert, pem_digest, sites) = db
+        .with_conn(move |conn| {
+            let cert = store::get(conn, id)?;
+            cert.require_renewable()?;
+            let pem_digest = conn.query_row(
+                "SELECT cert_pem FROM ssl_certificates WHERE id=?1",
+                [id],
+                |r| Ok(sha256_hex(&r.get::<_, String>(0)?)),
+            )?;
+            let mut stmt = conn.prepare("SELECT * FROM websites WHERE ssl_cert=?1 ORDER BY id")?;
+            let sites = stmt
+                .query_map([&cert.path], website::row_to_site)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((cert, pem_digest, sites))
+        })
+        .await?;
+    if cert.name.trim().is_empty() || !cert.has_key || !valid_domain(&cert.primary_domain) {
+        return Err(invalid(
+            "certificate_invalid_target",
+            "证书库存中的续签目标或密钥信息不完整",
+        ));
+    }
+    if !sites.is_empty() && !access.state.modules.is_enabled("website") {
+        return Err(invalid(
+            "website_disabled",
+            "证书已绑定站点，请先启用网站模块",
+        ));
+    }
+    // 所有受本次替换影响的站点都必须在管理作用域内；未绑定的域名不能借用
+    // 另一站点的授权。站点 ID、域名与是否生效同时参与审批绑定。
+    if sites.iter().any(|site| site.enabled) {
+        crate::resource_scope::check_resource_access(
+            db,
+            access.user_id,
+            &access.role,
+            "service",
+            "nginx.service",
+            "manage",
+        )
+        .await?;
+    }
+    let denied = || {
+        AppError::forbidden(
+            "resource_forbidden",
+            "证书涉及未授权管理的站点或域名".into(),
+        )
+    };
+    for site in &sites {
+        let mut permitted = can_manage_domain(access, &site.name).await?;
+        for domain in &site.domains {
+            if permitted {
+                break;
+            }
+            permitted = can_manage_domain(access, domain).await?;
+        }
+        if !permitted {
+            return Err(denied());
+        }
+    }
+    for domain in cert.domains() {
+        if !sites
+            .iter()
+            .any(|site| site.domains.iter().any(|d| d.eq_ignore_ascii_case(domain)))
+            && !can_manage_domain(access, domain).await?
+        {
+            return Err(denied());
+        }
+    }
+    let order = renewal_order(db, &cert).await?;
+    let issuer = if let Some(order) = &order {
+        if order.name != cert.name
+            || order.domains.is_empty()
+            || order
+                .domains
+                .iter()
+                .any(|domain| !cert.domains().any(|d| d.eq_ignore_ascii_case(domain)))
+        {
+            return Err(invalid(
+                "certificate_order_changed",
+                "ACME 订单与库存证书不一致",
+            ));
+        }
+        let account_id = order.account_id;
+        let dns_id = order.dns_account_id;
+        let revision = db.with_conn(move |conn| {
+            let account = conn.query_row(
+                "SELECT directory_url,account_url,updated_at,key_pem FROM ssl_acme_accounts WHERE id=?1", [account_id],
+                |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,sha256_hex(&r.get::<_,String>(3)?)))
+            ).optional()?.ok_or_else(|| invalid("acme_account_not_found", "ACME 账户不存在"))?;
+            let dns = match dns_id {
+                Some(id) => Some(conn.query_row(
+                    "SELECT provider,updated_at,credentials FROM ssl_dns_accounts WHERE id=?1", [id],
+                    |r| Ok((r.get::<_,String>(0)?, r.get::<_,i64>(1)?,sha256_hex(&r.get::<_,String>(2)?)))
+                ).optional()?.ok_or_else(|| invalid("dns_account_not_found", "DNS 账户不存在"))?),
+                None => None,
+            };
+            Ok((account, dns))
+        }).await?;
+        Some((order, revision))
+    } else {
+        None
+    };
+    let bindings: Vec<_> = sites
+        .iter()
+        .map(|s| (s.id, &s.name, &s.domains, s.enabled))
+        .collect();
+    let binding = sha256_hex(&encode(&(
+        access.user_id,
+        cert.id,
+        &cert.name,
+        &cert.path,
+        &cert.source,
+        cert.discovered,
+        &cert.primary_domain,
+        &cert.san_domains,
+        &cert.key_type,
+        cert.valid_from,
+        cert.valid_to,
+        cert.created_at,
+        pem_digest,
+        bindings,
+        issuer,
+        &cert.key_path,
+    ))?);
+    Ok(RenewalSnapshot {
+        cert,
+        order,
+        binding,
+    })
+}
+
+pub(crate) async fn renewal_binding(access: &FileAccess, id: i64) -> Result<String, AppError> {
+    Ok(renewal_snapshot(access, id).await?.binding)
+}
+
+pub(crate) async fn renew_approved(
+    access: &FileAccess,
+    id: i64,
+    approved: &str,
+) -> Result<CertInfo, AppError> {
+    manual_renew(access, id, Some(approved)).await
+}
+
+async fn checked_renewal(
+    access: &FileAccess,
+    id: i64,
+    approved: &str,
+    secrets: Option<&SecretStore>,
+) -> Result<CertInfo, AppError> {
+    let _guard = RENEWALS.lock().await;
+    let RenewalSnapshot {
+        cert,
+        order,
+        binding,
+    } = renewal_snapshot(access, id).await?;
+    if binding != approved || !access.state.modules.is_enabled("certificate") {
+        return Err(invalid(
+            "tool_binding_changed",
+            "证书或绑定信息已变化，请重新审批",
+        ));
+    }
+    if order.is_some() && secrets.is_none() {
+        return Err(invalid(
+            "certificate_acme_unavailable",
+            "内置 ACME 凭据不可用，未执行续签",
+        ));
+    }
+    let previous = cert.valid_to;
+    let paths = CertPaths::from_env();
+    let db = &access.state.db;
+    let renewed = renew_loaded(
+        db,
+        paths.clone(),
+        WebsitePaths::from_env(),
+        cert,
+        false,
+        secrets,
+        order,
+    )
+    .await?;
+    let unverified = || {
+        invalid(
+            "certificate_renewal_unverified",
+            "已执行续签，但未能复核证书和有效期，请检查证书库存",
+        )
+    };
+    let checked = blocking(move || material::recheck(&paths, &renewed))
+        .await
+        .map_err(|_| unverified())?;
+    let saved = db
+        .with_conn(move |conn| {
+            let saved = store::get(conn, id)?;
+            let matches: bool = conn.query_row(
+                "SELECT cert_pem=?1 FROM ssl_certificates WHERE id=?2",
+                params![checked.pem, id],
+                |r| r.get(0),
+            )?;
+            if !matches
+                || saved.path != checked.info.path
+                || saved.valid_to != checked.info.valid_to
+                || saved.valid_to <= previous
+                || !(saved.valid_from..saved.valid_to).contains(&now_unix())
+            {
+                return Err(unverified());
+            }
+            Ok(saved)
+        })
+        .await
+        .map_err(|_| unverified())?;
+    Ok(saved)
+}
+
 async fn renew(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<CertInfo> {
+    let data = manual_renew(&access, id, None).await?;
+    Ok(Json(ApiResponse { data }))
+}
+
+async fn manual_renew(
+    access: &FileAccess,
+    id: i64,
+    approved: Option<&str>,
+) -> Result<CertInfo, AppError> {
     let started = Instant::now();
     let secrets = access
         .state
@@ -939,16 +1210,20 @@ async fn renew(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<CertInf
         .transpose()
         .ok()
         .flatten();
-    let result = renew_one_with_secrets(
-        &access.state.db,
-        CertPaths::from_env(),
-        WebsitePaths::from_env(),
-        id,
-        false,
-        secrets.as_ref(),
-    )
-    .await;
-    let data = access
+    let result = if let Some(approved) = approved {
+        checked_renewal(access, id, approved, secrets.as_ref()).await
+    } else {
+        renew_one_with_secrets(
+            &access.state.db,
+            CertPaths::from_env(),
+            WebsitePaths::from_env(),
+            id,
+            false,
+            secrets.as_ref(),
+        )
+        .await
+    };
+    access
         .audited(
             "certificate.renew",
             &id.to_string(),
@@ -956,8 +1231,7 @@ async fn renew(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<CertInf
             started,
             result,
         )
-        .await?;
-    Ok(Json(ApiResponse { data }))
+        .await
 }
 
 async fn auto_renew(

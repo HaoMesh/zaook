@@ -183,49 +183,61 @@ pub(super) fn dock(desk: Desktop) -> View {
 
 pub(super) fn launchpad(desk: Desktop) -> impl IntoElement {
     let close = move || desk.launchpad.set(false);
-    let panel =
-        view()
-            .flex_col()
-            .gap(px(14.0))
-            .p(px(20.0))
-            .rounded(px(22.0))
-            .shadow_xl()
-            .border_1()
-            .border_color(move || theme().border)
-            .bg(move || theme().card.opacity(0.94))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        text(nsh_core::t!("desktop_ui.launchpad_all"))
-                            .text_size(px(16.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || theme().foreground),
-                    )
-                    .child(close_button(close)),
-            )
-            .child(
-                scroll()
-                    .w_full()
-                    .h(move || px((desk.viewport.get().1 - 108.0).clamp(80.0, 288.0)))
-                    .child(view().grid().grid_cols(4).gap(px(6.0)).w_full().children(
-                        AppId::ALL.map(move |app| {
-                            button()
-                                .h(px(92.0))
-                                .rounded(px(14.0))
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(move || theme().primary.opacity(0.12)))
-                                .accessibility_label(app.to_page().title())
-                                .on_press(move || {
-                                    close();
-                                    desk.open(app);
-                                })
-                                .child(tile(app))
-                        }),
-                    )),
-            );
+    let panel = view()
+        .flex_col()
+        .gap(px(14.0))
+        .p(px(20.0))
+        .rounded(px(22.0))
+        .shadow_xl()
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().card.opacity(0.94))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(nsh_core::t!("desktop_ui.launchpad_all"))
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(close_button(close)),
+        )
+        .child(
+            scroll()
+                .w_full()
+                .h(move || {
+                    let rows = AppId::ALL
+                        .iter()
+                        .filter(|app| crate::hub_ui::visible(app.to_page().slug()))
+                        .count()
+                        .div_ceil(4);
+                    let height = rows as f32 * 98.0 - 6.0;
+                    px(height.min((desk.viewport.get().1 - 128.0).max(80.0)))
+                })
+                .child(
+                    view().grid().grid_cols(4).gap(px(6.0)).w_full().children(
+                        AppId::ALL
+                            .into_iter()
+                            .filter(|app| crate::hub_ui::visible(app.to_page().slug()))
+                            .map(move |app| {
+                                button()
+                                    .h(px(92.0))
+                                    .rounded(px(14.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(move || theme().primary.opacity(0.12)))
+                                    .accessibility_label(app.to_page().title())
+                                    .on_press(move || {
+                                        close();
+                                        desk.open(app);
+                                    })
+                                    .child(tile(app))
+                            }),
+                    ),
+                ),
+        );
     modal(570.0, panel, close)
 }

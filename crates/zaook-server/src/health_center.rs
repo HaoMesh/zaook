@@ -2,6 +2,7 @@
 //! Reports contain only fixed text and measurements, never raw diagnostic strings.
 
 use axum::{Json, Router, routing::get};
+use futures_util::future::join_all;
 use serde::Serialize;
 
 use crate::{
@@ -9,12 +10,15 @@ use crate::{
     auth::now_unix,
     error::AppError,
     hub::Access,
-    ops::{self, ServiceInfo},
-    resource_scope,
+    metrics::Sample,
+    ops::ServiceInfo,
 };
 
 mod machine;
 mod records;
+mod runtime;
+mod services;
+mod sites;
 
 type Check = (&'static str, &'static str, &'static str);
 type Finding = (&'static str, String);
@@ -25,6 +29,14 @@ pub(crate) const CHECKS: &[(&str, &str, &str)] = &[
     ("disk.usage.read", "磁盘空间", "metrics.read"),
     ("disk.inodes.read", "根分区 inode", "metrics.read"),
     ("services.list", "系统服务", "ops.read"),
+    ("services.dependencies.read", "服务依赖", "ops.read"),
+    ("service.logs.read", "服务日志错误", "ops.read"),
+    ("processes.list", "进程资源热点", "ops.read"),
+    ("ports.list", "监听端口", "ports.read"),
+    ("website.health.read", "网站本机 HTTP", "websites.read"),
+    ("docker.usage.read", "Docker 磁盘用量", "docker.read"),
+    ("firewall.status.read", "防火墙运行状态", "firewalls.read"),
+    ("ssh.status.read", "SSH 配置风险", "ssh.read"),
     ("backup.status.read", "最近备份", "backups.read"),
     (
         "certificates.expiry.read",
@@ -74,13 +86,13 @@ async fn report(access: Access) -> Result<Json<ApiResponse<Report>>, AppError> {
         .copied()
         .filter(|check| access.allows(check.2))
         .collect();
-    let mut items = collect(&access, &selected).await?;
+    let mut items = collect(&access, &selected).await;
     if access.allows(CONNECTIONS.2) {
         let user_id = access.user_id;
         let finding = access
             .state
             .db
-            .with_conn(move |conn| Ok(records::connections(conn, user_id, now_unix())))
+            .with_conn(move |conn| Ok(records::connections(conn, user_id)))
             .await
             .unwrap_or_else(|_| unknown("无法读取连接记录，请在连接中心检查。"));
         items.push(HealthCheck::new(CONNECTIONS, finding));
@@ -116,61 +128,56 @@ fn authorize(ids: &[String], allows: impl Fn(&str) -> bool) -> Result<Vec<Check>
 pub(crate) async fn inspect(access: &Access, ids: &[String]) -> Result<Vec<HealthCheck>, AppError> {
     // Validate the entire selection before accessing even the first source.
     let selected = authorize(ids, |permission| access.allows(permission))?;
-    collect(access, &selected).await
+    Ok(collect(access, &selected).await)
 }
 
-async fn collect(access: &Access, selected: &[Check]) -> Result<Vec<HealthCheck>, AppError> {
-    let state = &access.state;
-    let mut items = Vec::with_capacity(selected.len());
-    let mut sample = None;
-    for &check in selected {
-        let finding = match check.0 {
-            "system.health.read" => machine::system(state).await,
-            "metrics.read" | "disk.usage.read" => {
-                let latest = sample.get_or_insert_with(|| state.metrics.latest_sample());
-                machine::sampled(check.0, latest.as_ref(), now_unix())
-            }
-            "disk.inodes.read" => tokio::task::spawn_blocking(machine::inodes)
-                .await
-                .unwrap_or_else(|_| unknown("无法采集 inode，请检查文件系统。")),
-            "services.list" => services(access).await?,
-            "backup.status.read" if !state.modules.is_enabled("backups") => {
-                ("disabled", "备份模块已停用，可在应用中心启用。".into())
-            }
-            "backup.status.read" => records::backup(state).await,
-            "certificates.expiry.read" if !state.modules.is_enabled("certificate") => {
-                ("disabled", "证书模块已停用，可在应用中心启用。".into())
-            }
-            "certificates.expiry.read" => state
-                .db
-                .with_conn(|conn| Ok(records::certificates(conn, now_unix())))
-                .await
-                .unwrap_or_else(|_| unknown("无法读取证书记录，请检查证书中心。")),
-            "apps.status.read" => state
-                .db
-                .with_conn(|conn| Ok(records::apps(conn, now_unix())))
-                .await
-                .unwrap_or_else(|_| unknown("无法读取应用操作记录，请检查应用中心。")),
-            _ => unreachable!("selected checks come from CHECKS"),
-        };
-        items.push(HealthCheck::new(check, finding));
-    }
-    Ok(items)
-}
-
-async fn services(access: &Access) -> Result<Finding, AppError> {
-    let allowed = resource_scope::allowed_resource_ids(
-        &access.state.db,
-        access.user_id,
-        &access.role,
-        "service",
+async fn collect(access: &Access, selected: &[Check]) -> Vec<HealthCheck> {
+    // At most one future per authorized registry entry. A slow local backend
+    // must not multiply the report latency by the number of checks.
+    let sample = if selected
+        .iter()
+        .any(|c| matches!(c.0, "metrics.read" | "disk.usage.read"))
+    {
+        access.state.metrics.latest_sample()
+    } else {
+        None
+    };
+    join_all(
+        selected
+            .iter()
+            .map(|&check| collect_one(access, check, sample.as_ref())),
     )
-    .await?;
-    Ok(match ops::list_services().await {
-        Ok(list) if list.available => service_counts(&list.items, allowed.as_deref()),
-        Ok(_) => unknown("当前环境未提供 systemd 服务状态。"),
-        Err(_) => unknown("读取服务状态失败，请检查 systemd 与面板权限。"),
-    })
+    .await
+}
+
+async fn collect_one(access: &Access, check: Check, sample: Option<&Sample>) -> HealthCheck {
+    let state = &access.state;
+    let finding = match check.0 {
+        "system.health.read" => machine::system(state).await,
+        "metrics.read" | "disk.usage.read" => machine::sampled(check.0, sample, now_unix()),
+        "disk.inodes.read" => tokio::task::spawn_blocking(machine::inodes)
+            .await
+            .unwrap_or_else(|_| unknown("无法采集 inode，请检查文件系统。")),
+        "backup.status.read" if !state.modules.is_enabled("backups") => {
+            ("disabled", "备份模块已停用，可在应用中心启用。".into())
+        }
+        "backup.status.read" => records::backup(state).await,
+        "certificates.expiry.read" if !state.modules.is_enabled("certificate") => {
+            ("disabled", "证书模块已停用，可在应用中心启用。".into())
+        }
+        "certificates.expiry.read" => state
+            .db
+            .with_conn(|conn| Ok(records::certificates(conn, now_unix())))
+            .await
+            .unwrap_or_else(|_| unknown("无法读取证书记录，请检查证书中心。")),
+        "apps.status.read" => state
+            .db
+            .with_conn(|conn| Ok(records::apps(conn, now_unix())))
+            .await
+            .unwrap_or_else(|_| unknown("无法读取应用操作记录，请检查应用中心。")),
+        _ => return runtime::inspect(access, check).await,
+    };
+    HealthCheck::new(check, finding)
 }
 
 fn service_counts(items: &[ServiceInfo], allowed: Option<&[String]>) -> Finding {
@@ -218,6 +225,21 @@ mod tests {
             assert!(authorize(&[disk.clone(), second.into()], metrics).is_err());
         }
         assert!(authorize(&[CONNECTIONS.0.into()], |_| true).is_err());
+    }
+
+    #[test]
+    fn ops_access_alone_cannot_collect_ports_or_other_modules() {
+        let ops = |permission: &str| permission == "ops.read";
+        for other in [
+            "ports.list",
+            "ssh.status.read",
+            "firewall.status.read",
+            "docker.usage.read",
+            "website.health.read",
+        ] {
+            assert!(authorize(&["services.dependencies.read".into(), other.into()], ops).is_err());
+        }
+        assert!(authorize(&["service.logs.read".into()], |p| p == "syslog.read").is_err());
     }
 
     #[test]

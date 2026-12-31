@@ -158,9 +158,15 @@ def main() -> int:
         check("unauthenticated settings write -> 401", code == 401, (code, js))
 
         # ---- 初始化与认证 ----
-        code, js, _ = c.call("POST", "/onboarding/setup",
-                             {"username": "admin", "password": "passw0rd!smoke"}, auth=False)
-        if not check("onboarding setup", code == 200 and "token" in js.get("data", {}), (code, js)):
+        code, js, _ = c.call("GET", "/auth/status", auth=False)
+        status = js.get("data", {})
+        dev = status.get("dev") is True
+        if not check("fresh database matches build mode", code == 200 and status.get("initialized") is dev, code):
+            return 1
+        password = "passw0rd!" if dev else "passw0rd!smoke"
+        endpoint = "/auth/login" if dev else "/onboarding/setup"
+        code, js, _ = c.call("POST", endpoint, {"username": "admin", "password": password}, auth=False)
+        if not check("dev admin login" if dev else "onboarding setup", code == 200 and "token" in js.get("data", {}), code):
             return 1
         c.token = js["data"]["token"]
         c.csrf = js["data"]["csrf_token"]
@@ -168,7 +174,7 @@ def main() -> int:
         check("auth status authenticated", code == 200 and js["data"].get("authenticated") is True, js)
         code, js, _ = c.call("POST", "/auth/login", {"username": "admin", "password": "wrong-password"}, auth=False)
         check("login wrong password -> 401", code == 401, (code, js))
-        code, js, _ = c.call("POST", "/auth/login", {"username": "admin", "password": "passw0rd!smoke"}, auth=False)
+        code, js, _ = c.call("POST", "/auth/login", {"username": "admin", "password": password}, auth=False)
         check("login ok returns csrf", code == 200 and js["data"].get("csrf_token"), (code, js))
         c.token = js["data"]["token"]
         c.csrf = js["data"]["csrf_token"]
@@ -190,6 +196,38 @@ def main() -> int:
         check("sessions list ok", code == 200 and isinstance(js["data"].get("items"), list), (code, js))
         code, js, _ = c.call("POST", "/auth/sessions/revoke-others")
         check("revoke other sessions ok", code == 200, (code, js))
+
+        # ---- 枢纽：仅临时面板，本地只读运行与去重，不访问外部服务 ----
+        code, js, _ = c.call("GET", "/health-center/daily")
+        check("daily digest does not subscribe implicitly", code == 200 and js["data"]["subscribed"] is False, code)
+        code, js, _ = c.call("POST", "/connections", {"kind": "muse", "name": "smoke-muse",
+                                                       "quota_limit": 10, "quota_used": 9})
+        check("quota threshold creates account", code == 200, code)
+        code, js, _ = c.call("GET", "/health-center/resources?q=smoke-muse")
+        resources = js.get("data", {}).get("items", [])
+        check("account warning visible in inventory", code == 200 and len(resources) == 1
+              and resources[0]["status"] == "warning", resources)
+        code, js, _ = c.call("GET", "/events?unread=true")
+        notices = js.get("data", {}).get("items", [])
+        check("quota notice delivered once", code == 200 and len(notices) == 1
+              and notices[0]["kind"] == "connection.quota", code)
+        if notices:
+            code, js, _ = c.call("POST", f"/events/{notices[0]['id']}/read", {})
+            check("read removes badge", code == 200 and js["data"]["unread_count"] == 0, code)
+        code, js, _ = c.call("POST", "/bots", {"name": "smoke-local", "tools": ["system.health.read"]})
+        if not check("create local bot", code == 200, code):
+            return 1
+        bot_id = js["data"]["id"]
+        code, js, _ = c.call("POST", f"/bots/{bot_id}/hooks", {"name": "smoke-hook"})
+        if not check("create personal webhook", code == 200, code):
+            return 1
+        hook = f"/triggers/hooks/{js['data']['id']}/run"
+        code, js, _ = c.call("POST", hook, {"event_id": "smoke-1"})
+        run_id = js.get("data", {}).get("run_id")
+        check("webhook starts one run", code == 200 and run_id and not js["data"]["duplicate"], code)
+        code, js, _ = c.call("POST", hook, {"event_id": "smoke-1"})
+        check("duplicate webhook returns same run", code == 200 and js["data"]["duplicate"]
+              and js["data"]["run_id"] == run_id, code)
 
         # ---- 模块系统 ----
         code, js, _ = c.call("GET", "/modules")

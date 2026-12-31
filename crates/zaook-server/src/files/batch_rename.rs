@@ -39,6 +39,7 @@ fn plan(body: &BatchRenameBody) -> Result<Vec<(Directory, Renamed)>, AppError> {
             return Err(bad("invalid_name"));
         }
         let from = checked_path(&item.path)?;
+        crate::diskscan::guard_file_path(&from, true)?;
         let old = basename(&from)?;
         let parent = fs::canonicalize(from.parent().unwrap()).map_err(io_error)?;
         let dir = Directory::open(&parent).map_err(io_error)?;
@@ -63,6 +64,7 @@ fn plan(body: &BatchRenameBody) -> Result<Vec<(Directory, Renamed)>, AppError> {
             return Err(bad("bad_request"));
         }
         let to = from.with_file_name(name);
+        crate::diskscan::guard_file_path(&to, false)?;
         plan.push((dir, Renamed { from, to }));
     }
     Ok(plan)

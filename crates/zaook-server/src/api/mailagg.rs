@@ -88,7 +88,7 @@ fn require_write(access: &FileAccess) -> Result<(), AppError> {
     }
 }
 
-fn require_send(access: &FileAccess) -> Result<(), AppError> {
+pub(crate) fn require_send(access: &FileAccess) -> Result<(), AppError> {
     if has_permission(&access.role, "mail.send") || has_permission(&access.role, "mail.manage") {
         Ok(())
     } else {
@@ -678,20 +678,32 @@ pub async fn send_message(
 ) -> Result<Json<ApiResponse<OutboxItem>>, AppError> {
     require_send(&access)?;
     let input = json_body(payload)?;
+    if outbox::is_approval_key(input.idempotency_key.trim()) {
+        return Err(invalid(
+            "mail_invalid_idempotency",
+            "该幂等键前缀由系统保留",
+        ));
+    }
+    let data = enqueue_message(&access, &input).await?;
+    Ok(Json(ApiResponse { data }))
+}
+
+pub(crate) async fn enqueue_message(
+    access: &FileAccess,
+    input: &SendInput,
+) -> Result<OutboxItem, AppError> {
     input.validate()?;
-    let svc = service(&access);
-    let account_id = input.account_id;
-    let key = input.idempotency_key.clone();
     let worker = &access.state.mail_worker;
+    // 工具的键包含审批指纹，普通客户端的键也可能含任意文本，均不记入审计。
     audited(
-        &access,
+        access,
         "mail.send",
-        &account_id.to_string(),
-        json!({"idempotency_key": key}),
-        async move {
-            let item = outbox::enqueue(svc, &input).await?;
+        &input.account_id.to_string(),
+        json!({"approved_tool": outbox::is_approval_key(&input.idempotency_key)}),
+        async {
+            let item = outbox::enqueue(service(access), input).await?;
             worker.kick();
-            Ok(Json(ApiResponse { data: item }))
+            Ok(item)
         },
     )
     .await

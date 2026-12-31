@@ -28,7 +28,7 @@ const KINDS: [(&str, &str); 4] = [
     ("bot", "其他 Bot"),
     ("llm", "模型服务"),
 ];
-const UNITS: [&str; 7] = ["次", "积分", "Token", "MB", "GB", "分钟", "个"];
+const UNITS: [&str; 8] = ["次", "积分", "Token", "MB", "GB", "分钟", "个", "%"];
 
 #[derive(Deserialize, PartialEq)]
 struct Data {
@@ -50,6 +50,19 @@ struct Mailbox {
 #[derive(Deserialize, PartialEq)]
 struct Account {
     id: i64,
+    revision: i64,
+    health: String,
+    imported_at: Option<i64>,
+    token_expires_at: Option<i64>,
+    token_days_left: Option<i64>,
+    api_rate: Option<ApiRate>,
+    muse_allowance: Option<Allowance>,
+    muse_source: Option<String>,
+    muse_filename: Option<String>,
+    #[serde(default)]
+    muse_window_active: bool,
+    #[serde(default)]
+    muse_weekly_active: bool,
     kind: String,
     name: String,
     account: String,
@@ -67,15 +80,30 @@ struct Account {
     checked_at: Option<i64>,
     zone_count: Option<i64>,
     active_zones: Option<i64>,
-    latest_check: Option<LatestCheck>,
+    latest_check: Option<CheckRow>,
+}
+
+#[derive(Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Period {
+    used_percent: f64,
+    resets_at_ms: i64,
+}
+
+#[derive(Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Allowance {
+    as_of_ms: i64,
+    window: Period,
+    weekly: Period,
 }
 
 #[derive(Deserialize, PartialEq)]
-struct LatestCheck {
-    status: String,
-    health: String,
-    detail: String,
-    checked_at: i64,
+struct ApiRate {
+    remaining: i64,
+    limit: i64,
+    window: i64,
+    resets_at: i64,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -89,11 +117,15 @@ struct CheckRow {
 #[derive(Deserialize, PartialEq)]
 struct ChecksData {
     items: Vec<CheckRow>,
+    history: Vec<CheckRow>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
     Edit(Option<i64>),
+    Rotate(i64),
+    Import(i64),
+    Muse(i64),
     Remove(i64),
 }
 
@@ -107,7 +139,7 @@ struct State {
     error: Signal<String>,
     dialog: Signal<Option<Dialog>>,
     expanded: Signal<Option<i64>>,
-    checks: Signal<Option<Rc<Vec<CheckRow>>>>,
+    checks: Signal<Option<Rc<ChecksData>>>,
     checks_error: Signal<String>,
     data_request: Signal<u64>,
     checks_request: Signal<u64>,
@@ -124,6 +156,9 @@ impl State {
                 Ok(data) => {
                     if self.data_request.get_untracked() == request {
                         self.data.set(Some(Rc::new(data)));
+                        if let Some(id) = self.expanded.get_untracked() {
+                            self.load_checks(id);
+                        }
                     }
                 }
                 Err(message) => {
@@ -172,10 +207,10 @@ impl State {
         self.checking.set(Some(id));
         crate::spawn_root(self.owner, async move {
             let result = api_post_ok_authed(&format!("{API}/{id}/test"), &json!({})).await;
-            self.complete(result);
-            if self.expanded.get_untracked() == Some(id) {
+            if result.is_err() && self.expanded.get_untracked() == Some(id) {
                 self.load_checks(id);
             }
+            self.complete(result);
         });
     }
 
@@ -190,7 +225,7 @@ impl State {
                     if request == self.checks_request.get_untracked()
                         && self.expanded.get_untracked() == Some(id)
                     {
-                        self.checks.set(Some(Rc::new(data.items)));
+                        self.checks.set(Some(Rc::new(data)));
                     }
                 }
                 Err(message) => {
@@ -322,6 +357,9 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             Some(match dialog {
                 Dialog::Edit(id) => editor(state, id.and_then(find)).into_element(),
                 Dialog::Remove(id) => confirm_remove(state, find(id)?).into_element(),
+                Dialog::Rotate(id) => rotate_dialog(state, find(id)?).into_element(),
+                Dialog::Import(id) => import_dialog(state, find(id)?).into_element(),
+                Dialog::Muse(id) => muse_dialog(state, find(id)?).into_element(),
             })
         }))
 }
@@ -390,21 +428,19 @@ fn history_panel(state: State) -> View {
         }
         match state.checks.get() {
             None => Some(loading_state("正在读取检查记录…").into_element()),
-            Some(items) if items.is_empty() => Some(
-                view()
-                    .w_full()
-                    .child(td_muted("暂无检查记录，点击“测试”后生成。"))
-                    .into_element(),
-            ),
-            Some(items) => Some(
-                view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_col()
-                    .gap(px(6.0))
-                    .children(items.iter().map(check_history_row))
-                    .into_element(),
-            ),
+            Some(data) => {
+                let mut body = view().w_full().min_w(px(0.0)).flex_col().gap(px(6.0));
+                if data.history.is_empty() {
+                    body = body.child(td_muted("暂无健康记录。"));
+                }
+                body = body.children(data.history.iter().map(check_history_row));
+                if !data.items.is_empty() {
+                    body = body
+                        .child(td("当前令牌验证（最近 20 条）"))
+                        .children(data.items.iter().map(check_history_row));
+                }
+                Some(body.into_element())
+            }
         }
     });
     view()
@@ -418,7 +454,7 @@ fn history_panel(state: State) -> View {
         .border_b_1()
         .border_color(move || theme().border)
         .child(
-            text("检查记录（最近 20 条）")
+            text("健康与到期历史（最近 20 条，含轮换前状态）")
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().muted_foreground),
@@ -468,6 +504,23 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
         _ => ("未验证", Tone::Muted),
     };
     let mut status = column().child(status_badge(label, move || tone));
+    if a.enabled {
+        let (label, tone) = health_badge(&a.health);
+        status = status.child(status_badge(format!("当前健康：{label}"), move || {
+            tone
+        }));
+    }
+    if let Some(ts) = a.token_expires_at {
+        let tone = match a.token_days_left {
+            Some(n) if n < 0 => Tone::Danger,
+            Some(0..=7) => Tone::Warning,
+            _ => Tone::Muted,
+        };
+        status = status.child(status_badge(
+            format!("令牌到期 {}", stamp(ts)),
+            move || tone,
+        ));
+    }
     if let Some(total) = a.zone_count {
         let zones = a.active_zones.map_or_else(
             || format!("可见区域 {total} 个"),
@@ -523,6 +576,27 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
         move || state.toggle_checks(id),
     ));
     let disabled = move || !manage || state.busy.get();
+    if manage {
+        if matches!(a.kind.as_str(), "cloudflare" | "llm") {
+            actions = actions.child(button_secondary_state(
+                "轮换令牌",
+                disabled,
+                move || state.open(Dialog::Rotate(id)),
+            ));
+        }
+        if a.kind == "muse" && a.enabled {
+            actions = actions.child(button_secondary_state(
+                "Muse Code 用量",
+                disabled,
+                move || state.open(Dialog::Muse(id)),
+            ));
+        }
+        actions = actions.child(button_secondary_state(
+            "导入额度",
+            disabled,
+            move || state.open(Dialog::Import(id)),
+        ));
+    }
     actions = actions
         .child(icon_button(
             Icon::Pencil,
@@ -585,13 +659,63 @@ fn quota_column(a: &Account) -> View {
     let suffix = quota_suffix(a);
     let (quota, tone) = match (a.quota_used, a.quota_limit) {
         (Some(u), Some(l)) if u >= l => (format!("已用尽 · {u} / {l} {unit}"), Tone::Danger),
-        (Some(u), Some(l)) if u * 10 >= l * 9 => (format!("剩余 {} {unit}", l - u), Tone::Warning),
+        (Some(u), Some(l)) if i128::from(u) * 10 >= i128::from(l) * 9 => {
+            (format!("剩余 {} {unit}", l - u), Tone::Warning)
+        }
         (Some(u), Some(l)) => (format!("已用 {u} / {l} {unit}"), Tone::Info),
         (Some(u), None) => (format!("已用 {u} {unit}"), Tone::Muted),
         (None, Some(l)) => (format!("上限 {l} {unit}"), Tone::Muted),
         _ => ("未记录额度".to_string(), Tone::Muted),
     };
     let mut col = column().child(status_badge(quota, move || tone));
+    if let Some(ts) = a.imported_at {
+        col = col.child(crate::hub_ui::muted_text(format!(
+            "手动导入 · {}",
+            stamp(ts)
+        )));
+    } else if a.quota_used.is_some() || a.quota_limit.is_some() {
+        col = col.child(td_muted("手动记录"));
+    }
+    if let Some(usage) = &a.muse_allowance {
+        let source = if a.muse_source.as_deref() == Some("file") {
+            "文件同步"
+        } else {
+            "手动导入"
+        };
+        col =
+            col.child(td_muted(format!("Muse Code · {source}")))
+                .child(crate::hub_ui::muted_text(format!(
+                    "采集 {}",
+                    stamp(usage.as_of_ms / 1000)
+                )));
+        for (name, period, active) in [
+            ("5 小时", &usage.window, a.muse_window_active),
+            ("本周", &usage.weekly, a.muse_weekly_active),
+        ] {
+            let label = if active {
+                format!("{name}已用 {}%", period.used_percent)
+            } else {
+                format!("{name}快照已过期")
+            };
+            col = col
+                .child(td_muted(label))
+                .child(crate::hub_ui::muted_text(format!(
+                    "重置 {}",
+                    stamp(period.resets_at_ms / 1000)
+                )));
+        }
+    }
+    if let Some(r) = &a.api_rate {
+        col = col
+            .child(crate::hub_ui::muted_text(format!(
+                "Cloudflare API 窗口（{} 秒）· 快照剩余 {}/{} 次",
+                r.window, r.remaining, r.limit
+            )))
+            .child(crate::hub_ui::muted_text(format!(
+                "窗口重置 {} · 非套餐额度",
+                stamp(r.resets_at)
+            )));
+    }
     if let Some(s) = suffix {
         col = col.child(td_muted(s));
     }
@@ -653,6 +777,7 @@ fn mail_table(accounts: &[Mailbox], wide: bool) -> View {
 #[derive(Clone, Copy)]
 struct Form {
     id: Option<i64>,
+    revision: Option<i64>,
     kind: Signal<String>,
     name: Signal<String>,
     account: Signal<String>,
@@ -678,6 +803,7 @@ impl Form {
         };
         Self {
             id: item.map(|a| a.id),
+            revision: item.map(|a| a.revision),
             kind: signal(item.map_or(preset, |a| &a.kind).to_owned()),
             name: signal(item.map(|a| a.name.clone()).unwrap_or_default()),
             account: signal(item.map(|a| a.account.clone()).unwrap_or_default()),
@@ -729,6 +855,7 @@ impl Form {
         let reset = self.reset.get_untracked();
         let reset = reset.trim();
         Ok(json!({
+            "revision":self.revision,
             "name":self.name.get_untracked(), "account":self.account.get_untracked(),
             "enabled":self.enabled.get_untracked() == "on", "kind":self.kind.get_untracked(),
             "model":self.model.get_untracked(), "token":self.token.get_untracked(),
@@ -794,24 +921,24 @@ fn editor(state: State, item: Option<&Account>) -> impl IntoElement {
                 vec![SelectItem::new("on","启用"), SelectItem::new("off","停用")], busy, |_| {}))))
         .child(form_grid()
             .child(form_cell(field("连接名称", "例如，个人站点", form.name)))
-            .child(form_cell(field("账号标识（可选）", "账号 ID 或别名，勿填密码", form.account))))
+            .child(form_cell(field("账号标识（可选）", "公开 ID 或别名，勿填密钥", form.account))))
         .child(dynamic(move || {
             let kind = form.kind.get();
             let mut group = view().w_full().flex_col().gap(px(SECTION_GAP));
             let hint = match kind.as_str() {
-                "cloudflare" => "仅支持 Cloudflare 用户 API 令牌。保存后点击测试，按令牌可见范围统计区域，需 Zone Read 权限。",
+                "cloudflare" => "仅支持 Cloudflare 用户 API 令牌。测试时读取可用的令牌到期时间与 API 限流窗口。区域统计需 Zone Read 权限，不代表套餐额度。",
                 "llm" => {
                     group = group.child(field("模型 ID", "服务商提供的模型名称", form.model));
                     "令牌仅用于服务器配置的模型服务。保存时不调用模型，调用前需在 Bot 中批准。"
                 }
-                _ => return Some(inline_alert("此类账号仅手动记录，无法在线验证。请勿填写凭据。", || Tone::Info).into_element()),
+                _ => return Some(inline_alert("仅手动记录或离线导入用量，不在线验证。请勿填写凭据。", || Tone::Info).into_element()),
             };
-            let placeholder = if editing { "留空保留已保存的令牌" } else { "输入 API 令牌" };
-            Some(group.child(field_group(if editing { "更换令牌" } else { "API 令牌" }.into(),
-                password_field(placeholder.into(), form.token, move |v| form.token.set(v))
+            if editing {return Some(group.child(td_muted("更换凭据请使用列表中的“轮换令牌”。")).into_element());}
+            Some(group.child(field_group("API 令牌".into(),
+                password_field("输入 API 令牌".into(), form.token, move |v| form.token.set(v))
                     .on_submit(move |_: &str| save()), Some(hint.into()))).into_element())
         }))
-        .child(td_muted("手动记录额度、周期与到期日，留空表示未知。"))
+        .child(td_muted("额度与到期日留空表示未知。启用时到期前 7 天、到期及已用达 90% 或用尽会提醒；周期仅作记录，不自动清零。"))
         .child(form_grid()
             .child(form_cell(field("已用额度", "非负整数", form.used)))
             .child(form_cell(field("额度上限", "正整数", form.limit))))
@@ -819,12 +946,7 @@ fn editor(state: State, item: Option<&Account>) -> impl IntoElement {
             .child(form_cell(choice_field("单位".into(), form.unit,
                 UNITS.into_iter().map(|u| SelectItem::new(u,u)).collect(), busy, |_| {})))
             .child(form_cell(choice_field("额度周期".into(), form.period,
-                vec![
-                    SelectItem::new("none", "无"),
-                    SelectItem::new("day", "每日"),
-                    SelectItem::new("month", "每月"),
-                    SelectItem::new("one_time", "一次性"),
-                ], busy, |_| {}))))
+                period_choices(), busy, |_| {}))))
         .child(form_grid()
             .child(form_cell(field("下次额度重置日（可选）", "YYYY-MM-DD", form.reset)))
             .child(form_cell(field("到期日（UTC）", "YYYY-MM-DD", form.expires))))
@@ -857,6 +979,232 @@ fn dialog_actions(state: State) -> View {
     ))
 }
 
+fn rotate_dialog(state: State, item: &Account) -> impl IntoElement {
+    let (id, revision) = (item.id, item.revision);
+    let token = signal(String::new());
+    let save = move || {
+        if state.busy.get_untracked() {
+            return;
+        }
+        let new_token = token.get_untracked();
+        if new_token.is_empty() {
+            state.error.set("请输入新令牌".into());
+            return;
+        }
+        state.busy.set(true);
+        state.error.set(String::new());
+        token.set(String::new());
+        crate::spawn_root(state.owner, async move {
+            let body = json!({"revision":revision,"token":new_token});
+            state.complete(api_post_ok_authed(&format!("{API}/{id}/rotate"), &body).await);
+        });
+    };
+    let note = if item.kind == "cloudflare" {
+        "替换后需重新测试，原令牌的验证与限流快照将清除。"
+    } else {
+        "绑定此连接的 Bot 后续将使用新令牌。本操作不调用模型。"
+    };
+    let body=view().w_full().flex_col().gap(px(SECTION_GAP))
+        .child(td(format!("{} · #{id}",item.name)))
+        .child(inline_alert("请先在服务商创建新令牌。这里只替换本地加密凭据，不会撤销远端旧令牌，也不会修改手动到期日。",||Tone::Warning))
+        .child(field_group("新 API 令牌".into(),password_field("仅写入，不回显".into(),token,move |v|token.set(v)),Some(note.into())))
+        .child(dialog_error(state));
+    modal_frame(
+        ModalFrame::new("轮换令牌", 460.0, Rc::new(move || state.close()), body).footer(
+            dialog_actions(state).child(button_primary_state(
+                "确认替换",
+                move || state.busy.get() || token.with(String::is_empty),
+                save,
+            )),
+        ),
+    )
+}
+
+// The full export never leaves the browser. Send only the two mapped integers
+// and explicit quota metadata, never arbitrary paths, labels or provider keys.
+fn mapped_usage(
+    document: &str,
+    used: &str,
+    limit: &str,
+    percent: bool,
+) -> Result<(i64, i64), String> {
+    if document.len() > 128 * 1024 {
+        return Err("JSON 最多 128 KiB".into());
+    }
+    let data: Value = serde_json::from_str(document).map_err(|_| "请输入有效的 JSON")?;
+    let number = |path: &str| -> Result<i64, String> {
+        if !path.starts_with('/')
+            || path.len() > 256
+            || path
+                .split('~')
+                .skip(1)
+                .any(|part| !part.starts_with(['0', '1']))
+        {
+            return Err("字段路径应为以 / 开头的 JSON Pointer，最多 256 字节".into());
+        }
+        data.pointer(path)
+            .and_then(Value::as_i64)
+            .filter(|n| (0..=9_007_199_254_740_991).contains(n))
+            .ok_or_else(|| "字段不存在或不是有效的非负整数，请核对路径".to_string())
+    };
+    if !percent && used == limit {
+        return Err("已用量和上限不能选择同一字段".into());
+    }
+    let used = number(used)?;
+    let limit = if percent { 100 } else { number(limit)? };
+    if limit == 0 {
+        return Err("额度上限须为正整数".into());
+    }
+    Ok((used, limit))
+}
+
+fn muse_export(raw: &str) -> Result<Allowance, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Export {
+        schema_version: u32,
+        allowance: Option<Allowance>,
+    }
+    if raw.len() > 128 * 1024 {
+        return Err("用量文件超过 128 KiB".into());
+    }
+    let export: Export =
+        serde_json::from_str(raw).map_err(|_| "请粘贴 muse usage --json 的输出")?;
+    if export.schema_version != 1 {
+        return Err("仅支持用量格式 v1".into());
+    }
+    let usage = export.allowance.ok_or("未返回订阅额度，不会记为零用量")?;
+    if !(1_000_000_000_000..=9_999_999_999_999).contains(&usage.as_of_ms)
+        || [&usage.window, &usage.weekly].into_iter().any(|p| {
+            !(0.0..=100.0).contains(&p.used_percent)
+                || p.resets_at_ms <= usage.as_of_ms
+                || p.resets_at_ms > usage.as_of_ms + 8 * 86_400_000
+        })
+    {
+        return Err("请核对百分比和毫秒重置时间".into());
+    }
+    Ok(usage)
+}
+
+fn muse_dialog(state: State, item: &Account) -> impl IntoElement {
+    let (id, revision) = (item.id, item.revision);
+    let raw = signal(String::new());
+    let save = move || {
+        if state.busy.get_untracked() {
+            return;
+        }
+        let usage = match raw.with_untracked(|raw| muse_export(raw)) {
+            Ok(usage) => usage,
+            Err(err) => {
+                state.error.set(err);
+                return;
+            }
+        };
+        state.busy.set(true);
+        state.error.set(String::new());
+        let body = json!({"revision":revision,"allowance":usage});
+        crate::spawn_root(state.owner, async move {
+            state.complete(api_post_ok_authed(&format!("{API}/{id}/usage/muse"), &body).await);
+        });
+    };
+    let body=view().w_full().min_w(px(0.0)).flex_col().gap(px(SECTION_GAP))
+        .child(td(format!("{} · #{id}",item.name)))
+        .child(inline_alert("CLI 不返回账号标识，请核对目标。这里只导入 Muse Code 的两段用量和时间，不覆盖个人助手额度。",||Tone::Info))
+        .child(crate::hub_ui::muted_text(format!("定时同步：让各账号将 CLI 用量导出至 ZAOOK_MUSE_USAGE_DIR 下的 {}（面板每 5 分钟读取）。",item.muse_filename.as_deref().unwrap_or_default())))
+        .child(field_group("muse usage --json".into(),text_field("粘贴 CLI 输出，请勿输入登录凭据".into(),raw,move|text|raw.set(text)).multiline(true).h(px(104.0)),None))
+        .child(dynamic(move||raw.with(|text|muse_export(text).ok().map(|v|column()
+            .child(td_muted(format!("采集于 {}",stamp(v.as_of_ms/1000))))
+            .child(td(format!("5 小时已用 {}% · 重置 {}",v.window.used_percent,stamp(v.window.resets_at_ms/1000))))
+            .child(td(format!("本周已用 {}% · 重置 {}",v.weekly.used_percent,stamp(v.weekly.resets_at_ms/1000))))))))
+        .child(dialog_error(state));
+    modal_frame(
+        ModalFrame::new(
+            "导入 Muse Code 用量",
+            540.0,
+            Rc::new(move || state.close()),
+            body,
+        )
+        .footer(dialog_actions(state).child(button_primary_state(
+            "确认导入",
+            move || state.busy.get() || raw.with(String::is_empty),
+            save,
+        ))),
+    )
+}
+
+fn import_dialog(state: State, item: &Account) -> impl IntoElement {
+    let (id, revision) = (item.id, item.revision);
+    let document = signal(String::new());
+    let used_path = signal("/used".to_string());
+    let limit_path = signal("/limit".to_string());
+    let unit = signal(item.quota_unit.clone());
+    let period = signal(item.quota_period.clone());
+    let reset = signal(item.quota_reset_on.clone().unwrap_or_default());
+    let busy = move || state.busy.get();
+    let save = move || {
+        if state.busy.get_untracked() {
+            return;
+        }
+        let unit = unit.get_untracked();
+        let mapped = document.with_untracked(|raw| {
+            mapped_usage(
+                raw,
+                used_path.get_untracked().trim(),
+                limit_path.get_untracked().trim(),
+                unit == "%",
+            )
+        });
+        let (used, limit) = match mapped {
+            Ok(pair) => pair,
+            Err(msg) => {
+                state.error.set(msg);
+                return;
+            }
+        };
+        let reset = reset.get_untracked();
+        let reset = reset.trim();
+        let body = json!({"revision":revision,"used":used,"limit":limit,"unit":unit,"period":period.get_untracked(),"reset_on":(!reset.is_empty()).then_some(reset)});
+        state.busy.set(true);
+        state.error.set(String::new());
+        crate::spawn_root(state.owner, async move {
+            state.complete(api_post_ok_authed(&format!("{API}/{id}/usage/import"), &body).await);
+        });
+    };
+    let field = |label: &str, hint: &str, value: Signal<String>| {
+        field_group(
+            label.into(),
+            text_field(hint.into(), value, move |v| value.set(v)),
+            None,
+        )
+    };
+    let body=view().w_full().flex_col().gap(px(SECTION_GAP))
+        .child(td(format!("{} · #{id}",item.name)))
+        .child(inline_alert("手动导入会覆盖此连接的额度和周期，不联网、不验证账号。仅发送映射后的数值、单位、周期与重置日。",||Tone::Info))
+        .child(field_group("供应商导出的用量 JSON（请勿粘贴密钥）".into(),
+            text_field(r#"{"used":90,"limit":100}"#.into(),document,move |v|document.set(v)).multiline(true).h(px(90.0)),
+            Some("使用 JSON Pointer 指定整数字段，例如 /data/used。单位为 % 时上限固定为 100。".into())))
+        .child(form_grid().child(form_cell(field("已用量路径","/used",used_path)))
+            .child(when(move || unit.get()!="%",move || form_cell(field("额度上限路径","/limit",limit_path)))))
+        .child(form_grid()
+            .child(form_cell(choice_field("单位".into(),unit,UNITS.into_iter().map(|u|SelectItem::new(u,u)).collect(),busy,|_|{})))
+            .child(form_cell(choice_field("额度周期".into(),period,period_choices(),busy,|_|{}))))
+        .child(field("下次重置日（可选）","YYYY-MM-DD",reset))
+        .child(dialog_error(state));
+    modal_frame(
+        ModalFrame::new("离线导入额度", 560.0, Rc::new(move || state.close()), body)
+            .footer(dialog_actions(state).child(button_primary_state("确认导入", busy, save))),
+    )
+}
+
+fn period_choices() -> Vec<SelectItem> {
+    vec![
+        SelectItem::new("none", "无"),
+        SelectItem::new("day", "每日"),
+        SelectItem::new("month", "每月"),
+        SelectItem::new("one_time", "一次性"),
+    ]
+}
+
 fn confirm_remove(state: State, item: &Account) -> impl IntoElement {
     let id = item.id;
     let body = view()
@@ -878,4 +1226,48 @@ fn confirm_remove(state: State, item: &Account) -> impl IntoElement {
             )),
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mapped_usage, muse_export};
+
+    #[test]
+    fn muse_periods_are_independent_and_private_metadata_stays_local() {
+        let src = r#"{"schemaVersion":1,"allowance":{"asOfMs":1794636810548,"tier":"private-value","window":{"usedPercent":1.25,"resetsAtMs":1794651434000},"weekly":{"usedPercent":91,"resetsAtMs":1794787200000}}}"#;
+        let usage = muse_export(src).unwrap();
+        assert_eq!(usage.window.used_percent, 1.25);
+        assert_eq!(usage.weekly.used_percent, 91.0);
+        assert!(
+            !serde_json::to_string(&usage)
+                .unwrap()
+                .contains("private-value")
+        );
+        assert!(muse_export(&src.replace("1.25", "114")).is_err());
+        assert!(muse_export(&src.replace("1794651434000", "1794651434")).is_err());
+        assert!(muse_export(r#"{"schemaVersion":1,"allowance":null}"#).is_err());
+    }
+
+    #[test]
+    fn maps_only_explicit_integer_quota_fields() {
+        let data = r#"{"data":[{"a/b":92,"cap":120}],"float":2.5,"string":"100","big":9007199254740992,"zero":0}"#;
+        assert_eq!(
+            mapped_usage(data, "/data/0/a~1b", "/data/0/cap", false).unwrap(),
+            (92, 120)
+        );
+        assert_eq!(
+            mapped_usage(data, "/data/0/a~1b", "", true).unwrap(),
+            (92, 100)
+        );
+        for path in [
+            "/missing",
+            "/float",
+            "/string",
+            "/big",
+            "/zero",
+            "/data/0/a~1b",
+        ] {
+            assert!(mapped_usage(data, "/data/0/a~1b", path, false).is_err());
+        }
+    }
 }

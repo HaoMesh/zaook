@@ -34,6 +34,9 @@ use crate::{
     tooling::{self, SkillSpec, ToolOutcome, ToolSpec},
 };
 
+mod plan;
+use plan::{ApprovalDisclosure, WEBHOOK_SESSION, prepare_selection, require_run};
+
 const APPROVAL_TTL: i64 = 15 * 60;
 const MAX_NAME: usize = 64;
 const MAX_DESCRIPTION: usize = 300;
@@ -50,7 +53,7 @@ const MAX_OUTPUT: usize = 24 * 1024;
 const MAX_REPORT_PROMPT: usize = MAX_OUTPUT;
 const MAX_MEMORY_CONTEXT: usize = 8;
 type BotSelection = (Vec<String>, Vec<i64>, Option<i64>, String, Vec<String>);
-type RunTools = (Vec<String>, Vec<i64>, Map<String, Value>);
+type RunTools = (Vec<i64>, Map<String, Value>);
 
 #[derive(Default)]
 pub(crate) struct CancelToken(AtomicBool);
@@ -124,7 +127,7 @@ fn model_share_hash(
     prompt: &str,
 ) -> String {
     sha256_hex(&format!(
-        "{runtime}|{destination}|{connection_id:?}|{revision:?}|{prompt}"
+        "explicit-history-v1|{runtime}|{destination}|{connection_id:?}|{revision:?}|{prompt}"
     ))
 }
 
@@ -306,6 +309,14 @@ fn insert_session(
     user_id: i64,
     title: &str,
 ) -> Result<i64, AppError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM bot_sessions WHERE user_id=?1 AND bot_id=?2",
+        params![user_id, bot_id],
+        |row| row.get(0),
+    )?;
+    if count >= MAX_SESSIONS {
+        return Err(bad("session_limit", "该 Bot 的会话数量已达上限"));
+    }
     let now = now_unix();
     conn.execute(
         "INSERT INTO bot_sessions (bot_id, user_id, title, created_at, updated_at)
@@ -469,6 +480,7 @@ async fn list_bots(access: Access) -> Result<Json<ApiResponse<Value>>, AppError>
                     "runtimes": runtimes(&auth),
                     "connections": connections,
                     "skills": skills,
+                    "runbooks": plan::runbooks().collect::<Vec<_>>(),
                     "connectors": connectors,
                 }))
             }
@@ -713,14 +725,6 @@ async fn create_session(
             if !bot.enabled {
                 return Err(bad("bot_disabled", "Bot 已停用"));
             }
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM bot_sessions WHERE user_id=?1 AND bot_id=?2",
-                params![user_id, bot_id],
-                |row| row.get(0),
-            )?;
-            if count >= MAX_SESSIONS {
-                return Err(bad("session_limit", "该 Bot 的会话数量已达上限"));
-            }
             let id = insert_session(conn, bot_id, user_id, &title)?;
             load_session(conn, user_id, id)?.ok_or_else(not_found)
         })
@@ -827,9 +831,12 @@ pub(crate) struct Run {
     pub approval_id: Option<i64>,
     pub events: Vec<RunEvent>,
     pub tool_calls: Vec<ToolCallView>,
+    tools: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval: Option<ApprovalDisclosure>,
 }
 
-const RUN_COLUMNS: &str = "id, session_id, bot_id, status, content, output, destination, created_at, finished_at, trigger, trigger_id, retry_of, skill_id, approval_id, events_json";
+const RUN_COLUMNS: &str = "id, session_id, bot_id, status, content, output, destination, created_at, finished_at, trigger, trigger_id, retry_of, skill_id, approval_id, events_json, tools_json";
 
 fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
@@ -848,6 +855,8 @@ fn run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         skill_id: row.get(12)?,
         approval_id: row.get(13)?,
         events: parse_events(&row.get::<_, String>(14)?),
+        tools: parse_string_list(&row.get::<_, String>(15)?),
+        approval: None,
         tool_calls: Vec::new(),
     })
 }
@@ -886,7 +895,7 @@ fn load_run(conn: &Connection, user_id: i64, id: i64) -> Result<Option<Run>, App
         )
         .optional()?;
     if let Some(run) = &mut run {
-        run.tool_calls = load_tool_calls(conn, run.id)?;
+        run.fill_details(conn, user_id)?;
     }
     Ok(run)
 }
@@ -896,6 +905,7 @@ fn failed_run(run: &Run, now: i64, message: &str) -> Run {
     failed.status = "failed".into();
     failed.finished_at = Some(now);
     failed.approval_id = None;
+    failed.approval = None;
     append_output(
         &mut failed,
         &format!("\n\n运行失败：{}", clip(message, 400)),
@@ -946,7 +956,8 @@ fn save_run(conn: &Connection, run: &Run, finished_at: Option<i64>) -> Result<()
 fn insert_tool_call(
     conn: &Connection,
     user_id: i64,
-    run: &Run,
+    bot_id: i64,
+    run_id: i64,
     tool_id: &str,
     classification: &str,
     status: &str,
@@ -963,8 +974,8 @@ fn insert_tool_call(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             user_id,
-            run.bot_id,
-            run.id,
+            bot_id,
+            run_id,
             tool_id,
             classification,
             status,
@@ -989,45 +1000,6 @@ fn insert_tool_call(
     })
 }
 
-/// Claim the unique idempotency row that reserves a single write execution.
-#[allow(clippy::too_many_arguments)]
-fn claim_waiting_tool_call(
-    conn: &Connection,
-    user_id: i64,
-    run: &Run,
-    tool_id: &str,
-    classification: &str,
-    idem: &str,
-    summary: &str,
-    started_at: i64,
-) -> Result<ToolCallView, AppError> {
-    if let Some(existing) = conn
-        .query_row(
-            "SELECT id, tool_id, classification, status, summary, alert, evidence_json, started_at, finished_at
-             FROM bot_tool_calls WHERE user_id=?1 AND idempotency_key=?2",
-            params![user_id, idem],
-            tool_call_from_row,
-        )
-        .optional()?
-    {
-        return Ok(existing);
-    }
-    insert_tool_call(
-        conn,
-        user_id,
-        run,
-        tool_id,
-        classification,
-        "needs_approval",
-        idem,
-        summary,
-        "",
-        &[],
-        started_at,
-        None,
-    )
-}
-
 fn update_tool_call(
     conn: &Connection,
     id: i64,
@@ -1037,8 +1009,8 @@ fn update_tool_call(
     evidence: &[String],
     finished_at: i64,
 ) -> Result<(), AppError> {
-    conn.execute(
-        "UPDATE bot_tool_calls SET status=?1, summary=?2, alert=?3, evidence_json=?4, finished_at=?5 WHERE id=?6",
+    let changed = conn.execute(
+        "UPDATE bot_tool_calls SET status=?1, summary=?2, alert=?3, evidence_json=?4, finished_at=?5 WHERE id=?6 AND status='unknown' AND finished_at IS NULL",
         params![
             status,
             clip(summary, 1000),
@@ -1048,6 +1020,9 @@ fn update_tool_call(
             id
         ],
     )?;
+    if changed != 1 {
+        return Err(stale_approval());
+    }
     Ok(())
 }
 
@@ -1135,19 +1110,13 @@ async fn handle_stage_result(
 ) {
     if token.is_cancelled() {
         // cancel_run already persisted the cancelled state and event.
-        finish_task(state, run.id);
+        finish_task(state, run.id, token);
         return;
     }
     match result {
         Ok(Stage::Waiting) => {
-            let save = run.clone();
-            let db = state.db.clone();
-            let token = token.clone();
-            let saved = db
-                .with_conn(move |conn| save_run_unless_cancelled(conn, &save, None, &token))
-                .await
-                .unwrap_or(false);
-            if saved && let Some(approval_id) = run.approval_id {
+            // The pending decision and its run snapshot were committed together.
+            if let Some(approval_id) = run.approval_id {
                 let state_db = state.db.clone();
                 let user_id = access.user_id;
                 let bot_id = bot.id;
@@ -1172,50 +1141,38 @@ async fn handle_stage_result(
                 )
                 .await;
             }
-            finish_task(state, run.id);
+            finish_task(state, run.id, token);
         }
-        Ok(Stage::Done) => {
+        result => {
+            if let Err(error) = result {
+                run = failed_run(&run, now_unix(), &error.public_message());
+            }
             run.finished_at.get_or_insert_with(now_unix);
             let save = run.clone();
-            let db = state.db.clone();
-            let token = token.clone();
-            let saved = db
+            let save_token = token.clone();
+            let saved = state
+                .db
                 .with_conn(move |conn| {
-                    save_run_unless_cancelled(conn, &save, save.finished_at, &token)
+                    save_run_unless_cancelled(conn, &save, save.finished_at, &save_token)
                 })
                 .await
                 .unwrap_or(false);
             if saved {
                 after_run_finished(state, bot, &run).await;
             }
-            finish_task(state, run.id);
-        }
-        Err(error) => {
-            if token.is_cancelled() {
-                finish_task(state, run.id);
-                return;
-            }
-            let message = error.public_message();
-            run = failed_run(&run, now_unix(), &message);
-            let save = run.clone();
-            let db = state.db.clone();
-            let token = token.clone();
-            let saved = db
-                .with_conn(move |conn| {
-                    save_run_unless_cancelled(conn, &save, save.finished_at, &token)
-                })
-                .await
-                .unwrap_or(false);
-            if saved {
-                after_run_finished(state, bot, &run).await;
-            }
-            finish_task(state, run.id);
+            finish_task(state, run.id, token);
         }
     }
 }
 
-fn finish_task(state: &AppState, run_id: i64) {
-    state.bot_tasks.lock().unwrap().remove(&run_id);
+fn finish_task(state: &AppState, run_id: i64, token: &Arc<CancelToken>) {
+    let mut tasks = state.bot_tasks.lock().unwrap();
+    if tasks
+        .get(&run_id)
+        .is_some_and(|active| Arc::ptr_eq(active, token))
+    {
+        tasks.remove(&run_id);
+    }
 }
 
 /// Cancel and drop in-memory tokens for active runs that are about to be deleted.
@@ -1287,7 +1244,7 @@ async fn after_run_finished(state: &AppState, bot: &Bot, run: &Run) {
             "warning",
             format!("需要处理：{}", bot.name),
         ),
-        "succeeded" if run.trigger != "manual" => (
+        "succeeded" if run.trigger != "manual" || run.has_event("webhook") => (
             "run.finished",
             "info",
             format!("自动巡检完成：{}", bot.name),
@@ -1388,7 +1345,7 @@ async fn load_memory_context(db: &Db, bot: &Bot, user_id: i64) -> Result<Vec<Str
     db.with_conn(move |conn| -> Result<Vec<String>, AppError> {
         let mut stmt = conn.prepare(
             "SELECT content FROM bot_memory
-             WHERE user_id=?1 AND bot_id=?2
+             WHERE user_id=?1 AND bot_id=?2 AND session_id IS NULL AND source_run_id IS NULL
              ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?3",
         )?;
         let items = stmt
@@ -1402,11 +1359,7 @@ async fn load_memory_context(db: &Db, bot: &Bot, user_id: i64) -> Result<Vec<Str
 }
 
 fn append_report_footer(run: &mut Run) {
-    let read_total = run
-        .tool_calls
-        .iter()
-        .filter(|call| call.classification == "read" && call.status != "needs_approval")
-        .count();
+    let total = run.tool_calls.len();
     let critical = run
         .tool_calls
         .iter()
@@ -1422,14 +1375,14 @@ fn append_report_footer(run: &mut Run) {
         .iter()
         .filter(|call| matches!(call.status.as_str(), "failed" | "unknown"))
         .count();
-    let mut footer = format!("\n\n巡检结果：共 {read_total} 项工具");
+    let mut footer = format!("\n\n巡检结果：共 {total} 项工具");
     if critical > 0 {
         footer.push_str(&format!(
             "；发现 {critical} 项严重问题、{warning} 项警告，建议优先到健康中心处理。"
         ));
     } else if warning > 0 {
         footer.push_str(&format!("；发现 {warning} 项警告，请留意。"));
-    } else {
+    } else if failed == 0 {
         footer.push_str("；未发现明显异常。");
     }
     if failed > 0 {
@@ -1451,7 +1404,7 @@ async fn finalize_local(
         .iter()
         .filter(|call| matches!(call.status.as_str(), "failed" | "unknown"))
         .count();
-    run.status = if failed > 0 {
+    run.status = if failed > 0 || run.tool_calls.iter().any(|c| c.alert == "critical") {
         "needs_attention".into()
     } else {
         "succeeded".into()
@@ -1511,24 +1464,6 @@ fn insert_approval(
     Ok(conn.last_insert_rowid())
 }
 
-fn pending_tool_approval_id(
-    conn: &Connection,
-    user_id: i64,
-    run_id: i64,
-    tool_id: &str,
-) -> Result<Option<i64>, AppError> {
-    Ok(conn
-        .query_row(
-            "SELECT id FROM bot_approvals
-             WHERE user_id=?1 AND run_id=?2 AND tool_id=?3
-               AND kind='tool_call' AND status='pending'
-             ORDER BY id DESC LIMIT 1",
-            params![user_id, run_id, tool_id],
-            |row| row.get(0),
-        )
-        .optional()?)
-}
-
 fn build_model_prompt(
     run: &Run,
     session_title: &str,
@@ -1538,7 +1473,7 @@ fn build_model_prompt(
     let mut prompt = format!(
         "会话：{}\n\n任务：{}\n\n巡检证据：\n{}",
         clip(session_title, MAX_TITLE),
-        clip(&run.content, 2000),
+        clip(&run.content, MAX_MESSAGE),
         clip(&run.output, MAX_REPORT_PROMPT)
     );
     if !instructions.trim().is_empty() {
@@ -1546,13 +1481,14 @@ fn build_model_prompt(
         prompt.push_str(&clip(instructions, MAX_INSTRUCTIONS));
     }
     if !memories.is_empty() {
-        prompt.push_str("\n\n已知记忆（用户维护与历史摘要）：\n");
+        prompt.push_str("\n\n已知记忆（用户手动维护）：\n");
         for item in memories {
             prompt.push_str("- ");
             prompt.push_str(&clip(item, 500));
             prompt.push('\n');
         }
     }
+    run.append_history(&mut prompt);
     prompt
 }
 
@@ -1594,18 +1530,26 @@ async fn complete_tools_stage(
         .db
         .with_conn({
             let session_id = run.session_id;
+            let bot_id = bot.id;
+            let user_id = access.user_id;
             move |conn| -> Result<String, AppError> {
-                Ok(conn
-                    .query_row(
-                        "SELECT title FROM bot_sessions WHERE id=?1",
-                        [session_id],
-                        |row| row.get(0),
-                    )
-                    .unwrap_or_default())
+                conn.query_row(
+                    "SELECT title FROM bot_sessions WHERE id=?1 AND bot_id=?2 AND user_id=?3",
+                    params![session_id, bot_id, user_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(not_found)
             }
         })
         .await?;
     let prompt = build_model_prompt(run, &session_title, &memories, &bot.instructions);
+    if prompt.len() > 32 * 1024 || prompt.contains('\0') {
+        return Err(bad(
+            "bot_prompt_invalid",
+            "分享内容含无效字符或超过 32 KiB，未发送。请缩短任务、指令或减少历史后重新发起。",
+        ));
+    }
     let arguments_hash =
         model_share_hash(&runtime, &destination, bot.connection_id, revision, &prompt);
     let now = now_unix();
@@ -1614,65 +1558,50 @@ async fn complete_tools_stage(
     let bot_id = bot.id;
     let user_id = access.user_id;
     let bot_connection_id = bot.connection_id;
-    let destination_db = destination.clone();
-    let runtime_db = runtime.clone();
-    let summary_text = format!("把巡检报告发送给 {}", destination);
     let token = cancel.clone();
-    let approval_id = db
-        .with_conn(move |conn| -> Result<i64, AppError> {
-            if token.is_cancelled() {
-                return Err(cancelled_error());
-            }
-            let changed = conn.execute(
-                "UPDATE bot_runs SET status='waiting_approval', destination=?1
-                 WHERE id=?2 AND status='running'",
-                params![destination_db, run_id],
-            )?;
-            if changed != 1 {
-                return Err(cancelled_error());
-            }
-            insert_approval(
-                conn,
-                run_id,
-                bot_id,
-                user_id,
-                "model_share",
-                &runtime_db,
-                &destination_db,
-                "",
-                "",
-                "",
-                &summary_text,
-                bot_connection_id,
-                revision,
-                &arguments_hash,
-                &prompt,
-                now,
-            )
-        })
-        .await?;
-    if cancel.is_cancelled() {
-        return Err(cancelled_error());
-    }
-    run.approval_id = Some(approval_id);
     run.destination = destination.clone();
     run.status = "waiting_approval".into();
-    append_output(
-        run,
-        &format!(
-            "\n\n待确认：批准后将把以上巡检证据、角色指令与已知记忆发送到 {destination}，不包含任何凭据。请点击「批准发送」或「拒绝」。"
-        ),
-    );
     push_event(
         run,
         "approval",
         &format!("等待批准发送摘要至 {destination}"),
     );
+    let mut snapshot = run.clone();
+    run.approval_id = Some(
+        db.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let id = insert_approval(
+                &tx,
+                run_id,
+                bot_id,
+                user_id,
+                "model_share",
+                &runtime,
+                &destination,
+                "",
+                "read",
+                "{}",
+                &format!("把巡检报告发送给 {destination}"),
+                bot_connection_id,
+                revision,
+                &arguments_hash,
+                &prompt,
+                now,
+            )?;
+            snapshot.approval_id = Some(id);
+            if !save_run_unless_cancelled(&tx, &snapshot, None, &token)? {
+                return Err(cancelled_error());
+            }
+            tx.commit()?;
+            Ok(id)
+        })
+        .await?,
+    );
     Ok(Stage::Waiting)
 }
 
-/// Execute selected tools from `start_index`. Read tools execute immediately;
-/// the first write tool without a completed call creates an approval and pauses.
+/// Resume at the first unexecuted step. Only a matching, successful write decision
+/// can advance past a write, and every later write gets its own bound approval.
 async fn execute_run(
     access: &Access,
     state: &AppState,
@@ -1681,266 +1610,170 @@ async fn execute_run(
     start_index: usize,
     cancel: &Arc<CancelToken>,
 ) -> Result<Stage, AppError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    require_run(access)?;
     let run_id = run.id;
     let user_id = access.user_id;
-    let db = state.db.clone();
-    let (tools, connection_ids, tool_params) = db
-        .with_conn(move |conn| -> Result<RunTools, AppError> {
-            let raw: (String, String, String) = conn.query_row(
-                "SELECT tools_json, connection_ids_json, tool_params_json FROM bot_runs WHERE id=?1 AND user_id=?2",
-                params![run_id, user_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-            Ok((
-                parse_string_list(&raw.0),
-                parse_i64_list(&raw.1),
-                parse_object(&raw.2),
-            ))
-        })
-        .await?;
-
-    for (index, tool) in tools.iter().enumerate().skip(start_index) {
+    let bot_id = bot.id;
+    let db = &state.db;
+    let (connection_ids, tool_params) = db.with_conn(move |conn| -> Result<RunTools, AppError> {
+        let (ids, raw): (String, String) = conn.query_row(
+            "SELECT connection_ids_json, tool_params_json FROM bot_runs WHERE id=?1 AND user_id=?2 AND bot_id=?3 AND status='running'",
+            params![run_id, user_id, bot_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((parse_i64_list(&ids), serde_json::from_str(&raw).map_err(|_| bad("bot_tool_params_invalid", "运行参数不可用"))?))
+    }).await?;
+    let fixed = run.has_event("runbook");
+    if run.tools.is_empty()
+        || start_index > run.tools.len()
+        || start_index != run.tool_calls.len()
+        || !bot.enabled
+        || (run.tools.iter().any(|t| t == "connections.list")
+            && connection_ids != bot.connection_ids)
+    {
+        return Err(bad(
+            "bot_plan_invalid",
+            "运行计划或授权已变更，已停止后续步骤",
+        ));
+    }
+    for index in start_index..run.tools.len() {
         if cancel.is_cancelled() {
             return Err(cancelled_error());
         }
-        let Some(spec) = tooling::find(tool) else {
-            push_event(run, "error", &format!("工具不存在：{tool}"));
-            continue;
-        };
-        if !tooling::available(access, &spec) {
-            push_event(
-                run,
-                "error",
-                &format!("当前角色无权使用工具：{}", spec.title),
-            );
-            append_output(run, &format!("{}：当前角色无权执行", spec.title));
-            continue;
-        }
+        let tool = &run.tools[index];
+        let spec = tooling::find(tool)
+            .filter(|s| bot.tools.contains(tool) && tooling::available(access, s))
+            .ok_or_else(|| {
+                bad(
+                    "bot_tool_denied",
+                    format!("第 {} 步已不可用：{tool}，已停止后续步骤", index + 1),
+                )
+            })?;
+        let step = format!("第 {}/{} 步 · {}", index + 1, run.tools.len(), spec.title);
+        let started_at = now_unix();
         if spec.classification == "read" {
-            let started_at = now_unix();
-            match tooling::execute_read(access, state, tool, &connection_ids).await {
-                Ok(outcome) => {
-                    let alert = alert_from_outcome(&outcome);
-                    let call = db
-                        .with_conn({
-                            let run_snapshot = run.clone();
-                            let tool = tool.clone();
-                            let outcome = outcome.clone();
-                            move |conn| {
-                                insert_tool_call(
-                                    conn,
-                                    user_id,
-                                    &run_snapshot,
-                                    &tool,
-                                    "read",
-                                    outcome.status,
-                                    "",
-                                    &outcome.summary,
-                                    alert,
-                                    &outcome.evidence,
-                                    started_at,
-                                    Some(now_unix()),
-                                )
-                            }
-                        })
-                        .await?;
-                    run.tool_calls.push(call);
-                    push_tool_event(run, tool, &outcome.summary, outcome.status);
-                    append_output(
-                        run,
-                        &format!(
-                            "{}：{}｜{}",
-                            spec.title,
-                            outcome.status,
-                            clip(&outcome.summary, 240)
-                        ),
-                    );
-                }
-                Err(error) => {
-                    let message = clip(&error.public_message(), 400);
-                    let call = db
-                        .with_conn({
-                            let run_snapshot = run.clone();
-                            let tool = tool.clone();
-                            let message = message.clone();
-                            move |conn| {
-                                insert_tool_call(
-                                    conn,
-                                    user_id,
-                                    &run_snapshot,
-                                    &tool,
-                                    "read",
-                                    "failed",
-                                    "",
-                                    &message,
-                                    "unknown",
-                                    &[],
-                                    started_at,
-                                    Some(now_unix()),
-                                )
-                            }
-                        })
-                        .await?;
-                    run.tool_calls.push(call);
-                    push_tool_event(run, tool, &format!("{}：执行失败", spec.title), "failed");
-                    append_output(
-                        run,
-                        &format!("{}：执行失败｜{}", spec.title, clip(&message, 240)),
-                    );
-                }
-            }
-            continue;
-        }
-
-        // Write / sensitive_write tool: execute only once per run+tool, always
-        // after an explicit approval tied to normalized parameters.
-        let idem = format!("run:{run_id}:{tool}");
-        let existing: Option<(i64, String, String)> = db
-            .with_conn({
-                let idem = idem.clone();
-                let user_id = access.user_id;
-                move |conn| -> Result<Option<(i64, String, String)>, AppError> {
-                    Ok(conn
-                        .query_row(
-                            "SELECT id, status, summary FROM bot_tool_calls
-                             WHERE user_id=?1 AND idempotency_key=?2",
-                            params![user_id, idem],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
-                        .optional()?)
-                }
-            })
-            .await?;
-        let existing_status = existing.as_ref().map(|(_, status, _)| status.as_str());
-        if let Some((call_id, status, summary)) = &existing
-            && matches!(status.as_str(), "succeeded" | "failed" | "unknown")
-        {
-            push_event(
-                run,
-                "step",
-                &format!("{}：此前已执行（{status}）", spec.title),
-            );
-            let _ = call_id;
-            let _ = summary;
-            continue;
-        }
-        if cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        if matches!(existing_status, Some("needs_approval" | "denied")) {
-            // Reuse the pending approval row if one exists; otherwise recreate.
-            let pending: Option<i64> = db
-                .with_conn({
-                    let run_id = run.id;
-                    let tool = tool.clone();
-                    move |conn| pending_tool_approval_id(conn, user_id, run_id, &tool)
+            let outcome = tooling::execute_read(access, state, tool, &connection_ids)
+                .await
+                .unwrap_or_else(|error| ToolOutcome {
+                    status: "failed",
+                    summary: error.public_message(),
+                    evidence: Vec::new(),
+                    alert: Some("unknown".into()),
+                });
+            let alert = alert_from_outcome(&outcome);
+            let status = outcome.status;
+            let token = cancel.clone();
+            let call = db
+                .with_conn(move |conn| {
+                    if token.is_cancelled() || !run_is_active(conn, run_id)? {
+                        return Err(cancelled_error());
+                    }
+                    insert_tool_call(
+                        conn,
+                        user_id,
+                        bot_id,
+                        run_id,
+                        &spec.id,
+                        "read",
+                        status,
+                        "",
+                        &outcome.summary,
+                        alert,
+                        &outcome.evidence,
+                        started_at,
+                        Some(now_unix()),
+                    )
                 })
                 .await?;
-            if let Some(approval_id) = pending {
-                run.approval_id = Some(approval_id);
-                run.status = "waiting_approval".into();
-                return Ok(Stage::Waiting);
+            let detail = format!("{step}：{}", clip(&call.summary, 400));
+            push_tool_event(run, &call.tool_id, &detail, status);
+            append_output(run, &detail);
+            run.tool_calls.push(call);
+            if (fixed && (status != "succeeded" || matches!(alert, "critical" | "unknown")))
+                || (status != "succeeded" && !tool_params.is_empty())
+            {
+                let reason = format!(
+                    "{step} 结果异常或无法确认，运行已停止；剩余 {} 步未执行。请检查证据并处理后再重试。",
+                    run.tools.len() - index - 1
+                );
+                push_event(run, "error", &reason);
+                append_output(run, &reason);
+                run.status = "needs_attention".into();
+                run.finished_at = Some(now_unix());
+                return Ok(Stage::Done);
             }
+            continue;
         }
-        let params = tool_params.get(tool).cloned().unwrap_or_else(|| json!({}));
-        let plan = tooling::plan_write(tool, &params)?;
+        if fixed || run.has_event("webhook") || run.trigger_id.is_some() {
+            return Err(bad("bot_tool_denied", "自动巡检或固定 Runbook 不允许写入"));
+        }
+        let params = tool_params
+            .get(tool)
+            .ok_or_else(|| bad("bot_tool_params_invalid", "缺少已验证的工具参数"))?;
+        let mut plan = tooling::plan_write(tool, params)?;
+        tooling::bind_write(access, &mut plan).await?;
         let canonical = encode(&plan.params)?;
-        let arguments_hash = tool_arguments_hash(&plan, bot.id, run.id)?;
+        let arguments_hash = tool_arguments_hash(&plan, bot_id, run_id)?;
+        let idem = format!("run:{run_id}:{tool}");
         let now = now_unix();
-        let started_at = now_unix();
-        let bot_id = bot.id;
-        let user_id = access.user_id;
-        let tool_id_db = plan.tool_id.clone();
-        let classification = plan.classification.to_string();
-        let params_json = canonical.clone();
-        let summary_db = plan.summary.clone();
-        let resource = plan.resource.clone();
+        run.status = "waiting_approval".into();
+        run.destination = plan.resource.clone();
+        push_tool_event(
+            run,
+            &plan.tool_id,
+            &format!("{step} · 待审批：{}", plan.summary),
+            "needs_approval",
+        );
+        let mut snapshot = run.clone();
         let token = cancel.clone();
         let (approval_id, call) = db
-            .with_conn({
-                let run_snapshot = run.clone();
-                let idem = idem.clone();
-                move |conn| -> Result<(i64, ToolCallView), AppError> {
-                    if token.is_cancelled() {
-                        return Err(cancelled_error());
-                    }
-                    if let Some(existing) =
-                        pending_tool_approval_id(conn, user_id, run_snapshot.id, &tool_id_db)?
-                    {
-                        let call = claim_waiting_tool_call(
-                            conn,
-                            user_id,
-                            &run_snapshot,
-                            &tool_id_db,
-                            &classification,
-                            &idem,
-                            &summary_db,
-                            started_at,
-                        )?;
-                        return Ok((existing, call));
-                    }
-                    let changed = conn.execute(
-                        "UPDATE bot_runs SET status='waiting_approval', destination=?1
-                         WHERE id=?2 AND status='running'",
-                        params![resource, run_snapshot.id],
-                    )?;
-                    if changed != 1 {
-                        return Err(cancelled_error());
-                    }
-                    let approval_id = insert_approval(
-                        conn,
-                        run_snapshot.id,
-                        bot_id,
-                        user_id,
-                        "tool_call",
-                        "",
-                        &resource,
-                        &tool_id_db,
-                        &classification,
-                        &params_json,
-                        &summary_db,
-                        None,
-                        None,
-                        &arguments_hash,
-                        "",
-                        now,
-                    )?;
-                    let call = claim_waiting_tool_call(
-                        conn,
-                        user_id,
-                        &run_snapshot,
-                        &tool_id_db,
-                        &classification,
-                        &idem,
-                        &summary_db,
-                        started_at,
-                    )?;
-                    Ok((approval_id, call))
+            .with_conn(move |conn| {
+                let tx = conn.unchecked_transaction()?;
+                let call = insert_tool_call(
+                    &tx,
+                    user_id,
+                    bot_id,
+                    run_id,
+                    &plan.tool_id,
+                    plan.classification,
+                    "needs_approval",
+                    &idem,
+                    &plan.summary,
+                    "",
+                    &[],
+                    started_at,
+                    None,
+                )?;
+                let id = insert_approval(
+                    &tx,
+                    run_id,
+                    bot_id,
+                    user_id,
+                    "tool_call",
+                    "",
+                    &plan.resource,
+                    &plan.tool_id,
+                    plan.classification,
+                    &canonical,
+                    &plan.summary,
+                    None,
+                    None,
+                    &arguments_hash,
+                    "",
+                    now,
+                )?;
+                snapshot.approval_id = Some(id);
+                if !save_run_unless_cancelled(&tx, &snapshot, None, &token)? {
+                    return Err(cancelled_error());
                 }
+                tx.commit()?;
+                Ok((id, call))
             })
             .await?;
-        if cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        if !run.tool_calls.iter().any(|item| item.id == call.id) {
-            run.tool_calls.push(call);
-        }
-        let _ = index;
+        run.tool_calls.push(call);
         run.approval_id = Some(approval_id);
-        run.destination = plan.resource.clone();
-        run.status = "waiting_approval".into();
-        append_output(
-            run,
-            &format!(
-                "\n\n待确认：工具「{}」{} 需要审批后执行。请到审批中心或本页点击「批准」/「拒绝」。",
-                spec.title, plan.summary
-            ),
-        );
-        push_event(
-            run,
-            "approval",
-            &format!("等待批准执行 {}：{}", plan.tool_id, plan.summary),
-        );
         return Ok(Stage::Waiting);
     }
     complete_tools_stage(access, state, bot, run, cancel).await
@@ -1954,6 +1787,12 @@ struct MessageInput {
     #[serde(default)]
     skill: Option<String>,
     #[serde(default)]
+    runbook: bool,
+    #[serde(default)]
+    history_count: u8,
+    #[serde(default)]
+    share_history: bool,
+    #[serde(default)]
     tool_params: BTreeMap<String, Value>,
 }
 
@@ -1961,110 +1800,9 @@ struct PreparedSelection {
     tools: Vec<String>,
     params: Map<String, Value>,
     skill_id: String,
-}
-
-fn prepare_selection(
-    access: &Access,
-    bot: &Bot,
-    requested: Option<&[String]>,
-    skill: Option<&str>,
-    raw_params: &BTreeMap<String, Value>,
-) -> Result<PreparedSelection, AppError> {
-    let catalog = tooling::catalog();
-    let allowed: Vec<&ToolSpec> = catalog
-        .iter()
-        .filter(|spec| tooling::available(access, spec))
-        .collect();
-    let bot_tools: BTreeSet<&str> = bot.tools.iter().map(String::as_str).collect();
-    let mut chosen: Vec<String> = match requested {
-        Some(list) => {
-            if list.is_empty() {
-                return Err(bad("bot_tool_denied", "请至少选择一个已授权工具"));
-            }
-            for id in list {
-                if !bot_tools.contains(id.as_str()) || !allowed.iter().any(|spec| spec.id == *id) {
-                    return Err(bad(
-                        "bot_tool_denied",
-                        format!("工具未授权或当前角色不可用：{id}"),
-                    ));
-                }
-            }
-            allowed
-                .iter()
-                .filter(|spec| list.iter().any(|id| id == &spec.id))
-                .map(|spec| spec.id.clone())
-                .collect()
-        }
-        None => {
-            let skill = skill.filter(|id| !id.trim().is_empty());
-            if let Some(skill_id) = skill {
-                if !bot.skills.iter().any(|id| id == skill_id) {
-                    return Err(bad("bot_skill_invalid", "该技能未在 Bot 启用"));
-                }
-                let spec = tooling::skills()
-                    .into_iter()
-                    .find(|item| item.id == skill_id)
-                    .ok_or_else(|| bad("bot_skill_invalid", "技能不存在"))?;
-                let wanted: BTreeSet<&str> =
-                    spec.default_tools.iter().map(String::as_str).collect();
-                allowed
-                    .iter()
-                    .filter(|spec| {
-                        wanted.contains(spec.id.as_str()) && bot_tools.contains(spec.id.as_str())
-                    })
-                    .map(|spec| spec.id.clone())
-                    .collect::<Vec<_>>()
-            } else {
-                allowed
-                    .iter()
-                    .filter(|spec| bot_tools.contains(spec.id.as_str()))
-                    .map(|spec| spec.id.clone())
-                    .collect()
-            }
-        }
-    };
-    let skill_id = skill.unwrap_or("").trim().to_string();
-    if chosen.is_empty() {
-        return Err(bad("bot_tool_denied", "没有可用的授权工具"));
-    }
-    // Reject unknown parameter targets explicitly.
-    for key in raw_params.keys() {
-        if !chosen.iter().any(|id| id == key) {
-            return Err(bad(
-                "bot_tool_params_invalid",
-                format!("参数对应的工具未在本次执行中：{key}"),
-            ));
-        }
-    }
-    let mut params_out = Map::new();
-    for id in &chosen {
-        let spec = allowed
-            .iter()
-            .find(|spec| spec.id == *id)
-            .ok_or_else(|| bad("bot_tool_denied", "工具不可用"))?;
-        if spec.classification == "read" {
-            if raw_params.contains_key(id) {
-                return Err(bad(
-                    "bot_tool_params_invalid",
-                    format!("只读工具不接受参数：{id}"),
-                ));
-            }
-            continue;
-        }
-        let params = raw_params.get(id).cloned().unwrap_or_else(|| json!({}));
-        if !params.is_object() {
-            return Err(bad("bot_tool_params_invalid", "工具参数应为对象"));
-        }
-        let plan = tooling::plan_write(id, &params)
-            .map_err(|error| bad("bot_tool_params_invalid", error.public_message()))?;
-        params_out.insert(id.clone(), plan.params);
-    }
-    chosen.retain(|id| tooling::find(id).is_some());
-    Ok(PreparedSelection {
-        tools: chosen,
-        params: params_out,
-        skill_id,
-    })
+    runbook: bool,
+    history_count: u8,
+    share_history: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2091,17 +1829,15 @@ fn insert_run_row(
             user_id,
             bot.runtime,
             content,
-            encode(&vec![RunEvent {
-                kind: "step".into(),
-                detail: format!("开始执行：{} 项工具", selection.tools.len()),
-                at: now,
-                tool_id: String::new(),
-                status: None,
-            }])?,
+            encode(&selection.events(conn, user_id, bot.id, session_id, trigger, now)?)?,
             encode(&selection.tools)?,
             encode(&bot.connection_ids)?,
             encode(&selection.params)?,
-            trigger,
+            if trigger == "webhook" {
+                "manual"
+            } else {
+                trigger
+            },
             trigger_id,
             retry_of,
             selection.skill_id,
@@ -2146,18 +1882,23 @@ async fn create_run(
                     )
                     .optional()?
                     .ok_or_else(not_found)?;
+                if session.summary == WEBHOOK_SESSION {
+                    return Err(bad("bot_session_automatic", "Webhook 专用会话不接受人工任务，请新建会话"));
+                }
                 let bot = load_bot(conn, auth.user_id, session.bot_id)?.ok_or_else(not_found)?;
                 if !bot.enabled {
                     return Err(bad("bot_disabled", "Bot 已停用"));
                 }
                 check_run_limit(conn, auth.user_id, session_id)?;
-                let selection = prepare_selection(
+                let mut selection = prepare_selection(
                     &auth,
                     &bot,
                     input.tools.as_deref(),
                     input.skill.as_deref(),
+                    input.runbook,
                     &input.tool_params,
                 )?;
+                selection.set_history(&bot, input.history_count, input.share_history)?;
                 let run = insert_run_row(
                     conn,
                     auth.user_id,
@@ -2174,8 +1915,7 @@ async fn create_run(
         })
         .await?;
     let response = run.clone();
-    start_run_task(auth.clone(), auth.state.clone(), bot, run);
-    let _ = auth;
+    start_run_task(auth, access.state.clone(), bot, run);
     access
         .audit(
             "bot.run.create",
@@ -2206,7 +1946,7 @@ async fn session_detail(
                 .query_map(params![user_id, session_id], run_from_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for run in &mut runs {
-                run.tool_calls = load_tool_calls(conn, run.id)?;
+                run.fill_details(conn, user_id)?;
             }
             Ok((session, runs))
         })
@@ -2304,41 +2044,24 @@ async fn retry_run(
                 if !bot.enabled {
                     return Err(bad("bot_disabled", "Bot 已停用"));
                 }
-                let session_exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM bot_sessions WHERE id=?1 AND user_id=?2)",
-                    params![old.session_id, auth.user_id],
-                    |row| row.get(0),
-                )?;
-                if !session_exists {
-                    return Err(not_found());
+                let session = load_session(conn, auth.user_id, old.session_id)?
+                    .filter(|s| s.bot_id == bot.id).ok_or_else(not_found)?;
+                if session.summary == WEBHOOK_SESSION {
+                    return Err(bad("bot_session_automatic", "Webhook 专用会话不接受人工重试，请重新触发"));
                 }
                 check_run_limit(conn, auth.user_id, old.session_id)?;
-                let raw: (String, String, String) = conn.query_row(
-                    "SELECT tools_json, connection_ids_json, tool_params_json FROM bot_runs WHERE id=?1",
-                    [old.id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                let (accounts, raw): (String, String) = conn.query_row(
+                    "SELECT connection_ids_json, tool_params_json FROM bot_runs WHERE id=?1 AND user_id=?2",
+                    params![old.id, auth.user_id], |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
-                let tools = parse_string_list(&raw.0);
-                let params_map = parse_object(&raw.2);
-                let mut raw_params = BTreeMap::new();
-                for tool in &tools {
-                    if let Some(value) = params_map.get(tool) {
-                        raw_params.insert(tool.clone(), value.clone());
-                    }
+                if old.tools.iter().any(|id| id == "connections.list") && parse_i64_list(&accounts) != bot.connection_ids {
+                    return Err(bad("bot_connection_invalid", "连接范围已变更，请重新选择并发起运行"));
                 }
-                // Re-validate tool permissions and parameters against the current bot.
+                // A retry is a fresh request. It never carries forward permission to disclose history.
                 let selection = prepare_selection(
-                    &auth,
-                    &bot,
-                    Some(&tools),
-                    if old.skill_id.is_empty() {
-                        None
-                    } else {
-                        Some(old.skill_id.as_str())
-                    },
-                    &raw_params,
+                    &auth, &bot, Some(&old.tools), Some(&old.skill_id), old.has_event("runbook"),
+                    &serde_json::from_str(&raw).map_err(|_| bad("bot_tool_params_invalid", "原工具参数不可用，请重新发起"))?,
                 )?;
-                let _ = &raw.1;
                 let run = insert_run_row(
                     conn,
                     auth.user_id,
@@ -2355,7 +2078,7 @@ async fn retry_run(
         })
         .await?;
     let response = new_run.clone();
-    start_run_task(auth.clone(), auth.state.clone(), bot, new_run);
+    start_run_task(auth, access.state.clone(), bot, new_run);
     access
         .audit(
             "bot.run.retry",
@@ -2619,7 +2342,7 @@ async fn list_approvals(
                 let prompt: String = row.get(11)?;
                 let params_json: String = row.get(12)?;
                 let (preview, params) = if kind == "model_share" {
-                    (clip(&prompt, 600), None)
+                    (prompt, None)
                 } else {
                     (
                         String::new(),
@@ -2746,7 +2469,7 @@ enum ApprovalDecision {
         summary: String,
         params: Value,
         claimed_call_id: i64,
-        existing_done: bool,
+        next_index: usize,
     },
 }
 
@@ -2792,6 +2515,7 @@ fn invalidate_approval_tx(
         "UPDATE bot_approvals SET status='expired', decided_at=?1 WHERE id=?2 AND status='pending'",
         params![now, approval_id],
     )?;
+    conn.execute("UPDATE bot_tool_calls SET status='cancelled', finished_at=?1 WHERE run_id=?2 AND status='needs_approval'", params![now, run_id])?;
     let mut stale = load_run(conn, user_id, run_id)?.ok_or_else(not_found)?;
     stale.status = "needs_attention".into();
     stale.finished_at = Some(now);
@@ -2823,12 +2547,9 @@ fn decide_approval_tx(
 ) -> Result<(Run, ApprovalDecision), AppError> {
     let approval = load_approval(conn, user_id, approval_id)?.ok_or_else(not_found)?;
     let run = load_run(conn, user_id, approval.run_id)?.ok_or_else(not_found)?;
-    state
-        .bot_tasks
-        .lock()
-        .unwrap()
-        .insert(run.id, token.clone());
     if token.is_cancelled()
+        || approval.bot_id != run.bot_id
+        || run.approval_id != Some(approval.id)
         || approval.status != "pending"
         || approval.expires_at <= now
         || run.status != "waiting_approval"
@@ -2861,6 +2582,8 @@ fn decide_approval_tx(
         return Ok((reloaded, ApprovalDecision::Denied));
     }
 
+    require_run(access)?;
+    let bot = load_bot(conn, user_id, run.bot_id)?.ok_or_else(not_found)?;
     if approval.kind == "model_share" {
         let expected_hash = model_share_hash(
             &approval.runtime,
@@ -2869,10 +2592,11 @@ fn decide_approval_tx(
             approval.connection_revision,
             &approval.prompt,
         );
-        if expected_hash != approval.arguments_hash {
-            return Err(stale_approval());
-        }
-        if (approval.connection_revision.is_some() && !credential_valid)
+        if expected_hash != approval.arguments_hash
+            || !bot.enabled
+            || bot.runtime != approval.runtime
+            || bot.connection_id != approval.connection_id
+            || (approval.connection_revision.is_some() && !credential_valid)
             || (is_cli_runtime(&approval.runtime) && !access.allows("users.manage"))
         {
             invalidate_approval_tx(
@@ -2906,6 +2630,11 @@ fn decide_approval_tx(
             status: Some("approved".into()),
         });
         save_run(conn, &approved_run, None)?;
+        state
+            .bot_tasks
+            .lock()
+            .unwrap()
+            .insert(run.id, token.clone());
         let reloaded = load_run(conn, user_id, run.id)?.ok_or_else(not_found)?;
         return Ok((
             reloaded,
@@ -2919,13 +2648,17 @@ fn decide_approval_tx(
         ));
     }
 
-    let spec = tooling::find(&approval.tool_id).ok_or_else(|| bad("invalid_tool", "工具不存在"))?;
-    let params = Value::Object(parse_object(&approval.params_json));
-    let plan = tooling::plan_write(&approval.tool_id, &params)?;
-    if tool_arguments_hash(&plan, approval.bot_id, approval.run_id)? != approval.arguments_hash {
-        return Err(stale_approval());
-    }
-    if spec.classification == "read" || !tooling::available(access, &spec) {
+    if !bot.enabled
+        || !bot.tools.contains(&approval.tool_id)
+        || run.has_event("runbook")
+        || run.has_event("webhook")
+        || run.trigger_id.is_some()
+        || !tooling::find(&approval.tool_id).is_some_and(|spec| {
+            matches!(spec.classification.as_str(), "write" | "sensitive_write")
+                && spec.classification == approval.classification
+                && tooling::available(access, &spec)
+        })
+    {
         invalidate_approval_tx(
             conn,
             user_id,
@@ -2939,6 +2672,34 @@ fn decide_approval_tx(
         let reloaded = load_run(conn, user_id, run.id)?.ok_or_else(not_found)?;
         return Ok((reloaded, ApprovalDecision::Invalidated));
     }
+    let params: Value =
+        serde_json::from_str(&approval.params_json).map_err(|_| stale_approval())?;
+    let plan = tooling::plan_write(&approval.tool_id, &params)?;
+    if plan.params != params
+        || plan.resource != approval.destination
+        || plan.summary != approval.summary
+        || tool_arguments_hash(&plan, approval.bot_id, approval.run_id)? != approval.arguments_hash
+    {
+        return Err(stale_approval());
+    }
+    let claimed = run
+        .tool_calls
+        .last()
+        .filter(|call| {
+            call.status == "needs_approval"
+                && call.tool_id == plan.tool_id
+                && call.classification == plan.classification
+        })
+        .ok_or_else(stale_approval)?;
+    let next_index = run.tool_calls.len();
+    if run.tools.get(next_index - 1) != Some(&plan.tool_id)
+        || run.tool_calls[..next_index - 1]
+            .iter()
+            .zip(&run.tools)
+            .any(|(call, id)| call.tool_id != *id || call.status != "succeeded")
+    {
+        return Err(stale_approval());
+    }
     let rows = conn.execute(
         "UPDATE bot_approvals SET status='approved', decided_at=?1 WHERE id=?2 AND status='pending'",
         params![now, approval.id],
@@ -2946,26 +2707,25 @@ fn decide_approval_tx(
     if rows != 1 {
         return Err(stale_approval());
     }
-    let idem = format!("run:{}:{}", approval.run_id, plan.tool_id);
-    let existing_done: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bot_tool_calls
-         WHERE user_id=?1 AND idempotency_key=?2
-           AND status IN ('succeeded','failed','unknown'))",
-        params![user_id, idem],
-        |row| row.get(0),
+    // The existing schema has no in-flight tool status. Reserve as unknown, not
+    // pending or succeeded: a crash after dispatch must never look safe to replay.
+    let reserved = conn.execute(
+        "UPDATE bot_tool_calls SET status='unknown', arguments_hash=?1
+         WHERE id=?2 AND user_id=?3 AND run_id=?4 AND bot_id=?5 AND tool_id=?6
+           AND idempotency_key=?7 AND status='needs_approval'",
+        params![
+            approval.arguments_hash,
+            claimed.id,
+            user_id,
+            run.id,
+            bot.id,
+            plan.tool_id,
+            format!("run:{}:{}", run.id, plan.tool_id)
+        ],
     )?;
-    // Claim the unique idempotency row before any write can execute.
-    let claimed = claim_waiting_tool_call(
-        conn,
-        user_id,
-        &run,
-        &plan.tool_id,
-        plan.classification,
-        &idem,
-        &plan.summary,
-        now,
-    )
-    .map_err(|_| stale_approval())?;
+    if reserved != 1 {
+        return Err(stale_approval());
+    }
     let mut save_approved = run.clone();
     save_approved.status = "running".into();
     save_approved.approval_id = None;
@@ -2982,6 +2742,11 @@ fn decide_approval_tx(
         &format!("\n\n已批准执行：{}", plan.summary),
     );
     save_run(conn, &save_approved, None)?;
+    state
+        .bot_tasks
+        .lock()
+        .unwrap()
+        .insert(run.id, token.clone());
     let reloaded = load_run(conn, user_id, run.id)?.ok_or_else(not_found)?;
     Ok((
         reloaded,
@@ -2991,7 +2756,7 @@ fn decide_approval_tx(
             summary: plan.summary.clone(),
             params: plan.params.clone(),
             claimed_call_id: claimed.id,
-            existing_done,
+            next_index,
         },
     ))
 }
@@ -3002,7 +2767,6 @@ async fn decide_approval(
     approved: bool,
 ) -> Result<Json<ApiResponse<Run>>, AppError> {
     let approval_id = parse_id(raw_id)?;
-    let now = now_unix();
     let user_id = access.user_id;
     let db = access.state.db.clone();
     let state = access.state.clone();
@@ -3031,17 +2795,20 @@ async fn decide_approval(
             let state = state.clone();
             let token = token.clone();
             move |conn| {
-                decide_approval_tx(
-                    conn,
+                let tx = conn.unchecked_transaction()?;
+                let result = decide_approval_tx(
+                    &tx,
                     &access,
                     &state,
                     &token,
                     user_id,
                     approval_id,
                     approved,
-                    now,
+                    now_unix(),
                     credential_valid,
-                )
+                )?;
+                tx.commit()?;
+                Ok(result)
             }
         })
         .await;
@@ -3084,6 +2851,60 @@ async fn decide_approval(
         _ => {}
     }
 
+    let mut current = run.clone();
+    tokio::spawn(async move {
+        let run_id = current.id;
+        let bot_id = current.bot_id;
+        let context = async {
+            let access = hub::user_access(&state, user_id).await?;
+            require_run(&access)?;
+            if !access.allows("bots.approve") {
+                return Err(stale_approval());
+            }
+            let bot = state
+                .db
+                .with_conn(move |conn| load_bot(conn, user_id, bot_id))
+                .await?
+                .filter(|bot| bot.enabled)
+                .ok_or_else(not_found)?;
+            Ok::<_, AppError>((access, bot))
+        }
+        .await;
+        let (access, bot) = match context {
+            Ok(context) => context,
+            Err(error) => {
+                let failed = failed_run(&current, now_unix(), &error.public_message());
+                let save_token = token.clone();
+                let _ = state
+                    .db
+                    .with_conn(move |conn| {
+                        save_run_unless_cancelled(conn, &failed, failed.finished_at, &save_token)
+                    })
+                    .await;
+                finish_task(&state, run_id, &token);
+                return;
+            }
+        };
+        let result = resume_approved(&access, &state, &bot, &mut current, decision, &token).await;
+        handle_stage_result(&access, &state, &bot, current, result, &token).await;
+    });
+    access.audit("bot.approval.approve", &approval_id.to_string(), "success",
+        json!({"run_id": run.id, "kind": approval.kind, "tool_id": approval.tool_id, "runtime": approval.runtime})).await;
+    Ok(Json(ApiResponse { data: run }))
+}
+
+async fn resume_approved(
+    access: &Access,
+    state: &AppState,
+    bot: &Bot,
+    run: &mut Run,
+    decision: ApprovalDecision,
+    token: &Arc<CancelToken>,
+) -> Result<Stage, AppError> {
+    let run_id = run.id;
+    if token.is_cancelled() || !is_run_active(&state.db, run_id).await {
+        return Err(cancelled_error());
+    }
     match decision {
         ApprovalDecision::ModelShare {
             runtime,
@@ -3092,117 +2913,57 @@ async fn decide_approval(
             connection_id,
             revision,
         } => {
-            let run_id = run.id;
-            let state = state.clone();
-            let token = token.clone();
-            tokio::spawn(async move {
-                let result = crate::bot_runtime::summarize(
-                    &state.db,
-                    user_id,
-                    &runtime,
-                    connection_id,
-                    revision,
-                    &prompt,
-                )
-                .await;
-                if token.is_cancelled() {
-                    finish_task(&state, run_id);
-                    return;
-                }
-                let mut current = match state
-                    .db
-                    .with_conn(move |conn| load_run(conn, user_id, run_id))
-                    .await
-                {
-                    Ok(Some(run)) => run,
-                    _ => {
-                        finish_task(&state, run_id);
-                        return;
+            if bot.runtime != runtime
+                || bot.connection_id != connection_id
+                || (is_cli_runtime(&runtime) && !access.allows("users.manage"))
+                || destination != crate::bot_runtime::destination(&runtime)
+            {
+                return Err(stale_approval());
+            }
+            let result = crate::bot_runtime::summarize(
+                &state.db,
+                access.user_id,
+                &runtime,
+                connection_id,
+                revision,
+                &prompt,
+            )
+            .await;
+            if token.is_cancelled() {
+                return Err(cancelled_error());
+            }
+            match result {
+                Ok(summary) => {
+                    run.status = if run
+                        .tool_calls
+                        .iter()
+                        .any(|call| call.status != "succeeded" || call.alert == "critical")
+                    {
+                        "needs_attention"
+                    } else {
+                        "succeeded"
                     }
-                };
-                if token.is_cancelled() || !is_run_active(&state.db, run_id).await {
-                    finish_task(&state, run_id);
-                    return;
-                }
-                let bot = match state
-                    .db
-                    .with_conn(move |conn| load_bot(conn, user_id, current.bot_id))
-                    .await
-                {
-                    Ok(Some(bot)) => bot,
-                    _ => {
-                        current = failed_run(&current, now_unix(), "Bot 不存在");
-                        let save = current.clone();
-                        let token = token.clone();
-                        let db = state.db.clone();
-                        let _ = db
-                            .with_conn(move |conn| {
-                                save_run_unless_cancelled(conn, &save, save.finished_at, &token)
-                            })
-                            .await;
-                        finish_task(&state, run_id);
-                        return;
+                    .into();
+                    append_output(run, &format!("\n\n模型摘要：\n{}", clip(&summary, 8000)));
+                    push_event(run, "summary", &format!("摘要已生成：{destination}"));
+                    if store_run_memory(&state.db, bot, run, access.user_id).await? {
+                        push_event(run, "memory", "已记录本次运行摘要记忆");
                     }
-                };
-                match result {
-                    Ok(summary) => {
-                        current.status = "succeeded".into();
-                        current.finished_at = Some(now_unix());
-                        append_output(
-                            &mut current,
-                            &format!("\n\n模型摘要：\n{}", clip(&summary, 8000)),
-                        );
-                        push_event(
-                            &mut current,
-                            "summary",
-                            &format!("摘要已生成：{destination}"),
-                        );
-                        if let Ok(true) = store_run_memory(&state.db, &bot, &current, user_id).await
-                        {
-                            push_event(&mut current, "memory", "已记录本次运行摘要记忆");
+                }
+                Err(error) => {
+                    run.status =
+                        if matches!(error.code(), "bot_summary_timeout" | "bot_summary_failed") {
+                            "needs_attention"
+                        } else {
+                            "failed"
                         }
-                    }
-                    Err(error) => {
-                        let message = error.public_message();
-                        let status =
-                            if matches!(error.code(), "bot_summary_timeout" | "bot_summary_failed")
-                            {
-                                "needs_attention"
-                            } else {
-                                "failed"
-                            };
-                        current.status = status.into();
-                        current.finished_at = Some(now_unix());
-                        append_output(
-                            &mut current,
-                            &format!("\n\n摘要生成失败：{}", clip(&message, 400)),
-                        );
-                        push_event(&mut current, "error", &message);
-                    }
+                        .into();
+                    let message = error.public_message();
+                    append_output(run, &format!("\n\n摘要生成失败：{}", clip(&message, 400)));
+                    push_event(run, "error", &message);
                 }
-                let save = current.clone();
-                let token = token.clone();
-                let db = state.db.clone();
-                let saved = db
-                    .with_conn(move |conn| {
-                        save_run_unless_cancelled(conn, &save, save.finished_at, &token)
-                    })
-                    .await
-                    .unwrap_or(false);
-                if saved {
-                    after_run_finished(&state, &bot, &current).await;
-                }
-                finish_task(&state, run_id);
-            });
-            access
-                .audit(
-                    "bot.approval.approve",
-                    &approval_id.to_string(),
-                    "success",
-                    json!({"run_id": run.id, "kind": "model_share", "runtime": approval.runtime}),
-                )
-                .await;
-            Ok(Json(ApiResponse { data: run }))
+            }
+            Ok(Stage::Done)
         }
         ApprovalDecision::ToolCall {
             bot_id,
@@ -3210,246 +2971,82 @@ async fn decide_approval(
             summary,
             params,
             claimed_call_id,
-            existing_done,
+            next_index,
         } => {
-            let run_id = run.id;
-            let state = state.clone();
-            let token = token.clone();
-            tokio::spawn(async move {
-                let access = match hub::user_access(&state, user_id).await {
-                    Ok(access) => access,
-                    Err(error) => {
-                        let message = error.public_message();
-                        let current = state
-                            .db
-                            .with_conn(move |conn| load_run(conn, user_id, run_id))
-                            .await
-                            .ok()
-                            .flatten();
-                        if let Some(current) = current {
-                            let bot = state
-                                .db
-                                .with_conn(move |conn| load_bot(conn, user_id, current.bot_id))
-                                .await
-                                .ok()
-                                .flatten();
-                            let failed = failed_run(&current, now_unix(), &message);
-                            let save = failed.clone();
-                            let token = token.clone();
-                            let db = state.db.clone();
-                            let _ = db
-                                .with_conn(move |conn| {
-                                    save_run_unless_cancelled(conn, &save, save.finished_at, &token)
-                                })
-                                .await;
-                            if let Some(bot) = bot {
-                                after_run_finished(&state, &bot, &failed).await;
-                            }
-                        }
-                        finish_task(&state, run_id);
-                        return;
-                    }
-                };
-                let mut current = match state
-                    .db
-                    .with_conn(move |conn| load_run(conn, user_id, run_id))
-                    .await
-                {
-                    Ok(Some(run)) => run,
-                    _ => {
-                        finish_task(&state, run_id);
-                        return;
-                    }
-                };
-                if token.is_cancelled() || !is_run_active(&state.db, run_id).await {
-                    finish_task(&state, run_id);
-                    return;
-                }
-                let bot = match state
-                    .db
-                    .with_conn(move |conn| load_bot(conn, user_id, bot_id))
-                    .await
-                {
-                    Ok(Some(bot)) => bot,
-                    _ => {
-                        let failed = failed_run(&current, now_unix(), "Bot 不存在");
-                        let save = failed.clone();
-                        let token = token.clone();
-                        let db = state.db.clone();
-                        let _ = db
-                            .with_conn(move |conn| {
-                                save_run_unless_cancelled(conn, &save, save.finished_at, &token)
-                            })
-                            .await;
-                        finish_task(&state, run_id);
-                        return;
-                    }
-                };
-                let outcome = if existing_done {
-                    None
+            if bot_id != bot.id
+                || !bot.tools.contains(&tool_id)
+                || !tooling::find(&tool_id).is_some_and(|s| tooling::available(access, &s))
+            {
+                return Err(stale_approval());
+            }
+            let outcome = tooling::execute_write(access, state, &tool_id, &params)
+                .await
+                .unwrap_or_else(|error| ToolOutcome {
+                    status: "failed",
+                    summary: error.public_message(),
+                    evidence: Vec::new(),
+                    alert: Some("critical".into()),
+                });
+            let status = match outcome.status {
+                "succeeded" | "failed" | "unknown" => outcome.status,
+                _ => "unknown",
+            };
+            let alert = alert_from_outcome(&outcome);
+            let finished = now_unix();
+            let outcome = state
+                .db
+                .with_conn(move |conn| {
+                    update_tool_call(
+                        conn,
+                        claimed_call_id,
+                        status,
+                        &outcome.summary,
+                        alert,
+                        &outcome.evidence,
+                        finished,
+                    )?;
+                    Ok(outcome)
+                })
+                .await?;
+            if token.is_cancelled() {
+                return Err(cancelled_error());
+            }
+            let call = run
+                .tool_calls
+                .last_mut()
+                .filter(|call| call.id == claimed_call_id)
+                .ok_or_else(stale_approval)?;
+            call.status = status.into();
+            call.summary = clip(&outcome.summary, 1000);
+            call.alert = alert.into();
+            call.evidence = outcome.evidence;
+            call.finished_at = Some(finished);
+            push_tool_event(run, &tool_id, &outcome.summary, status);
+            append_output(
+                run,
+                &format!(
+                    "第 {next_index}/{} 步 · {summary}：{status}｜{}",
+                    run.tools.len(),
+                    clip(&outcome.summary, 400)
+                ),
+            );
+            if status != "succeeded" {
+                run.status = if status == "unknown" {
+                    "needs_attention"
                 } else {
-                    if token.is_cancelled() {
-                        finish_task(&state, run_id);
-                        return;
-                    }
-                    Some(
-                        tooling::execute_write(&access, &state, &tool_id, &params)
-                            .await
-                            .unwrap_or_else(|error| ToolOutcome {
-                                status: "failed",
-                                summary: error.public_message(),
-                                evidence: Vec::new(),
-                                alert: Some("critical".into()),
-                            }),
-                    )
-                };
-                if token.is_cancelled() {
-                    finish_task(&state, run_id);
-                    return;
+                    "failed"
                 }
-                if let Some(outcome) = outcome {
-                    let now_done = now_unix();
-                    let alert = alert_from_outcome(&outcome);
-                    let outcome_status = match outcome.status {
-                        "succeeded" | "failed" | "unknown" => outcome.status,
-                        _ => "failed",
-                    };
-                    let db = state.db.clone();
-                    let token_check = token.clone();
-                    let saved_call = db
-                        .with_conn({
-                            let outcome = outcome.clone();
-                            let outcome_status = outcome_status.to_string();
-                            let alert = alert.to_string();
-                            move |conn| -> Result<bool, AppError> {
-                                if token_check.is_cancelled() || !run_is_active(conn, run_id)? {
-                                    return Ok(false);
-                                }
-                                update_tool_call(
-                                    conn,
-                                    claimed_call_id,
-                                    &outcome_status,
-                                    &outcome.summary,
-                                    &alert,
-                                    &outcome.evidence,
-                                    now_done,
-                                )?;
-                                Ok(true)
-                            }
-                        })
-                        .await
-                        .unwrap_or(false);
-                    if !saved_call {
-                        finish_task(&state, run_id);
-                        return;
-                    }
-                    if let Some(call) = current
-                        .tool_calls
-                        .iter_mut()
-                        .find(|call| call.id == claimed_call_id)
-                    {
-                        call.status = outcome_status.to_string();
-                        call.summary = clip(&outcome.summary, 1000);
-                        call.alert = alert.to_string();
-                        call.evidence = outcome.evidence.clone();
-                        call.finished_at = Some(now_done);
-                    }
-                    push_tool_event(&mut current, &tool_id, &outcome.summary, outcome_status);
-                    append_output(
-                        &mut current,
-                        &format!(
-                            "\n工具「{summary}」执行结果：{outcome_status}｜{}",
-                            clip(&outcome.summary, 400)
-                        ),
-                    );
-                    if outcome_status != "succeeded" {
-                        current.status = if outcome_status == "unknown" {
-                            "needs_attention".into()
-                        } else {
-                            "failed".into()
-                        };
-                        current.finished_at = Some(now_unix());
-                        let save = current.clone();
-                        let token = token.clone();
-                        let db = state.db.clone();
-                        let saved = db
-                            .with_conn(move |conn| {
-                                save_run_unless_cancelled(conn, &save, save.finished_at, &token)
-                            })
-                            .await
-                            .unwrap_or(false);
-                        if saved {
-                            after_run_finished(&state, &bot, &current).await;
-                        }
-                        finish_task(&state, run_id);
-                        return;
-                    }
-                } else {
-                    push_event(
-                        &mut current,
-                        "step",
-                        &format!("{}：此前已执行（幂等键已匹配）", tool_id),
-                    );
-                    append_output(&mut current, "\n\n该工具此前已执行，跳过重复执行。");
-                }
-                let tools = state
-                    .db
-                    .with_conn({
-                        let state_user = user_id;
-                        move |conn| -> Result<Vec<String>, AppError> {
-                            let raw: String = conn.query_row(
-                                "SELECT tools_json FROM bot_runs WHERE id=?1 AND user_id=?2",
-                                params![run_id, state_user],
-                                |row| row.get(0),
-                            )?;
-                            Ok(parse_string_list(&raw))
-                        }
-                    })
-                    .await
-                    .unwrap_or_default();
-                let next_index = tools
-                    .iter()
-                    .position(|item| item == &tool_id)
-                    .map(|index| index + 1)
-                    .unwrap_or(tools.len());
-                let result =
-                    execute_run(&access, &state, &bot, &mut current, next_index, &token).await;
-                handle_stage_result(&access, &state, &bot, current, result, &token).await;
-            });
-            access
-                .audit(
-                    "bot.approval.approve",
-                    &approval_id.to_string(),
-                    "success",
-                    json!({"run_id": run.id, "kind": "tool_call", "tool_id": approval.tool_id}),
-                )
-                .await;
-            Ok(Json(ApiResponse { data: run }))
+                .into();
+                append_output(
+                    run,
+                    "写入未确认成功，后续步骤已停止。请先核实实际状态，避免重复操作。",
+                );
+                return Ok(Stage::Done);
+            }
+            execute_run(access, state, bot, run, next_index, token).await
         }
         ApprovalDecision::Denied | ApprovalDecision::Invalidated => unreachable!(),
     }
-}
-
-async fn mark_approval_run_failure(state: &AppState, user_id: i64, run_id: i64, message: &str) {
-    let db = state.db.clone();
-    let token = state
-        .bot_tasks
-        .lock()
-        .unwrap()
-        .get(&run_id)
-        .cloned()
-        .unwrap_or_else(|| Arc::new(CancelToken::default()));
-    let message = clip(message, 400);
-    let _ = db
-        .with_conn(move |conn| -> Result<(), AppError> {
-            let Some(run) = load_run(conn, user_id, run_id)? else {
-                return Ok(());
-            };
-            let failed = failed_run(&run, now_unix(), &message);
-            save_run_unless_cancelled(conn, &failed, failed.finished_at, &token)?;
-            Ok(())
-        })
-        .await;
 }
 
 /// Mark expired approvals and their waiting runs as `needs_attention`.
@@ -3473,13 +3070,15 @@ pub(crate) async fn expire_approvals(db: &Db) -> Result<(), AppError> {
         .await?;
     for (approval_id, run_id, user_id, kind) in expired {
         db.with_conn(move |conn| -> Result<(), AppError> {
-            conn.execute(
+            let changed = conn.execute(
                 "UPDATE bot_approvals SET status='expired', decided_at=?1
-                 WHERE id=?2 AND status='pending'",
+                 WHERE id=?2 AND status='pending' AND expires_at <= ?1",
                 params![now, approval_id],
             )?;
-            if let Some(mut run) = load_run(conn, user_id, run_id)?
+            if changed == 1
+                && let Some(mut run) = load_run(conn, user_id, run_id)?
                 && run.status == "waiting_approval"
+                && run.approval_id == Some(approval_id)
             {
                 run.status = "needs_attention".into();
                 run.finished_at = Some(now);
@@ -3523,7 +3122,7 @@ pub(crate) async fn expire_approvals(db: &Db) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Start an automated run (interval or health trigger). Reuses one session
+/// Start an automated run (interval, health or webhook). Reuses one session
 /// per trigger, skips when an active run exists and only executes read tools.
 pub(crate) async fn start_triggered_run(
     state: &AppState,
@@ -3535,10 +3134,12 @@ pub(crate) async fn start_triggered_run(
 ) -> Result<Option<Run>, AppError> {
     let trigger_kind = match trigger_kind {
         "manual" | "schedule" | "health" => trigger_kind,
-        _ => "schedule",
+        "webhook" if trigger_id.is_none() => trigger_kind,
+        _ => return Err(bad("bot_trigger_invalid", "触发方式无效")),
     }
     .to_string();
     let access = hub::user_access(state, user_id).await?;
+    require_run(&access)?;
     let db = state.db.clone();
     let task = task.to_string();
     // Session reuse, active-run check and insertion share one DB lock so
@@ -3548,12 +3149,17 @@ pub(crate) async fn start_triggered_run(
             let access = access.clone();
             move |conn| -> Result<Option<(Run, Bot)>, AppError> {
                 let bot = load_bot(conn, user_id, bot_id)?.ok_or_else(not_found)?;
-                if !bot.enabled {
+                        if !bot.enabled {
                     return Err(bad("bot_disabled", "Bot 已停用"));
                 }
                 if is_cli_runtime(&bot.runtime) && !access.allows("users.manage") {
                     return Err(bad("bot_runtime_invalid", "当前账号不可使用此运行方式"));
                 }
+                let tools: Vec<_> = tooling::catalog().into_iter()
+                    .filter(|s| s.classification == "read" && bot.tools.contains(&s.id) && tooling::available(&access, s))
+                    .map(|s| s.id).collect();
+                if tools.is_empty() { return Ok(None); }
+                let selection = PreparedSelection { tools, params: Map::new(), skill_id: String::new(), runbook: false, history_count: 0, share_history: false };
                 let (session_id, trigger_name) = match trigger_id {
                     Some(tid) => {
                         let row: Option<(Option<i64>, String)> = conn
@@ -3570,8 +3176,8 @@ pub(crate) async fn start_triggered_run(
                             Some(id)
                                 if conn
                                     .query_row(
-                                        "SELECT EXISTS(SELECT 1 FROM bot_sessions WHERE id=?1 AND user_id=?2)",
-                                        params![id, user_id],
+                                        "SELECT EXISTS(SELECT 1 FROM bot_sessions WHERE id=?1 AND user_id=?2 AND bot_id=?3 AND summary<>?4)",
+                                        params![id, user_id, bot_id, WEBHOOK_SESSION],
                                         |row| row.get::<_, bool>(0),
                                     )? =>
                             {
@@ -3589,6 +3195,7 @@ pub(crate) async fn start_triggered_run(
                         };
                         (session_id, name)
                     }
+                    None if trigger_kind == "webhook" => (plan::webhook_session(conn, user_id, bot_id)?, "Webhook".into()),
                     None => {
                         let title = clip("自动巡检 · 自动巡检", MAX_TITLE);
                         (insert_session(conn, bot_id, user_id, &title)?, "自动巡检".to_string())
@@ -3603,25 +3210,9 @@ pub(crate) async fn start_triggered_run(
                 if active {
                     return Ok(None);
                 }
-                // Automated runs execute only read tools; write tools always require an
-                // interactive, parameter-specific approval from the owner.
-                let selection = PreparedSelection {
-                    tools: tooling::catalog()
-                        .iter()
-                        .filter(|spec| {
-                            spec.classification == "read"
-                                && bot.tools.iter().any(|id| id == &spec.id)
-                                && tooling::available(&access, spec)
-                        })
-                        .map(|spec| spec.id.clone())
-                        .collect(),
-                    params: Map::new(),
-                    skill_id: String::new(),
-                };
-                if selection.tools.is_empty() {
-                    return Ok(None);
-                }
-                let content = if task.trim().is_empty() {
+                let content = if trigger_kind == "webhook" {
+                    clip(&format!("Webhook 自动巡检：{}", task.trim()), MAX_MESSAGE)
+                } else if task.trim().is_empty() {
                     format!("自动巡检：{trigger_name}")
                 } else {
                     clip(task.trim(), MAX_MESSAGE)
@@ -3788,7 +3379,7 @@ mod tests {
             "POST",
             "/bots",
             SESSION_A,
-            r#"{"name":"越权","tools":["mail.send"]}"#,
+            r#"{"name":"越权","tools":["mail.delete"]}"#,
             400,
         )
         .await;
@@ -3807,7 +3398,14 @@ mod tests {
 
         let list_b = request_json(addr, "GET", "/bots", SESSION_B, "", 200).await;
         assert_eq!(list_b["data"]["items"].as_array().unwrap().len(), 0);
-        assert!(list_b["data"]["skills"].as_array().unwrap().len() >= 6);
+        let send = list_b["data"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["id"] == "mail.send")
+            .unwrap();
+        assert_eq!(send["classification"], "sensitive_write");
+        assert_eq!(send["approval"], "always");
         let tool = list_b["data"]["tools"]
             .as_array()
             .unwrap()
@@ -4165,6 +3763,313 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_is_scoped_frozen_and_shared_only_by_explicit_opt_in() {
+        let (state, addr, dir) = spawn_app("history-review").await;
+        let bot = create_bot(addr, r#"{"name":"分轮","tools":["system.health.read"]}"#).await;
+        let session = create_session(addr, bot).await;
+        let other = create_session(addr, bot).await;
+        let (uid, mut model_bot) = state.db.with_conn(move |conn| {
+            let uid: i64 = conn.query_row("SELECT user_id FROM bots WHERE id=?1", [bot], |r| r.get(0))?;
+            for (sid, task, result) in [(session,"oldest","outside-limit"), (session,"task-a","history-a"), (session,"task-b","history-b"), (other,"other-session","not-for-sharing")] {
+                conn.execute("INSERT INTO bot_runs(user_id, bot_id, session_id, status, runtime, content, output, created_at, finished_at)
+                    VALUES (?1,?2,?3,'succeeded','local',?4,?5,1,2)", params![uid,bot,sid,task,result])?;
+            }
+            conn.execute("INSERT INTO bot_memory(user_id,bot_id,kind,content,source_run_id,pinned,created_at,updated_at)
+                VALUES (?1,?2,'summary','orphaned-auto-summary',100,1,1,1)", params![uid,bot])?;
+            Ok((uid, load_bot(conn, uid, bot)?.unwrap()))
+        }).await.unwrap();
+        let access = hub::user_access(&state, uid).await.unwrap();
+        // Prepare CLI approvals without granting them or invoking an external provider.
+        model_bot.runtime = "omp".into();
+        model_bot.instructions = "指令".repeat(350);
+        for share in [false, true] {
+            let mut selection =
+                prepare_selection(&access, &model_bot, None, None, false, &BTreeMap::new())
+                    .unwrap();
+            selection.set_history(&model_bot, 2, share).unwrap();
+            let bot = model_bot.clone();
+            let mut run = state
+                .db
+                .with_conn(move |conn| {
+                    insert_run_row(
+                        conn,
+                        uid,
+                        &bot,
+                        session,
+                        "新任务",
+                        &selection,
+                        "manual",
+                        None,
+                        None,
+                    )
+                })
+                .await
+                .unwrap();
+            let excerpts: Vec<_> = run
+                .events
+                .iter()
+                .filter(|event| event.kind == "session_context")
+                .collect();
+            assert_eq!(excerpts.len(), 2);
+            assert!(excerpts[0].detail.contains("history-a"));
+            assert!(excerpts[1].detail.contains("history-b"));
+            let token = Arc::new(CancelToken::default());
+            run.output = "本轮报告".into();
+            assert_eq!(
+                complete_tools_stage(&access, &state, &model_bot, &mut run, &token)
+                    .await
+                    .unwrap(),
+                Stage::Waiting
+            );
+            let listing =
+                request_json(addr, "GET", "/approvals?status=pending", SESSION_A, "", 200).await;
+            let preview = listing["data"]["items"][0]["preview"].as_str().unwrap();
+            assert!(preview.contains(&model_bot.instructions));
+            assert_eq!(preview.contains("history-a"), share);
+            assert_eq!(preview.contains("history-b"), share);
+            assert!(!preview.contains("not-for-sharing"));
+            assert!(!preview.contains("orphaned-auto-summary"));
+            assert!(!preview.contains("outside-limit"));
+            let detail = request_json(
+                addr,
+                "GET",
+                &format!("/bot-runs/{}", run.id),
+                SESSION_A,
+                "",
+                200,
+            )
+            .await;
+            assert_eq!(detail["data"]["approval"]["prompt"], preview);
+            assert!(
+                !detail["data"]["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("history-")
+            );
+            request_json(
+                addr,
+                "POST",
+                &format!("/approvals/{}/deny", run.approval_id.unwrap()),
+                SESSION_A,
+                "{}",
+                200,
+            )
+            .await;
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Exercise the real atomic decision without dispatching a host service or backup.
+    async fn claim_only(access: Access, approval_id: i64, approved: bool) -> Result<Run, AppError> {
+        let db = access.state.db.clone();
+        db.with_conn(move |conn| {
+            let token = Arc::new(CancelToken::default());
+            let tx = conn.unchecked_transaction()?;
+            let (run, _) = decide_approval_tx(
+                &tx,
+                &access,
+                &access.state,
+                &token,
+                access.user_id,
+                approval_id,
+                approved,
+                now_unix(),
+                true,
+            )?;
+            tx.commit()?;
+            Ok(run)
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn consecutive_writes_pause_for_distinct_exact_approvals() {
+        let (state, addr, dir) = spawn_app("two-writes").await;
+        let bot = create_bot(
+            addr,
+            r#"{"name":"双审批","tools":["service.restart","backup.create"]}"#,
+        )
+        .await;
+        let session = create_session(addr, bot).await;
+        let response = request_json(addr, "POST", &format!("/bot-sessions/{session}/messages"), SESSION_A,
+            r#"{"content":"维护","tools":["backup.create","service.restart"],"tool_params":{"backup.create":{"kind":"system","name":"planned"},"service.restart":{"unit":"nginx.service"}}}"#, 200).await;
+        let id = response["data"]["id"].as_i64().unwrap();
+        let waiting = wait_run(addr, id, &["waiting_approval", "failed"]).await;
+        assert_eq!(waiting["data"]["approval"]["tool_id"], "backup.create");
+        let first = waiting["data"]["approval_id"].as_i64().unwrap();
+        let uid = run_owner(&state, id).await.unwrap();
+        let access = hub::user_access(&state, uid).await.unwrap();
+        let claimed = claim_only(access.clone(), first, true).await.unwrap();
+        let call_id = claimed.tool_calls[0].id;
+        let (bot, mut current) = state
+            .db
+            .with_conn(move |conn| {
+                update_tool_call(
+                    conn,
+                    call_id,
+                    "succeeded",
+                    "备份已完成",
+                    "ok",
+                    &[],
+                    now_unix(),
+                )?;
+                Ok((
+                    load_bot(conn, uid, bot)?.unwrap(),
+                    load_run(conn, uid, id)?.unwrap(),
+                ))
+            })
+            .await
+            .unwrap();
+        let token = Arc::new(CancelToken::default());
+        let next = current.tool_calls.len();
+        assert_eq!(
+            execute_run(&access, &state, &bot, &mut current, next, &token)
+                .await
+                .unwrap(),
+            Stage::Waiting
+        );
+        let second = current.approval_id.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            claim_only(access.clone(), first, true)
+                .await
+                .unwrap_err()
+                .code(),
+            "approval_stale"
+        );
+        let waiting =
+            request_json(addr, "GET", &format!("/bot-runs/{id}"), SESSION_A, "", 200).await;
+        assert_eq!(waiting["data"]["approval"]["tool_id"], "service.restart");
+        assert_eq!(
+            waiting["data"]["approval"]["params"],
+            r#"{"unit":"nginx.service"}"#
+        );
+        let denied = claim_only(access, second, false).await.unwrap();
+        assert_eq!(denied.tool_calls[0].status, "succeeded");
+        assert_eq!(denied.tool_calls[1].status, "denied");
+        assert_eq!(denied.status, "cancelled");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn runbook_rejects_partial_reordered_and_ungranted_steps() {
+        let (_state, addr, dir) = spawn_app("runbook").await;
+        let ordered = tooling::skills()
+            .into_iter()
+            .find(|s| s.id == "service_triage")
+            .unwrap()
+            .default_tools;
+        let bot = create_bot(addr, &json!({"name":"固定步骤","skills":["service_triage","backup_review","full_inspection"],"tools":ordered}).to_string()).await;
+        let session = create_session(addr, bot).await;
+        let path = format!("/bot-sessions/{session}/messages");
+        for body in [
+            r#"{"content":"部分","skill":"service_triage","runbook":true,"tools":["services.list"]}"#,
+            &json!({"content":"乱序","skill":"service_triage","runbook":true,"tools":ordered.iter().rev().collect::<Vec<_>>()}).to_string(),
+            r#"{"content":"缺少授权","skill":"backup_review","runbook":true}"#,
+            r#"{"content":"缺少授权","skill":"full_inspection","runbook":true}"#,
+            r#"{"content":"未知技能","skill":"other","tools":["metrics.read"]}"#,
+            r#"{"content":"重复","tools":["metrics.read","metrics.read"]}"#,
+            r#"{"content":"不允许分享","share_history":true}"#,
+            r#"{"content":"超限","history_count":4}"#,
+        ] {
+            request_json(addr, "POST", &path, SESSION_A, body, 400).await;
+        }
+        let history = request_json(
+            addr,
+            "GET",
+            &format!("/bot-sessions/{session}"),
+            SESSION_A,
+            "",
+            200,
+        )
+        .await;
+        assert_eq!(history["data"]["runs"], json!([]));
+        let response = request_json(
+            addr,
+            "POST",
+            &path,
+            SESSION_A,
+            r#"{"content":"诊断","skill":"service_triage","runbook":true}"#,
+            200,
+        )
+        .await;
+        assert_eq!(response["data"]["tools"], json!(ordered));
+        let id = response["data"]["id"].as_i64().unwrap();
+        let finished = wait_run(addr, id, &["succeeded", "needs_attention"]).await;
+        let calls = finished["data"]["tool_calls"].as_array().unwrap();
+        assert!(!calls.is_empty());
+        for (index, call) in calls.iter().enumerate() {
+            assert_eq!(call["tool_id"], response["data"]["tools"][index]);
+            if call["status"] != "succeeded"
+                || matches!(call["alert"].as_str(), Some("critical" | "unknown"))
+            {
+                assert_eq!(finished["data"]["status"], "needs_attention");
+                assert_eq!(calls.len(), index + 1);
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn webhook_rechecks_current_role_and_uses_a_dedicated_read_only_session() {
+        let (state, addr, dir) = spawn_app("webhook").await;
+        let bot = create_bot(
+            addr,
+            r#"{"name":"入口","tools":["system.health.read","service.restart"]}"#,
+        )
+        .await;
+        let manual = create_session(addr, bot).await;
+        let uid: i64 = state
+            .db
+            .with_conn(move |conn| {
+                Ok(
+                    conn.query_row("SELECT user_id FROM bots WHERE id=?1", [bot], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .await
+            .unwrap();
+        let first = start_triggered_run(&state, uid, bot, None, "webhook", "健康巡检")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.tools, ["system.health.read"]);
+        assert_eq!(first.trigger, "manual");
+        assert!(first.has_event("webhook"));
+        assert_ne!(first.session_id, manual);
+        wait_run(addr, first.id, &["succeeded", "needs_attention"]).await;
+        request_json(
+            addr,
+            "POST",
+            &format!("/bot-sessions/{}/messages", first.session_id),
+            SESSION_A,
+            r#"{"content":"人工","tools":["system.health.read"]}"#,
+            400,
+        )
+        .await;
+        let second = start_triggered_run(&state, uid, bot, None, "webhook", "巡检")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.session_id, first.session_id);
+        wait_run(addr, second.id, &["succeeded", "needs_attention"]).await;
+        state
+            .db
+            .with_conn(move |conn| {
+                conn.execute("UPDATE users SET role='viewer' WHERE id=?1", [uid])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let denied = start_triggered_run(&state, uid, bot, None, "webhook", "巡检")
+            .await
+            .unwrap_err();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn concurrent_approval_decisions_reject_second_write() {
         let (state, addr, dir) = spawn_app("concurrent-approval").await;
         let bot_id = create_bot(addr, r#"{"name":"并发审批","tools":["service.restart"]}"#).await;
@@ -4176,10 +4081,9 @@ mod tests {
             let user_id = run_owner(&state, run_id).await.unwrap();
             let access = hub::user_access(&state, user_id).await.unwrap();
             let other = access.clone();
-            let raw = approval_id.to_string();
             let (first, second) = tokio::join!(
-                decide_approval(access, &raw, true),
-                decide_approval(other, &raw, other_approved),
+                claim_only(access, approval_id, true),
+                claim_only(other, approval_id, other_approved),
             );
             assert_eq!(
                 usize::from(first.is_ok()) + usize::from(second.is_ok()),
@@ -4230,14 +4134,37 @@ mod tests {
         let user_id = run_owner(&state, run_id).await.unwrap();
         let access = hub::user_access(&state, user_id).await.unwrap();
         let cancel_access = access.clone();
-        let raw = approval_id.to_string();
         let (approve_result, cancel_result) = tokio::join!(
-            decide_approval(access, &raw, true),
+            claim_only(access, approval_id, true),
             cancel_run(cancel_access, AxumPath(run_id.to_string())),
         );
-        assert!(approve_result.is_ok() || approve_result.unwrap_err().code() == "approval_stale");
         assert!(cancel_result.is_ok());
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        match approve_result {
+            Ok(mut approved) => {
+                let token = state
+                    .bot_tasks
+                    .lock()
+                    .unwrap()
+                    .get(&run_id)
+                    .cloned()
+                    .unwrap();
+                assert!(token.is_cancelled());
+                approved.status = "succeeded".into();
+                assert!(
+                    !state
+                        .db
+                        .with_conn(move |conn| save_run_unless_cancelled(
+                            conn,
+                            &approved,
+                            Some(now_unix()),
+                            &token
+                        ))
+                        .await
+                        .unwrap()
+                );
+            }
+            Err(error) => assert_eq!(error.code(), "approval_stale"),
+        }
         let detail = request_json(
             addr,
             "GET",
@@ -4319,6 +4246,7 @@ mod tests {
                         &bot,
                         Some(&["service.restart".to_string()]),
                         None,
+                        false,
                         &raw_params,
                     )?;
                     let run = insert_run_row(
@@ -4382,6 +4310,8 @@ mod tests {
             approval_id: None,
             events: Vec::new(),
             tool_calls: Vec::new(),
+            tools: Vec::new(),
+            approval: None,
         };
         append_report_footer(&mut run);
         let prompt = build_model_prompt(&run, "每日巡检会话", &["已知偏好".into()], "角色指令");
@@ -4389,7 +4319,7 @@ mod tests {
         assert!(prompt.contains("巡检结果：共 0 项工具"));
         assert!(prompt.contains(run.output.trim()));
         assert!(prompt.contains("角色与指令：\n角色指令"));
-        assert!(prompt.contains("已知记忆（用户维护与历史摘要）：\n- 已知偏好"));
+        assert!(prompt.contains("已知记忆（用户手动维护）：\n- 已知偏好"));
         let hash = model_share_hash(
             "omp",
             &crate::bot_runtime::destination("omp"),

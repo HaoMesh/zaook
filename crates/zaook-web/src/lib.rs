@@ -11,6 +11,7 @@ mod auth_pages;
 mod backup_ui;
 mod bot_ui;
 mod certificate_ui;
+mod channels_ui;
 mod command_ui;
 mod connections_ui;
 mod connectors_ui;
@@ -18,6 +19,7 @@ mod cron_ui;
 mod database_ui;
 mod desktop_ui;
 mod docker_ui;
+mod events_ui;
 mod files_ui;
 mod firewall_ui;
 mod ftp_ui;
@@ -33,6 +35,7 @@ mod ops_ui;
 mod pages;
 mod process_ui;
 mod rbac_ui;
+mod resources_ui;
 mod sidebar_ui;
 mod ssh_ui;
 mod syslog_ui;
@@ -700,6 +703,9 @@ pub enum Page {
     Overview,
     Monitor,
     HealthCenter,
+    Resources,
+    Events,
+    Channels,
     Connections,
     Bots,
     Approvals,
@@ -741,6 +747,9 @@ impl Page {
             Self::Overview => "overview",
             Self::Monitor => "monitor",
             Self::HealthCenter => "health-center",
+            Self::Resources => "resources",
+            Self::Events => "events",
+            Self::Channels => "channels",
             Self::Connections => "connections",
             Self::Bots => "bots",
             Self::Approvals => "approvals",
@@ -783,6 +792,9 @@ impl Page {
             Self::Overview
                 | Self::Monitor
                 | Self::HealthCenter
+                | Self::Resources
+                | Self::Events
+                | Self::Channels
                 | Self::Connections
                 | Self::Bots
                 | Self::Approvals
@@ -802,6 +814,9 @@ impl Page {
         match frag {
             "monitor" => Self::Monitor,
             "health-center" => Self::HealthCenter,
+            "resources" => Self::Resources,
+            "events" => Self::Events,
+            "channels" => Self::Channels,
             "connections" => Self::Connections,
             "bots" => Self::Bots,
             "approvals" => Self::Approvals,
@@ -852,6 +867,9 @@ impl Page {
             Self::Overview => "pages.overview.title",
             Self::Monitor => "pages.monitor.title",
             Self::HealthCenter
+            | Self::Resources
+            | Self::Events
+            | Self::Channels
             | Self::Connections
             | Self::Bots
             | Self::Approvals
@@ -893,6 +911,9 @@ impl Page {
             Self::Overview => "pages.overview.subtitle",
             Self::Monitor => "pages.monitor.subtitle",
             Self::HealthCenter => "pages.health_center.subtitle",
+            Self::Resources => "pages.resources.subtitle",
+            Self::Events => "pages.events.subtitle",
+            Self::Channels => "pages.channels.subtitle",
             Self::Connections => "pages.connections.subtitle",
             Self::Bots => "pages.bots.subtitle",
             Self::Approvals => "pages.approvals.subtitle",
@@ -934,6 +955,9 @@ impl Page {
             Self::Overview => "nav.overview",
             Self::Monitor => "nav.monitor",
             Self::HealthCenter => "nav.health_center",
+            Self::Resources => "nav.resources",
+            Self::Events => "nav.events",
+            Self::Channels => "nav.channels",
             Self::Connections => "nav.connections",
             Self::Bots => "nav.bots",
             Self::Approvals => "nav.approvals",
@@ -976,6 +1000,9 @@ impl Page {
             Self::Overview => Icon::Overview,
             Self::Monitor => Icon::Monitor,
             Self::HealthCenter => Icon::PieChart,
+            Self::Resources => Icon::LayoutGrid,
+            Self::Events => Icon::Bell,
+            Self::Channels => Icon::Network,
             Self::Connections => Icon::Link,
             Self::Bots => Icon::Processes,
             Self::Approvals => Icon::Shield,
@@ -1134,6 +1161,7 @@ fn theme_icon(mode: Signal<ThemeMode>) -> AnyElement {
 #[allow(clippy::too_many_arguments)]
 fn topbar(
     desktop: Memo<bool>,
+    inbox: events_ui::Inbox,
     desk: Desktop,
     collapsed: Signal<bool>,
     theme_mode: Signal<ThemeMode>,
@@ -1191,6 +1219,7 @@ fn topbar(
                 )
             },
         ))
+        .child(inbox.button())
         .child(task_ui::task_center(move || compact.get()))
         .child(topbar_action(
             nsh_core::t!("command_palette.open"),
@@ -1446,6 +1475,7 @@ fn authed_shell(
         container_request,
     } = nav;
     let sidebar = SidebarState::new(collapsed, active.get_untracked());
+    let inbox = events_ui::Inbox::new();
     effect(move || {
         sidebar.sync_active_page(active.get());
     });
@@ -1495,6 +1525,9 @@ fn authed_shell(
                     | Page::Services
                     | Page::Logs
                     | Page::HealthCenter
+                    | Page::Resources
+                    | Page::Events
+                    | Page::Channels
                     | Page::Connections
                     | Page::Bots
                     | Page::Approvals
@@ -1526,6 +1559,9 @@ fn authed_shell(
             .into_element(),
             Page::Apps => apps_page(apps_state.clone()).into_element(),
             Page::HealthCenter => health_ui::page(wide).into_element(),
+            Page::Resources => resources_ui::page(wide).into_element(),
+            Page::Events => inbox.page().into_element(),
+            Page::Channels => channels_ui::page(wide).into_element(),
             Page::Connections => connections_ui::page(wide).into_element(),
             Page::Bots => bot_ui::page(wide).into_element(),
             Page::Approvals => approvals_ui::page(wide).into_element(),
@@ -1656,6 +1692,10 @@ fn authed_shell(
         }
     });
     let render_page: RenderPage = Rc::new(move |page| {
+        if !hub_ui::visible(page.slug()) {
+            return ui_layout::page_shell(ui_layout::error_state("当前角色没有此页面的访问权限"))
+                .into_element();
+        }
         if page.is_core() {
             return crate::ui_layout::with_page_heading(page.title(), page.subtitle(), || {
                 content(page)
@@ -1693,6 +1733,7 @@ fn authed_shell(
             when(desk.enabled, move || {
                 desktop_ui::desktop_page(
                     desk,
+                    inbox,
                     active,
                     desktop_pages.clone(),
                     monitor_for_desktop.clone(),
@@ -1804,6 +1845,7 @@ fn authed_shell(
                                     )
                                     .child(topbar(
                                         desktop,
+                                        inbox,
                                         desk,
                                         collapsed,
                                         theme_mode,

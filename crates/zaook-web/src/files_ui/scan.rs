@@ -171,6 +171,7 @@ pub(super) struct Scan {
     error: Signal<Option<String>>,
     report: Signal<Option<Rc<Report>>>,
     pub(super) pending: Signal<BTreeMap<String, u64>>,
+    pub(super) bin: Signal<Option<Rc<cleanup::Inventory>>>,
     metric: Signal<Metric>,
     tab: Signal<ScanTab>,
     focus_path: Signal<String>,
@@ -197,6 +198,7 @@ impl Scan {
             error: signal(None),
             report: signal(None),
             pending: signal(BTreeMap::new()),
+            bin: signal(None),
             metric: signal(Metric::Disk),
             tab: signal(ScanTab::Overview),
             focus_path: signal(String::new()),
@@ -224,6 +226,11 @@ impl Scan {
             self.tab.set(ScanTab::Overview);
             self.phase.set(Phase::Idle);
         }
+    }
+
+    pub(super) fn report_id(self) -> Option<String> {
+        self.report
+            .with_untracked(|report| report.as_ref().map(|r| r.scan_id.clone()))
     }
 
     fn enter_focus(self, path: String) {
@@ -1938,10 +1945,7 @@ fn overview_view(state: Files, report: Rc<Report>) -> View {
                 move || busy.get() || s.pending.with(BTreeMap::is_empty),
                 move || {
                     s.treemap_active.set(false);
-                    let items = s
-                        .pending
-                        .with_untracked(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect());
-                    state.action.set(Some(Rc::new(Action::Review(items))));
+                    cleanup::review(state.clone());
                 },
             )),
     )
@@ -1980,6 +1984,7 @@ pub(super) fn panel(state: Files) -> View {
                     .px(px(12.0))
                     .py(px(10.0))
                     .child(controls(s))
+                    .child(cleanup::quarantine_panel(state.clone()))
                     .child(dynamic(move || {
                         (s.phase.get() == Phase::Done)
                             .then(|| s.report.get().map(|r| results(state.clone(), r)))

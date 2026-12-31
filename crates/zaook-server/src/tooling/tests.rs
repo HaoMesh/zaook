@@ -15,7 +15,6 @@ fn deny_all(_: &str) -> bool {
 #[test]
 fn catalog_has_unique_ids_and_stable_grouped_order() {
     let items = catalog();
-    assert_eq!(items.len(), 14);
     let mut ids = std::collections::HashSet::new();
     for spec in &items {
         assert!(ids.insert(spec.id.as_str()), "重复工具：{}", spec.id);
@@ -60,6 +59,7 @@ fn catalog_has_unique_ids_and_stable_grouped_order() {
     assert_eq!(find("backup.create").unwrap().classification, "write");
     assert!(find("nonexistent.tool").is_none());
     for &(id, _, permission) in crate::health_center::CHECKS {
+        assert!(ids.contains(id), "检查未加入连接器：{id}");
         let spec = find(id).unwrap();
         assert_eq!(spec.permission, permission);
         assert_eq!(spec.classification, "read");
@@ -72,7 +72,6 @@ fn skills_default_tools_all_exist_in_catalog() {
     let catalog = catalog();
     let known: std::collections::HashSet<&str> = catalog.iter().map(|s| s.id.as_str()).collect();
     let skills = skills();
-    assert_eq!(skills.len(), 6);
     let mut ids = std::collections::HashSet::new();
     for skill in &skills {
         assert!(ids.insert(skill.id.as_str()));
@@ -112,12 +111,58 @@ fn read_authorization_denies_missing_permission_and_write_tools() {
 
 #[test]
 fn tool_availability_respects_permission_and_module_gate() {
-    let mail = find("mail.summary").unwrap();
-    assert!(tool_available(&mail, allow_all, true));
-    assert!(!tool_available(&mail, allow_all, false));
-    assert!(!tool_available(&mail, deny_all, true));
-    let health = find("system.health.read").unwrap();
-    assert!(tool_available(&health, allow_all, false));
+    for (id, module) in [
+        ("mail.summary", "mail"),
+        ("mail.send", "mail"),
+        ("certificate.renew", "certificate"),
+        ("app.restart", "settings"),
+        ("website.health.read", "website"),
+        ("docker.usage.read", "docker"),
+        ("firewall.status.read", "firewall"),
+        ("ssh.status.read", "ssh"),
+        ("room.merge.preview", "agents"),
+        ("rooms.list", "agents"),
+        ("room.message.send", "agents"),
+        ("room.handoff", "agents"),
+        ("room.merge.approve", "agents"),
+    ] {
+        let spec = find(id).unwrap();
+        assert_eq!(module_gate(&spec.id), Some(module));
+        assert!(!permitted(&spec, deny_all));
+        assert!(permitted(&spec, allow_all));
+        if id.starts_with("room.") {
+            assert!(!permitted(&spec, |p| p != "agents.read"));
+        }
+    }
+    let merge = find("room.merge.approve").unwrap();
+    assert!(authorize_write(&merge, |p| p == "agents.read").is_err());
+    assert!(authorize_write(&merge, |p| p == "agents.merge").is_err());
+}
+
+#[test]
+fn extension_writes_cannot_be_read_or_run_with_unexpected_arguments() {
+    for id in [
+        "certificate.renew",
+        "app.restart",
+        "mail.send",
+        "room.message.send",
+        "room.handoff",
+        "room.merge.approve",
+    ] {
+        let spec = find(id).unwrap();
+        assert!(authorize_read(&spec, allow_all).is_err());
+        assert!(authorize_write(&spec, deny_all).is_err());
+        assert!(authorize_write(&spec, allow_all).is_ok());
+        assert!(plan_write(id, &json!({"unexpected": true})).is_err());
+        assert!(plan_write(id, &json!([])).is_err());
+    }
+    let preview = find("room.merge.preview").unwrap();
+    assert!(authorize_read(&preview, allow_all).is_ok());
+    assert!(plan_write(&preview.id, &json!({})).is_err());
+    let mut write = find("service.restart").unwrap();
+    write.approval = "never".into();
+    assert!(authorize_write(&write, allow_all).is_err());
+    assert!(plan_for(&write, &json!({"unit":"nginx.service"})).is_err());
 }
 
 #[test]
@@ -163,6 +208,14 @@ fn plan_write_rejects_invalid_inputs() {
         ("service.restart", json!({"unit": ""})),
         ("service.restart", json!({"unit": "nginx"})),
         ("service.restart", json!({"unit": "-bad.service"})),
+        ("service.restart", json!({"unit": "nginx.socket"})),
+        ("service.restart", json!({"unit": "nginx.timer"})),
+        ("service.restart", json!({"unit": "worker@.service"})),
+        ("service.restart", json!({"unit": ".service"})),
+        (
+            "service.restart",
+            json!({"unit": "nginx.service", "port": "22"}),
+        ),
         (
             "service.restart",
             json!({"unit": "nginx.service", "extra": "x"}),

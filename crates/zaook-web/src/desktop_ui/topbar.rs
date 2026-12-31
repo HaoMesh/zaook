@@ -89,12 +89,20 @@ fn tool(label: String, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
         .on_press(press)
 }
 
+pub(super) struct Account {
+    pub username: Signal<Option<SharedString>>,
+    pub logout_busy: Signal<bool>,
+}
+
 pub(super) fn topbar(
     desk: Desktop,
+    inbox: crate::events_ui::Inbox,
     monitor: &MonitorState,
     theme_mode: Signal<ThemeMode>,
-    username: Signal<Option<SharedString>>,
-    logout_busy: Signal<bool>,
+    Account {
+        username,
+        logout_busy,
+    }: Account,
     on_cycle_theme: impl Fn() + 'static,
     on_logout: impl Fn() + 'static,
 ) -> View {
@@ -175,6 +183,7 @@ pub(super) fn topbar(
             })
             .child(ui_icon(Icon::Images, 16.0).text_color(move || theme().foreground)),
         )
+        .child(inbox.button())
         .child(clock())
         .child(
             text(move || username.get().unwrap_or_default())

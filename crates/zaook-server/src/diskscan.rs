@@ -16,7 +16,11 @@ use crate::error::AppError;
 use crate::tasks::TaskItem;
 
 mod cleanup;
+mod quarantine;
+mod vault;
 pub use cleanup::{CleanupGroup, CleanupItem};
+pub(crate) use quarantine::{quarantine_routes, spawn_retention};
+pub(crate) use vault::{guard_file_path, is_vault};
 
 const MAX_ACTIVE_SCANS: usize = 2;
 const MAX_FINISHED_SCANS: usize = 4;
@@ -119,6 +123,7 @@ pub struct LargeDir {
 #[derive(Clone)]
 pub struct ScanManager {
     inner: Arc<Mutex<ManagerState>>,
+    vault: Option<Arc<vault::Vault>>,
 }
 
 struct ManagerState {
@@ -167,8 +172,16 @@ impl Default for ScanManager {
 }
 
 impl ScanManager {
+    pub(crate) fn with_data_dir(data_dir: &Path) -> Result<Self, AppError> {
+        Ok(Self {
+            vault: Some(vault::Vault::register(data_dir)?),
+            ..Self::new()
+        })
+    }
+
     pub fn new() -> Self {
         Self {
+            vault: None,
             inner: Arc::new(Mutex::new(ManagerState {
                 active: Vec::new(),
                 finished: VecDeque::new(),
@@ -416,7 +429,7 @@ fn validate_root_path(raw_path: &str) -> Result<(PathBuf, String, u64), AppError
         return Err(bad("invalid_path"));
     }
 
-    let canonical = fs::canonicalize(raw_path).map_err(io_error)?;
+    let canonical = vault::scan_path(raw_path)?;
     let meta = fs::symlink_metadata(&canonical).map_err(io_error)?;
     if !meta.is_dir() {
         return Err(bad("not_directory"));
@@ -662,8 +675,17 @@ fn entry_metadata(
     let entry = entry
         .inspect_err(|_| errors.unreadable(|| dir_path.to_owned()))
         .ok()?;
-    let path = entry.path();
-    let meta = fs::symlink_metadata(&path)
+    let name = entry.file_name();
+    let path = Path::new(dir_path).join(&name);
+    if name == vault::NAME && is_vault(&path) {
+        return None;
+    }
+    if path.to_str().is_none() {
+        errors.unreadable(|| path.to_string_lossy().into_owned());
+        return None;
+    }
+    let meta = entry
+        .metadata()
         .inspect_err(|_| errors.unreadable(|| path.to_string_lossy().into_owned()))
         .ok()?;
     Some((path, meta))
@@ -1030,7 +1052,7 @@ fn worker_loop(shared: &SharedScanState) {
         let mut direct_nodes: Vec<TreeNode> = Vec::new();
         let mut child_subdirs = Vec::new();
 
-        match fs::read_dir(&task.path) {
+        match vault::read_scan_dir(&task.path) {
             Ok(read_dir) => {
                 local_dirs_visited += 1;
                 progress.record_dir();
@@ -1443,12 +1465,12 @@ mod tests {
 
     static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-    struct TempDir {
-        path: PathBuf,
+    pub(super) struct TempDir {
+        pub(super) path: PathBuf,
     }
 
     impl TempDir {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let seq = TEST_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
             let pid = std::process::id();
             let path = std::env::temp_dir().join(format!("zaook_diskscan_{label}_{pid}_{seq}"));
@@ -1476,7 +1498,7 @@ mod tests {
         fs::write(path, data).expect("write test file");
     }
 
-    fn wait_done(manager: &ScanManager, scan_id: &str) -> ScanStatus {
+    pub(super) fn wait_done(manager: &ScanManager, scan_id: &str) -> ScanStatus {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let st = manager.status(scan_id).expect("status should exist");

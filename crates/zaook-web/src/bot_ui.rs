@@ -1,6 +1,8 @@
 //! Bot 巡检工作台：Bot 配置、会话与运行时间线、记忆与触发器。
 //! 工具在本机执行；写操作与模型分享均需逐次批准。
 
+mod webhooks;
+
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -9,6 +11,10 @@ use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::approvals_ui::{
+    ApprovalAvailability, availability_message, detail_line, now_secs, parse_approval_params,
+    pending_expiry, preview_block, render_approval_params, reviewable_write,
+};
 use crate::hub_ui::{
     ConnectionChoice, Connector, Skill, Tool, classification_label, classification_tone, is_write,
     muted_text, paragraph, pre_text, run_status, stamp,
@@ -81,6 +87,12 @@ struct Config {
     memory_enabled: bool,
 }
 
+#[derive(Clone, Deserialize, PartialEq)]
+struct Runbook {
+    id: String,
+    title: String,
+}
+
 #[derive(Clone, Default, Deserialize, PartialEq)]
 struct Catalog {
     #[serde(default)]
@@ -93,6 +105,8 @@ struct Catalog {
     connections: Vec<ConnectionChoice>,
     #[serde(default)]
     skills: Vec<Skill>,
+    #[serde(default)]
+    runbooks: Vec<Runbook>,
     #[serde(default)]
     connectors: Vec<Connector>,
 }
@@ -225,6 +239,16 @@ struct ToolCall {
 }
 
 #[derive(Deserialize, PartialEq)]
+struct Disclosure {
+    kind: String,
+    tool_id: String,
+    prompt: String,
+    params: String,
+    connection_id: Option<i64>,
+    expires_at: i64,
+}
+
+#[derive(Deserialize, PartialEq)]
 struct Run {
     id: i64,
     session_id: i64,
@@ -253,6 +277,9 @@ struct Run {
     events: Vec<Event>,
     #[serde(default)]
     tool_calls: Vec<ToolCall>,
+    #[serde(default)]
+    tools: Vec<String>,
+    approval: Option<Disclosure>,
 }
 
 impl Run {
@@ -268,24 +295,38 @@ impl Run {
     }
 
     fn retryable(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            "failed" | "cancelled" | "needs_attention" | "succeeded"
-        )
+        !self.webhook()
+            && matches!(
+                self.status.as_str(),
+                "failed" | "cancelled" | "needs_attention" | "succeeded"
+            )
+    }
+
+    fn webhook(&self) -> bool {
+        self.events.iter().any(|e| e.kind == "webhook")
+    }
+
+    fn belongs_to(&self, bot: Option<i64>, session: Option<&Session>) -> bool {
+        bot == Some(self.bot_id)
+            && session.is_some_and(|s| s.bot_id == self.bot_id && s.id == self.session_id)
     }
 
     fn can_share(&self) -> bool {
         self.status == "waiting_approval"
             && self.approval_id.is_some()
+            && self
+                .approval
+                .as_ref()
+                .is_some_and(|a| a.kind == "model_share" && !a.prompt.trim().is_empty())
             && !self.content.trim().is_empty()
             && !self.output.trim().is_empty()
             && !self.destination.trim().is_empty()
     }
 
-    fn tool_approval(&self) -> bool {
+    fn pending_tool_call(&self) -> Option<&ToolCall> {
         self.tool_calls
-            .iter()
-            .any(|call| call.status == "needs_approval")
+            .last()
+            .filter(|call| call.status == "needs_approval")
     }
 }
 
@@ -375,7 +416,11 @@ struct Console {
     trigger_note: Signal<Option<(i64, String, bool)>>,
     tools: Signal<Vec<String>>,
     skill: Signal<String>,
-    custom: Signal<bool>,
+    runbook: Signal<String>,
+    history_count: Signal<String>,
+    share_history: Signal<bool>,
+    show_history: Signal<bool>,
+    session_target: Signal<Option<i64>>,
     task: Signal<String>,
     mem_content: Signal<String>,
     mem_kind: Signal<String>,
@@ -386,6 +431,8 @@ struct Console {
     busy: Signal<bool>,
     polling: Signal<bool>,
     revision: Signal<u64>,
+    confirm_approval: Signal<Option<i64>>,
+    tick: Signal<i64>,
 }
 
 impl Console {
@@ -405,7 +452,11 @@ impl Console {
             trigger_note: signal(None),
             tools: signal(Vec::new()),
             skill: signal(String::new()),
-            custom: signal(false),
+            runbook: signal(String::new()),
+            history_count: signal("0".into()),
+            share_history: signal(false),
+            show_history: signal(false),
+            session_target: signal(None),
             task: signal(String::new()),
             mem_content: signal(String::new()),
             mem_kind: signal("fact".into()),
@@ -416,6 +467,8 @@ impl Console {
             busy: signal(false),
             polling: signal(false),
             revision: signal(0),
+            confirm_approval: signal(None),
+            tick: signal(now_secs()),
         }
     }
 
@@ -451,41 +504,62 @@ impl Console {
         });
     }
 
+    fn reset_draft(self) {
+        self.task.set(String::new());
+        self.skill.set(String::new());
+        self.runbook.set(String::new());
+        self.history_count.set("0".into());
+        self.share_history.set(false);
+        self.show_history.set(false);
+        self.param_fields.with(|fields| {
+            for (key, value) in fields.iter() {
+                if let Some((tool, name)) = key.split_once('\u{1f}') {
+                    value.set(param_default(tool, name).to_owned());
+                }
+            }
+        });
+        self.select_reads();
+    }
+
+    fn select_reads(self) {
+        let bot_id = self.bot.get_untracked();
+        let reads = self.catalog.with_untracked(|catalog| {
+            let Some(bot) = catalog.items.iter().find(|bot| Some(bot.id) == bot_id) else {
+                return Vec::new();
+            };
+            catalog
+                .tools
+                .iter()
+                .filter(|t| t.classification == "read" && bot.config.tools.contains(&t.id))
+                .map(|t| t.id.clone())
+                .collect()
+        });
+        self.tools.set(reads);
+    }
+
     async fn load_bot(self, id: Option<i64>) -> Result<(), String> {
         let changed = self.bot.get_untracked() != id;
         let previous = self.current.with_untracked(|s| s.as_ref().map(|s| s.id));
         self.ready.set(false);
+        self.confirm_approval.set(None);
+        self.tick.set(now_secs());
         self.bot.set(id);
+        self.session_target.set(None);
+        self.runs.set(Vec::new());
         self.sessions.set(Vec::new());
         self.current.set(None);
         self.memories.set(Vec::new());
         self.triggers.set(Vec::new());
         self.trigger_note.set(None);
         if changed {
-            self.task.set(String::new());
-            self.skill.set(String::new());
-            self.custom.set(false);
+            self.mem_content.set(String::new());
+            self.mem_kind.set("fact".into());
+            self.mem_pinned.set(false);
         }
+        self.reset_draft();
         let Some(id) = id else {
-            self.runs.set(Vec::new());
             return Ok(());
         };
-        self.catalog.with_untracked(|catalog| {
-            if let Some(bot) = catalog.items.iter().find(|b| b.id == id) {
-                let allowed = &bot.config.tools;
-                if changed {
-                    self.tools.set(allowed.clone());
-                } else {
-                    self.tools
-                        .update(|tools| tools.retain(|t| allowed.contains(t)));
-                }
-                self.skill.update(|skill| {
-                    if !skill.is_empty() && !bot.config.skills.contains(skill) {
-                        skill.clear();
-                    }
-                });
-            }
-        });
         let list: SessionList = crate::api_get_authed(&format!("{BOTS}/{id}/sessions")).await?;
         let target = list
             .items
@@ -493,9 +567,6 @@ impl Console {
             .find(|s| Some(s.id) == previous)
             .or_else(|| list.items.first())
             .map(|s| s.id);
-        if target != previous {
-            self.task.set(String::new());
-        }
         self.sessions.set(list.items);
         if let Some(session) = target {
             self.load_session(session).await?;
@@ -509,14 +580,38 @@ impl Console {
     }
 
     async fn load_session(self, id: i64) -> Result<(), String> {
+        let revision = self.revision.get_untracked();
+        self.session_target.set(Some(id));
         self.ready.set(false);
+        self.confirm_approval.set(None);
+        self.tick.set(now_secs());
         self.current.set(None);
         self.runs.set(Vec::new());
         let history: History = crate::api_get_authed(&format!("{SESSIONS}/{id}")).await?;
+        if revision != self.revision.get_untracked()
+            || self.session_target.get_untracked() != Some(id)
+        {
+            return Ok(());
+        }
+        self.validate_history(id, &history)?;
         self.current.set(Some(history.session));
         self.runs
             .set(history.runs.into_iter().map(Rc::new).collect());
         self.ready.set(true);
+        Ok(())
+    }
+
+    fn validate_history(self, id: i64, history: &History) -> Result<(), String> {
+        let bot = self.bot.get_untracked();
+        if history.session.id != id
+            || Some(history.session.bot_id) != bot
+            || !history
+                .runs
+                .iter()
+                .all(|r| r.belongs_to(bot, Some(&history.session)))
+        {
+            return Err("会话已变化，请重新载入。".into());
+        }
         Ok(())
     }
 
@@ -564,9 +659,12 @@ impl Console {
         {
             return Ok(());
         }
+        self.validate_history(id, &history)?;
         self.current.set(Some(history.session));
         self.runs
             .set(history.runs.into_iter().map(Rc::new).collect());
+        self.tick.set(now_secs());
+        self.reconcile_confirm();
         if let Some(bot) = self.bot.get_untracked() {
             let list: SessionList =
                 crate::api_get_authed(&format!("{BOTS}/{bot}/sessions")).await?;
@@ -587,7 +685,17 @@ impl Console {
     }
 
     fn refresh_session(self) {
-        self.request(async move { self.sync_session().await });
+        self.confirm_approval.set(None);
+        self.tick.set(now_secs());
+        self.request(async move {
+            if !self.ready.get_untracked() {
+                if let Some(id) = self.session_target.get_untracked() {
+                    return self.load_session(id).await;
+                }
+                return self.load_bot(self.bot.get_untracked()).await;
+            }
+            self.sync_session().await
+        });
     }
 
     fn refresh_memory(self) {
@@ -611,6 +719,7 @@ impl Console {
         self.tab.set(tab);
         self.error.set(None);
         self.trigger_note.set(None);
+        self.confirm_approval.set(None);
         let Some(bot) = self.bot.get_untracked() else {
             return;
         };
@@ -665,6 +774,7 @@ impl Console {
                 sessions.insert(0, session.clone());
             }
         });
+        self.session_target.set(Some(id));
         self.current.set(Some(session));
         self.runs.set(Vec::new());
         self.ready.set(true);
@@ -672,7 +782,7 @@ impl Console {
     }
 
     fn toggle_tool(self, id: String) {
-        if self.busy.get_untracked() {
+        if self.busy.get_untracked() || self.runbook.with_untracked(|v| !v.is_empty()) {
             return;
         }
         self.tools.update(move |tools| {
@@ -682,22 +792,28 @@ impl Console {
                 tools.push(id);
             }
         });
-        self.custom.set(true);
+        self.skill.set(String::new());
         self.error.set(None);
     }
 
-    fn select_skill(self, bot_tools: Vec<String>, defaults: Vec<String>, skill: String) {
-        self.skill.set(skill.clone());
-        if !skill.is_empty() && !self.custom.get_untracked() {
-            let next: Vec<String> = defaults
-                .into_iter()
-                .filter(|id| bot_tools.contains(id))
-                .collect();
-            if !next.is_empty() {
-                self.tools.set(next);
-            }
-        }
+    fn select_preset(self, id: String, fixed: bool) {
+        self.skill
+            .set(if fixed { String::new() } else { id.clone() });
+        self.runbook
+            .set(if fixed { id.clone() } else { String::new() });
         self.error.set(None);
+        if id.is_empty() {
+            self.select_reads();
+        } else {
+            self.tools.set(self.catalog.with_untracked(|catalog| {
+                catalog
+                    .skills
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.default_tools.clone())
+                    .unwrap_or_default()
+            }));
+        }
     }
 
     fn param_signal(self, tool: &str, name: &str) -> Signal<String> {
@@ -742,6 +858,8 @@ impl Console {
                 let trimmed = raw.trim();
                 let value = if trimmed.is_empty() {
                     param_default(&tool.id, &param.name)
+                } else if multiline_parameter(&param.kind, &param.name) || param.name == "subject" {
+                    raw.as_str()
                 } else {
                     trimmed
                 };
@@ -793,23 +911,12 @@ impl Console {
         } else {
             task.trim().to_string()
         };
-        let selected: Vec<String> = self.catalog.with_untracked(|catalog| {
-            catalog
-                .items
-                .iter()
-                .find(|b| b.id == bot)
-                .map(|b| {
-                    b.config
-                        .tools
-                        .iter()
-                        .filter(|id| self.tools.with_untracked(|s| s.contains(*id)))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
-        });
-        if selected.is_empty() {
-            self.error.set(Some("请至少选择一个工具。".into()));
+        if self.bot.get_untracked() != Some(bot) {
+            return;
+        }
+        let selected = self.tools.get_untracked();
+        if let Some(message) = self.selection_error() {
+            self.error.set(Some(message));
             return;
         }
         let params = match self
@@ -822,23 +929,22 @@ impl Console {
                 return;
             }
         };
-        let skill = self.skill.get_untracked();
-        let skill = self
-            .catalog
-            .with_untracked(|catalog| {
-                catalog
-                    .items
-                    .iter()
-                    .find(|b| b.id == bot)
-                    .is_some_and(|b| b.config.skills.contains(&skill))
-            })
-            .then_some(skill)
-            .filter(|s| !s.is_empty());
-        let mut body = json!({"content": content, "tools": selected});
-        if !params.as_object().is_some_and(|map| map.is_empty()) {
-            body["tool_params"] = params;
-        }
-        if let Some(skill) = skill {
+        let runbook = self.runbook.get_untracked();
+        let fixed = !runbook.is_empty();
+        let skill = if fixed {
+            runbook
+        } else {
+            self.skill.get_untracked()
+        };
+        let history_count = self
+            .history_count
+            .get_untracked()
+            .parse::<u8>()
+            .unwrap_or(0);
+        let mut body = json!({"content": content, "tools": selected, "runbook": fixed,
+            "history_count": history_count, "share_history": history_count > 0 && self.share_history.get_untracked(),
+            "tool_params": params});
+        if !skill.is_empty() {
             body["skill"] = json!(skill);
         }
         self.request(async move {
@@ -849,6 +955,7 @@ impl Console {
             let run: Run =
                 crate::api_post_authed(&format!("{SESSIONS}/{id}/messages"), &body).await?;
             self.upsert_run(run);
+            self.share_history.set(false);
             if self.task.with_untracked(|v| *v == task) {
                 self.task.set(String::new());
             }
@@ -856,8 +963,45 @@ impl Console {
         });
     }
 
+    fn selection_error(self) -> Option<String> {
+        self.catalog.with(|catalog| {
+            let bot = catalog
+                .items
+                .iter()
+                .find(|bot| Some(bot.id) == self.bot.get())?;
+            let fixed = self.runbook.get();
+            if !fixed.is_empty() && !bot.config.skills.contains(&fixed) {
+                return Some("请在「编辑 Bot」启用此技能，并授权全部步骤。".into());
+            }
+            self.tools.with(|tools| {
+                let missing: Vec<_> = tools
+                    .iter()
+                    .filter(|id| !bot.config.tools.contains(id))
+                    .map(|id| {
+                        catalog
+                            .tools
+                            .iter()
+                            .find(|t| t.id == *id)
+                            .map_or(id.as_str(), |t| t.title.as_str())
+                    })
+                    .collect();
+                (!missing.is_empty()).then(|| {
+                    format!(
+                        "缺少工具授权：{}。请编辑 Bot 后再运行。",
+                        missing.join("、")
+                    )
+                })
+            })
+        })
+    }
+
     fn upsert_run(self, run: Run) {
-        let session_id = run.session_id;
+        if !self
+            .current
+            .with_untracked(|s| run.belongs_to(self.bot.get_untracked(), s.as_ref()))
+        {
+            return;
+        }
         let existing = self
             .runs
             .with_untracked(|runs| runs.iter().position(|r| r.id == run.id));
@@ -867,12 +1011,99 @@ impl Console {
                     *row = Rc::new(run);
                 }
             });
-        } else if self
-            .current
-            .with_untracked(|s| s.as_ref().is_some_and(|s| s.id == session_id))
-        {
-            self.runs.update(move |runs| runs.insert(0, Rc::new(run)));
+        } else {
+            self.runs.update(move |runs| {
+                let pos = runs.partition_point(|r| r.id > run.id);
+                runs.insert(pos, Rc::new(run));
+            });
         }
+        self.tick.set(now_secs());
+        self.reconcile_confirm();
+    }
+
+    fn reconcile_confirm(self) {
+        let now = now_secs();
+        let current = self.confirm_approval.get_untracked();
+        let next = current.filter(|id| {
+            self.runs.with_untracked(|runs| {
+                runs.iter().any(|run| {
+                    run.status == "waiting_approval"
+                        && run.approval_id == Some(*id)
+                        && run_approval_availability(run, now) == ApprovalAvailability::Active
+                })
+            })
+        });
+        if next != current {
+            self.confirm_approval.set(next);
+        }
+    }
+
+    fn request_approval_confirm(self, run_id: i64, approval_id: i64) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        let now = now_secs();
+        self.tick.set(now);
+        let active = self.runs.with_untracked(|runs| {
+            runs.iter().any(|run| {
+                run.id == run_id
+                    && run.approval_id == Some(approval_id)
+                    && run_approval_availability(run, now) == ApprovalAvailability::Active
+            })
+        });
+        self.confirm_approval.set(active.then_some(approval_id));
+    }
+
+    fn decide_approval(self, run_id: i64, approval_id: i64, approve: bool) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        let now = now_secs();
+        self.tick.set(now);
+        let gate = self.runs.with_untracked(|runs| {
+            runs.iter()
+                .find(|run| run.id == run_id && run.approval_id == Some(approval_id))
+                .map(|run| {
+                    check_bot_decision_gate(
+                        run,
+                        approval_id,
+                        approve,
+                        self.confirm_approval.get_untracked(),
+                        now,
+                    )
+                })
+        });
+        match gate {
+            Some(BotDecisionGate::Allowed) => {}
+            Some(BotDecisionGate::NeedsConfirm) => {
+                self.confirm_approval.set(Some(approval_id));
+                return;
+            }
+            Some(BotDecisionGate::Blocked(availability)) => {
+                self.confirm_approval.set(None);
+                self.error.set(Some(
+                    availability_message(availability)
+                        .unwrap_or("审批已过期或失效，请刷新后重新申请。")
+                        .into(),
+                ));
+                return;
+            }
+            None => {
+                self.confirm_approval.set(None);
+                return;
+            }
+        }
+        self.confirm_approval.set(None);
+        let path = if approve {
+            format!("{APPROVALS}/{approval_id}/approve")
+        } else {
+            format!("{APPROVALS}/{approval_id}/deny")
+        };
+        self.request(async move {
+            let run: Run = crate::api_post_authed(&path, &json!({})).await?;
+            self.upsert_run(run);
+            Ok(())
+        });
     }
 
     fn change_run(self, path: String) {
@@ -884,6 +1115,14 @@ impl Console {
     }
 
     fn poll(self) {
+        let has_approval = self
+            .runs
+            .with_untracked(|runs| runs.iter().any(|run| run.status == "waiting_approval"))
+            || self.confirm_approval.get_untracked().is_some();
+        if has_approval {
+            self.tick.set(now_secs());
+            self.reconcile_confirm();
+        }
         if !self.ready.get_untracked()
             || self.busy.get_untracked()
             || self.polling.get_untracked()
@@ -920,8 +1159,12 @@ impl Console {
                     }
                 }
             }
-            if finished && revision == self.revision.get_untracked() {
-                let _ = self.sync_session().await;
+            if finished
+                && revision == self.revision.get_untracked()
+                && let Err(error) = self.sync_session().await
+                && revision == self.revision.get_untracked()
+            {
+                self.error.set(Some(error));
             }
             self.polling.set(false);
         });
@@ -1054,6 +1297,14 @@ fn has_connections(tools: &[String]) -> bool {
     tools.iter().any(|id| id == CONNECTIONS_TOOL)
 }
 
+fn multiline_parameter(kind: &str, name: &str) -> bool {
+    matches!(kind, "text" | "multiline")
+        || matches!(
+            name,
+            "body" | "body_text" | "message" | "content" | "prompt" | "task"
+        )
+}
+
 fn param_default(tool: &str, name: &str) -> &'static str {
     if tool == "backup.create" && name == "kind" {
         "system"
@@ -1131,6 +1382,14 @@ fn call_status(status: &str) -> (&'static str, Tone) {
 fn event_label(kind: &str) -> String {
     match kind {
         "step" => "步骤".into(),
+        "tool_result" => "步骤结果".into(),
+        "runbook" => "固定 Runbook".into(),
+        "share_history" => "历史授权范围".into(),
+        "summary" => "模型摘要".into(),
+        "webhook" => "Webhook".into(),
+        "cancelled" => "取消".into(),
+        "approval_invalid" => "审批失效".into(),
+        "denied" => "拒绝".into(),
         "approval" => "审批".into(),
         "approval_decision" => "审批决定".into(),
         "tool" => "工具".into(),
@@ -1143,6 +1402,9 @@ fn event_label(kind: &str) -> String {
 }
 
 fn trigger_label(run: &Run) -> String {
+    if run.webhook() {
+        return "Webhook 触发".into();
+    }
     if let Some(old) = run.retry_of {
         return format!("重试 #{old}");
     }
@@ -1375,7 +1637,27 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             if st.dialog.get().is_some() {
                 return None;
             }
-            st.error.get().map(error_state)
+            st.error.get().map(|message| {
+                column()
+                    .gap(px(6.0))
+                    .child(error_state(message))
+                    .child(action_group().child(button_secondary_state(
+                        "重新加载状态",
+                        move || st.busy.get(),
+                        move || {
+                            if st.loaded.get_untracked() && st.bot.get_untracked().is_some() {
+                                match st.tab.get_untracked() {
+                                    "work" => st.refresh_session(),
+                                    "memory" => st.refresh_memory(),
+                                    "triggers" => st.refresh_triggers(),
+                                    _ => st.refresh(),
+                                }
+                            } else {
+                                st.refresh();
+                            }
+                        },
+                    )))
+            })
         }))
         .child(dynamic(move || {
             if !st.loaded.get() {
@@ -1506,7 +1788,7 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
     let work_bot = bot.clone();
     let content = dynamic(move || match st.tab.get() {
         "memory" => memory_view(st).into_element(),
-        "triggers" => triggers_view(st, wide, &work_catalog).into_element(),
+        "triggers" => triggers_view(st, wide, &work_catalog, id).into_element(),
         _ => work_view(st, wide, &work_catalog, &work_bot).into_element(),
     });
     body.child(tabs).child(content)
@@ -1527,7 +1809,17 @@ fn work_view(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
             || Tone::Warning,
         ));
     } else {
-        body = body.child(composer(st, wide, catalog, bot));
+        let work_catalog = catalog.clone();
+        let work_bot = bot.clone();
+        body = body.child(when(
+            move || {
+                st.ready.get()
+                    && !st
+                        .runs
+                        .with(|runs| runs.first().is_some_and(|r| r.webhook()))
+            },
+            move || composer(st, wide, &work_catalog, &work_bot),
+        ));
     }
     body = body
         .child(when(
@@ -1547,7 +1839,7 @@ fn session_bar(st: Console, bot: &Bot) -> View {
         if sessions.is_empty() {
             return None;
         }
-        let selected = st.current.get().map(|s| s.id).unwrap_or(sessions[0].id);
+        let selected = st.session_target.get().unwrap_or(sessions[0].id);
         Some(form_cell(choice_field(
             "当前会话".into(),
             signal(selected.to_string()),
@@ -1561,7 +1853,7 @@ fn session_bar(st: Console, bot: &Bot) -> View {
                     && st.current.with_untracked(|s| s.as_ref().map(|s| s.id)) != Some(next)
                 {
                     st.request(async move {
-                        st.task.set(String::new());
+                        st.reset_draft();
                         st.load_session(next).await
                     });
                 }
@@ -1622,10 +1914,66 @@ fn session_bar(st: Console, bot: &Bot) -> View {
         .child(meta)
 }
 
+fn tool_picker(st: Console, bot_id: i64) -> View {
+    st.catalog.with_untracked(|catalog| {
+        let mut groups = column().gap(px(6.0));
+        let Some(bot) = catalog.items.iter().find(|b| b.id == bot_id) else {
+            return groups;
+        };
+        for (_, name, tools) in grouped_tools(catalog) {
+            let mut chips = chip_group();
+            let mut any = false;
+            for tool in tools
+                .into_iter()
+                .filter(|t| bot.config.tools.contains(&t.id))
+            {
+                any = true;
+                let key = signal(tool.id.clone());
+                let label = if is_write(tool) {
+                    format!(
+                        "{} · {}",
+                        tool.title,
+                        classification_label(&tool.classification)
+                    )
+                } else {
+                    tool.title.clone()
+                };
+                chips = chips.child(filter_chip(
+                    label,
+                    move || key.with(|id| st.tools.with(|tools| tools.contains(id))),
+                    move || st.toggle_tool(key.get_untracked()),
+                ));
+            }
+            if any {
+                groups = groups.child(column().gap(px(4.0)).child(td_muted(name)).child(chips));
+            }
+        }
+        groups
+    })
+}
+
 fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View {
     let id = bot.id;
     let local = bot.config.runtime == "local";
     let mut body = column().gap(px(8.0));
+    let mut books = vec![SelectItem::new("", "自选工具 / 技能")];
+    books.extend(catalog.runbooks.iter().map(|book| {
+        SelectItem::new(
+            book.id.clone(),
+            if book.id == "full_inspection" {
+                "日常巡检 · 全面巡检".to_string()
+            } else {
+                book.title.clone()
+            },
+        )
+    }));
+    let mut presets = form_grid().child(form_cell(choice_field(
+        "固定 Runbook（可选）".into(),
+        st.runbook,
+        books,
+        move || st.busy.get(),
+        move |id| st.select_preset(id, true),
+    )));
     let skill_items: Vec<SelectItem> = bot
         .config
         .skills
@@ -1643,66 +1991,56 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
     if !skill_items.is_empty() {
         let mut items = vec![SelectItem::new("", "不使用技能")];
         items.extend(skill_items);
-        let defaults: Vec<(String, Vec<String>)> = catalog
-            .skills
-            .iter()
-            .map(|s| (s.id.clone(), s.default_tools.clone()))
-            .collect();
-        let bot_tools = bot.config.tools.clone();
-        body = body.child(form_grid().child(form_cell(choice_field(
-            "技能（可选）".into(),
+        presets = presets.child(form_cell(choice_field(
+            "技能（可调整工具）".into(),
             st.skill,
             items,
-            move || st.busy.get(),
-            move |value| {
-                let preset = defaults
-                    .iter()
-                    .find(|(id, _)| id == &value)
-                    .map(|(_, tools)| tools.clone())
-                    .unwrap_or_default();
-                st.select_skill(bot_tools.clone(), preset, value);
-            },
-        ))));
+            move || st.busy.get() || st.runbook.with(|v| !v.is_empty()),
+            move |id| st.select_preset(id, false),
+        )));
     }
-    let mut groups = column().gap(px(6.0));
-    for (_, name, tools) in grouped_tools(catalog) {
-        let tools: Vec<&Tool> = tools
-            .into_iter()
-            .filter(|t| bot.config.tools.contains(&t.id))
-            .collect();
-        if tools.is_empty() {
-            continue;
-        }
-        let mut chips = chip_group();
-        for tool in tools {
-            let key = signal(tool.id.clone());
-            let write = is_write(tool);
-            let label = if write {
-                format!(
-                    "{} · {}",
-                    tool.title,
-                    classification_label(&tool.classification)
+    body = body.child(presets).child(when(
+        move || st.runbook.with(|v| !v.is_empty()),
+        || paragraph("固定顺序，仅做只读检查。全部步骤授权后才能开始；执行失败、状态未知或严重告警即停止。"),
+    ));
+    body = body
+        .child(when(
+            move || st.runbook.with(String::is_empty),
+            move || {
+                field_group(
+                    "自选工具（按选择顺序执行）".into(),
+                    tool_picker(st, id),
+                    None,
                 )
-            } else {
-                tool.title.clone()
-            };
-            chips = chips.child(filter_chip(
-                label,
-                move || key.with(|id| st.tools.with(|list| list.contains(id))),
-                move || st.toggle_tool(key.get_untracked()),
-            ));
-        }
-        groups = groups.child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(4.0))
-                .child(td_muted(name))
-                .child(chips),
-        );
-    }
-    body = body.child(groups);
+            },
+        ))
+        .child(dynamic(move || {
+            let mut plan = column().gap(px(4.0));
+            let steps = st.tools.with(|tools| {
+                st.catalog.with(|catalog| {
+                    tools
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| {
+                            let title = catalog
+                                .tools
+                                .iter()
+                                .find(|t| &t.id == id)
+                                .map_or(id.as_str(), |t| t.title.as_str());
+                            format!("{}. {title}", i + 1)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" → ")
+                })
+            });
+            if !steps.is_empty() {
+                plan = plan.child(paragraph(steps));
+            }
+            if let Some(message) = st.selection_error() {
+                plan = plan.child(inline_alert(message, || Tone::Warning));
+            }
+            plan
+        }));
     let write_tools: Vec<Tool> = bot
         .config
         .tools
@@ -1748,7 +2086,17 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
                     } else {
                         field_group(
                             label,
-                            text_field(param.description.clone(), sig, move |value| sig.set(value)),
+                            {
+                                let input =
+                                    text_field(param.description.clone(), sig, move |value| {
+                                        sig.set(value)
+                                    });
+                                if multiline_parameter(&param.kind, &param.name) {
+                                    input.multiline(true).h(px(84.0))
+                                } else {
+                                    input
+                                }
+                            },
                             None,
                         )
                     };
@@ -1788,6 +2136,36 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
             any.then(|| panel.into_element())
         }));
     }
+    body = body
+        .child(form_grid().child(form_cell(choice_field(
+            "同会话上下文（任务和结果摘录）".into(),
+            st.history_count,
+            vec![
+                SelectItem::new("0", "仅本轮"),
+                SelectItem::new("1", "最近 1 轮"),
+                SelectItem::new("2", "最近 2 轮"),
+                SelectItem::new("3", "最近 3 轮"),
+            ],
+            move || st.busy.get(),
+            move |_| st.share_history.set(false),
+        ))))
+        .child(when(
+            move || st.history_count.with(|v| v != "0"),
+            move || {
+                let mut info = column().gap(px(4.0)).child(muted_text(
+                    "参考本会话已完成或需处理的历史，单独列在本轮证据下方，不改变执行步骤。",
+                ));
+                if !local {
+                    info = info.child(check_row(
+                        "仅本轮将以上历史摘录列入模型 / CLI 分享预览（默认不发送，仍需审批）",
+                        move || st.share_history.get(),
+                        move || st.busy.get(),
+                        move |on| st.share_history.set(on),
+                    ));
+                }
+                info
+            },
+        ));
     let input = text_field("任务说明（可选）".into(), st.task, move |s| {
         st.task.set(s)
     })
@@ -1798,6 +2176,7 @@ fn composer(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View
             st.busy.get()
                 || !st.ready.get()
                 || st.tools.with(Vec::is_empty)
+                || st.selection_error().is_some()
                 || st.runs.with(|rows| rows.iter().any(|r| r.pending()))
         },
         move || st.inspect(id),
@@ -1853,23 +2232,66 @@ fn history(st: Console, wide: Memo<bool>) -> View {
                 )
             },
         ))
+        .child(dynamic(move || {
+            let latest = st.runs.with(|runs| runs.first().cloned())?;
+            Some(section(
+                "最新一轮",
+                None,
+                table_panel().child(run_row(st, wide, &latest)),
+            ))
+        }))
+        .child(dynamic(move || {
+            let (older, active) = st.runs.with(|runs| {
+                (
+                    runs.len().saturating_sub(1),
+                    runs.iter().skip(1).filter(|r| r.active()).count(),
+                )
+            });
+            if older == 0 {
+                return None;
+            }
+            let label = if st.show_history.get() {
+                "收起历史"
+            } else {
+                "展开历史"
+            };
+            Some(
+                action_group()
+                    .child(button_secondary_state(
+                        label,
+                        || false,
+                        move || st.show_history.update(|show| *show = !*show),
+                    ))
+                    .child(td_muted(format!(
+                        "已载入 {older} 轮历史 · {active} 轮仍在运行或待审批"
+                    ))),
+            )
+        }))
         .child(when(
-            move || st.runs.with(|runs| !runs.is_empty()),
+            move || st.show_history.get(),
             move || {
-                table_panel().child(each(
-                    st.runs,
-                    |run: &Rc<Run>| run.id,
-                    move |row: ReadSignal<Rc<Run>>, _| {
-                        dynamic(move || run_row(st, wide, &row.get()))
-                    },
-                ))
+                let previous = move || {
+                    st.runs
+                        .with(|runs| runs.iter().skip(1).cloned().collect::<Vec<_>>())
+                };
+                section(
+                    "历史运行",
+                    Some("以下均为旧轮次，不是最新结果。".into()),
+                    table_panel().child(each(
+                        previous,
+                        |run: &Rc<Run>| run.id,
+                        move |row: ReadSignal<Rc<Run>>, _| {
+                            dynamic(move || run_row(st, wide, &row.get()))
+                        },
+                    )),
+                )
             },
         ))
 }
 
 fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
     let id = run.id;
-    let (status, tone) = run_status(&run.status);
+    let (status, tone) = run_display_status(run);
     let time = stamp(run.created_at);
     let trigger = trigger_label(run);
     let busy = move || st.busy.get();
@@ -1879,6 +2301,8 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
         || false,
         busy,
         move || {
+            st.confirm_approval.set(None);
+            st.tick.set(now_secs());
             st.request(async move {
                 let updated: Run = crate::api_get_authed(&format!("{RUNS}/{id}")).await?;
                 st.upsert_run(updated);
@@ -1892,16 +2316,36 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
         }));
     }
     if run.retryable() {
-        actions = actions.child(button_secondary_state("重试", busy, move || {
-            st.change_run(format!("{RUNS}/{id}/retry"))
-        }));
+        let label = if run.status == "succeeded" {
+            "再运行一次"
+        } else {
+            "重试"
+        };
+        actions = actions.child(button_secondary_state(
+            label,
+            move || busy() || st.runs.with(|runs| runs.iter().any(|r| r.pending())),
+            move || st.change_run(format!("{RUNS}/{id}/retry")),
+        ));
     }
     let mut badges = action_group()
         .max_w_full()
         .child(status_badge(status, move || tone))
         .child(status_badge(trigger, || Tone::Info));
     if !run.skill_id.is_empty() {
-        badges = badges.child(td_muted(format!("技能 {}", run.skill_id)));
+        let label = st.catalog.with_untracked(|catalog| {
+            if run.events.iter().any(|e| e.kind == "runbook")
+                && let Some(book) = catalog.runbooks.iter().find(|b| b.id == run.skill_id)
+            {
+                return format!("Runbook · {}", book.title);
+            }
+            let title = catalog
+                .skills
+                .iter()
+                .find(|s| s.id == run.skill_id)
+                .map_or(run.skill_id.as_str(), |s| s.title.as_str());
+            format!("技能 · {title}")
+        });
+        badges = badges.child(td_muted(label));
     }
     badges = badges.child(td_muted(format!("#{id} · {time}")));
     let header = if wide.get() {
@@ -1919,6 +2363,54 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
         .gap(px(8.0))
         .child(header)
         .child(paragraph(run.content.clone()));
+    if !run.tools.is_empty() {
+        let steps = st.catalog.with_untracked(|catalog| {
+            run.tools
+                .iter()
+                .enumerate()
+                .map(|(index, tool)| {
+                    let name = catalog
+                        .tools
+                        .iter()
+                        .find(|t| &t.id == tool)
+                        .map_or(tool.as_str(), |t| t.title.as_str());
+                    let state = match run.tool_calls.get(index) {
+                        Some(call)
+                            if call.status == "unknown"
+                                && call.finished_at.is_none()
+                                && run.pending() =>
+                        {
+                            "执行中"
+                        }
+                        Some(call) => tool_call_display_status(run, call).0,
+                        None if !run.active() => "未执行",
+                        None if run.pending() && index == run.tool_calls.len() => "执行中",
+                        None => "待执行",
+                    };
+                    format!("{}. {name}（{state}）", index + 1)
+                })
+                .collect::<Vec<_>>()
+                .join(" → ")
+        });
+        content = content.child(muted_text(steps));
+    }
+    if run.retryable() {
+        content = content.child(muted_text(
+            "再次运行将从第一步开始，不引用历史，写入均需重新审批；请先核实已执行的操作。",
+        ));
+    }
+    if matches!(run.status.as_str(), "failed" | "needs_attention") {
+        let reason = run
+            .events
+            .iter()
+            .rev()
+            .find(|e| matches!(e.kind.as_str(), "error" | "approval_invalid"))
+            .map_or(
+                "请查看本轮工具证据，确认异常已处理后再运行。",
+                |e| e.detail.as_str(),
+            );
+        content = content.child(inline_alert(reason.to_string(), || Tone::Warning));
+    }
     if !run.output.is_empty() {
         content = content.child(
             view()
@@ -1931,7 +2423,7 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
                 .border_color(|| theme().border)
                 .child(pre_text(run.output.clone())),
         );
-    } else if !run.pending() {
+    } else if !run.active() {
         content = content.child(td_muted("本次运行未生成报告"));
     }
     if run.status == "waiting_approval" {
@@ -1939,6 +2431,25 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
     }
     if !run.tool_calls.is_empty() {
         content = content.child(tool_calls_view(run));
+    }
+    let mut context = run
+        .events
+        .iter()
+        .filter(|e| e.kind == "session_context")
+        .peekable();
+    if context.peek().is_some() {
+        let label = if run.events.iter().any(|e| e.kind == "share_history") {
+            "已选入分享范围 · 以本轮审批为准"
+        } else {
+            "仅本机对照"
+        };
+        let mut references = column()
+            .gap(px(6.0))
+            .child(td_muted(format!("同会话历史摘录 · 非本轮证据 · {label}")));
+        for event in context {
+            references = references.child(pre_text(event.detail.clone()));
+        }
+        content = content.child(references);
     }
     if !run.events.is_empty() {
         content = content.child(events_view(run));
@@ -1948,11 +2459,11 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
 
 fn tool_calls_view(run: &Run) -> View {
     let mut list = column().gap(px(6.0)).child(td_muted(format!(
-        "工具证据 · {} 次调用",
+        "本轮工具证据 · {} 项",
         run.tool_calls.len()
     )));
-    for call in &run.tool_calls {
-        let (label, tone) = call_status(&call.status);
+    for (index, call) in run.tool_calls.iter().enumerate() {
+        let (label, tone) = tool_call_display_status(run, call);
         let class_label = classification_label(&call.classification);
         let class_tone = classification_tone(&call.classification);
         let mut header = view()
@@ -1963,7 +2474,7 @@ fn tool_calls_view(run: &Run) -> View {
             .items_center()
             .gap(px(6.0))
             .child(
-                text(format!("工具 {}", call.tool_id))
+                text(format!("第 {} 步 · {}", index + 1, call.tool_id))
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || theme().foreground),
@@ -1971,7 +2482,12 @@ fn tool_calls_view(run: &Run) -> View {
             .child(status_badge(class_label, move || class_tone))
             .child(status_badge(label, move || tone));
         if matches!(call.alert.as_str(), "warning" | "critical" | "unknown") {
-            header = header.child(td_muted(format!("告警 {}", call.alert)));
+            let (alert, tone) = match call.alert.as_str() {
+                "critical" => ("严重", Tone::Danger),
+                "warning" => ("警告", Tone::Warning),
+                _ => ("未知", Tone::Muted),
+            };
+            header = header.child(status_badge(alert, move || tone));
         }
         let mut card = view()
             .w_full()
@@ -2006,10 +2522,8 @@ fn tool_calls_view(run: &Run) -> View {
 }
 
 fn events_view(run: &Run) -> View {
-    let mut list = column()
-        .gap(px(3.0))
-        .child(td_muted(format!("事件 · {}", run.events.len())));
-    for event in &run.events {
+    let mut list = column().gap(px(3.0)).child(td_muted("本轮时间线"));
+    for event in run.events.iter().filter(|e| e.kind != "session_context") {
         let mut line = String::new();
         if event.at > 0 {
             line.push_str(&stamp(event.at));
@@ -2040,77 +2554,253 @@ fn events_view(run: &Run) -> View {
     list
 }
 
+fn is_sensitive_approval(run: &Run, approval_id: i64) -> bool {
+    if run.status != "waiting_approval" || run.approval_id != Some(approval_id) {
+        return false;
+    }
+    let Some(disclosure) = &run.approval else {
+        return false;
+    };
+    if disclosure.kind != "tool_call" {
+        return false;
+    }
+    run.pending_tool_call().is_some_and(|call| {
+        call.tool_id == disclosure.tool_id && call.classification == "sensitive_write"
+    })
+}
+
+fn run_approval_availability(run: &Run, now: i64) -> ApprovalAvailability {
+    if run.status != "waiting_approval" || run.approval_id.is_none() {
+        return ApprovalAvailability::Invalid;
+    }
+    let Some(disclosure) = &run.approval else {
+        return ApprovalAvailability::Invalid;
+    };
+    if disclosure.expires_at <= now {
+        return ApprovalAvailability::Expired;
+    }
+    let allow = if disclosure.kind == "tool_call" {
+        !run.destination.trim().is_empty()
+            && run.pending_tool_call().is_some_and(|call| {
+                call.tool_id == disclosure.tool_id
+                    && reviewable_write(
+                        &call.tool_id,
+                        &call.classification,
+                        parse_approval_params(&disclosure.params).as_ref(),
+                    )
+            })
+    } else {
+        run.can_share()
+    };
+    if allow {
+        ApprovalAvailability::Active
+    } else {
+        ApprovalAvailability::Invalid
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BotDecisionGate {
+    Allowed,
+    NeedsConfirm,
+    Blocked(ApprovalAvailability),
+}
+
+fn check_bot_decision_gate(
+    run: &Run,
+    approval_id: i64,
+    approve: bool,
+    confirm: Option<i64>,
+    now: i64,
+) -> BotDecisionGate {
+    if run.status != "waiting_approval" || run.approval_id != Some(approval_id) {
+        return BotDecisionGate::Blocked(ApprovalAvailability::Invalid);
+    }
+    let availability = run_approval_availability(run, now);
+    if availability != ApprovalAvailability::Active {
+        return BotDecisionGate::Blocked(availability);
+    }
+    if approve && is_sensitive_approval(run, approval_id) && confirm != Some(approval_id) {
+        return BotDecisionGate::NeedsConfirm;
+    }
+    BotDecisionGate::Allowed
+}
+
+fn tool_call_display_status(run: &Run, call: &ToolCall) -> (&'static str, Tone) {
+    if call.status == "unknown" && call.finished_at.is_none() && run.pending() {
+        return ("已批准 · 执行中", Tone::Info);
+    }
+    if call.status == "succeeded" && call.tool_id == "mail.send" {
+        return ("已入队 · 未确认送达", Tone::Warning);
+    }
+    if call.status == "unknown" {
+        return ("未核实", Tone::Warning);
+    }
+    call_status(&call.status)
+}
+
+fn run_display_status(run: &Run) -> (&'static str, Tone) {
+    if run.status == "needs_attention" {
+        if run.tool_calls.iter().any(|call| call.status == "unknown") {
+            return ("未核实 · 需关注", Tone::Warning);
+        }
+        if run
+            .events
+            .iter()
+            .any(|event| event.kind == "approval_invalid")
+        {
+            return ("审批失效 · 需关注", Tone::Warning);
+        }
+    }
+    run_status(&run.status)
+}
+
 fn approval(st: Console, run: &Run) -> View {
+    let run_id = run.id;
     let mut panel = column().gap(px(8.0));
     let Some(approval_id) = run.approval_id else {
         return panel.child(error_state("缺少授权信息，请刷新本次运行。"));
     };
-    if run.tool_approval() {
-        let pending: Vec<String> = run
-            .tool_calls
-            .iter()
-            .filter(|call| call.status == "needs_approval")
-            .map(|call| {
-                if call.summary.trim().is_empty() {
-                    call.tool_id.clone()
-                } else {
-                    format!("{}（{}）", call.summary, call.tool_id)
-                }
-            })
-            .collect();
-        let message = if pending.is_empty() {
-            format!("工具 {} 需要批准后执行。", run.destination)
-        } else {
+    let Some(disclosure) = &run.approval else {
+        return panel.child(error_state(
+            "无法读取完整审批内容，未开放批准。请刷新本次运行。",
+        ));
+    };
+    let write = disclosure.kind == "tool_call";
+    let now = st.tick.get();
+    let availability = run_approval_availability(run, now);
+    if availability == ApprovalAvailability::Invalid {
+        return panel.child(error_state(
+            "审批内容或目标不完整，无法授权。请刷新本次运行。",
+        ));
+    }
+    let blocked = availability != ApprovalAvailability::Active;
+    let sensitive = is_sensitive_approval(run, approval_id);
+    let (message, approve) = if write {
+        (
             format!(
-                "待批准工具：{}。批准后仅执行本次参数；拒绝将取消本次运行。",
-                pending.join("；")
-            )
-        };
-        panel = panel.child(inline_alert(message, || Tone::Warning)).child(
+                "仅批准执行 {} · 目标 {}。请核对完整参数；下一项写入需另行审批，拒绝即停止后续步骤。",
+                disclosure.tool_id, run.destination
+            ),
+            "批准本次执行",
+        )
+    } else {
+        (model_share_consent(&run.destination), "同意本次分享")
+    };
+    if let Some(id) = disclosure.connection_id {
+        panel = panel.child(td_muted(format!("模型连接 #{id}")));
+    }
+    panel = panel.child(inline_alert(message, || Tone::Warning));
+    if write {
+        panel = panel
+            .child(detail_line("作用目标", run.destination.clone()))
+            .child(detail_line("工具", disclosure.tool_id.clone()))
+            .child(render_approval_params(
+                &disclosure.tool_id,
+                parse_approval_params(&disclosure.params).as_ref(),
+            ));
+    } else {
+        panel = panel
+            .child(detail_line("分享目标", run.destination.clone()))
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        text("完整分享内容")
+                            .text_size(px(11.0))
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(preview_block(disclosure.prompt.clone())),
+            );
+    }
+    let expiry = if disclosure.expires_at > 0 {
+        pending_expiry(disclosure.expires_at, now)
+    } else {
+        "到期时间 未知".into()
+    };
+    panel = panel.child(td_muted(format!("审批 #{approval_id} · {expiry}")));
+    if blocked {
+        panel = panel.child(inline_alert(
+            availability_message(availability).unwrap_or("审批已过期或失效，操作已禁用。"),
+            || Tone::Warning,
+        ));
+        return panel.child(
+            action_group()
+                .max_w_full()
+                .child(td_muted("已过期或失效，操作已禁用")),
+        );
+    }
+    if sensitive {
+        if st.confirm_approval.get() == Some(approval_id) {
+            panel = panel.child(inline_alert(
+                "敏感写入会直接影响系统服务、数据或外部系统，确认后将立即执行。",
+                || Tone::Danger,
+            ));
+            panel = panel.child(
+                action_group()
+                    .max_w_full()
+                    .child(
+                        text("确认执行敏感写入？")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().destructive),
+                    )
+                    .child(button_secondary_state(
+                        "取消",
+                        move || st.busy.get(),
+                        move || {
+                            if !st.busy.get() {
+                                st.confirm_approval.set(None);
+                            }
+                        },
+                    ))
+                    .child(button_danger_outline(
+                        "确认批准敏感操作",
+                        move || st.busy.get(),
+                        move || st.decide_approval(run_id, approval_id, true),
+                    )),
+            );
+        } else {
+            panel = panel.child(
+                action_group()
+                    .max_w_full()
+                    .child(button_danger_outline(
+                        "批准敏感操作",
+                        move || st.busy.get(),
+                        move || st.request_approval_confirm(run_id, approval_id),
+                    ))
+                    .child(button_secondary_state(
+                        "拒绝",
+                        move || st.busy.get(),
+                        move || st.decide_approval(run_id, approval_id, false),
+                    )),
+            );
+        }
+    } else {
+        panel = panel.child(
             action_group()
                 .max_w_full()
                 .child(button_secondary_state(
-                    "拒绝执行",
+                    "拒绝",
                     move || st.busy.get(),
-                    move || st.change_run(format!("{APPROVALS}/{approval_id}/deny")),
+                    move || st.decide_approval(run_id, approval_id, false),
                 ))
                 .child(button_primary_state(
-                    "批准执行",
+                    approve,
                     move || st.busy.get(),
-                    move || st.change_run(format!("{APPROVALS}/{approval_id}/approve")),
+                    move || st.decide_approval(run_id, approval_id, true),
                 )),
         );
-        return panel;
     }
-    let allow = run.can_share();
-    if allow {
-        panel = panel.child(inline_alert(model_share_consent(&run.destination), || {
-            Tone::Warning
-        }));
-    } else {
-        panel = panel.child(error_state(
-            "分享内容或模型目标不完整，无法授权。请刷新本次运行。",
-        ));
-    }
-    panel.child(
-        action_group()
-            .max_w_full()
-            .child(button_secondary_state(
-                "拒绝分享",
-                move || st.busy.get(),
-                move || st.change_run(format!("{APPROVALS}/{approval_id}/deny")),
-            ))
-            .child(button_primary_state(
-                "同意本次分享",
-                move || st.busy.get() || !allow,
-                move || st.change_run(format!("{APPROVALS}/{approval_id}/approve")),
-            )),
-    )
+    panel
 }
 
 fn model_share_consent(destination: &str) -> String {
     format!(
-        "将上方会话标题（如有）、任务说明、完整巡检报告（含工具证据）、Bot 角色与指令以及最多 8 条已知记忆发送给 {destination} 生成 AI 摘要？本次授权请求 15 分钟后失效，不包含任何凭据。"
+        "将以下完整内容发送给 {destination} 生成摘要？请核对会话标题、任务说明、巡检报告、角色与指令、最多 8 条手动记忆及本轮明确选择的历史摘录。若包含敏感信息请拒绝。审批有效期 15 分钟。"
     )
 }
 
@@ -2273,9 +2963,11 @@ fn memory_form(st: Console) -> View {
         )
 }
 
-fn triggers_view(st: Console, wide: Memo<bool>, catalog: &Catalog) -> View {
+fn triggers_view(st: Console, wide: Memo<bool>, catalog: &Catalog, bot_id: i64) -> View {
     let busy = move || st.busy.get();
-    let mut body = column().gap(px(SECTION_GAP));
+    let mut body = column()
+        .gap(px(SECTION_GAP))
+        .child(webhooks::panel(bot_id, wide));
     body = body.child(toolbar(
         action_group().max_w_full().child(td_muted(move || {
             st.triggers
@@ -2476,7 +3168,7 @@ fn session_create_dialog(st: Console, bot: i64) -> impl IntoElement {
         }
         st.request(async move {
             st.create_session(bot, &value).await?;
-            st.task.set(String::new());
+            st.reset_draft();
             st.dialog.set(None);
             Ok(())
         });
@@ -2572,6 +3264,8 @@ fn session_delete_dialog(st: Console, session: Session) -> impl IntoElement {
                         let next = st
                             .sessions
                             .with_untracked(|list| list.first().map(|s| s.id));
+                        st.reset_draft();
+                        st.session_target.set(None);
                         st.current.set(None);
                         st.runs.set(Vec::new());
                         if let Some(next) = next {
@@ -2926,9 +3620,9 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
                 let text = if ed.runtime.with(|v| v == "local") {
                     "在本机执行工具并生成报告，无需模型账号。"
                 } else if ed.runtime.with(|v| v == "llm") {
-                    "每次运行后均需单独同意，才会向模型发送会话标题（如有）、任务说明、完整巡检报告、角色与指令及最多 8 条已知记忆。"
+                    "每次单独同意后，才会向模型发送会话标题、任务说明、巡检报告、角色与指令、最多 8 条手动记忆及本轮主动选择的历史摘录。"
                 } else {
-                    "在本机执行工具；分享前需单独同意，批准后将会话标题（如有）、任务说明、巡检报告、角色与指令及最多 8 条已知记忆交给隔离 CLI 处理。"
+                    "在本机执行工具；批准后将会话标题、任务说明、巡检报告、角色与指令、最多 8 条手动记忆及本轮主动选择的历史摘录交给隔离 CLI 处理。"
                 };
                 Some(paragraph(text).into_element())
             }));
@@ -2974,7 +3668,7 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
             body = body.child(field_group(
                 "技能".into(),
                 grid,
-                Some("技能提供默认工具组合；运行时仍可临时调整工具。".into()),
+                Some("技能可作自选工具的起点。全面巡检（日常巡检）、服务诊断、备份检查还可作为固定 Runbook；请同时授权列出的全部工具。".into()),
             ));
         }
         body = body.child(field_group(
@@ -3014,7 +3708,7 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
                 move |on| ed.memory.set(on),
             ))
             .child(td_muted(
-                "开启后，完成的运行会自动保存摘要，并在后续运行中按需参考固定与相关记忆。",
+                "开启后自动保存本地摘要；仅手动记忆会进入分享预览，历史运行需另行选择。",
             ));
         (ed, body)
     });
@@ -3348,6 +4042,8 @@ mod tests {
             retry_of: None,
             skill_id: String::new(),
             approval_id: Some(5),
+            tools: Vec::new(),
+            approval: None,
             events: Vec::new(),
             tool_calls: Vec::new(),
         }
@@ -3360,6 +4056,15 @@ mod tests {
         assert!(!run.pending());
         assert!(run.active());
         run.output = "磁盘使用率 40%".into();
+        assert!(!run.can_share());
+        run.approval = Some(Disclosure {
+            kind: "model_share".into(),
+            tool_id: String::new(),
+            prompt: "完整报告".into(),
+            params: String::new(),
+            connection_id: Some(1),
+            expires_at: 1000,
+        });
         assert!(run.can_share());
         run.destination.clear();
         assert!(!run.can_share());
@@ -3373,7 +4078,7 @@ mod tests {
     #[test]
     fn tool_approval_uses_pending_tool_call() {
         let mut run = sample_run();
-        assert!(!run.tool_approval());
+        assert!(run.pending_tool_call().is_none());
         run.tool_calls.push(ToolCall {
             tool_id: "service.restart".into(),
             classification: "sensitive_write".into(),
@@ -3384,9 +4089,169 @@ mod tests {
             started_at: 0,
             finished_at: None,
         });
-        assert!(run.tool_approval());
+        assert_eq!(run.pending_tool_call().unwrap().tool_id, "service.restart");
         assert!(run.active());
         assert!(!run.retryable());
+        run.tool_calls[0].status = "succeeded".into();
+        assert!(run.pending_tool_call().is_none());
+    }
+
+    fn sample_sensitive_run() -> Run {
+        let mut run = sample_run();
+        run.destination = "mail:account:3".into();
+        run.tool_calls.push(ToolCall {
+            tool_id: "mail.send".into(),
+            classification: "sensitive_write".into(),
+            status: "needs_approval".into(),
+            summary: "发送邮件".into(),
+            alert: String::new(),
+            evidence: Vec::new(),
+            started_at: 0,
+            finished_at: None,
+        });
+        run.approval = Some(Disclosure {
+            kind: "tool_call".into(),
+            tool_id: "mail.send".into(),
+            prompt: String::new(),
+            params: json!({
+                "account_id": "3",
+                "to_addrs": "a@example.com",
+                "subject": "报告",
+                "body_text": "正文",
+                "_binding": "a".repeat(64),
+            })
+            .to_string(),
+            connection_id: None,
+            expires_at: 1_000,
+        });
+        run
+    }
+
+    #[test]
+    fn bot_sensitive_approval_requires_explicit_confirmation() {
+        let run = sample_sensitive_run();
+        assert_eq!(
+            run_approval_availability(&run, 500),
+            ApprovalAvailability::Active
+        );
+        assert!(is_sensitive_approval(&run, 5));
+        assert_eq!(
+            check_bot_decision_gate(&run, 5, true, None, 500),
+            BotDecisionGate::NeedsConfirm
+        );
+        assert_eq!(
+            check_bot_decision_gate(&run, 5, true, Some(5), 500),
+            BotDecisionGate::Allowed
+        );
+        assert_eq!(
+            check_bot_decision_gate(&run, 5, false, None, 500),
+            BotDecisionGate::Allowed
+        );
+        let mut normal = sample_sensitive_run();
+        normal.tool_calls[0].classification = "write".into();
+        assert!(!is_sensitive_approval(&normal, 5));
+        assert_eq!(
+            check_bot_decision_gate(&normal, 5, true, None, 500),
+            BotDecisionGate::Allowed
+        );
+    }
+
+    #[test]
+    fn bot_expired_or_invalid_approval_blocks_even_with_stale_confirm() {
+        let run = sample_sensitive_run();
+        assert_eq!(
+            check_bot_decision_gate(&run, 5, true, Some(5), 1_000),
+            BotDecisionGate::Blocked(ApprovalAvailability::Expired)
+        );
+        assert_eq!(
+            check_bot_decision_gate(&run, 5, false, Some(5), 1_000),
+            BotDecisionGate::Blocked(ApprovalAvailability::Expired)
+        );
+        let mut invalid = sample_sensitive_run();
+        invalid.status = "succeeded".into();
+        assert_eq!(
+            check_bot_decision_gate(&invalid, 5, true, Some(5), 500),
+            BotDecisionGate::Blocked(ApprovalAvailability::Invalid)
+        );
+        let mut missing = sample_sensitive_run();
+        missing.approval.as_mut().unwrap().params = "{invalid".into();
+        assert_eq!(
+            check_bot_decision_gate(&missing, 5, true, Some(5), 500),
+            BotDecisionGate::Blocked(ApprovalAvailability::Invalid)
+        );
+        missing.approval = None;
+        assert_eq!(
+            check_bot_decision_gate(&missing, 5, true, Some(5), 500),
+            BotDecisionGate::Blocked(ApprovalAvailability::Invalid)
+        );
+    }
+
+    #[test]
+    fn bot_long_params_preserve_full_content_and_separate_binding() {
+        let long_body = format!("首行\n{}", "完整邮件正文-".repeat(400));
+        let mail = json!({
+            "account_id": "3",
+            "to_addrs": "a@example.com",
+            "subject": "报告",
+            "body_text": long_body,
+            "_binding": "a".repeat(64),
+        });
+        let parsed = parse_approval_params(&mail.to_string()).unwrap();
+        assert_eq!(
+            parsed.get("body_text").and_then(serde_json::Value::as_str),
+            Some(long_body.as_str())
+        );
+        assert!(parsed.get("_binding").is_some());
+
+        let long_handoff = "交接正文\n".repeat(500);
+        let room = json!({
+            "room_id": "12",
+            "member_id": "34",
+            "content": long_handoff,
+            "_binding": "b".repeat(64),
+        });
+        let parsed_room = parse_approval_params(&room.to_string()).unwrap();
+        assert_eq!(
+            parsed_room
+                .get("content")
+                .and_then(serde_json::Value::as_str),
+            Some(long_handoff.as_str())
+        );
+        assert!(parsed_room.get("_binding").is_some());
+        assert!(pending_expiry(1_000, 500).contains("剩余约 9 分钟"));
+        assert!(pending_expiry(1_000, 1_000).contains("已到到期时间"));
+    }
+
+    #[test]
+    fn bot_queued_and_unverified_statuses_do_not_claim_completed() {
+        let mut run = sample_sensitive_run();
+        run.status = "running".into();
+        run.tool_calls[0].status = "succeeded".into();
+        run.tool_calls[0].finished_at = Some(900);
+        let (queued_label, queued_tone) = tool_call_display_status(&run, &run.tool_calls[0]);
+        assert_eq!(queued_label, "已入队 · 未确认送达");
+        assert!(queued_tone == Tone::Warning);
+
+        let mut unverified = sample_sensitive_run();
+        unverified.status = "needs_attention".into();
+        unverified.tool_calls[0].status = "unknown".into();
+        unverified.tool_calls[0].finished_at = Some(900);
+        let (unknown_label, unknown_tone) =
+            tool_call_display_status(&unverified, &unverified.tool_calls[0]);
+        assert_eq!(unknown_label, "未核实");
+        assert!(unknown_tone == Tone::Warning);
+        let (run_label, run_tone) = run_display_status(&unverified);
+        assert_eq!(run_label, "未核实 · 需关注");
+        assert!(run_tone == Tone::Warning);
+
+        let mut invalid = sample_run();
+        invalid.status = "needs_attention".into();
+        invalid
+            .events
+            .push(serde_json::from_value(json!({"kind":"approval_invalid"})).unwrap());
+        let (invalid_label, invalid_tone) = run_display_status(&invalid);
+        assert_eq!(invalid_label, "审批失效 · 需关注");
+        assert!(invalid_tone == Tone::Warning);
     }
 
     #[test]
@@ -3403,11 +4268,32 @@ mod tests {
         assert!(text.contains("任务说明"));
         assert!(text.contains("巡检报告"));
         assert!(text.contains("角色与指令"));
-        assert!(text.contains("最多 8 条已知记忆"));
+        assert!(text.contains("手动记忆"));
+        assert!(text.contains("明确选择的历史摘录"));
         assert!(text.contains("模型 A"));
         assert!(text.contains("15 分钟"));
     }
 
+    #[test]
+    fn switched_session_rejects_old_run_even_with_matching_bot() {
+        let run = sample_run();
+        let mut session: Session = serde_json::from_value(json!({"id":1, "bot_id":1})).unwrap();
+        assert!(run.belongs_to(Some(1), Some(&session)));
+        assert!(!run.belongs_to(Some(2), Some(&session)));
+        assert!(!run.belongs_to(Some(1), None));
+        session.id = 2;
+        assert!(!run.belongs_to(Some(1), Some(&session)));
+    }
+
+    #[test]
+    fn webhook_runs_are_visibly_automatic_and_not_replayed_as_manual_tasks() {
+        let mut run = sample_run();
+        run.status = "failed".into();
+        run.events
+            .push(serde_json::from_value(json!({"kind":"webhook"})).unwrap());
+        assert_eq!(trigger_label(&run), "Webhook 触发");
+        assert!(!run.retryable());
+    }
     #[test]
     fn polling_includes_waiting_approval_runs() {
         let waiting = sample_run();

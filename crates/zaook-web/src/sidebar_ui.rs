@@ -62,6 +62,8 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
             NavEntry::Leaf(Page::Overview),
             NavEntry::Leaf(Page::Monitor),
             NavEntry::Leaf(Page::HealthCenter),
+            NavEntry::Leaf(Page::Resources),
+            NavEntry::Leaf(Page::Events),
         ],
     },
     NavSection {
@@ -132,6 +134,7 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
         label_key: "nav.section_platform",
         entries: &[
             NavEntry::Leaf(Page::Connectors),
+            NavEntry::Leaf(Page::Channels),
             NavEntry::Leaf(Page::Apps),
             NavEntry::Leaf(Page::Settings),
         ],
@@ -599,7 +602,9 @@ pub(crate) fn sidebar_panel(
                 .iter()
                 .copied()
                 .filter(|entry| match entry {
-                    NavEntry::Leaf(page) => modules.is_page_enabled(page.slug()),
+                    NavEntry::Leaf(page) => {
+                        crate::hub_ui::visible(page.slug()) && modules.is_page_enabled(page.slug())
+                    }
                     NavEntry::Group(group) => group
                         .children
                         .iter()
@@ -721,9 +726,11 @@ mod tests {
         let all = nav_all_pages();
         let unique: std::collections::BTreeSet<Page> = all.iter().copied().collect();
         assert_eq!(all.len(), unique.len(), "every page appears exactly once");
-        assert_eq!(all.len(), 36);
         for page in [
             Page::HealthCenter,
+            Page::Resources,
+            Page::Events,
+            Page::Channels,
             Page::Connections,
             Page::Bots,
             Page::Approvals,

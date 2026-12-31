@@ -62,9 +62,10 @@ impl FindQuery {
 }
 
 fn excluded(path: &Path) -> bool {
-    ["/proc", "/sys", "/dev", "/run"]
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
+    crate::diskscan::is_vault(path)
+        || ["/proc", "/sys", "/dev", "/run"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
 }
 
 // 逐层以 O_NOFOLLOW 打开，避免根路径中的链接和 .. 绕过虚拟目录过滤。

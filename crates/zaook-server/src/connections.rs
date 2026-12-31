@@ -1,5 +1,12 @@
 //! Personal service profiles. Mail stays in the existing permission-gated mail store.
 mod cloudflare;
+mod monitoring;
+mod muse;
+mod operations;
+
+pub(crate) fn spawn_reminders(state: AppState) {
+    monitoring::spawn(state);
+}
 
 use axum::{
     Json, Router,
@@ -26,6 +33,9 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/connections", get(list).post(create))
         .route("/connections/{id}", put(update).delete(remove))
         .route("/connections/{id}/test", post(test_connection))
+        .route("/connections/{id}/rotate", post(operations::rotate))
+        .route("/connections/{id}/usage/import", post(operations::import))
+        .route("/connections/{id}/usage/muse", post(muse::import))
         .route("/connections/{id}/checks", get(list_checks))
 }
 
@@ -40,6 +50,7 @@ fn unavailable() -> AppError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    revision: Option<i64>,
     kind: String,
     name: String,
     #[serde(default)]
@@ -69,6 +80,70 @@ fn enabled() -> bool {
     true
 }
 
+fn validate_token(token: &str) -> Result<(), AppError> {
+    if token.is_empty() || token.len() > 4096 || !token.bytes().all(|c| c.is_ascii_graphic()) {
+        return Err(AppError::Validation(
+            "令牌应为 1 至 4096 个不含空白的可打印 ASCII 字符".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_quota(
+    used: Option<i64>,
+    limit: Option<i64>,
+    unit: &str,
+    period: &str,
+) -> Result<(), AppError> {
+    if !matches!(
+        unit,
+        "次" | "积分" | "Token" | "MB" | "GB" | "分钟" | "个" | "%"
+    ) {
+        return Err(AppError::Validation("请选择有效的额度单位".into()));
+    }
+    const MAX: i64 = 9_007_199_254_740_991;
+    if limit.is_some_and(|n| !(1..=MAX).contains(&n))
+        || used.is_some_and(|n| !(0..=MAX).contains(&n))
+        || (unit == "%" && limit.is_some_and(|n| n != 100))
+    {
+        return Err(AppError::Validation(
+            "上限须为正整数，百分比上限为 100，已用量须为非负整数，均不超过 9007199254740991"
+                .into(),
+        ));
+    }
+    if !matches!(period, "none" | "day" | "month" | "one_time") {
+        return Err(AppError::Validation("请选择有效的额度周期".into()));
+    }
+    Ok(())
+}
+
+// Account identifiers are visible labels, never a second credential input.
+fn looks_like_credential(account: &str) -> bool {
+    let value = account.trim();
+    let lower = value.to_ascii_lowercase();
+    [
+        "bearer ",
+        "basic ",
+        "sk-",
+        "ghp_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "cfat_",
+        "eyj",
+        "-----begin ",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+        || value.contains([':', '=', '/', '\\'])
+        || (value.len() >= 36
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            && value.bytes().any(|b| b.is_ascii_uppercase())
+            && value.bytes().any(|b| b.is_ascii_lowercase()))
+}
+
 impl Input {
     fn validate(&mut self, creating: bool) -> Result<(), AppError> {
         let invalid = |msg: &str| AppError::Validation(msg.to_owned());
@@ -81,15 +156,15 @@ impl Input {
         if self.account.chars().count() > 128 || self.account.contains(char::is_control) {
             return Err(invalid("账号标识应为单行，最多 128 个字符"));
         }
+        if looks_like_credential(&self.account)
+            || (!self.token.is_empty() && self.account.trim() == self.token)
+        {
+            return Err(invalid("账号标识只接受公开 ID 或别名，不要填写令牌或密钥"));
+        }
         match self.kind.as_str() {
             "cloudflare" | "llm" => {
-                if creating && self.token.is_empty() {
-                    return Err(invalid("请填写 API 令牌"));
-                }
-                if self.token.len() > 4096 || !self.token.bytes().all(|c| c.is_ascii_graphic()) {
-                    return Err(invalid(
-                        "令牌应为不含空白的可打印 ASCII 字符，最多 4096 字节",
-                    ));
+                if creating || !self.token.is_empty() {
+                    validate_token(&self.token)?;
                 }
             }
             "muse" | "bot" => {
@@ -116,30 +191,15 @@ impl Input {
         if self.quota_unit.is_empty() {
             self.quota_unit = "次".into();
         }
-        if !matches!(
-            self.quota_unit.as_str(),
-            "次" | "积分" | "Token" | "MB" | "GB" | "分钟" | "个"
-        ) {
-            return Err(invalid("请选择有效的额度单位"));
-        }
-        // Keep values exact in both SQLite and browser JSON consumers, including overage.
-        const MAX: i64 = 9_007_199_254_740_991;
-        if self.quota_limit.is_some_and(|n| !(1..=MAX).contains(&n))
-            || self.quota_used.is_some_and(|n| !(0..=MAX).contains(&n))
-        {
-            return Err(invalid(
-                "额度上限须为正整数，已用量须为非负整数，且不超过 9007199254740991",
-            ));
-        }
         if self.quota_period.is_empty() {
             self.quota_period = "none".into();
         }
-        if !matches!(
-            self.quota_period.as_str(),
-            "none" | "day" | "month" | "one_time"
-        ) {
-            return Err(invalid("请选择有效的额度周期"));
-        }
+        validate_quota(
+            self.quota_used,
+            self.quota_limit,
+            &self.quota_unit,
+            &self.quota_period,
+        )?;
         if self.quota_source.is_empty() {
             self.quota_source = "manual".into();
         }
@@ -205,18 +265,26 @@ async fn save(db: &Db, owner: i64, id: Option<i64>, mut input: Input) -> Result<
         } else {
             "unverified"
         };
+        let tx = c.unchecked_transaction()?;
         if let Some(id) = id {
+            operations::guard(&tx, owner, id, input.revision)?;
+            if input.kind == "muse" {
+                tx.execute("DELETE FROM muse_allowances WHERE connection_id=?2 AND EXISTS(
+                    SELECT 1 FROM connections WHERE user_id=?1 AND id=?2 AND account<>?3)",
+                    params![owner,id,input.account.trim()])?;
+            }
+            // Only a change to the actual quota clears the offline import provenance.
+            tx.execute(
+                "UPDATE connection_usage SET imported_at=NULL WHERE connection_id=?2 AND EXISTS(
+                 SELECT 1 FROM connections WHERE user_id=?1 AND id=?2 AND
+                 (quota_used IS NOT ?3 OR quota_limit IS NOT ?4 OR quota_unit<>?5 OR quota_period<>?6 OR quota_reset_on IS NOT ?7))",
+                params![owner,id,input.quota_used,input.quota_limit,input.quota_unit,input.quota_period,input.quota_reset_on],
+            )?;
             // Immutable kind prevents a label change from moving a credential to another service.
-            let tx = c.unchecked_transaction()?;
             let changed = tx.execute(
                 "UPDATE connections SET name=?4,account=?5,enabled=?6,model=?7,
                     quota_used=?8,quota_limit=?9,quota_unit=?10,quota_period=?11,
                     quota_reset_on=?12,quota_source=?13,resource_scope=?14,expires_on=?15,
-                    token_enc=coalesce(nullif(?16,''),token_enc),
-                    status=CASE WHEN ?16='' THEN status ELSE 'unverified' END,
-                    checked_at=CASE WHEN ?16='' THEN checked_at END,
-                    zone_count=CASE WHEN ?16='' THEN zone_count END,
-                    active_zones=CASE WHEN ?16='' THEN active_zones END,
                     revision=revision+1
                  WHERE user_id=?1 AND id=?2 AND kind=?3",
                 params![
@@ -234,25 +302,23 @@ async fn save(db: &Db, owner: i64, id: Option<i64>, mut input: Input) -> Result<
                     input.quota_reset_on,
                     input.quota_source,
                     input.resource_scope.trim(),
-                    input.expires_on,
-                    enc
+                    input.expires_on
                 ],
             )?;
             if changed != 1 {
                 return Err(unavailable());
             }
-            // A rotated token invalidates all prior verification history, including
-            // the "latest check" shown beside the reset unverified status.
-            if !enc.is_empty() {
-                tx.execute(
-                    "DELETE FROM connection_checks WHERE user_id=?1 AND connection_id=?2",
-                    params![owner, id],
-                )?;
-            }
+            let action = if enc.is_empty() {
+                "编辑连接"
+            } else {
+                operations::replace_token(&tx, owner, id, &enc)?;
+                "凭据已轮换"
+            };
+            monitoring::observe(&tx, owner, id, Some(action))?;
             tx.commit()?;
             return Ok(id);
         }
-        c.execute(
+        tx.execute(
             "INSERT INTO connections (user_id,kind,name,account,enabled,model,quota_used,
                 quota_limit,quota_unit,quota_period,quota_reset_on,quota_source,resource_scope,
                 expires_on,token_enc,status)
@@ -276,7 +342,10 @@ async fn save(db: &Db, owner: i64, id: Option<i64>, mut input: Input) -> Result<
                 status
             ],
         )?;
-        Ok(c.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        monitoring::observe(&tx, owner, id, Some("创建连接"))?;
+        tx.commit()?;
+        Ok(id)
     })
     .await
 }
@@ -303,10 +372,22 @@ async fn delete(db: &Db, owner: i64, id: i64) -> Result<(), AppError> {
 }
 
 // The Bot allowlist excludes all user-entered text except strictly validated quota units and dates.
-const SUMMARY: &str =
+pub(crate) const SUMMARY: &str =
     "id,kind,status,quota_used,quota_limit,quota_unit,quota_period,quota_reset_on,
     expires_on,CAST(julianday(expires_on) - julianday(date('now')) AS INTEGER) AS days_left,
-    checked_at,zone_count,active_zones,revision";
+    checked_at,zone_count,active_zones,revision,
+    token_expires_at,api_remaining,api_limit,api_window,api_resets_at,unixepoch() AS now,
+    allowance_json,source AS muse_source";
+
+pub(crate) const ACCOUNT_TABLES: &str = "connections
+    LEFT JOIN connection_usage ON connection_usage.connection_id=connections.id
+    LEFT JOIN muse_allowances ON muse_allowances.connection_id=connections.id";
+
+pub(crate) use monitoring::account_health;
+
+fn near_limit(used: i64, limit: i64) -> bool {
+    i128::from(used) * 10 >= i128::from(limit) * 9
+}
 
 fn compute_health(
     status: &str,
@@ -319,7 +400,7 @@ fn compute_health(
         "critical"
     } else if matches!(status, "limited" | "error")
         || days.is_some_and(|d| d <= 7)
-        || usage.is_some_and(|(u, l)| u * 10 >= l * 9)
+        || usage.is_some_and(|(u, l)| near_limit(u, l))
     {
         "warning"
     } else if status == "verified" {
@@ -334,17 +415,18 @@ fn summary(row: &Row<'_>) -> rusqlite::Result<Value> {
     let used: Option<i64> = row.get("quota_used")?;
     let limit: Option<i64> = row.get("quota_limit")?;
     let days: Option<i64> = row.get("days_left")?;
-    let health = compute_health(&status, used, limit, days);
-    Ok(json!({
+    let mut item = json!({
         "id":row.get::<_,i64>("id")?, "kind":row.get::<_,String>("kind")?, "status":status,
-        "health":health, "quota_used":used, "quota_limit":limit, "quota_unit":row.get::<_,String>("quota_unit")?,
+        "quota_used":used, "quota_limit":limit, "quota_unit":row.get::<_,String>("quota_unit")?,
         "quota_period":row.get::<_,String>("quota_period")?,
         "quota_reset_on":row.get::<_,Option<String>>("quota_reset_on")?,
         "expires_on":row.get::<_,Option<String>>("expires_on")?, "days_left":days,
         "checked_at":row.get::<_,Option<i64>>("checked_at")?,
         "zone_count":row.get::<_,Option<i64>>("zone_count")?, "active_zones":row.get::<_,Option<i64>>("active_zones")?,
         "revision":row.get::<_,i64>("revision")?,
-    }))
+    });
+    monitoring::add_provider_view(row, &mut item)?;
+    Ok(item)
 }
 
 pub(crate) async fn summaries(db: &Db, user_id: i64, ids: &[i64]) -> Result<Vec<Value>, AppError> {
@@ -354,7 +436,7 @@ pub(crate) async fn summaries(db: &Db, user_id: i64, ids: &[i64]) -> Result<Vec<
     let ids = ids.to_vec();
     db.with_conn(move |c| {
         let mut stmt = c.prepare(&format!(
-            "SELECT {SUMMARY} FROM connections
+            "SELECT {SUMMARY} FROM {ACCOUNT_TABLES}
             WHERE user_id=?1 AND id=?2 AND enabled=1 AND kind<>'llm'"
         ))?;
         ids.into_iter()
@@ -380,8 +462,9 @@ fn check_view(row: &Row<'_>) -> rusqlite::Result<Value> {
 async fn items(db: &Db, user_id: i64) -> Result<Vec<Value>, AppError> {
     db.with_conn(move |c| {
         let mut stmt = c.prepare(&format!(
-            "SELECT {SUMMARY},name,account,model,enabled,quota_source,resource_scope FROM connections
-            WHERE user_id=?1 ORDER BY id DESC"
+            "SELECT {SUMMARY},name,account,model,enabled,quota_source,resource_scope,imported_at
+             FROM {ACCOUNT_TABLES}
+             WHERE user_id=?1 ORDER BY id DESC"
         ))?;
         let mut latest_stmt = c.prepare(
             "SELECT status,health,detail,checked_at FROM connection_checks
@@ -390,12 +473,17 @@ async fn items(db: &Db, user_id: i64) -> Result<Vec<Value>, AppError> {
         let mut out = Vec::new();
         let rows = stmt.query_map([user_id], |row| {
             let mut item = summary(row)?;
+            if item["kind"] == "muse" {
+                item["muse_filename"] =
+                    format!("{}-{}.json", user_id, row.get::<_, i64>("id")?).into();
+            }
             item["name"] = row.get::<_, String>("name")?.into();
             item["account"] = row.get::<_, String>("account")?.into();
             item["model"] = row.get::<_, String>("model")?.into();
             item["enabled"] = row.get::<_, bool>("enabled")?.into();
             item["quota_source"] = row.get::<_, String>("quota_source")?.into();
             item["resource_scope"] = row.get::<_, String>("resource_scope")?.into();
+            item["imported_at"] = row.get::<_, Option<i64>>("imported_at")?.into();
             Ok((row.get::<_, i64>("id")?, item))
         })?;
         for row in rows {
@@ -440,8 +528,9 @@ async fn checks(db: &Db, owner: i64, id: i64) -> Result<Vec<Value>, AppError> {
 
 async fn list_checks(access: Access, Path(id): Path<i64>) -> Reply {
     let items = checks(&access.state.db, access.user_id, id).await?;
+    let history = monitoring::history(&access.state.db, access.user_id, id).await?;
     Ok(Json(ApiResponse {
-        data: json!({"items": items}),
+        data: json!({"items": items,"history":history}),
     }))
 }
 
@@ -561,25 +650,17 @@ async fn record_check(
                 "连接已变更，请刷新后重新验证",
             ));
         }
-        let (used, limit, days, checked_at): (Option<i64>, Option<i64>, Option<i64>, i64) = tx
-            .query_row(
-                "SELECT quota_used,quota_limit,
-                    CAST(julianday(expires_on) - julianday(date('now')) AS INTEGER),
-                    checked_at
-                 FROM connections WHERE user_id=?1 AND id=?2",
-                [owner, id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
+        let checked_at = tx.query_row(
+            "SELECT checked_at FROM connections WHERE user_id=?1 AND id=?2",
+            [owner, id],
+            |row| row.get(0),
+        )?;
         let failed = matches!(check.status, "error" | "invalid");
-        let (row_status, health) = if failed {
-            ("error", "critical")
-        } else {
-            (
-                check.status,
-                compute_health(check.status, used, limit, days),
-            )
-        };
+        let row_status = if failed { "error" } else { check.status };
         let detail = check_detail(&check);
+        monitoring::update_provider(&tx, id, &check)?;
+        let current = monitoring::observe(&tx, owner, id, Some(&detail))?;
+        let health = if failed { "critical" } else { current };
         insert_and_prune_check(&tx, owner, id, row_status, health, &detail, checked_at)?;
         tx.commit()?;
         Ok(check.status)
@@ -647,8 +728,10 @@ async fn test_connection(access: Access, Path(id): Path<i64>) -> Reply {
         json!({"status":result.as_ref().ok()}),
     )
     .await;
+    let status = result?;
+    monitoring::notify(&access, id).await;
     Ok(Json(ApiResponse {
-        data: json!({"id":id, "status":result?}),
+        data: json!({"id":id, "status":status}),
     }))
 }
 
@@ -677,8 +760,10 @@ async fn write_connection(access: Access, id: Option<i64>, input: Input) -> Repl
         .map(|n| n.to_string())
         .unwrap_or_default();
     audit_result(&access, action, &target, result.is_ok(), json!({})).await;
+    let id = result?;
+    monitoring::notify(&access, id).await;
     Ok(Json(ApiResponse {
-        data: json!({"id":result?}),
+        data: json!({"id":id}),
     }))
 }
 

@@ -19,6 +19,8 @@ use crate::ui_layout::{
     page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
 };
 
+mod drill;
+
 const API: &str = "/api/v1/backups";
 const KINDS: [&str; 3] = ["system", "website", "database"];
 
@@ -154,6 +156,11 @@ impl CreateForm {
 enum Dialog {
     Create(CreateForm),
     Delete(BackupJob),
+    Drills {
+        selected: Option<i64>,
+        history: Rc<drill::History>,
+    },
+    Report(Rc<drill::Report>),
     Inspect {
         job: BackupJob,
         detail: Rc<BackupDetail>,
@@ -183,8 +190,13 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn read_only() -> bool {
-    crate::auth_signals()
-        .is_some_and(|auth| auth.role.with(|role| role.as_deref() == Some("viewer")))
+    crate::auth_signals().is_some_and(|auth| {
+        auth.permissions.with(|permissions| {
+            !permissions
+                .iter()
+                .any(|p| p == "*" || p == "backups.manage")
+        })
+    })
 }
 
 fn format_size(bytes: u64) -> String {
@@ -411,6 +423,10 @@ fn page_view(state: BackupState) -> View {
             state.dialog.get().map(|dialog| match dialog {
                 Dialog::Create(form) => create_modal(state, form).into_element(),
                 Dialog::Delete(job) => delete_modal(state, job).into_element(),
+                Dialog::Drills { selected, history } => {
+                    drill::modal(state, selected, history).into_element()
+                }
+                Dialog::Report(report) => drill::report_modal(state, report).into_element(),
                 Dialog::Inspect {
                     job,
                     detail,
@@ -435,7 +451,7 @@ fn col() -> View {
 }
 
 fn actions() -> View {
-    action_group().w(px(164.0)).flex_none().justify_end()
+    action_group().w(px(236.0)).flex_none().justify_end()
 }
 
 fn body_view(state: BackupState) -> View {
@@ -458,7 +474,7 @@ fn body_view(state: BackupState) -> View {
     }));
 
     let table = table_panel()
-        .min_w(px(920.0))
+        .min_w(px(992.0))
         .child(
             table_head()
                 .child(col().child(th(nsh_core::t!("backups.th_name"))))
@@ -530,8 +546,13 @@ fn body_view(state: BackupState) -> View {
                     Icon::Refresh,
                     nsh_core::t!("common.refresh"),
                     || false,
-                    disabled,
+                    move || state.loading.get() || state.busy.get(),
                     move || state.load(),
+                ))
+                .child(button_secondary_state(
+                    "演练记录与计划",
+                    move || state.busy.get(),
+                    move || drill::open(state, None),
                 ))
                 .child(button_primary_state(
                     nsh_core::t!("backups.create"),
@@ -621,6 +642,11 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
                     || false,
                     move || state.busy.get() || read_only(),
                     move || open_url(&download_url),
+                ))
+                .child(button_secondary_state(
+                    "演练",
+                    move || state.busy.get(),
+                    move || drill::open(state, Some(id)),
                 ))
                 .child(button_secondary_state(
                     nsh_core::t!("backups.restore"),

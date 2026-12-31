@@ -19,6 +19,7 @@ pub mod backup_center;
 mod bot_runtime;
 mod bots;
 pub mod certificate;
+mod channels;
 pub mod config;
 mod connections;
 pub mod cron;
@@ -45,6 +46,7 @@ pub mod ops;
 pub mod panel_access;
 pub mod rbac;
 pub mod resource_scope;
+mod resources;
 pub mod secret;
 pub mod security;
 pub mod ssh;
@@ -219,7 +221,10 @@ pub fn api_router(state: api::AppState) -> Router {
         .merge(toolbox::routes())
         .merge(agents::routes())
         .merge(connections::routes())
+        .merge(channels::routes())
         .merge(health_center::routes())
+        .merge(resources::routes())
+        .merge(diskscan::quarantine_routes())
         .merge(bots::routes())
         .merge(tooling::routes())
         .merge(triggers::routes())

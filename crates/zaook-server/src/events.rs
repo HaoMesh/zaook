@@ -25,6 +25,7 @@ const MAX_DETAIL: usize = 600;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/events", get(list_events))
+        .route("/events/unread-count", get(count_events))
         .route("/events/read-all", post(read_all))
         .route("/events/{id}/read", post(read_one))
 }
@@ -138,6 +139,7 @@ struct EventsQuery {
     unread: Option<bool>,
     #[serde(default)]
     limit: Option<i64>,
+    before: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,6 +169,13 @@ async fn unread_count(db: &Db, user_id: i64) -> Result<i64, AppError> {
     .await
 }
 
+async fn count_events(access: Access) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+    let count = unread_count(&access.state.db, access.user_id).await?;
+    Ok(Json(ApiResponse {
+        data: json!({ "ok": true, "unread_count": count }),
+    }))
+}
+
 async fn list_events(
     access: Access,
     Query(query): Query<EventsQuery>,
@@ -174,7 +183,8 @@ async fn list_events(
     let user_id = access.user_id;
     let unread = query.unread.unwrap_or(false);
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let (items, count) = access
+    let before = query.before.unwrap_or(i64::MAX);
+    let (mut items, count) = access
         .state
         .db
         .with_conn(move |conn| -> Result<(Vec<HubEvent>, i64), AppError> {
@@ -182,26 +192,29 @@ async fn list_events(
                 "SELECT id, kind, title, detail, level, bot_id, run_id, approval_id,
                         connection_id, trigger_id, read_at, created_at
                  FROM hub_events
-                 WHERE user_id=?1 AND (?2 = 0 OR read_at IS NULL)
+                 WHERE user_id=?1 AND id < ?4 AND (?2 = 0 OR read_at IS NULL)
                  ORDER BY id DESC LIMIT ?3",
             )?;
             let items = stmt
-                .query_map(params![user_id, i64::from(unread), limit], |row| {
-                    Ok(HubEvent {
-                        id: row.get(0)?,
-                        kind: row.get(1)?,
-                        title: row.get(2)?,
-                        detail: row.get(3)?,
-                        level: row.get(4)?,
-                        bot_id: row.get(5)?,
-                        run_id: row.get(6)?,
-                        approval_id: row.get(7)?,
-                        connection_id: row.get(8)?,
-                        trigger_id: row.get(9)?,
-                        read_at: row.get(10)?,
-                        created_at: row.get(11)?,
-                    })
-                })?
+                .query_map(
+                    params![user_id, i64::from(unread), limit + 1, before],
+                    |row| {
+                        Ok(HubEvent {
+                            id: row.get(0)?,
+                            kind: row.get(1)?,
+                            title: row.get(2)?,
+                            detail: row.get(3)?,
+                            level: row.get(4)?,
+                            bot_id: row.get(5)?,
+                            run_id: row.get(6)?,
+                            approval_id: row.get(7)?,
+                            connection_id: row.get(8)?,
+                            trigger_id: row.get(9)?,
+                            read_at: row.get(10)?,
+                            created_at: row.get(11)?,
+                        })
+                    },
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM hub_events WHERE user_id=?1 AND read_at IS NULL",
@@ -211,8 +224,10 @@ async fn list_events(
             Ok((items, count))
         })
         .await?;
+    let more = items.len() > limit as usize;
+    items.truncate(limit as usize);
     Ok(Json(ApiResponse {
-        data: json!({ "items": items, "unread_count": count }),
+        data: json!({ "items": items, "unread_count": count, "has_more": more }),
     }))
 }
 
@@ -252,29 +267,33 @@ async fn read_one(
             return Err(not_found("event_not_found", "事件不存在"));
         }
     }
-    let count = unread_count(&access.state.db, user_id).await?;
-    Ok(Json(ApiResponse {
-        data: json!({ "ok": true, "unread_count": count }),
-    }))
+    count_events(access).await
 }
 
-async fn read_all(access: Access) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+#[derive(Deserialize)]
+struct ReadThrough {
+    through: Option<i64>,
+}
+
+async fn read_all(
+    access: Access,
+    Query(query): Query<ReadThrough>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
     let user_id = access.user_id;
-    let now = now_unix();
-    let changed = access
+    // Do not consume arrivals that the client has not yet seen.
+    let through = query.through.unwrap_or(i64::MAX);
+    access
         .state
         .db
-        .with_conn(move |conn| -> Result<usize, AppError> {
-            Ok(conn.execute(
-                "UPDATE hub_events SET read_at=?1 WHERE user_id=?2 AND read_at IS NULL",
-                params![now, user_id],
-            )?)
+        .with_conn(move |conn| {
+            conn.execute(
+                "UPDATE hub_events SET read_at=?1 WHERE user_id=?2 AND id<=?3 AND read_at IS NULL",
+                params![now_unix(), user_id, through],
+            )?;
+            Ok(())
         })
         .await?;
-    let _ = changed;
-    Ok(Json(ApiResponse {
-        data: json!({ "ok": true, "unread_count": 0 }),
-    }))
+    count_events(access).await
 }
 
 #[cfg(test)]
@@ -320,6 +339,76 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(unread_count(&db, 1).await.unwrap(), 1);
         assert_eq!(unread_count(&db, second).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn paging_and_read_through_exclude_new_arrivals_and_other_users() {
+        use crate::hub_common::{request_json, sha256_hex, spawn_test_app};
+        let dir = std::env::temp_dir().join(format!("zaook-inbox-{}", crate::auth::random_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let db = test_db().await;
+        let now = now_unix();
+        let other = db
+            .create_user("other".into(), "!".into(), now)
+            .await
+            .unwrap();
+        db.create_session(
+            1,
+            sha256_hex("inbox"),
+            "csrf".into(),
+            "127.0.0.1".into(),
+            "inbox-test".into(),
+            now,
+            now + 3600,
+        )
+        .await
+        .unwrap();
+        let (_state, addr) = spawn_test_app(db.clone(), "panel.toml", dir.join("db")).await;
+        let auth = "Cookie: zaook_session=inbox\r\nX-CSRF-Token: csrf\r\n";
+        for (id, title) in [(1, "older"), (other, "private"), (1, "visible")] {
+            push(&db, NewEvent::new(id, "test", title, "info"))
+                .await
+                .unwrap();
+        }
+        let first = request_json(addr, "GET", "/events?limit=1", auth, "", 200).await;
+        assert_eq!(first["data"]["items"][0]["title"], "visible");
+        assert_eq!(first["data"]["has_more"], true);
+        let cursor = first["data"]["items"][0]["id"].as_i64().unwrap();
+        push(&db, NewEvent::new(1, "test", "just arrived", "info"))
+            .await
+            .unwrap();
+        let more = request_json(
+            addr,
+            "GET",
+            &format!("/events?before={cursor}"),
+            auth,
+            "",
+            200,
+        )
+        .await;
+        assert_eq!(more["data"]["items"][0]["title"], "older");
+        assert_eq!(more["data"]["items"].as_array().unwrap().len(), 1);
+        request_json(addr, "POST", "/events/2/read", auth, "{}", 404).await;
+        let result = request_json(
+            addr,
+            "POST",
+            &format!("/events/read-all?through={cursor}"),
+            auth,
+            "{}",
+            200,
+        )
+        .await;
+        assert_eq!(result["data"]["unread_count"], 1);
+        assert_eq!(unread_count(&db, other).await.unwrap(), 1);
+        let left = request_json(addr, "GET", "/events?unread=true", auth, "", 200).await;
+        assert_eq!(left["data"]["items"][0]["title"], "just arrived");
+        let id = &left["data"]["items"][0]["id"];
+        for _ in 0..2 {
+            let read =
+                request_json(addr, "POST", &format!("/events/{id}/read"), auth, "{}", 200).await;
+            assert_eq!(read["data"]["unread_count"], 0);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

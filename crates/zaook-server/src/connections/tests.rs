@@ -109,6 +109,7 @@ async fn old_checks_cannot_validate_rotated_tokens_or_reveal_contacts() {
         status: "verified",
         total: Some(12),
         active: Some(9),
+        observation: Default::default(),
     };
     assert!(credentials(db, f.other, id, "cloudflare").await.is_err());
     assert!(record_check(db, f.other, id, 1, check()).await.is_err());
@@ -235,6 +236,7 @@ async fn check_history_is_owned_pruned_and_exposed_as_latest() {
                 status: "verified",
                 total: Some(4),
                 active: Some(3),
+                observation: Default::default(),
             },
         )
         .await
@@ -249,6 +251,7 @@ async fn check_history_is_owned_pruned_and_exposed_as_latest() {
             status: "limited",
             total: Some(4),
             active: Some(2),
+            observation: Default::default(),
         },
     )
     .await
@@ -291,6 +294,7 @@ async fn check_history_is_owned_pruned_and_exposed_as_latest() {
             status: "invalid",
             total: None,
             active: None,
+            observation: Default::default(),
         },
     )
     .await
@@ -344,4 +348,271 @@ fn reject_unsupported_secrets_endpoints_and_invalid_quotas() {
     manual.quota_limit = Some(2);
     manual.quota_used = Some(-1);
     assert!(manual.validate(true).is_err());
+}
+
+#[test]
+fn extreme_health_calculations_and_manual_secrets() {
+    assert_eq!(
+        compute_health("verified", Some(i64::MAX - 1), Some(i64::MAX), None),
+        "warning"
+    );
+    assert_eq!(
+        compute_health("verified", Some(i64::MAX / 2), Some(i64::MAX), Some(8)),
+        "ok"
+    );
+    assert_eq!(compute_health("verified", None, None, Some(7)), "warning");
+    assert_eq!(compute_health("verified", None, None, Some(0)), "warning");
+    assert_eq!(compute_health("verified", None, None, Some(-1)), "critical");
+    for kind in ["muse", "bot"] {
+        for value in [
+            "sk-private-value",
+            "Bearer private",
+            "12345:private-bot-key",
+            "https://example.org",
+        ] {
+            let mut account = input(kind, "");
+            account.account = value.into();
+            assert!(account.validate(true).is_err());
+        }
+    }
+    assert!(
+        serde_json::from_value::<operations::Usage>(
+            json!({"revision":1,"used":1,"limit":2,"unit":"次","period":"day","token":"secret"})
+        )
+        .is_err()
+    );
+}
+
+fn usage(revision: i64, used: i64) -> operations::Usage {
+    operations::Usage {
+        revision,
+        used,
+        limit: 100,
+        unit: "次".into(),
+        period: "month".into(),
+        reset_on: None,
+    }
+}
+
+#[tokio::test]
+async fn offline_import_has_owned_provenance_and_does_not_validate_or_leak() {
+    let f = Fixture::new().await;
+    let id = save(&f.db, f.owner, None, input("muse", "")).await.unwrap();
+    assert!(
+        operations::apply_usage(&f.db, f.other, id, usage(1, 50))
+            .await
+            .is_err()
+    );
+    let mut invalid = usage(1, 50);
+    invalid.reset_on = Some("2030-02-29".into());
+    assert!(
+        operations::apply_usage(&f.db, f.owner, id, invalid)
+            .await
+            .is_err()
+    );
+    assert!(
+        operations::apply_usage(&f.db, f.owner, id, usage(1, -1))
+            .await
+            .is_err()
+    );
+    operations::apply_usage(&f.db, f.owner, id, usage(1, 93))
+        .await
+        .unwrap();
+    assert_eq!(
+        operations::apply_usage(&f.db, f.owner, id, usage(1, 3))
+            .await
+            .unwrap_err()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let rows = items(&f.db, f.owner).await.unwrap();
+    assert_eq!(rows[0]["quota_used"], 93);
+    assert_eq!(rows[0]["quota_source"], "manual");
+    assert_eq!(rows[0]["status"], "manual");
+    assert!(rows[0]["imported_at"].is_i64());
+    assert!(
+        monitoring::history(&f.db, f.other, id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let history = monitoring::history(&f.db, f.owner, id).await.unwrap();
+    assert_eq!(history[0]["health"], "warning");
+    assert!(!history[0].to_string().contains("private"));
+    let mut edited = input("muse", "");
+    edited.quota_used = Some(12);
+    save(&f.db, f.owner, Some(id), edited).await.unwrap();
+    assert!(items(&f.db, f.owner).await.unwrap()[0]["imported_at"].is_null());
+}
+
+#[tokio::test]
+async fn alarms_are_owner_scoped_retry_safe_and_rearmed_only_after_recovery() {
+    let f = Fixture::new().await;
+    let db = &f.db;
+    let owner = f.owner;
+    let mut profile = input("bot", "");
+    profile.expires_on = Some("2000-01-01".into());
+    let id = save(db, owner, None, profile).await.unwrap();
+    monitoring::deliver(db, f.other, id).await.unwrap();
+    monitoring::deliver(db, owner, id).await.unwrap();
+    for (revision, used) in [
+        (1, 89),
+        (2, 90),
+        (3, 92),
+        (4, 100),
+        (5, 105),
+        (6, 40),
+        (7, 90),
+    ] {
+        operations::apply_usage(db, owner, id, usage(revision, used))
+            .await
+            .unwrap();
+        monitoring::deliver(db, owner, id).await.unwrap();
+    }
+    db.with_conn(move |c| {
+        // Simulate a restart after push and before the acknowledgement.
+        c.execute(
+            "UPDATE connection_reminders SET delivered=0 WHERE connection_id=?1",
+            [id],
+        )?;
+        monitoring::observe(c, owner, id, None)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    monitoring::deliver(db, owner, id).await.unwrap();
+    let mut disabled = input("bot", "");
+    disabled.enabled = false;
+    disabled.expires_on = Some("2001-01-01".into());
+    save(db, owner, Some(id), disabled).await.unwrap();
+    monitoring::deliver(db, owner, id).await.unwrap();
+    db.with_conn(move |c| {
+        let mut stmt=c.prepare("SELECT user_id,kind,level,title,detail FROM hub_events WHERE connection_id=?1 ORDER BY id")?;
+        let rows=stmt.query_map([id],|r|{
+            assert_eq!(r.get::<_,i64>(0)?,owner);
+            for col in [3,4]{assert!(!r.get::<_,String>(col)?.contains("private"));}
+            Ok((r.get::<_,String>(1)?,r.get::<_,String>(2)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows,vec![("connection.expiry".into(),"error".into()),("connection.quota".into(),"warning".into()),("connection.quota".into(),"error".into()),("connection.quota".into(),"warning".into())]);
+        Ok(())
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn muse_sync_is_owner_scoped_monotonic_and_separate_from_manual_quota() {
+    let f = Fixture::new().await;
+    let owner = f.owner;
+    let mut profile = input("muse", "");
+    profile.quota_used = Some(7);
+    let id = save(&f.db, owner, None, profile).await.unwrap();
+    let now = crate::auth::now_unix() * 1000;
+    let document = json!({"schemaVersion":1,"allowance":{"asOfMs":now,"window":{"usedPercent":12.5,"resetsAtMs":now+3600000},"weekly":{"usedPercent":95,"resetsAtMs":now+86400000},"unknown":"omit-me"}});
+    let (state, _addr) =
+        crate::hub_common::spawn_test_app(f.db.clone(), "qa.toml", f.dir.join("panel.db")).await;
+    std::fs::write(
+        f.dir.join(format!("{}-{id}.json", f.other)),
+        document.to_string(),
+    )
+    .unwrap();
+    muse::sync(&state, f.dir.clone()).await.unwrap();
+    assert!(items(&f.db, owner).await.unwrap()[0]["muse_allowance"].is_null());
+    let file = f.dir.join(format!("{owner}-{id}.json"));
+    std::os::unix::fs::symlink(f.dir.join(format!("{}-{id}.json", f.other)), &file).unwrap();
+    muse::sync(&state, f.dir.clone()).await.unwrap();
+    assert!(items(&f.db, owner).await.unwrap()[0]["muse_allowance"].is_null());
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, document.to_string()).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    muse::sync(&state, f.dir.clone()).await.unwrap();
+    let mut stale = document.clone();
+    stale["allowance"]["asOfMs"] = json!(now - 1000);
+    stale["allowance"]["weekly"]["usedPercent"] = json!(5);
+    std::fs::write(file, stale.to_string()).unwrap();
+    muse::sync(&state, f.dir.clone()).await.unwrap();
+    let rows = summaries(&f.db, owner, &[id]).await.unwrap();
+    assert_eq!(rows[0]["muse_allowance"]["weekly"]["usedPercent"], 95.0);
+    assert_eq!(rows[0]["muse_allowance"]["window"]["usedPercent"], 12.5);
+    assert_eq!(rows[0]["quota_used"], 7);
+    assert_eq!(rows[0]["status"], "manual");
+    assert_eq!(rows[0]["health"], "warning");
+    assert!(!rows[0].to_string().contains("omit-me"));
+    assert!(summaries(&f.db, f.other, &[id]).await.is_err());
+    let events=f.db.with_conn(move |c|Ok(c.query_row("SELECT count(*) FROM hub_events WHERE user_id=?1 AND kind='connection.muse_weekly'",[owner],|r| r.get::<_,i64>(0))?)).await.unwrap();
+    assert_eq!(events, 1);
+}
+
+#[tokio::test]
+async fn dedicated_rotation_keeps_account_history_but_discards_provider_observations() {
+    let f = Fixture::new().await;
+    let owner = f.owner;
+    let db = &f.db;
+    let id = save(db, owner, None, input("cloudflare", "old-token"))
+        .await
+        .unwrap();
+    let manual = save(db, owner, None, input("bot", "")).await.unwrap();
+    let rotation = || operations::Rotation {
+        revision: 1,
+        token: "new-token".into(),
+    };
+    assert!(
+        operations::rotate_token(db, f.other, id, rotation())
+            .await
+            .is_err()
+    );
+    assert!(
+        operations::rotate_token(db, owner, manual, rotation())
+            .await
+            .is_err()
+    );
+    record_check(
+        db,
+        owner,
+        id,
+        1,
+        cloudflare::Check {
+            status: "verified",
+            total: Some(100),
+            active: Some(90),
+            observation: cloudflare::Observation {
+                expires_on: Some("2099-12-31T23:59:59Z".into()),
+                rate: Some(cloudflare::Rate {
+                    remaining: 5,
+                    limit: 100,
+                    window: 300,
+                    resets_at: crate::hub_common::now_unix() + 300,
+                }),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let rows = items(db, owner).await.unwrap();
+    let cf = rows.iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(cf["health"], "warning");
+    assert!(cf["quota_limit"].is_null() && cf["quota_used"].is_null());
+    assert_eq!(cf["api_rate"]["remaining"], 5);
+    assert!(cf["token_expires_at"].is_i64());
+    operations::rotate_token(db, owner, id, rotation())
+        .await
+        .unwrap();
+    assert_eq!(
+        operations::rotate_token(db, owner, id, rotation())
+            .await
+            .unwrap_err()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        credentials(db, owner, id, "cloudflare").await.unwrap().1,
+        "new-token"
+    );
+    let rows = items(db, owner).await.unwrap();
+    let cf = rows.iter().find(|row| row["id"] == id).unwrap();
+    assert!(cf["api_rate"].is_null() && cf["token_expires_at"].is_null());
+    assert!(cf["latest_check"].is_null() && cf["checked_at"].is_null());
+    let history = monitoring::history(db, owner, id).await.unwrap();
+    assert_eq!(history[0]["status"], "unverified");
+    assert_eq!(history[1]["status"], "verified");
+    assert!(!Value::Array(history).to_string().contains("-token"));
 }

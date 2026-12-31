@@ -229,7 +229,7 @@ fn group_card(pending: Signal<BTreeMap<String, u64>>, group: CleanupGroup) -> Vi
 fn selected_panel(state: Files) -> View {
     let pending = state.scan.pending;
     let busy = state.busy;
-    let action = state.action;
+    let review_state = state.clone();
     let remove_label = nsh_core::t!("files_ui.cleanup_remove_item");
 
     card()
@@ -326,11 +326,7 @@ fn selected_panel(state: Files) -> View {
                 .child(button_danger_outline(
                     nsh_core::t!("files_ui.review"),
                     move || busy.get() || pending.with(BTreeMap::is_empty),
-                    move || {
-                        let items = pending
-                            .with_untracked(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect());
-                        action.set(Some(Rc::new(Action::Review(items))));
-                    },
+                    move || review(review_state.clone()),
                 )),
         )
 }
@@ -366,6 +362,377 @@ pub(super) fn view(state: Files, report: Rc<scan::Report>) -> View {
         .gap(px(12.0))
         .child(left)
         .child(selected_panel(state))
+}
+
+#[derive(Deserialize, PartialEq)]
+pub(super) struct Plan {
+    scan_id: String,
+    days: u16,
+    items: Vec<Value>,
+}
+
+impl Plan {
+    pub(super) fn paths(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter_map(|item| item["path"].as_str().map(str::to_owned))
+            .collect()
+    }
+}
+
+#[derive(PartialEq)]
+pub(super) enum Operation {
+    Put(Plan, u64),
+    Restore(String, String),
+    Purge(String, String),
+    Retention(u16),
+}
+
+impl Operation {
+    pub(super) fn title(&self) -> &'static str {
+        match self {
+            Self::Put(..) => "移入本地隔离区",
+            Self::Restore(..) => "恢复到原路径",
+            Self::Purge(..) => "永久清除",
+            Self::Retention(_) => "更改过期计划",
+        }
+    }
+
+    pub(super) fn description(&self) -> String {
+        match self {
+            Self::Put(plan, size) => {
+                let retention = if plan.days == 0 {
+                    "不会自动清除。".into()
+                } else {
+                    format!("确认后，这批对象将在 {} 天后由计划永久清除。", plan.days)
+                };
+                format!(
+                    "共 {} 项，扫描占用约 {}。同盘隔离不会立即释放空间；目录会整体移入。{retention}",
+                    plan.items.len(),
+                    fmt_bytes(*size)
+                )
+            }
+            Self::Restore(_, path) => format!("恢复到 {path}。原目录必须存在，不会覆盖同名对象。"),
+            Self::Purge(_, path) => format!(
+                "永久清除隔离区内来自 {path} 的对象及其全部内容。不可恢复，不影响原路径的新文件。"
+            ),
+            Self::Retention(0) => {
+                "关闭自动清除，并取消当前所有隔离对象的过期时间。重新启用不会追溯旧对象。".into()
+            }
+            Self::Retention(days) => format!(
+                "此后确认移入的对象将保留 {days} 天，到期后永久清除，每小时检查一次。已有对象的过期时间不变。"
+            ),
+        }
+    }
+}
+
+#[derive(Deserialize, PartialEq)]
+pub(super) struct Inventory {
+    can_write: bool,
+    days: u16,
+    items: Vec<BinItem>,
+}
+
+#[derive(Deserialize, PartialEq)]
+struct BinItem {
+    id: String,
+    original: String,
+    allocated: u64,
+    created_at: i64,
+    expires_at: Option<i64>,
+    status: String,
+    updated_at: i64,
+    before_bytes: Option<u64>,
+    after_bytes: Option<u64>,
+    error: Option<String>,
+}
+
+impl BinItem {
+    fn active(&self) -> bool {
+        !matches!(self.status.as_str(), "restored" | "purged" | "expired")
+    }
+
+    fn label(&self) -> &'static str {
+        match self.status.as_str() {
+            "stored" => "已隔离",
+            "restored" => "已恢复",
+            "purged" => "已清除",
+            "expired" => "已过期清除",
+            "failed" => "操作失败，已暂停自动清除",
+            _ => "操作中或已中断，请刷新核对",
+        }
+    }
+}
+
+fn verification(before: Option<u64>, after: Option<u64>) -> String {
+    let (Some(before), Some(after)) = (before, after) else {
+        return "可用空间未能完整测量".into();
+    };
+    let delta = match after.cmp(&before) {
+        std::cmp::Ordering::Greater => format!("增加 {}", fmt_bytes(after - before)),
+        std::cmp::Ordering::Less => format!("减少 {}", fmt_bytes(before - after)),
+        std::cmp::Ordering::Equal => "无变化".into(),
+    };
+    format!(
+        "实测可用空间 {} → {}（{delta}）",
+        fmt_bytes(before),
+        fmt_bytes(after)
+    )
+}
+
+pub(super) fn review(state: Files) {
+    let Some(scan_id) = state.scan.report_id() else {
+        return;
+    };
+    if !state.start() {
+        return;
+    }
+    let (paths, total) = state.scan.pending.with_untracked(|items| {
+        (
+            items.keys().cloned().collect::<Vec<_>>(),
+            pending_summary(items).1,
+        )
+    });
+    crate::spawn_root(state.owner, async move {
+        let result = request::<Plan>(
+            "POST",
+            "quarantine/plan",
+            Some(&json!({"scan_id":scan_id,"paths":paths})),
+        )
+        .await;
+        state.busy.set(false);
+        match result {
+            Ok(plan)
+                if plan.scan_id == scan_id
+                    && plan.paths() == paths
+                    && state.scan.report_id().as_deref() == Some(scan_id.as_str()) =>
+            {
+                state
+                    .action
+                    .set(Some(Rc::new(Action::Quarantine(Operation::Put(
+                        plan, total,
+                    )))));
+            }
+            Ok(_) => state.error("扫描已更改，请重新选择。".into()),
+            Err(err) => state.error(err),
+        }
+    });
+}
+
+async fn refresh_bin(state: &Files) {
+    match request::<Inventory>("GET", "quarantine", None).await {
+        Ok(items) => state.scan.bin.set(Some(Rc::new(items))),
+        Err(e) => {
+            state.scan.bin.set(None);
+            state.error(format!("无法读取隔离区：{e}"));
+        }
+    }
+}
+
+pub(super) fn submit(state: Files, op: &Operation) {
+    if !state.start() {
+        return;
+    }
+    state.action.set(None);
+    let (endpoint, body) = match op {
+        Operation::Put(plan, _) => (
+            "quarantine",
+            json!({"confirm":true,"scan_id":plan.scan_id,"days":plan.days,"items":plan.items}),
+        ),
+        Operation::Restore(id, _) => ("quarantine/restore", json!({"confirm":true,"id":id})),
+        Operation::Purge(id, _) => ("quarantine/purge", json!({"confirm":true,"id":id})),
+        Operation::Retention(days) => ("quarantine/retention", json!({"confirm":true,"days":days})),
+    };
+    let message = format!("{}已完成。", op.title());
+    let changed = matches!(op, Operation::Put(..) | Operation::Restore(..));
+    crate::spawn_root(state.owner, async move {
+        let result = request::<Value>("POST", endpoint, Some(&body)).await;
+        if changed {
+            state.scan.invalidate();
+            state.refresh();
+        }
+        match result {
+            Ok(_) => {
+                if let Some(items) = body["items"].as_array() {
+                    state.shelf.update(|paths| {
+                        paths.retain(|p| {
+                            !items.iter().any(|item| {
+                                item["path"].as_str().is_some_and(|old| {
+                                    p == old
+                                        || p.strip_prefix(old)
+                                            .is_some_and(|tail| tail.starts_with('/'))
+                                })
+                            })
+                        })
+                    });
+                }
+                state.notice.set(Some((Tone::Success, message)));
+            }
+            Err(err) => state.error(format!("{err} 请核对隔离区清单。")),
+        }
+        refresh_bin(&state).await;
+        state.busy.set(false);
+    });
+}
+
+fn bin_row(state: &Files, item: &BinItem, can_write: bool) -> View {
+    use crate::hub_ui::{muted_text, paragraph, stamp};
+    let mut line = row()
+        .w_full()
+        .flex_wrap()
+        .child(heading(item.label()))
+        .child(hint(fmt_bytes(item.allocated)));
+    if can_write && item.active() {
+        let action = state.action;
+        let busy = state.busy;
+        let restore = (item.id.clone(), item.original.clone());
+        let purge = restore.clone();
+        line = line
+            .child(button_secondary_state(
+                "恢复",
+                move || busy.get(),
+                move || {
+                    action.set(Some(Rc::new(Action::Quarantine(Operation::Restore(
+                        restore.0.clone(),
+                        restore.1.clone(),
+                    )))));
+                },
+            ))
+            .child(button_danger_outline(
+                "永久清除",
+                move || busy.get(),
+                move || {
+                    action.set(Some(Rc::new(Action::Quarantine(Operation::Purge(
+                        purge.0.clone(),
+                        purge.1.clone(),
+                    )))));
+                },
+            ));
+    }
+    let timing = if item.status == "stored" {
+        item.expires_at
+            .map_or_else(|| "手动保留".to_owned(), |t| format!("到期 {}", stamp(t)))
+    } else {
+        format!("更新 {}", stamp(item.updated_at))
+    };
+    let mut entry = nsh_core::prelude::view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(4.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(line)
+        .child(paragraph(item.original.clone()))
+        .child(muted_text(format!(
+            "移入 {} · {timing}",
+            stamp(item.created_at)
+        )))
+        .child(muted_text(verification(
+            item.before_bytes,
+            item.after_bytes,
+        )));
+    if let Some(error) = &item.error {
+        entry = entry.child(inline_alert(error.clone(), || Tone::Danger));
+    }
+    entry
+}
+
+fn inventory(state: Files, list: Rc<Inventory>) -> View {
+    let active = list.items.iter().filter(|i| i.active()).count();
+    let mut panel = nsh_core::prelude::view().w_full().min_w(px(0.0)).flex_col().gap(px(8.0))
+        .child(hint(format!("保留 {active} 项 · 下方含最近 20 条完成记录。空间变化以所在文件系统为准，可能受并发写入影响。")));
+    if list.can_write {
+        let input = signal(list.days.to_string());
+        let action = state.action;
+        let busy = state.busy;
+        let current = list.days;
+        panel = panel.child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .child(hint("自动清除：保留天数（1–365，0 关闭）"))
+                .child(nsh_core::prelude::view().w(px(88.0)).child(text_field(
+                    "天数".into(),
+                    input,
+                    move |v| input.set(v),
+                )))
+                .child(button_secondary_state(
+                    "更改计划",
+                    move || {
+                        busy.get()
+                            || input
+                                .with(|s| !s.parse::<u16>().is_ok_and(|v| v <= 365 && v != current))
+                    },
+                    move || {
+                        if let Ok(days) = input.get_untracked().parse::<u16>() {
+                            action.set(Some(Rc::new(Action::Quarantine(Operation::Retention(
+                                days,
+                            )))));
+                        }
+                    },
+                )),
+        );
+    }
+    if list.items.is_empty() {
+        return panel.child(hint("暂无隔离记录。"));
+    }
+    panel.child(
+        scroll().w_full().min_w(px(0.0)).max_h(px(440.0)).child(
+            nsh_core::prelude::view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .children(
+                    list.items
+                        .iter()
+                        .map(|item| bin_row(&state, item, list.can_write)),
+                ),
+        ),
+    )
+}
+
+pub(super) fn quarantine_panel(state: Files) -> View {
+    let bin = state.scan.bin;
+    let busy = state.busy;
+    let loader = state.clone();
+    card()
+        .w_full()
+        .min_w(px(0.0))
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .child(heading("本地隔离区"))
+                .child(hint("隔离不释放空间。恢复不覆盖，默认不自动清除。"))
+                .child(button_secondary_state(
+                    move || {
+                        if bin.with(Option::is_some) {
+                            "刷新清单"
+                        } else {
+                            "清单与过期计划"
+                        }
+                    },
+                    move || busy.get(),
+                    move || {
+                        let state = loader.clone();
+                        if state.start() {
+                            crate::spawn_root(state.owner, async move {
+                                refresh_bin(&state).await;
+                                state.busy.set(false);
+                            });
+                        }
+                    },
+                ))
+                .child(when(
+                    move || bin.with(Option::is_some),
+                    move || small_button("收起", move || bin.set(None)),
+                )),
+        )
+        .child(dynamic(move || {
+            bin.get().map(|list| inventory(state.clone(), list))
+        }))
 }
 
 #[cfg(test)]
@@ -457,6 +824,14 @@ mod tests {
         pending.insert("/a".to_string(), u64::MAX - 5);
         pending.insert("/b".to_string(), 100);
         assert_eq!(pending_summary(&pending), (2, u64::MAX));
+    }
+
+    #[test]
+    fn verification_does_not_claim_estimated_savings() {
+        assert!(verification(Some(1024), Some(1024)).contains("无变化"));
+        assert!(verification(Some(1024), Some(512)).contains("减少"));
+        assert!(verification(Some(0), Some(512)).contains("增加"));
+        assert!(verification(Some(1024), None).contains("未能"));
     }
 
     #[test]

@@ -127,42 +127,44 @@ impl<'a> Client<'a> {
                     .ok_or_else(invalid_list)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.validate(&names)?;
+        validate_names(self.mysql, &names)?;
         Ok(names)
     }
+}
 
-    fn validate(&self, names: &[String]) -> Result<(), AppError> {
-        let mut unique = BTreeSet::new();
-        let reserved: &[&str] = if self.mysql {
-            &["mysql", "sys", "information_schema", "performance_schema"]
-        } else {
-            &["template0", "template1"]
-        };
-        if names.len() >= MAX_ENTRIES
-            || names.iter().any(|name| {
-                name.is_empty()
-                    || name.len() > if self.mysql { 64 } else { 63 }
-                    || name.starts_with('-')
-                    || !name
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-                    || reserved.iter().any(|s| name.eq_ignore_ascii_case(s))
-                    || !unique.insert(name)
-            })
-        {
-            return Err(invalid_list());
-        }
-        Ok(())
+pub(super) fn validate_names(mysql: bool, names: &[String]) -> Result<(), AppError> {
+    let mut unique = BTreeSet::new();
+    let reserved: &[&str] = if mysql {
+        &["mysql", "sys", "information_schema", "performance_schema"]
+    } else {
+        &["template0", "template1"]
+    };
+    if names.len() >= MAX_ENTRIES
+        || names.iter().any(|name| {
+            name.is_empty()
+                || name.len() > if mysql { 64 } else { 63 }
+                || name.starts_with('-')
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+                || reserved.iter().any(|s| name.eq_ignore_ascii_case(s))
+                || !unique.insert(name)
+        })
+    {
+        return Err(invalid_list());
     }
+    Ok(())
+}
 
-    fn entry(&self, index: usize) -> String {
-        if self.mysql {
-            format!("mysql-{index}.sql")
-        } else {
-            format!("postgresql-{index}.dump")
-        }
+pub(super) fn entry_name(mysql: bool, index: usize) -> String {
+    if mysql {
+        format!("mysql-{index}.sql")
+    } else {
+        format!("postgresql-{index}.dump")
     }
+}
 
+impl Client<'_> {
     fn export(&self, tool: Tool, name: &str, file: File, limit: u64) -> Result<(), AppError> {
         let mut cmd = self.command(tool);
         if self.mysql {
@@ -316,7 +318,7 @@ pub(super) fn dump(
     };
     let mut remaining = MAX_ARCHIVE_BYTES;
     for (index, name) in names.iter().enumerate() {
-        let entry = client.entry(index);
+        let entry = entry_name(client.mysql, index);
         let path = staging.join(&entry);
         let limit = remaining.min(MAX_ENTRY_BYTES);
         if limit == 0 {
@@ -352,7 +354,7 @@ pub(super) fn restore(
     manifest: &CenterManifest,
 ) -> Result<(), AppError> {
     let client = Client::new(state, db)?;
-    client.validate(names)?;
+    validate_names(client.mysql, names)?;
     if names.is_empty()
         || !manifest.sqlite_files.is_empty()
         || manifest.entries.len() != names.len() + 1
@@ -363,7 +365,7 @@ pub(super) fn restore(
         ));
     }
     for index in 0..names.len() {
-        let entry = client.entry(index);
+        let entry = entry_name(client.mysql, index);
         if !manifest
             .entries
             .iter()
@@ -390,7 +392,10 @@ pub(super) fn restore(
         if !existing.contains(name) {
             client.create(name)?;
         }
-        client.import(name, backup_file(&staging.join(client.entry(index)))?)?;
+        client.import(
+            name,
+            backup_file(&staging.join(entry_name(client.mysql, index)))?,
+        )?;
     }
     Ok(())
 }
@@ -435,7 +440,7 @@ mod tests {
                     .any(|(k, v)| k == env && v == Some(db.password.as_ref()))
             );
             for bad in ["bad;cmd", "--help", "db=other", "a\nb"] {
-                assert!(client.validate(&[bad.into()]).is_err());
+                assert!(validate_names(mysql, &[bad.into()]).is_err());
             }
         }
     }

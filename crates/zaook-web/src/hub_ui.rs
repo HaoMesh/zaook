@@ -73,6 +73,22 @@ pub(crate) struct ConnectionChoice {
     pub kind: String,
 }
 
+pub(crate) fn permitted(permission: &str) -> bool {
+    crate::auth_signals().is_none_or(|auth| {
+        auth.permissions
+            .with(|list| list.iter().any(|p| p == "*" || p == permission))
+    })
+}
+
+pub(crate) fn visible(slug: &str) -> bool {
+    match slug {
+        "events" | "bots" | "connectors" | "approvals" => permitted("bots.read"),
+        "channels" | "connections" => permitted("connections.read"),
+        "resources" | "health-center" => permitted("system.read"),
+        _ => true,
+    }
+}
+
 pub(crate) fn is_write(tool: &Tool) -> bool {
     matches!(tool.classification.as_str(), "write" | "sensitive_write")
 }

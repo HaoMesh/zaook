@@ -2657,7 +2657,8 @@ fn resolve_docker_recipe(
         return Some(recipe);
     }
     if matches!(action, AppAction::Deploy | AppAction::Remove)
-        || (action == AppAction::Update && variant_id == Some("docker"))
+        || (matches!(action, AppAction::Update | AppAction::Restart)
+            && variant_id == Some("docker"))
     {
         return docker::recipe_for_app(app_id);
     }
@@ -3410,6 +3411,14 @@ fn plugin_summary(plugin: &plugin::InstalledPlugin) -> (AppSummaryView, Option<A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dual_restart_only_targets_docker_when_explicitly_selected() {
+        let restart = |variant| resolve_docker_recipe("sys.nginx", AppAction::Restart, variant);
+        assert_eq!(restart(Some("docker")).unwrap().id, "nginx");
+        assert!(restart(Some("apt")).is_none());
+        assert!(restart(None).is_none());
+    }
 
     #[test]
     fn apt_update_requires_an_installed_managed_package_with_a_different_candidate() {

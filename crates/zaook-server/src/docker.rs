@@ -316,6 +316,24 @@ fn container_not_running() -> AppError {
     )
 }
 
+/// Same resource identifiers as the Docker page, without commands or paths.
+pub(crate) async fn inventory(
+    allowed: Option<&[String]>,
+) -> Result<Vec<(String, String, String)>, AppError> {
+    Ok(resources::containers_list()
+        .await?
+        .into_iter()
+        .filter(|item| {
+            allowed.is_none_or(|ids| {
+                ids.iter().any(|key| {
+                    key == "*" || key == &item.id || key == &item.short_id || key == &item.name
+                })
+            })
+        })
+        .map(|item| (item.short_id, item.name, item.state))
+        .collect())
+}
+
 pub(crate) async fn check_terminal(id: &str) -> Result<(), AppError> {
     check_id(id)?;
     available().await?;

@@ -13,6 +13,10 @@ use crate::{
     hub_common::{bad, now_unix},
 };
 
+mod actions;
+mod ops_restart;
+mod rooms;
+
 #[cfg(test)]
 mod tests;
 
@@ -87,7 +91,7 @@ const CONNECTORS: &[(&str, &str, &str, &str)] = &[
     (
         "zaook_ops",
         "运维检查",
-        "采集面板、磁盘、服务与证书等只读运维指标，并在逐次审批后重启服务。",
+        "汇总资源、服务、网站与安全指标；逐次审批后可重启服务或续签证书。",
         "运维",
     ),
     (
@@ -99,7 +103,7 @@ const CONNECTORS: &[(&str, &str, &str, &str)] = &[
     (
         "zaook_apps",
         "应用",
-        "查看应用操作记录与已安装实例的健康状态。",
+        "查看应用操作与已安装实例健康状态，逐次审批后可重启应用。",
         "应用",
     ),
     (
@@ -111,13 +115,13 @@ const CONNECTORS: &[(&str, &str, &str, &str)] = &[
     (
         "zaook_mail",
         "邮箱",
-        "汇总聚合邮箱账号数量与同步异常计数，不含邮件内容。",
+        "汇总邮箱账号与同步异常计数，逐次审批后可发送邮件。",
         "通信",
     ),
     (
         "zaook_agent_rooms",
         "Agent 房间",
-        "列出 Agent 协作房间数量与名称。",
+        "查看房间与合并预览，逐次审批后可发送消息、接力或批准合并。",
         "协作",
     ),
 ];
@@ -126,33 +130,62 @@ const CONNECTOR_TOOLS: &[(&str, &[&str])] = &[
     (
         "zaook_ops",
         &[
+            "certificate.renew",
             "certificates.expiry.read",
             "disk.inodes.read",
             "disk.usage.read",
+            "docker.usage.read",
+            "firewall.status.read",
             "metrics.read",
+            "ports.list",
+            "processes.list",
+            "service.logs.read",
             "service.restart",
+            "services.dependencies.read",
             "services.list",
+            "ssh.status.read",
             "system.health.read",
+            "website.health.read",
         ],
     ),
     ("zaook_backups", &["backup.create", "backup.status.read"]),
-    ("zaook_apps", &["apps.list", "apps.status.read"]),
+    (
+        "zaook_apps",
+        &["app.restart", "apps.list", "apps.status.read"],
+    ),
     ("zaook_accounts", &["connections.list"]),
-    ("zaook_mail", &["mail.summary"]),
-    ("zaook_agent_rooms", &["rooms.list"]),
+    ("zaook_mail", &["mail.send", "mail.summary"]),
+    (
+        "zaook_agent_rooms",
+        &[
+            "room.handoff",
+            "room.merge.approve",
+            "room.merge.preview",
+            "room.message.send",
+            "rooms.list",
+        ],
+    ),
 ];
 
 const SKILLS: &[(&str, &str, &str, &[&str])] = &[
     (
         "full_inspection",
         "全面巡检",
-        "汇总面板、资源、服务、备份、证书与应用的只读状态。",
+        "汇总面板、资源、服务、网站、安全策略、备份、证书与应用的只读状态。",
         &[
             "system.health.read",
             "metrics.read",
             "disk.usage.read",
             "disk.inodes.read",
+            "docker.usage.read",
+            "processes.list",
+            "ports.list",
             "services.list",
+            "services.dependencies.read",
+            "service.logs.read",
+            "website.health.read",
+            "firewall.status.read",
+            "ssh.status.read",
             "backup.status.read",
             "certificates.expiry.read",
             "apps.status.read",
@@ -161,14 +194,39 @@ const SKILLS: &[(&str, &str, &str, &[&str])] = &[
     (
         "disk_triage",
         "磁盘空间排查",
-        "检查磁盘容量、inode 与面板数据库状态以定位空间问题。",
-        &["disk.usage.read", "disk.inodes.read", "system.health.read"],
+        "检查磁盘容量、inode、Docker 用量与面板数据库状态。",
+        &[
+            "disk.usage.read",
+            "disk.inodes.read",
+            "docker.usage.read",
+            "system.health.read",
+        ],
     ),
     (
         "service_triage",
         "服务诊断",
-        "结合服务计数、系统健康与资源采样诊断服务异常。",
-        &["services.list", "system.health.read", "metrics.read"],
+        "结合服务状态、强依赖、日志错误计数、进程与端口统计诊断异常。",
+        &[
+            "services.list",
+            "services.dependencies.read",
+            "service.logs.read",
+            "processes.list",
+            "ports.list",
+            "system.health.read",
+            "metrics.read",
+        ],
+    ),
+    (
+        "security_review",
+        "网络安全巡检",
+        "核对防火墙、SSH 登录策略风险与本机监听端口统计。",
+        &["firewall.status.read", "ssh.status.read", "ports.list"],
+    ),
+    (
+        "room_review",
+        "协作检查",
+        "查看房间列表与待合并预览，不批准合并。",
+        &["rooms.list", "room.merge.preview"],
     ),
     (
         "backup_review",
@@ -185,8 +243,12 @@ const SKILLS: &[(&str, &str, &str, &[&str])] = &[
     (
         "certificate_review",
         "证书检查",
-        "检查证书有效期与面板数据库健康。",
-        &["certificates.expiry.read", "system.health.read"],
+        "检查证书有效期、授权站点的本机 HTTP 状态与面板数据库健康。",
+        &[
+            "certificates.expiry.read",
+            "website.health.read",
+            "system.health.read",
+        ],
     ),
 ];
 
@@ -207,6 +269,18 @@ fn check_description(id: &str) -> &'static str {
         "disk.usage.read" => "读取磁盘空间占用与剩余容量。",
         "disk.inodes.read" => "读取根分区 inode 使用率。",
         "services.list" => "统计 systemd 服务总数、活跃与失败数量，不返回服务描述。",
+        "website.health.read" => "按状态码分组汇总授权网站的本机 HTTP 检查结果，不返回响应正文。",
+        "docker.usage.read" => {
+            "汇总本机 Docker 各类磁盘占用，仅适用于未限制 Docker 资源范围的账号。"
+        }
+        "firewall.status.read" => "检查本机防火墙后端的激活状态，不返回规则明细。",
+        "ssh.status.read" => "汇总 SSH 全局 root 登录、口令与空口令策略风险。",
+        "processes.list" => "汇总单进程 CPU 与内存使用峰值，不返回命令行。",
+        "ports.list" => "统计本机 TCP 监听与 UDP 绑定数量。",
+        "services.dependencies.read" => {
+            "汇总授权范围内 systemd 服务之间的强依赖异常，不返回依赖明细。"
+        }
+        "service.logs.read" => "汇总授权服务近期 journal 错误计数，不返回日志原文。",
         "backup.status.read" => "检查最近一次备份时间与执行结果。",
         "certificates.expiry.read" => "统计即将到期与已过期的证书数量。",
         "apps.status.read" => "读取应用操作与运行状态的汇总计数。",
@@ -237,8 +311,7 @@ fn tool_spec(id: &str) -> Option<ToolSpec> {
             id: id.into(),
             title: "重启服务".into(),
             connector: "zaook_ops".into(),
-            description: "在 systemd 可用且单元存在时重启指定服务，并复核重启后的 active 状态。"
-                .into(),
+            description: "预检服务配置与强依赖，重启后复核 active、适用的主进程及已知本机默认端口和 HTTP 状态。".into(),
             classification: "sensitive_write".into(),
             approval: "always".into(),
             permission: "services.manage".into(),
@@ -316,7 +389,7 @@ fn tool_spec(id: &str) -> Option<ToolSpec> {
             permission: "agents.read".into(),
             parameters: Vec::new(),
         },
-        _ => return None,
+        _ => return actions::spec(id).or_else(|| rooms::spec(id)),
     };
     Some(spec)
 }
@@ -349,21 +422,38 @@ pub(crate) fn skills() -> Vec<SkillSpec> {
         .collect()
 }
 
-fn module_gate(id: &str) -> bool {
-    matches!(id, "mail.summary" | "rooms.list")
+fn module_gate(id: &str) -> Option<&'static str> {
+    match id {
+        "mail.summary" | "mail.send" => Some("mail"),
+        "rooms.list" | "room.message.send" | "room.handoff" | "room.merge.preview"
+        | "room.merge.approve" => Some("agents"),
+        "backup.status.read" | "backup.create" => Some("backups"),
+        "certificates.expiry.read" | "certificate.renew" => Some("certificate"),
+        "website.health.read" => Some("website"),
+        "docker.usage.read" => Some("docker"),
+        "firewall.status.read" => Some("firewall"),
+        "ssh.status.read" => Some("ssh"),
+        "processes.list"
+        | "ports.list"
+        | "services.list"
+        | "services.dependencies.read"
+        | "service.logs.read"
+        | "service.restart" => Some("ops"),
+        "apps.list" | "apps.status.read" | "app.restart" => Some("settings"),
+        _ => None,
+    }
 }
 
-fn tool_available(spec: &ToolSpec, allows: impl Fn(&str) -> bool, enabled: bool) -> bool {
-    allows(&spec.permission) && (!module_gate(&spec.id) || enabled)
+fn permitted(spec: &ToolSpec, allows: impl Fn(&str) -> bool) -> bool {
+    allows(&spec.permission) && (!spec.id.starts_with("room.") || allows("agents.read"))
+}
+
+fn enabled(access: &Access, spec: &ToolSpec) -> bool {
+    module_gate(&spec.id).is_none_or(|id| access.state.modules.is_enabled(id))
 }
 
 pub(crate) fn available(access: &Access, spec: &ToolSpec) -> bool {
-    let enabled = match spec.id.as_str() {
-        "mail.summary" => access.state.modules.is_enabled("mail"),
-        "rooms.list" => access.state.modules.is_enabled("agents"),
-        _ => true,
-    };
-    tool_available(spec, |p| access.allows(p), enabled)
+    permitted(spec, |p| access.allows(p)) && enabled(access, spec)
 }
 
 pub(crate) fn tool_choices(access: &Access) -> Vec<ToolSpec> {
@@ -444,7 +534,7 @@ fn unavailable_tool(message: impl Into<String>) -> AppError {
 }
 
 fn authorize_read(spec: &ToolSpec, allows: impl Fn(&str) -> bool) -> Result<(), AppError> {
-    if !allows(&spec.permission) {
+    if !permitted(spec, allows) {
         return Err(AppError::forbidden(
             "tool_forbidden",
             format!("当前角色无权使用工具：{}", spec.title),
@@ -457,14 +547,23 @@ fn authorize_read(spec: &ToolSpec, allows: impl Fn(&str) -> bool) -> Result<(), 
 }
 
 fn authorize_write(spec: &ToolSpec, allows: impl Fn(&str) -> bool) -> Result<(), AppError> {
-    if !allows(&spec.permission) {
+    if !permitted(spec, allows) {
         return Err(AppError::forbidden(
             "tool_forbidden",
             format!("当前角色无权使用工具：{}", spec.title),
         ));
     }
-    if spec.classification == "read" {
-        return Err(bad("invalid_tool", "该工具不是写入工具"));
+    if !matches!(spec.classification.as_str(), "write" | "sensitive_write")
+        || spec.approval != "always"
+    {
+        return Err(bad("invalid_tool", "该工具不是逐次审批的写入工具"));
+    }
+    Ok(())
+}
+
+fn require_enabled(access: &Access, spec: &ToolSpec) -> Result<(), AppError> {
+    if !enabled(access, spec) {
+        return Err(unavailable_tool(format!("{}所需模块未启用", spec.title)));
     }
     Ok(())
 }
@@ -525,9 +624,7 @@ pub(crate) async fn execute_read(
     let spec =
         find(tool_id).ok_or_else(|| bad("invalid_tool", format!("工具不存在：{tool_id}")))?;
     authorize_read(&spec, |p| access.allows(p))?;
-    if !available(access, &spec) {
-        return Err(unavailable_tool(format!("{}所需模块未启用", spec.title)));
-    }
+    require_enabled(access, &spec)?;
 
     if crate::health_center::CHECKS.iter().any(|c| c.0 == tool_id) {
         return health_check(access, tool_id).await;
@@ -537,6 +634,7 @@ pub(crate) async fn execute_read(
         "mail.summary" => mail_summary(state).await,
         "apps.list" => apps_summary(state).await,
         "rooms.list" => rooms_summary(state).await,
+        "room.merge.preview" => rooms::preview(access).await,
         _ => Err(bad("invalid_tool", format!("不支持的只读工具：{tool_id}"))),
     }
 }
@@ -648,7 +746,7 @@ async fn connections_summary(
             .and_then(Value::as_i64)
             .map(|n| n.to_string())
             .unwrap_or_else(|| "未知".into());
-        let line = format!(
+        let mut line = format!(
             "#{id} {}｜状态 {}｜健康 {}｜额度 {}/{} {} {}｜到期 {}｜区域 {}/{}",
             get_str("kind"),
             get_str("status"),
@@ -661,6 +759,17 @@ async fn connections_summary(
             active,
             zones
         );
+        for (key, active_key, label) in [
+            ("window", "muse_window_active", "5 小时"),
+            ("weekly", "muse_weekly_active", "本周"),
+        ] {
+            if row[active_key] == true
+                && let Some(pct) = row["muse_allowance"][key]["usedPercent"].as_f64()
+            {
+                use std::fmt::Write as _;
+                let _ = write!(line, "｜Muse Code {label}快照已用 {pct}%");
+            }
+        }
         evidence.push(line);
     }
     let alert = worst_health(&healths);
@@ -777,8 +886,29 @@ async fn rooms_summary(state: &AppState) -> Result<ToolOutcome, AppError> {
 pub(crate) fn plan_write(tool_id: &str, params: &Value) -> Result<WritePlan, AppError> {
     let spec =
         find(tool_id).ok_or_else(|| bad("invalid_tool", format!("工具不存在：{tool_id}")))?;
-    if spec.classification == "read" {
-        return Err(bad("invalid_tool", "只读工具无需写入计划"));
+    plan_for(&spec, params)
+}
+
+fn plan_for(spec: &ToolSpec, params: &Value) -> Result<WritePlan, AppError> {
+    let tool_id = spec.id.as_str();
+    let classification = match spec.classification.as_str() {
+        "sensitive_write" if spec.approval == "always" => "sensitive_write",
+        "write" if spec.approval == "always" => "write",
+        _ => return Err(bad("invalid_tool", "该工具不能生成逐次审批的写入计划")),
+    };
+    // 扩展工具自行严格校验公开参数及审批回放时才存在的版本字段。
+    if !matches!(tool_id, "service.restart" | "backup.create") {
+        let plan = match tool_id {
+            "certificate.renew" | "app.restart" | "mail.send" => actions::plan(tool_id, params)?,
+            "room.message.send" | "room.handoff" | "room.merge.approve" => {
+                rooms::plan(tool_id, params)?
+            }
+            _ => return Err(bad("invalid_tool", "不支持的写入工具")),
+        };
+        if plan.tool_id != tool_id || plan.classification != classification {
+            return Err(bad("invalid_tool", "写入计划与工具定义不符"));
+        }
+        return Ok(plan);
     }
     let obj = params
         .as_object()
@@ -790,12 +920,9 @@ pub(crate) fn plan_write(tool_id: &str, params: &Value) -> Result<WritePlan, App
     }
     let mut canonical = Map::new();
     for p in &spec.parameters {
-        let raw = obj
-            .get(&p.name)
-            .cloned()
-            .unwrap_or(Value::String(String::new()));
-        let value = match raw {
-            Value::String(s) => s,
+        let value = match obj.get(&p.name) {
+            None => "",
+            Some(Value::String(s)) => s.as_str(),
             _ => {
                 return Err(AppError::Validation(format!(
                     "参数 {} 必须为字符串",
@@ -806,7 +933,7 @@ pub(crate) fn plan_write(tool_id: &str, params: &Value) -> Result<WritePlan, App
         if p.required && value.trim().is_empty() {
             return Err(AppError::Validation(format!("缺少必填参数：{}", p.name)));
         }
-        if p.kind == "enum" && !p.options.contains(&value) {
+        if p.kind == "enum" && !p.options.iter().any(|option| option == value) {
             return Err(AppError::Validation(format!(
                 "参数 {} 仅支持：{}",
                 p.name,
@@ -814,9 +941,9 @@ pub(crate) fn plan_write(tool_id: &str, params: &Value) -> Result<WritePlan, App
             )));
         }
         match p.name.as_str() {
-            "unit" if !crate::ops::valid_unit_name(&value) => {
+            "unit" if !ops_restart::valid_service(value) => {
                 return Err(AppError::Validation(
-                    "服务单元名不合法，须以 .service、.socket 或 .timer 结尾".into(),
+                    "请指定完整的 .service 服务单元名，不支持模板、套接字或定时器".into(),
                 ));
             }
             "target_id" if value.len() > 128 || value.chars().any(char::is_control) => {
@@ -830,7 +957,7 @@ pub(crate) fn plan_write(tool_id: &str, params: &Value) -> Result<WritePlan, App
                         || !value.chars().all(|c| {
                             c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
                         })
-                        || !crate::backup::valid_name(&value)) =>
+                        || !crate::backup::valid_name(value)) =>
             {
                 return Err(AppError::Validation(
                     "备份名称仅支持 1-80 位字母、数字、点、下划线或连字符，且不能以点开头或包含连续点".into(),
@@ -838,7 +965,7 @@ pub(crate) fn plan_write(tool_id: &str, params: &Value) -> Result<WritePlan, App
             }
             _ => {}
         }
-        canonical.insert(p.name.clone(), Value::String(value));
+        canonical.insert(p.name.clone(), Value::String(value.into()));
     }
     let get = |key: &str| canonical.get(key).and_then(Value::as_str).unwrap_or("");
     let (summary, resource) = match tool_id {
@@ -869,11 +996,6 @@ pub(crate) fn plan_write(tool_id: &str, params: &Value) -> Result<WritePlan, App
             return Err(bad("invalid_tool", format!("不支持的写入工具：{tool_id}")));
         }
     };
-    let classification: &'static str = match spec.classification.as_str() {
-        "sensitive_write" => "sensitive_write",
-        "write" => "write",
-        _ => "write",
-    };
     Ok(WritePlan {
         tool_id: tool_id.into(),
         classification,
@@ -887,100 +1009,51 @@ pub(crate) fn plan_write(tool_id: &str, params: &Value) -> Result<WritePlan, App
 // 写入执行：预检 -> 执行 -> 复核
 // ---------------------------------------------------------------------------
 
+fn authorized_write(access: &Access, tool_id: &str) -> Result<ToolSpec, AppError> {
+    let spec = find(tool_id).ok_or_else(|| bad("invalid_tool", "工具不存在"))?;
+    authorize_write(&spec, |p| access.allows(p))?;
+    require_enabled(access, &spec)?;
+    Ok(spec)
+}
+
+/// 仅在首次生成审批前调用。扩展工具把当前目标版本写入参与审批哈希的参数。
+pub(crate) async fn bind_write(access: &Access, plan: &mut WritePlan) -> Result<(), AppError> {
+    let spec = authorized_write(access, &plan.tool_id)?;
+    if spec.classification != plan.classification {
+        return Err(bad("invalid_tool", "写入计划与工具定义不符"));
+    }
+    match plan.tool_id.as_str() {
+        "service.restart" => ops_restart::authorize(access, &plan.params)
+            .await
+            .map(|_| ()),
+        "backup.create" => Ok(()),
+        "certificate.renew" | "app.restart" | "mail.send" => actions::bind(access, plan).await,
+        "room.message.send" | "room.handoff" | "room.merge.approve" => {
+            rooms::bind(access, plan).await
+        }
+        _ => Err(bad("invalid_tool", "不支持的写入工具")),
+    }
+}
+
 pub(crate) async fn execute_write(
     access: &Access,
     state: &AppState,
     tool_id: &str,
     params: &Value,
 ) -> Result<ToolOutcome, AppError> {
-    let spec =
-        find(tool_id).ok_or_else(|| bad("invalid_tool", format!("工具不存在：{tool_id}")))?;
-    authorize_write(&spec, |p| access.allows(p))?;
-    let plan = plan_write(tool_id, params)?;
+    let spec = authorized_write(access, tool_id)?;
+    let plan = plan_for(&spec, params)?;
+    // 扩展工具在实际执行处复核审批绑定，不重新生成或覆盖已批准的版本。
     match tool_id {
-        "service.restart" => restart_service(access, state, &plan.params).await,
+        "service.restart" => ops_restart::execute(access, state, &plan.params).await,
         "backup.create" => create_backup(state, &plan.params).await,
-        _ => Err(bad("invalid_tool", format!("不支持的写入工具：{tool_id}"))),
-    }
-}
-
-async fn restart_service(
-    access: &Access,
-    state: &AppState,
-    params: &Value,
-) -> Result<ToolOutcome, AppError> {
-    let unit = params.get("unit").and_then(Value::as_str).unwrap_or("");
-    let before = crate::ops::list_services().await?;
-    if !before.available {
-        return Ok(outcome(
-            "failed",
-            "systemd 不可用，无法重启服务",
-            vec![before.reason.unwrap_or_default()],
-            "critical",
-        ));
-    }
-    let Some(item) = before.items.iter().find(|s| s.unit == unit) else {
-        return Ok(outcome(
-            "failed",
-            format!("服务单元 {unit} 不存在，未执行重启"),
-            vec!["systemd: available".into()],
-            "critical",
-        ));
-    };
-    let before_state = format!("{} ({})", item.active, item.sub);
-    let action =
-        crate::ops::service_action(unit, "restart", true, &access.actor, &access.ip, state).await;
-    let action_evidence = match action {
-        Ok(value) => format!(
-            "systemctl restart：{}",
-            truncate(
-                &sanitize(value.get("detail").and_then(Value::as_str).unwrap_or("ok")),
-                180
-            )
-        ),
-        Err(error) => {
-            return Ok(outcome(
-                "failed",
-                format!(
-                    "重启失败：{}",
-                    truncate(&sanitize(&error.public_message()), 300)
-                ),
-                vec![
-                    format!("重启前：{before_state}"),
-                    "systemd: available".into(),
-                ],
-                "critical",
-            ));
+        "certificate.renew" | "app.restart" | "mail.send" => {
+            actions::execute(access, state, &plan).await
         }
-    };
-    let after = crate::ops::list_services().await?;
-    let after_item = after.items.iter().find(|s| s.unit == unit);
-    let after_state = after_item
-        .map(|s| format!("{} ({})", s.active, s.sub))
-        .unwrap_or_else(|| "未找到".into());
-    if after_item.is_some_and(|s| s.active == "active") {
-        Ok(outcome(
-            "succeeded",
-            format!("已重启服务 {unit}，复核状态 active"),
-            vec![
-                format!("重启前：{before_state}"),
-                format!("重启后：{after_state}"),
-                action_evidence,
-                "systemd: available".into(),
-            ],
-            "ok",
-        ))
-    } else {
-        Ok(outcome(
-            "failed",
-            format!("重启后状态：{after_state}（未达到 active）"),
-            vec![
-                format!("重启前：{before_state}"),
-                format!("重启后：{after_state}"),
-                action_evidence,
-            ],
-            "critical",
-        ))
+        "room.message.send" | "room.handoff" | "room.merge.approve" => {
+            rooms::execute(access, state, &plan).await
+        }
+        _ => Err(bad("invalid_tool", format!("不支持的写入工具：{tool_id}"))),
     }
 }
 

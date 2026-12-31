@@ -21,17 +21,70 @@ fn now() -> i64 {
 }
 
 pub async fn enabled(db: &Db) -> Result<bool, AppError> {
-    db.with_conn(|c| {
-        let value: Option<String> = c
-            .query_row(
-                "SELECT value FROM settings WHERE key = ?1",
-                params![ENABLED_SETTING_KEY],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(value.as_deref() == Some("true"))
-    })
-    .await
+    db.with_conn(enabled_on).await
+}
+
+fn role_allows_on(c: &rusqlite::Connection, role: &str, permission: &str) -> bool {
+    let perms: Vec<String> = if let Some(perms) = crate::auth::builtin_role_permissions(role) {
+        perms
+    } else {
+        c.query_row(
+            "SELECT permissions_json FROM roles WHERE name = ?1",
+            params![role],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|raw| crate::auth::parse_permissions_json(&raw))
+        .unwrap_or_default()
+    };
+    ["agents.read", permission]
+        .iter()
+        .all(|need| perms.iter().any(|p| p == "*" || p == need))
+}
+
+fn actor_can_on(c: &rusqlite::Connection, user_id: i64, permission: &str) -> bool {
+    if user_id <= 0 {
+        return false;
+    }
+    let role: Option<String> = c
+        .query_row(
+            "SELECT role FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    role.is_some_and(|role| role_allows_on(c, &role, permission))
+}
+
+/// 执行时按数据库中的当前用户角色重新判定，不沿用登录会话缓存的角色或旧权限。
+pub(super) async fn actor_can(db: &Db, user_id: i64, permission: &str) -> bool {
+    let permission = permission.to_string();
+    db.with_conn(move |c| -> Result<bool, AppError> { Ok(actor_can_on(c, user_id, &permission)) })
+        .await
+        .unwrap_or(false)
+}
+
+/// `None` 表示没有 Bot/个人会话操作者（自动合并等内部流程）；有操作者时必须实时有权限。
+pub(super) async fn actor_allows(db: &Db, actor: Option<i64>, permission: &str) -> bool {
+    match actor {
+        None => true,
+        Some(user_id) => actor_can(db, user_id, permission).await,
+    }
+}
+
+fn enabled_on(c: &rusqlite::Connection) -> Result<bool, AppError> {
+    let value: Option<String> = c
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![ENABLED_SETTING_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(value.as_deref() == Some("true"))
 }
 
 pub async fn set_enabled(db: &Db, on: bool) -> Result<bool, AppError> {
@@ -160,17 +213,18 @@ pub async fn list_repos(db: &Db) -> Result<Vec<AgentRepo>, AppError> {
 }
 
 pub async fn get_repo(db: &Db, id: i64) -> Result<Option<AgentRepo>, AppError> {
-    db.with_conn(move |c| {
-        c.query_row(
-            "SELECT id, name, root, default_branch, worktree_root, gate_command, created_at
+    db.with_conn(move |c| repo_on(c, id)).await
+}
+
+fn repo_on(c: &rusqlite::Connection, id: i64) -> Result<Option<AgentRepo>, AppError> {
+    c.query_row(
+        "SELECT id, name, root, default_branch, worktree_root, gate_command, created_at
              FROM agent_repos WHERE id = ?1",
-            params![id],
-            row_repo,
-        )
-        .optional()
-        .map_err(Into::into)
-    })
-    .await
+        params![id],
+        row_repo,
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 pub async fn create_repo(db: &Db, input: &CreateRepoInput) -> Result<AgentRepo, AppError> {
@@ -223,8 +277,11 @@ pub async fn list_rooms(db: &Db) -> Result<Vec<Room>, AppError> {
 }
 
 pub async fn get_room(db: &Db, id: i64) -> Result<Option<Room>, AppError> {
-    db.with_conn(move |c| {
-        c.query_row(
+    db.with_conn(move |c| room_on(c, id)).await
+}
+
+fn room_on(c: &rusqlite::Connection, id: i64) -> Result<Option<Room>, AppError> {
+    c.query_row(
             "SELECT id, repo_id, name, branch, base_branch, worktree_path, mode, auto_merge, status, created_at
              FROM rooms WHERE id = ?1",
             params![id],
@@ -232,8 +289,6 @@ pub async fn get_room(db: &Db, id: i64) -> Result<Option<Room>, AppError> {
         )
         .optional()
         .map_err(Into::into)
-    })
-    .await
 }
 
 pub async fn create_room(
@@ -370,18 +425,23 @@ pub async fn list_members(db: &Db, room_id: i64) -> Result<Vec<RoomMember>, AppE
 }
 
 pub async fn get_member(db: &Db, room_id: i64, id: i64) -> Result<Option<RoomMember>, AppError> {
-    db.with_conn(move |c| {
-        c.query_row(
-            "SELECT id, room_id, display_name, harness, model, role_prompt, isolated_worktree,
+    db.with_conn(move |c| member_on(c, room_id, id)).await
+}
+
+fn member_on(
+    c: &rusqlite::Connection,
+    room_id: i64,
+    id: i64,
+) -> Result<Option<RoomMember>, AppError> {
+    c.query_row(
+        "SELECT id, room_id, display_name, harness, model, role_prompt, isolated_worktree,
                     is_leader, native_session_id, status, budget_tokens, used_tokens, created_at
              FROM room_members WHERE room_id = ?1 AND id = ?2",
-            params![room_id, id],
-            row_member,
-        )
-        .optional()
-        .map_err(Into::into)
-    })
-    .await
+        params![room_id, id],
+        row_member,
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 pub async fn create_member(
@@ -554,28 +614,120 @@ pub async fn list_messages(
     before_id: Option<i64>,
 ) -> Result<Vec<RoomMessage>, AppError> {
     let limit = limit.clamp(1, 200);
-    db.with_conn(move |c| {
-        let mut items = if let Some(before) = before_id {
-            let mut stmt = c.prepare(
-                "SELECT id, room_id, member_id, role, content, mentions, parent_message_id,
+    db.with_conn(move |c| messages_on(c, room_id, limit, before_id))
+        .await
+}
+
+fn messages_on(
+    c: &rusqlite::Connection,
+    room_id: i64,
+    limit: i64,
+    before_id: Option<i64>,
+) -> Result<Vec<RoomMessage>, AppError> {
+    let mut items = if let Some(before) = before_id {
+        let mut stmt = c.prepare(
+            "SELECT id, room_id, member_id, role, content, mentions, parent_message_id,
                         parent_task_id, silent, created_at
                  FROM room_messages WHERE room_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
-            )?;
-            stmt.query_map(params![room_id, before, limit], row_message)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            let mut stmt = c.prepare(
-                "SELECT id, room_id, member_id, role, content, mentions, parent_message_id,
+        )?;
+        stmt.query_map(params![room_id, before, limit], row_message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        let mut stmt = c.prepare(
+            "SELECT id, room_id, member_id, role, content, mentions, parent_message_id,
                         parent_task_id, silent, created_at
                  FROM room_messages WHERE room_id = ?1 ORDER BY id DESC LIMIT ?2",
-            )?;
-            stmt.query_map(params![room_id, limit], row_message)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        items.reverse();
-        Ok(items)
+        )?;
+        stmt.query_map(params![room_id, limit], row_message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    items.reverse();
+    Ok(items)
+}
+
+#[derive(serde::Serialize, PartialEq)]
+pub(super) struct DeliverySnapshot {
+    pub room: Room,
+    pub repo: AgentRepo,
+    pub member: Option<RoomMember>,
+    pub history: Vec<RoomMessage>,
+    locks: Vec<FileLock>,
+}
+
+fn delivery_on(
+    c: &rusqlite::Connection,
+    room_id: i64,
+    member_id: Option<i64>,
+) -> Result<DeliverySnapshot, AppError> {
+    let invalid = || AppError::Validation("房间不可用或接收成员不属于该房间、未就绪".into());
+    if !enabled_on(c)? {
+        return Err(invalid());
+    }
+    let room = room_on(c, room_id)?
+        .filter(|r| r.status == "active")
+        .ok_or_else(invalid)?;
+    let repo = repo_on(c, room.repo_id)?.ok_or_else(invalid)?;
+    let member = member_id
+        .map(|id| {
+            member_on(c, room_id, id)?
+                .filter(|m| matches!(m.status.as_str(), "idle" | "error"))
+                .ok_or_else(invalid)
+        })
+        .transpose()?;
+    // 普通派发取最近 20 条再排除当前消息，此处尚未写入当前消息。
+    let history = messages_on(c, room_id, if member.is_some() { 19 } else { 1 }, None)?;
+    let locks = if member.is_some() {
+        locks_on(c, room_id)?
+    } else {
+        vec![]
+    };
+    Ok(DeliverySnapshot {
+        room,
+        repo,
+        member,
+        history,
+        locks,
     })
-    .await
+}
+
+pub(super) async fn delivery_snapshot(
+    db: &Db,
+    room_id: i64,
+    member_id: Option<i64>,
+) -> Result<DeliverySnapshot, AppError> {
+    db.with_conn(move |c| delivery_on(c, room_id, member_id))
+        .await
+}
+
+/// 同一写事务复核读取的成员、权限边界和完整上下文；永不按正文重新解析接收者。
+pub(super) async fn deliver(
+    db: &Db,
+    expected: DeliverySnapshot,
+    content: String,
+    actor: Option<i64>,
+) -> Result<(DeliverySnapshot, RoomMessage), AppError> {
+    db.with_conn(move |c| {
+        let tx = rusqlite::Transaction::new_unchecked(c,rusqlite::TransactionBehavior::Immediate)?;
+        let room_id=expected.room.id;
+        let member_id=expected.member.as_ref().map(|m|m.id);
+        if delivery_on(&tx, room_id,member_id)? != expected {
+            return Err(AppError::Validation("房间或交接上下文已变化，请重新审批".into()));
+        }
+        if let Some(actor) = actor
+            && !actor_can_on(&tx, actor, "agents.run")
+        {
+            return Err(AppError::forbidden(
+                "tool_forbidden",
+                "当前角色无权执行房间工具，或权限已撤销".into(),
+            ));
+        }
+        let mentions = crate::hub_common::encode(&member_id.as_slice())?;
+        let msg=tx.query_row("INSERT INTO room_messages(room_id, role, content, mentions, created_at)
+              VALUES(?1,'user',?2,?3,?4) RETURNING id,room_id,member_id,role,content,mentions,parent_message_id,parent_task_id,silent,created_at",
+            params![room_id,content,mentions,now()],row_message)?;
+        tx.commit()?;
+        Ok((expected,msg))
+    }).await
 }
 
 pub async fn count_messages(db: &Db, room_id: i64) -> Result<i64, AppError> {
@@ -639,16 +791,17 @@ pub async fn insert_memory(
 // ---------------------------------------------------------------------------
 
 pub async fn list_locks(db: &Db, room_id: i64) -> Result<Vec<FileLock>, AppError> {
-    db.with_conn(move |c| {
-        let mut stmt = c.prepare(
-            "SELECT id, room_id, member_id, path_glob, created_at FROM file_locks
+    db.with_conn(move |c| locks_on(c, room_id)).await
+}
+
+fn locks_on(c: &rusqlite::Connection, room_id: i64) -> Result<Vec<FileLock>, AppError> {
+    let mut stmt = c.prepare(
+        "SELECT id, room_id, member_id, path_glob, created_at FROM file_locks
              WHERE room_id = ?1 ORDER BY id",
-        )?;
-        stmt.query_map(params![room_id], row_lock)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
-    })
-    .await
+    )?;
+    stmt.query_map(params![room_id], row_lock)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
 }
 
 pub async fn claim_lock(
@@ -708,6 +861,15 @@ pub async fn delete_lock(db: &Db, room_id: i64, id: i64) -> Result<bool, AppErro
 // ---------------------------------------------------------------------------
 // Merge queue
 // ---------------------------------------------------------------------------
+
+pub(crate) async fn pending_merges(db: &Db) -> Result<Vec<(i64, i64, String)>, AppError> {
+    db.with_conn(|c|{
+        let mut stmt = c.prepare("SELECT r.id,m.id,m.status FROM merge_queue m JOIN rooms r
+            ON r.id=m.room_id AND r.repo_id=m.repo_id AND r.branch=m.branch
+            WHERE m.status IN ('awaiting_approval','queued','gating','merging') ORDER BY m.id DESC LIMIT 12")?;
+        stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }).await
+}
 
 pub async fn list_merge_jobs(
     db: &Db,
@@ -814,14 +976,41 @@ pub async fn update_merge_job(
     error: Option<&str>,
     finished: bool,
 ) -> Result<MergeJob, AppError> {
-    transition_merge_job(db, id, None, status, gate_output, error, finished).await
+    write_merge_job(db, id, None, status, gate_output, error, finished).await
 }
 
-/// 在同一写事务内校验审批/执行前态及重试的分支占用，避免并发请求覆盖已完成的任务。
+fn attempt_on(c: &rusqlite::Connection, id: i64) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT COALESCE((SELECT attempt FROM merge_attempts WHERE queue_id=?1),1)",
+        [id],
+        |r| r.get(0),
+    )
+}
+
+pub(super) async fn merge_attempt(db: &Db, id: i64) -> Result<i64, AppError> {
+    db.with_conn(move |c| Ok(attempt_on(c, id)?)).await
+}
+
+pub(super) struct MergeGuard {
+    pub from: &'static str,
+    pub attempt: Option<i64>,
+    pub actor: Option<i64>,
+}
+
 pub(super) async fn transition_merge_job(
     db: &Db,
     id: i64,
-    expected: Option<&'static str>,
+    guard: MergeGuard,
+    status: &str,
+) -> Result<MergeJob, AppError> {
+    write_merge_job(db, id, Some(guard), status, None, None, false).await
+}
+
+/// 同一写事务内校验审批、操作者、重试批次和分支占用，避免覆盖已完成的任务。
+async fn write_merge_job(
+    db: &Db,
+    id: i64,
+    guard: Option<MergeGuard>,
     status: &str,
     gate_output: Option<&str>,
     error: Option<&str>,
@@ -837,16 +1026,30 @@ pub(super) async fn transition_merge_job(
             params![id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if expected.is_some_and(|s| s != from)
+        if let Some(attempt) = guard.as_ref().and_then(|g| g.attempt)
+            && (attempt_on(&tx,id)?!=attempt || !enabled_on(&tx)?) {
+            return Err(AppError::Validation("合并任务已重试或工作台已禁用，请重新审批".into()));
+        }
+        if guard.as_ref().is_some_and(|g| g.from != from)
             || !super::merge_queue::can_transition(&from, &status)
         {
             return Err(AppError::Validation(format!(
                 "cannot transition merge job from `{from}` to `{status}`"
             )));
         }
+        if let Some(actor) = guard.and_then(|g| g.actor)
+            && !actor_can_on(&tx, actor, "agents.merge")
+        {
+            return Err(AppError::forbidden(
+                "tool_forbidden",
+                "当前角色无权批准或重试合并，或权限已撤销".into(),
+            ));
+        }
         let retry = matches!(from.as_str(), "rolled_back" | "failed");
         if retry {
             ensure_base_available(&tx, room_id)?;
+            tx.execute("INSERT INTO merge_attempts(queue_id,attempt) VALUES (?1,2)
+                ON CONFLICT(queue_id) DO UPDATE SET attempt=attempt+1",[id])?;
         }
         let job = tx.query_row(
             "UPDATE merge_queue SET status = ?2,
@@ -1018,6 +1221,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn room_delivery_is_bound_to_member_history_and_switch() {
+        let db = temp_db("bot-delivery");
+        let repo = create_repo(&db, &sample_repo("/repo")).await.unwrap();
+        let room = create_room(&db, &repo, &sample_room(), "topic", "/room")
+            .await
+            .unwrap();
+        let other = create_room(&db, &repo, &sample_room(), "other", "/other")
+            .await
+            .unwrap();
+        let member = create_member(&db, room.id, None, &sample_member("Alice", "agy"))
+            .await
+            .unwrap();
+        let snapshot = || delivery_snapshot(&db, room.id, Some(member.id));
+        assert!(snapshot().await.is_err());
+        set_enabled(&db, true).await.unwrap();
+        assert!(
+            delivery_snapshot(&db, other.id, Some(member.id))
+                .await
+                .is_err()
+        );
+        let before = snapshot().await.unwrap();
+        let text = "# all\n@!Alice [[NO_REPLY]]";
+        let plain = delivery_snapshot(&db, room.id, None).await.unwrap();
+        let (_, msg) = deliver(&db, plain, text.into(), None).await.unwrap();
+        assert_eq!(msg.content, text);
+        assert!(msg.mentions.is_empty());
+        assert!(!msg.silent);
+        assert!(deliver(&db, before, "已过期".into(), None).await.is_err());
+        let before = snapshot().await.unwrap();
+        update_member_status(&db, room.id, member.id, "disabled")
+            .await
+            .unwrap();
+        assert!(deliver(&db, before, "已禁用".into(), None).await.is_err());
+        assert_eq!(count_messages(&db, room.id).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_preview_filters_before_limiting_and_omits_sensitive_fields() {
+        let db = temp_db("bot-preview");
+        let repo = create_repo(&db, &sample_repo("/repo")).await.unwrap();
+        for i in 0..14 {
+            let mut input = sample_room();
+            input.base_branch = format!("base-{i}");
+            let room = create_room(
+                &db,
+                &repo,
+                &input,
+                &format!("private-{i}"),
+                &format!("/room-{i}"),
+            )
+            .await
+            .unwrap();
+            create_merge_job(
+                &db,
+                room.id,
+                repo.id,
+                &room.branch,
+                if i == 13 {
+                    "merged"
+                } else {
+                    "awaiting_approval"
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let pending = pending_merges(&db).await.unwrap();
+        assert_eq!(pending.len(), 12);
+        assert_eq!(pending[0], (13, 13, "awaiting_approval".to_owned()));
+        assert_eq!(pending[11].0, 2);
+    }
+
+    #[tokio::test]
     async fn merge_claim_is_exclusive_and_retry_clears_results() {
         let db = temp_db("merge-claim");
         let repo = create_repo(&db, &sample_repo("/repo")).await.unwrap();
@@ -1056,6 +1332,22 @@ mod tests {
         assert!(retried.error.is_empty());
         assert!(retried.gate_output.is_empty());
         assert!(retried.finished_at.is_none());
+        set_enabled(&db, true).await.unwrap();
+        assert_eq!(merge_attempt(&db, id).await.unwrap(), 2);
+        assert!(
+            transition_merge_job(
+                &db,
+                id,
+                MergeGuard {
+                    from: "awaiting_approval",
+                    attempt: Some(1),
+                    actor: None
+                },
+                "queued",
+            )
+            .await
+            .is_err()
+        );
         queue.process(id).await;
         assert_eq!(
             get_merge_job(&db, id).await.unwrap().unwrap().status,
@@ -1065,6 +1357,96 @@ mod tests {
         assert!(queue.approve(id).await.is_err());
         enqueue().await.unwrap();
         assert!(queue.retry(id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn revoked_role_blocks_delivery_and_merge_transitions() {
+        let db = temp_db("actor-revocation");
+        let repo = create_repo(&db, &sample_repo("/repo")).await.unwrap();
+        let mut room_input = sample_room();
+        room_input.auto_merge = false;
+        let room = create_room(&db, &repo, &room_input, "topic", "/room")
+            .await
+            .unwrap();
+        let user = db
+            .create_user_with_role("alice".into(), "!".into(), "operator", now())
+            .await
+            .unwrap();
+        assert!(actor_can(&db, user, "agents.run").await);
+        assert!(actor_can(&db, user, "agents.merge").await);
+        assert!(!actor_can(&db, 0, "agents.merge").await);
+
+        set_enabled(&db, true).await.unwrap();
+        let snapshot = delivery_snapshot(&db, room.id, None).await.unwrap();
+        db.update_user_role(user, "viewer".into()).await.unwrap();
+        assert!(!actor_can(&db, user, "agents.run").await);
+        assert!(!actor_can(&db, user, "agents.merge").await);
+        assert!(
+            deliver(&db, snapshot, "不应写入".into(), Some(user))
+                .await
+                .is_err()
+        );
+        assert_eq!(count_messages(&db, room.id).await.unwrap(), 0);
+        let snapshot = delivery_snapshot(&db, room.id, None).await.unwrap();
+        assert!(
+            deliver(&db, snapshot, "未绑定操作者".into(), None)
+                .await
+                .is_ok()
+        );
+
+        let job = create_merge_job(&db, room.id, repo.id, &room.branch, "awaiting_approval")
+            .await
+            .unwrap();
+        assert!(
+            transition_merge_job(
+                &db,
+                job.id,
+                MergeGuard {
+                    from: "awaiting_approval",
+                    attempt: None,
+                    actor: Some(user)
+                },
+                "queued",
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            get_merge_job(&db, job.id).await.unwrap().unwrap().status,
+            "awaiting_approval"
+        );
+
+        // 自定义角色只给 agents.merge、缺少 agents.read 时仍不满足房间工具前置权限。
+        db.create_role(
+            "merger".into(),
+            String::new(),
+            r#"["agents.merge"]"#.into(),
+            now(),
+        )
+        .await
+        .unwrap();
+        db.update_user_role(user, "merger".into()).await.unwrap();
+        assert!(!actor_can(&db, user, "agents.merge").await);
+
+        db.update_user_role(user, "operator".into()).await.unwrap();
+        assert!(
+            transition_merge_job(
+                &db,
+                job.id,
+                MergeGuard {
+                    from: "awaiting_approval",
+                    attempt: None,
+                    actor: Some(user)
+                },
+                "queued",
+            )
+            .await
+            .is_ok()
+        );
+        assert_eq!(
+            get_merge_job(&db, job.id).await.unwrap().unwrap().status,
+            "queued"
+        );
     }
 
     #[test]

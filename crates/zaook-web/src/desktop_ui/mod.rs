@@ -468,6 +468,7 @@ fn desktop_menu(desk: Desktop) -> impl IntoElement {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn desktop_page(
     desk: Desktop,
+    inbox: crate::events_ui::Inbox,
     active_page: Signal<Page>,
     render_page: RenderPage,
     monitor: MonitorState,
@@ -482,10 +483,13 @@ pub(crate) fn desktop_page(
     cleanup(move || desk.close_overlays());
     let topbar = topbar::topbar(
         desk,
+        inbox,
         &monitor,
         theme_mode,
-        username,
-        logout_busy,
+        topbar::Account {
+            username,
+            logout_busy,
+        },
         on_cycle_theme,
         on_logout,
     );
@@ -659,10 +663,9 @@ mod tests {
             .flex_1()
             .child(crate::App::element(()))
             .child(text("sign in").absolute().on_press(|| {
-                crate::auth_signals()
-                    .unwrap()
-                    .state
-                    .set(crate::AuthState::Authenticated);
+                let auth = crate::auth_signals().unwrap();
+                auth.permissions.set(vec!["*".into()]);
+                auth.state.set(crate::AuthState::Authenticated);
             }))
     }
 

@@ -1,17 +1,127 @@
 //! 草稿与发送队列状态机：撤销窗口（10s）、失败重试、`unknown` 不自动重发。
 
+use sha2::{Digest, Sha256};
+
 use crate::{
-    auth::{now_unix, random_hex},
+    auth::{has_permission, now_unix, random_hex},
     error::AppError,
 };
 
 use super::{
     MailService, UNDO_WINDOW_SEC,
     backend::sanitize_error,
-    model::{DraftInput, OutboxItem, OutgoingMessage, SendInput, SendOutcome},
+    model::{AccountRow, DraftInput, OutboxItem, OutgoingMessage, SendInput, SendOutcome},
 };
 
 const MAX_ATTEMPTS: i64 = 3;
+
+// 发件队列按草稿 ID 取正文，排队后仍可能被编辑。工具邮件只允许投递审批时的
+// 纯文本快照：键中的随机部分作为对外 Message-ID，版本指纹只留在本地。
+const APPROVED: &str = "zaook-ap1:";
+
+pub(crate) fn is_approval_key(key: &str) -> bool {
+    key.starts_with(APPROVED)
+}
+
+fn fingerprint(user_id: i64, account: &AccountRow, fields: [&str; 6]) -> String {
+    let mut digest = Sha256::new();
+    for n in [user_id, account.id, account.created_at, account.smtp_port] {
+        digest.update(n.to_be_bytes());
+    }
+    for field in [
+        account.email.as_str(),
+        &account.username,
+        &account.smtp_host,
+        &account.smtp_tls,
+        &account.password_enc,
+    ]
+    .into_iter()
+    .chain(fields)
+    {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
+pub(crate) fn approval_binding(user_id: i64, account: &AccountRow, input: &SendInput) -> String {
+    fingerprint(
+        user_id,
+        account,
+        [
+            &input.to_addrs,
+            &input.cc_addrs,
+            &input.bcc_addrs,
+            &input.subject,
+            &input.body_text,
+            &input.attachments_json,
+        ],
+    )
+}
+
+pub(crate) fn approval_key(user_id: i64, binding: &str) -> String {
+    let nonce = random_hex(12);
+    format!(
+        "{APPROVED}{user_id}:{nonce}:{}",
+        crate::auth::sha256_hex(&format!("{nonce}:{binding}"))
+    )
+}
+
+fn approval_parts(key: &str) -> Option<(i64, &str, &str)> {
+    let (owner, rest) = key.strip_prefix(APPROVED)?.split_once(':')?;
+    let (nonce, digest) = rest.split_once(':')?;
+    let owner = owner.parse::<i64>().ok()?;
+    (owner > 0
+        && nonce.len() == 24
+        && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+        && digest.len() == 64)
+        .then_some((owner, nonce, digest))
+}
+
+fn approval_matches(nonce: &str, digest: &str, binding: &str) -> bool {
+    digest == crate::auth::sha256_hex(&format!("{nonce}:{binding}"))
+}
+
+async fn permitted_snapshot(
+    service: &MailService,
+    item: &OutboxItem,
+    account: &AccountRow,
+    draft: &super::model::Draft,
+) -> Result<Option<String>, AppError> {
+    let Some((owner, nonce, digest)) = approval_parts(&item.idempotency_key) else {
+        return Ok(None);
+    };
+    if !account.enabled
+        || draft.account_id != account.id
+        || item.attachments_json != "[]"
+        || draft.attachments_json != "[]"
+    {
+        return Ok(None);
+    }
+    let binding = fingerprint(
+        owner,
+        account,
+        [
+            &draft.to_addrs,
+            &draft.cc_addrs,
+            &draft.bcc_addrs,
+            &draft.subject,
+            &draft.body_text,
+            &draft.attachments_json,
+        ],
+    );
+    if !approval_matches(nonce, digest, &binding) {
+        return Ok(None);
+    }
+    // 撤销窗口内用户可能已被移除或降权。与原发送接口一样要求 mail.send。
+    let Some(user) = service.db.find_user_by_id(owner).await? else {
+        return Ok(None);
+    };
+    if !has_permission(&user.role, "mail.send") {
+        return Ok(None);
+    }
+    Ok(Some(format!("send-{nonce}")))
+}
 
 /// 入队发送；相同幂等键直接返回既有队列项，避免重复发信。
 pub async fn enqueue(service: &MailService, input: &SendInput) -> Result<OutboxItem, AppError> {
@@ -36,6 +146,18 @@ pub async fn enqueue(service: &MailService, input: &SendInput) -> Result<OutboxI
         ));
     }
 
+    if is_approval_key(&key)
+        && (input.draft_id.is_some()
+            || input.attachments_json != "[]"
+            || !approval_parts(&key).is_some_and(|(owner, nonce, digest)| {
+                approval_matches(nonce, digest, &approval_binding(owner, &account, input))
+            }))
+    {
+        return Err(super::model::invalid(
+            "mail_approval_changed",
+            "发件账号或邮件已变化，请重新审批",
+        ));
+    }
     let attachments_json = service
         .store
         .canonicalize_attachment_refs(&input.attachments_json)
@@ -192,6 +314,24 @@ async fn process_item(service: &MailService, id: i64) -> Result<(), AppError> {
             .await?;
         return Ok(());
     };
+    let message_key = if is_approval_key(&item.idempotency_key) {
+        let Some(key) = permitted_snapshot(service, &item, &account, &draft).await? else {
+            service
+                .store
+                .update_outbox(
+                    id,
+                    "canceled",
+                    item.attempts,
+                    "审批后邮件、账号或权限已变化，已取消发送，请重新审批",
+                    None,
+                )
+                .await?;
+            return Ok(());
+        };
+        key
+    } else {
+        item.idempotency_key
+    };
     let attachments = match service
         .store
         .load_upload_attachments(&item.attachments_json)
@@ -223,7 +363,7 @@ async fn process_item(service: &MailService, id: i64) -> Result<(), AppError> {
         subject: draft.subject.clone(),
         body_text: draft.body_text.clone(),
         attachments,
-        idempotency_key: item.idempotency_key.clone(),
+        idempotency_key: message_key,
     };
     let outcome = match service.backend.send(&account, &outgoing).await {
         Ok(outcome) => outcome,
@@ -295,6 +435,72 @@ mod tests {
             fixtures: true,
         };
         (service, dir)
+    }
+
+    #[tokio::test]
+    async fn approved_mail_cannot_follow_an_edited_draft_or_sender() {
+        let (service, dir) = temp_service("approved");
+        let owner = service
+            .db
+            .create_user("owner".into(), "unused".into(), 1)
+            .await
+            .unwrap();
+        let (mut config, _) = fixtures::fixture_account_inputs().remove(0);
+        let account = service.store.create_account(&config, "").await.unwrap();
+        let mut input = SendInput {
+            account_id: account.id,
+            to_addrs: "team@example.com".into(),
+            subject: "通知".into(),
+            body_text: "已批准内容".into(),
+            attachments_json: "[]".into(),
+            ..Default::default()
+        };
+        input.idempotency_key = approval_key(owner, &approval_binding(owner, &account, &input));
+        let item = enqueue(&service, &input).await.unwrap();
+        let draft_id = item.draft_id.unwrap();
+        let draft = service.store.get_draft(draft_id).await.unwrap().unwrap();
+        let key = permitted_snapshot(&service, &item, &account, &draft)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(key.starts_with("send-") && !key.contains(':'));
+        for field in ["to", "cc", "bcc", "subject", "body", "attachment", "sender"] {
+            let mut changed = draft.clone();
+            let mut from = account.clone();
+            match field {
+                "to" => changed.to_addrs = "other@example.com".into(),
+                "cc" => changed.cc_addrs = "other@example.com".into(),
+                "bcc" => changed.bcc_addrs = "other@example.com".into(),
+                "subject" => changed.subject.push('!'),
+                "body" => changed.body_text.push('!'),
+                "attachment" => changed.attachments_json = "[{}]".into(),
+                _ => from.smtp_host = "other.example.com".into(),
+            }
+            assert!(
+                permitted_snapshot(&service, &item, &from, &changed)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{field}"
+            );
+        }
+        config.username = "new@example.com".into();
+        service
+            .store
+            .update_account(account.id, &config, None)
+            .await
+            .unwrap();
+        process_once(&service, item.id).await.unwrap();
+        let after = service
+            .store
+            .get_outbox_item(item.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.status, "canceled");
+        assert_eq!(after.attempts, 0);
+        assert!(retry(&service, item.id).await.is_err());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

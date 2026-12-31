@@ -818,6 +818,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn legacy_channel_snapshot_requires_the_original_key() {
+        let fixture = Fixture::new();
+        let live = &fixture.resolved.config.storage.db_path;
+        let snapshot = fixture.root.join("legacy.db");
+        let store = crate::secret::SecretStore::open(parent_dir(live)).unwrap();
+        let db = Connection::open(&snapshot).unwrap();
+        db.execute_batch("CREATE TABLE hub_channels(config_enc TEXT NOT NULL)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO hub_channels VALUES (?1)",
+            [store.encrypt("channel").unwrap()],
+        )
+        .unwrap();
+        keys::preflight(live, &snapshot, None).unwrap();
+        let other = crate::secret::SecretStore::from_hex(&random_hex(32)).unwrap();
+        db.execute(
+            "UPDATE hub_channels SET config_enc=?1",
+            [other.encrypt("channel").unwrap()],
+        )
+        .unwrap();
+        assert_eq!(
+            keys::preflight(live, &snapshot, None).unwrap_err().code(),
+            "backup_master_key"
+        );
+    }
+
     #[tokio::test]
     async fn key_preflight_precedes_install_and_handles_legacy_snapshots() {
         let fixture = Fixture::new();

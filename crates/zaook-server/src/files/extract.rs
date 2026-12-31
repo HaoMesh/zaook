@@ -253,7 +253,8 @@ pub fn extract(body: ExtractBody) -> Result<Extracted, AppError> {
     let dest = fs::canonicalize(dest).map_err(io_error)?;
     let root = Directory::open(&dest).map_err(directory_error)?;
     for item in &members {
-        if !dest.join(&item.path).starts_with(&dest) {
+        let target = dest.join(&item.path);
+        if crate::diskscan::is_vault(&target) || !target.starts_with(&dest) {
             return Err(unsupported());
         }
         if let Some(dir) = walk(&root, item.directory(), None)?

@@ -35,6 +35,8 @@ use crate::{
     website::{self, Website, WebsitePaths, load_website},
 };
 
+mod drill;
+pub(crate) use drill::spawn_drills;
 mod remote;
 pub(crate) mod retention;
 mod site;
@@ -55,6 +57,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/backups/{id}", get(detail).delete(remove))
         .route("/backups/{id}/restore", post(restore))
         .route("/backups/{id}/download", get(download))
+        .merge(drill::routes())
 }
 
 // ---------------------------------------------------------------------------
@@ -171,6 +174,17 @@ struct DbInstanceSnapshot {
     databases: Vec<String>,
     created_at: i64,
     updated_at: i64,
+}
+
+impl DbInstanceSnapshot {
+    fn same_target(&self, live: &Self) -> bool {
+        self.driver == live.driver
+            && self.database_path == live.database_path
+            && self.host == live.host
+            && self.port == live.port
+            && self.username == live.username
+            && self.created_at == live.created_at
+    }
 }
 
 enum TargetData {
@@ -357,7 +371,10 @@ fn hash_bytes(bytes: &[u8]) -> String {
 }
 
 fn hash_file(path: &Path) -> Result<(u64, String), AppError> {
-    let mut file = backup_file(path)?;
+    hash_reader(backup_file(path)?)
+}
+
+fn hash_reader(mut file: impl Read) -> Result<(u64, String), AppError> {
     let mut hash = Sha256::new();
     let mut size = 0u64;
     let mut buf = [0u8; 64 * 1024];
@@ -388,7 +405,9 @@ struct StagingGuard(PathBuf);
 
 impl Drop for StagingGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -691,8 +710,12 @@ fn archive_manifest(path: &Path) -> Result<(CenterManifest, Option<String>), App
 
 fn extract_archive(path: &Path, dest: &Path) -> Result<CenterManifest, AppError> {
     ensure_dir(dest, 0o700)?;
-    let file = backup_file(path)?;
-    let mut gz = GzDecoder::new(BufReader::new(file));
+    extract_from(backup_file(path)?, dest)
+}
+
+fn extract_from(input: impl Read, dest: &Path) -> Result<CenterManifest, AppError> {
+    use std::io::BufRead;
+    let mut gz = flate2::bufread::GzDecoder::new(BufReader::new(input));
     let manifest = read_manifest_from(&mut gz)?;
     let meta: BTreeMap<&str, &EntryMeta> = manifest
         .entries
@@ -756,7 +779,10 @@ fn extract_archive(path: &Path, dest: &Path) -> Result<CenterManifest, AppError>
     // Drain the gzip trailer so CRC / length corruption is detected too.
     let mut trailer = [0u8; TAR_BLOCK];
     gz.read_exact(&mut trailer)?;
-    if trailer.iter().any(|&b| b != 0) || gz.read(&mut [0])? != 0 {
+    if trailer.iter().any(|&b| b != 0)
+        || gz.read(&mut [0])? != 0
+        || !gz.get_mut().fill_buf()?.is_empty()
+    {
         return Err(AppError::Validation("归档尾部损坏".into()));
     }
     Ok(manifest)
@@ -947,6 +973,31 @@ fn build_backup(
 // 恢复
 // ---------------------------------------------------------------------------
 
+fn archived_site(staging: &Path, id: i64) -> Result<Website, AppError> {
+    #[derive(Deserialize)]
+    struct SiteBackup {
+        #[serde(flatten)]
+        input: website::WebsiteInput,
+        created_at: i64,
+        updated_at: i64,
+    }
+    let file = backup_file(&staging.join("website.json"))?;
+    if file.metadata()?.len() > MAX_MANIFEST_BYTES {
+        return Err(AppError::Validation("站点配置过大".into()));
+    }
+    let snapshot: SiteBackup = serde_json::from_reader(BufReader::new(file))
+        .map_err(|_| AppError::Validation("无法解析站点配置".into()))?;
+    if snapshot.input.id != id {
+        return Err(AppError::Validation("站点备份与目标不匹配".into()));
+    }
+    Ok(Website {
+        id,
+        created_at: snapshot.created_at,
+        updated_at: snapshot.updated_at,
+        ..website::validate_input(&snapshot.input)?
+    })
+}
+
 async fn perform_restore(
     state: AppState,
     job: BackupJob,
@@ -1000,27 +1051,8 @@ async fn perform_restore(
             }
         }
         "website" => {
-            let bytes = fs::read(staging.join("website.json"))
-                .map_err(|e| AppError::Validation(format!("站点配置缺失：{e}")))?;
-            #[derive(Deserialize)]
-            struct SiteBackup {
-                #[serde(flatten)]
-                input: website::WebsiteInput,
-                created_at: i64,
-                updated_at: i64,
-            }
-            let snapshot: SiteBackup = serde_json::from_slice(&bytes)
-                .map_err(|_| AppError::Validation("无法解析站点配置".into()))?;
             let id = parse_id(job.target_id.clone())?;
-            if snapshot.input.id != id {
-                return Err(AppError::Validation("站点备份与目标不匹配".into()));
-            }
-            let site = Website {
-                id,
-                created_at: snapshot.created_at,
-                updated_at: snapshot.updated_at,
-                ..website::validate_input(&snapshot.input)?
-            };
+            let site = archived_site(&staging, id)?;
             let prev = load_website(&conn, id)?
                 .ok_or_else(|| invalid("backup_target_missing", "站点不存在"))?;
             if prev.kind != site.kind
@@ -1062,13 +1094,7 @@ async fn perform_restore(
             }
             let live = load_db_instance(&conn, id)?
                 .ok_or_else(|| invalid("backup_target_missing", "数据库实例不存在"))?;
-            if instance.driver != live.driver
-                || instance.database_path != live.database_path
-                || instance.host != live.host
-                || instance.port != live.port
-                || instance.username != live.username
-                || instance.created_at != live.created_at
-            {
+            if !instance.same_target(&live) {
                 return Err(AppError::Validation("数据库备份与当前实例不匹配".into()));
             }
             match build_backup(
@@ -1319,6 +1345,9 @@ pub(crate) async fn remove(
     let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
         let conn = open_conn(&state)?;
         let root = center_root(&state.config.storage.db_path)?;
+        if !backup::valid_name(&job.filename) {
+            return Err(not_found());
+        }
         let path = root.join(&job.filename);
         if path.symlink_metadata().is_ok() {
             let canonical = path.canonicalize().map_err(|_| not_found())?;
@@ -1498,6 +1527,40 @@ mod tests {
     }
 
     #[test]
+    fn drill_rejects_trailing_data_and_tree_escape_even_with_valid_hashes() {
+        let dir = std::env::temp_dir().join(random_hex(12));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let _guard = StagingGuard(dir.clone());
+        let archive = dir.join("site.tar.gz");
+        let tree = json!([{"path":"","directory":true,"mode":493},{"path":"../../outside","directory":false,"mode":511}]);
+        let entries = vec![
+            EntrySource::from_bytes(site::TREE.into(), serde_json::to_vec(&tree).unwrap()),
+            EntrySource::from_bytes("website-files/1".into(), b"bytes".to_vec()),
+        ];
+        let manifest = CenterManifest {
+            format: 1,
+            kind: "website".into(),
+            target_id: "1".into(),
+            panel_version: "1".into(),
+            created_at: 1,
+            entries: entries.iter().map(EntrySource::meta).collect(),
+            sqlite_files: BTreeMap::new(),
+        };
+        write_archive(&archive, &manifest, &entries).unwrap();
+        let staging = dir.join("stage");
+        let parsed = extract_archive(&archive, &staging).unwrap();
+        assert!(site::rehearse(&staging, &parsed).is_err());
+        assert!(!dir.join("outside").exists());
+        File::options()
+            .append(true)
+            .open(&archive)
+            .unwrap()
+            .write_all(b"unverified trailing data")
+            .unwrap();
+        assert!(extract_archive(&archive, &dir.join("second")).is_err());
+    }
+
+    #[test]
     fn safe_archive_path_blocks_traversal_and_links() {
         let dir = std::env::temp_dir().join(format!("zaook-safe-{}", random_hex(10)));
         let db_path = dir.join("data/zaook.db");
@@ -1524,6 +1587,63 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("link.tar.gz")).unwrap();
         assert!(safe_archive_path(&db_path, "link.tar.gz").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn drills_keep_live_state_report_failures_and_clean_temporary_files() {
+        let app = App::new().await;
+        let job = build_backup(&app.state, "system", "", "drill-source", "", None)
+            .unwrap()
+            .job;
+        app.state
+            .db
+            .set_setting("drill.live", "unchanged")
+            .await
+            .unwrap();
+        let endpoint = format!("/backups/{}/drill", job.id);
+        let (head, _) = app
+            .request("POST", &endpoint, "Cookie: zaook_session=session\r\n", "{}")
+            .await;
+        assert!(head.contains("403"));
+        let report = app.json("POST", &endpoint, 200, "{}").await;
+        assert_eq!(report["data"]["status"], "succeeded", "{report}");
+        let report_id = report["data"]["id"].as_i64().unwrap();
+        let (head, body) = app
+            .request(
+                "GET",
+                &format!("/backups/drills/{report_id}/download"),
+                SESSION,
+                "",
+            )
+            .await;
+        assert!(head.contains("attachment;"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            report["data"]
+        );
+        assert_eq!(
+            app.state
+                .db
+                .get_setting("drill.live")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("unchanged")
+        );
+        let root = center_root(&app.state.config.storage.db_path).unwrap();
+        let archive = root.join(&job.filename);
+        let mut bytes = fs::read(&archive).unwrap();
+        let crc = bytes.len() - 8;
+        bytes[crc] ^= 1;
+        fs::write(&archive, bytes).unwrap();
+        let failed = app.json("POST", &endpoint, 200, "{}").await;
+        assert_eq!(failed["data"]["status"], "failed");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        app.json("DELETE", &format!("/backups/{}", job.id), 200, "")
+            .await;
+        let history = app.json("GET", "/backups/drills", 200, "").await;
+        assert_eq!(history["data"]["items"][0], failed["data"]);
+        assert_eq!(history["data"]["items"][1], report["data"]);
     }
 
     #[tokio::test]
@@ -1756,6 +1876,14 @@ mod tests {
         assert_eq!(fs::read(&index).unwrap(), b"changed");
         changed.settings = Default::default();
         website::upsert_website(&conn, &changed).unwrap();
+        let drill = app
+            .json("POST", &format!("/backups/{site_id}/drill"), 200, "{}")
+            .await;
+        assert_eq!(drill["data"]["status"], "succeeded", "{drill}");
+        let diff = drill["data"]["difference"].as_str().unwrap();
+        assert!(diff.contains("新增 1") && diff.contains("内容变化 1"));
+        assert_eq!(fs::read(&index).unwrap(), b"changed");
+        assert!(root.join("obsolete").exists());
         let result = perform_restore(
             app.state.clone(),
             get_job(&conn, site_id).unwrap().unwrap(),
@@ -1794,6 +1922,16 @@ mod tests {
 
         db.execute_batch("UPDATE t SET n=17").unwrap();
         drop(db);
+        let drill = app
+            .json("POST", &format!("/backups/{db_id}/drill"), 200, "{}")
+            .await;
+        assert_eq!(drill["data"]["status"], "succeeded", "{drill}");
+        assert!(
+            drill["data"]["difference"]
+                .as_str()
+                .unwrap()
+                .contains("同名 1")
+        );
         let extracted = app.root.join("sqlite-restore");
         let original = safe_archive_path(
             &app.state.config.storage.db_path,

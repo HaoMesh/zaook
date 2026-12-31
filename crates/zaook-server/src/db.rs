@@ -33,6 +33,29 @@ const BASE_SCHEMA: &str = include_str!("schema.sql");
 const CONNECTIONS_SCHEMA: &str = include_str!("connections.sql");
 const HUB_SCHEMA: &str = include_str!("hub.sql");
 
+// Independent, additive tables use the same definitions on fresh and existing
+// epoch databases. Never change an older epoch or reset a database here.
+const FEATURE_SCHEMA: &str = concat!(
+    include_str!("connections/extra.sql"),
+    "\n",
+    include_str!("channels/schema.sql"),
+    "\n",
+    include_str!("triggers/hooks.sql"),
+    "\n",
+    include_str!("backup_center/drills.sql"),
+    "\n",
+    include_str!("diskscan/retention.sql"),
+    "\n",
+    "CREATE TABLE IF NOT EXISTS merge_attempts (
+        queue_id INTEGER PRIMARY KEY REFERENCES merge_queue(id) ON DELETE CASCADE,
+        attempt INTEGER NOT NULL DEFAULT 1
+     );
+     CREATE TABLE IF NOT EXISTS daily_subscriptions (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        next_day INTEGER NOT NULL
+     );"
+);
+
 const REQUIRED_TABLES: &[&str] = &[
     "settings",
     "users",
@@ -167,7 +190,11 @@ fn preflight_existing(path: &Path) -> Result<(), AppError> {
 fn initialize_current_schema(conn: &mut Connection) -> Result<(), AppError> {
     let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if found == SCHEMA_EPOCH {
-        return require_current_schema(conn);
+        require_current_schema(conn)?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(FEATURE_SCHEMA)?;
+        tx.commit()?;
+        return Ok(());
     }
     if found != 0 {
         return Err(schema_reset_required(found, "数据库结构标记不是当前版本"));
@@ -184,6 +211,7 @@ fn initialize_current_schema(conn: &mut Connection) -> Result<(), AppError> {
     tx.execute_batch(BASE_SCHEMA)?;
     tx.execute_batch(CONNECTIONS_SCHEMA)?;
     tx.execute_batch(HUB_SCHEMA)?;
+    tx.execute_batch(FEATURE_SCHEMA)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_EPOCH};"))?;
     tx.commit()?;
     require_current_schema(conn)
@@ -2895,6 +2923,47 @@ mod tests {
             assert!(report.size > 0);
             let _ = fs::remove_dir_all(path.parent().unwrap());
         });
+    }
+
+    #[test]
+    fn extending_current_epoch_keeps_existing_users_and_module_choices() {
+        let path = temp_db("current-extensions");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let c = Connection::open(&path).unwrap();
+        for schema in [BASE_SCHEMA, CONNECTIONS_SCHEMA, HUB_SCHEMA] {
+            c.execute_batch(schema).unwrap();
+        }
+        c.pragma_update(None, "user_version", SCHEMA_EPOCH).unwrap();
+        c.execute("INSERT INTO users(username,password_hash,created_at,updated_at) VALUES ('keeper','!',0,0)",[]).unwrap();
+        c.execute(
+            "INSERT INTO module_states(id,enabled,updated_at) VALUES('agents',1,0)",
+            [],
+        )
+        .unwrap();
+        drop(c);
+        for _ in 0..2 {
+            let db = Db::open(&path).unwrap();
+            let conn = db.conn.lock().unwrap();
+            conn.execute("INSERT OR IGNORE INTO daily_subscriptions(user_id,next_day) SELECT id,123 FROM users WHERE username='keeper'",[]).unwrap();
+            assert_eq!(
+                conn.query_row(
+                    "SELECT next_day FROM daily_subscriptions WHERE user_id=1",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                123
+            );
+            assert!(
+                conn.query_row(
+                    "SELECT enabled FROM module_states WHERE id='agents'",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )
+                .unwrap()
+            );
+        }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

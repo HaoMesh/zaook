@@ -48,6 +48,11 @@ fn check_secrets(snapshot: &Path, store: Option<&SecretStore>) -> Result<(), App
             "SELECT token_enc FROM connections WHERE token_enc <> ''",
         ),
         (
+            "hub_channels",
+            "config_enc",
+            "SELECT config_enc FROM hub_channels",
+        ),
+        (
             "database_instances",
             "password",
             "SELECT password FROM database_instances",

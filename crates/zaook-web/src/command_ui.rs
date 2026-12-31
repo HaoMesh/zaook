@@ -77,7 +77,7 @@ pub(super) fn build_items(enabled: impl Fn(&str) -> bool, theme_label: String) -
     let mut items = Vec::new();
     for page in crate::nav_all_pages() {
         let slug = page.slug();
-        if !enabled(slug) {
+        if !crate::hub_ui::visible(slug) || !enabled(slug) {
             continue;
         }
         items.push(

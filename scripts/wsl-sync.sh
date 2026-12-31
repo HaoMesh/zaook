@@ -163,6 +163,7 @@ fi
 RSYNC_ARGS+=(
   --filter='P /.workbuddy/'
   --filter='P /zaook-*.md'
+  --filter='P /dev-*.png'
   --exclude='.git/'
   --exclude='target/'
   --exclude='.nsh/'

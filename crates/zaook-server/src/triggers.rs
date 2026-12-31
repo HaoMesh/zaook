@@ -1,7 +1,9 @@
-//! 个人 Bot 触发器：定时与健康检查触发、手动立即执行及调度器。
+//! 个人 Bot 触发器：定时、健康检查、面板 Webhook、手动立即执行及调度器。
 //!
 //! 触发器完全按个人会话归属隔离；健康检查项受所有者当前角色权限约束，
 //! 调度执行沿用 `bots::start_triggered_run` 的会话复用、审批与并发保护。
+
+mod hooks;
 
 use axum::{
     Json, Router,
@@ -43,6 +45,7 @@ pub(crate) fn routes() -> Router<AppState> {
         )
         .route("/triggers/{id}", put(update_trigger).delete(delete_trigger))
         .route("/triggers/{id}/run", post(run_trigger))
+        .merge(hooks::routes())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,16 +135,38 @@ fn map_trigger_error(err: rusqlite::Error) -> AppError {
     err.into()
 }
 
-/// Pure validation of a submitted trigger against the known check catalog and
-/// the owner's current permissions.
-fn validate(input: &TriggerInput, allows: impl Fn(&str) -> bool) -> Result<Validated, AppError> {
-    let name = input.name.trim();
+fn validate_name(name: &str) -> Result<&str, AppError> {
+    let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err(bad(
             "invalid_trigger_name",
             format!("触发器名称不能为空且不超过 {MAX_NAME} 字"),
         ));
     }
+    Ok(name)
+}
+
+fn validate_task(task: &str, cooldown_secs: i64) -> Result<&str, AppError> {
+    if !(MIN_COOLDOWN_SECS..=MAX_COOLDOWN_SECS).contains(&cooldown_secs) {
+        return Err(bad(
+            "invalid_cooldown",
+            format!("冷却时间需在 {MIN_COOLDOWN_SECS}..={MAX_COOLDOWN_SECS} 秒之间"),
+        ));
+    }
+    let task = task.trim();
+    if task.chars().count() > MAX_TASK {
+        return Err(bad(
+            "invalid_task",
+            format!("任务描述不能超过 {MAX_TASK} 字"),
+        ));
+    }
+    Ok(task)
+}
+
+/// Pure validation of a submitted trigger against the known check catalog and
+/// the owner's current permissions.
+fn validate(input: &TriggerInput, allows: impl Fn(&str) -> bool) -> Result<Validated, AppError> {
+    let name = validate_name(&input.name)?;
     let kind = match input.kind.as_str() {
         "interval" => "interval",
         "health" => "health",
@@ -152,19 +177,7 @@ fn validate(input: &TriggerInput, allows: impl Fn(&str) -> bool) -> Result<Valid
         "any_critical" => "any_critical",
         _ => return Err(bad("invalid_trigger_condition", "健康检查条件无效")),
     };
-    if !(MIN_COOLDOWN_SECS..=MAX_COOLDOWN_SECS).contains(&input.cooldown_secs) {
-        return Err(bad(
-            "invalid_cooldown",
-            format!("冷却时间需在 {MIN_COOLDOWN_SECS}..={MAX_COOLDOWN_SECS} 秒之间"),
-        ));
-    }
-    let task = input.task.trim();
-    if task.chars().count() > MAX_TASK {
-        return Err(bad(
-            "invalid_task",
-            format!("任务描述不能超过 {MAX_TASK} 字"),
-        ));
-    }
+    let task = validate_task(&input.task, input.cooldown_secs)?;
     let (interval_secs, check_ids) = if kind == "interval" {
         let secs = input
             .interval_secs
@@ -866,7 +879,7 @@ mod tests {
         validate(&data, |_| true).unwrap()
     }
 
-    async fn test_db() -> Db {
+    pub(super) async fn test_db() -> Db {
         let db = Db::open(Path::new(":memory:")).unwrap();
         db.create_user("owner".into(), "!".into(), now_unix())
             .await

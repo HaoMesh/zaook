@@ -75,7 +75,7 @@ fn runtime_key(state: &AppState) -> RuntimeKey {
     )
 }
 
-fn runtime(state: &AppState) -> RoomOrchestrator {
+pub(crate) fn runtime(state: &AppState) -> RoomOrchestrator {
     let key = runtime_key(state);
     let mut map = runtime_guard();
     if let Some(rt) = map.get(&key) {
@@ -148,6 +148,7 @@ pub(crate) fn routes() -> Router<AppState> {
 /// 此处再按 `agents.*` 细粒度权限点校验并签发访问上下文。
 pub struct AgentAccess {
     state: AppState,
+    user_id: i64,
     actor: String,
     ip: String,
 }
@@ -160,13 +161,24 @@ impl AgentAccess {
         permission: &'static str,
     ) -> Result<Self, AppError> {
         let auth = authenticate(state, headers, method).await?;
+        // 会话中缓存的是登录时的角色；每次请求都按当前用户记录与自定义角色权限实时判定。
+        let role = if auth.api_key_id.is_some() {
+            auth.role.clone()
+        } else {
+            state
+                .db
+                .find_user_by_id(auth.user_id)
+                .await?
+                .map(|user| user.role)
+                .ok_or_else(AppError::unauthorized)?
+        };
         let allowed = if auth.api_key_id.is_some() {
-            let role_perms = resolve_role_permissions(&state.db, &auth.role)
+            let role_perms = resolve_role_permissions(&state.db, &role)
                 .await?
                 .unwrap_or_default();
             scoped_permission(&role_perms, &auth.scopes, permission)
         } else {
-            has_role_permission(&state.db, &auth.role, permission).await?
+            has_role_permission(&state.db, &role, permission).await?
         };
         if !allowed {
             return Err(AppError::api(
@@ -177,6 +189,7 @@ impl AgentAccess {
         }
         Ok(Self {
             state: state.clone(),
+            user_id: auth.user_id,
             actor: auth.username,
             ip: client_ip(headers),
         })
@@ -1008,16 +1021,37 @@ async fn enqueue_merge(
     method: axum::http::Method,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, AppError> {
+    let access = AgentAccess::check(&state, &headers, &method, "agents.merge").await?;
+    let started = Instant::now();
+    let target = id.to_string();
+    let actor = (access.user_id > 0).then_some(access.user_id);
     let orch = runtime(&state);
-    agent_handler!(
-        state,
-        headers,
-        method,
-        "agents.merge",
-        "agent.merge.enqueue",
-        id.to_string(),
-        async { orch.merge_queue().enqueue(id).await }
-    )
+    let outcome = orch.merge_queue().enqueue_as(&state, actor, id).await;
+    match &outcome {
+        Ok(_) => {
+            access
+                .audit(
+                    "agent.merge.enqueue",
+                    &target,
+                    "success",
+                    json!({}),
+                    started,
+                )
+                .await;
+        }
+        Err(err) => {
+            access
+                .audit(
+                    "agent.merge.enqueue",
+                    &target,
+                    "failure",
+                    access.failed(err),
+                    started,
+                )
+                .await;
+        }
+    }
+    outcome.map(|data| Json(json!({"data": data})))
 }
 
 async fn get_merge_job(
@@ -1039,16 +1073,37 @@ async fn approve_merge(
     method: axum::http::Method,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, AppError> {
+    let access = AgentAccess::check(&state, &headers, &method, "agents.merge").await?;
+    let started = Instant::now();
+    let target = id.to_string();
+    let actor = (access.user_id > 0).then_some(access.user_id);
     let orch = runtime(&state);
-    agent_handler!(
-        state,
-        headers,
-        method,
-        "agents.merge",
-        "agent.merge.approve",
-        id.to_string(),
-        async { orch.merge_queue().approve(id).await }
-    )
+    let outcome = orch.merge_queue().approve_as(&state, actor, id).await;
+    match &outcome {
+        Ok(_) => {
+            access
+                .audit(
+                    "agent.merge.approve",
+                    &target,
+                    "success",
+                    json!({}),
+                    started,
+                )
+                .await;
+        }
+        Err(err) => {
+            access
+                .audit(
+                    "agent.merge.approve",
+                    &target,
+                    "failure",
+                    access.failed(err),
+                    started,
+                )
+                .await;
+        }
+    }
+    outcome.map(|data| Json(json!({"data": data})))
 }
 
 async fn reject_merge(
@@ -1080,16 +1135,31 @@ async fn retry_merge(
     method: axum::http::Method,
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, AppError> {
+    let access = AgentAccess::check(&state, &headers, &method, "agents.merge").await?;
+    let started = Instant::now();
+    let target = id.to_string();
+    let actor = (access.user_id > 0).then_some(access.user_id);
     let orch = runtime(&state);
-    agent_handler!(
-        state,
-        headers,
-        method,
-        "agents.merge",
-        "agent.merge.retry",
-        id.to_string(),
-        async { orch.merge_queue().retry(id).await }
-    )
+    let outcome = orch.merge_queue().retry_as(&state, actor, id).await;
+    match &outcome {
+        Ok(_) => {
+            access
+                .audit("agent.merge.retry", &target, "success", json!({}), started)
+                .await;
+        }
+        Err(err) => {
+            access
+                .audit(
+                    "agent.merge.retry",
+                    &target,
+                    "failure",
+                    access.failed(err),
+                    started,
+                )
+                .await;
+        }
+    }
+    outcome.map(|data| Json(json!({"data": data})))
 }
 
 // ---------------------------------------------------------------------------
@@ -1125,12 +1195,12 @@ async fn handoff_preview(
         .await?
         .ok_or_else(|| AppError::api(StatusCode::NOT_FOUND, "room_not_found", "room not found"))?;
     let history = store::list_messages(&state.db, id, 20, None).await?;
-    let turns: Vec<HandoffTurn> = history
-        .into_iter()
+    let turns: Vec<_> = history
+        .iter()
         .filter(|m| !m.silent)
         .map(|m| HandoffTurn {
-            role: m.role,
-            content: m.content,
+            role: &m.role,
+            content: &m.content,
         })
         .collect();
     let ctx = build_handoff_context(
@@ -1152,11 +1222,31 @@ async fn handoff_preview(
 async fn ws_room(
     State(state): State<AppState>,
     Query(query): Query<HashMap<String, String>>,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     Path(id): Path<i64>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
-    authenticate_ws(&state, &query, headers, "agents.read").await?;
+    if let Some(token) = query.get("token").filter(|t| !t.is_empty())
+        && let Ok(value) = axum::http::HeaderValue::from_str(&format!("Bearer {token}"))
+    {
+        headers.insert(axum::http::header::AUTHORIZATION, value);
+    }
+    authenticate_ws(&state, &query, headers.clone(), "agents.read").await?;
+    let auth = authenticate(&state, &headers, &axum::http::Method::GET).await?;
+    if auth.api_key_id.is_none() {
+        let role = state
+            .db
+            .find_user_by_id(auth.user_id)
+            .await?
+            .map(|user| user.role)
+            .ok_or_else(AppError::unauthorized)?;
+        if !has_role_permission(&state.db, &role, "agents.read").await? {
+            return Err(AppError::forbidden(
+                "forbidden",
+                rust_i18n::t!("errors.forbidden").to_string(),
+            ));
+        }
+    }
     store::get_room(&state.db, id)
         .await?
         .ok_or_else(|| AppError::api(StatusCode::NOT_FOUND, "room_not_found", "room not found"))?;
@@ -1501,6 +1591,189 @@ mod tests {
         .await;
         assert_eq!(unknown["error"]["code"], "invalid_setting");
         let _ = std::fs::remove_dir_all(wt);
+    }
+
+    #[tokio::test]
+    async fn bot_bridge_rejects_stale_approvals_and_merges_only_reviewed_commits() {
+        use crate::tooling::{bind_write, execute_write, plan_write};
+        let (repo, wt) = fresh_repo("bot-merge");
+        let (state, _) = spawn_app(wt.join("zaook.db")).await;
+        let user = state
+            .db
+            .create_user("bot-owner".into(), "!".into(), now_unix())
+            .await
+            .unwrap();
+        let access = crate::hub::user_access(&state, user).await.unwrap();
+        let db = &state.db;
+        let registered = store::create_repo(
+            db,
+            &CreateRepoInput {
+                root: repo.to_string_lossy().into_owned(),
+                worktree_root: wt.to_string_lossy().into_owned(),
+                name: "bot-test".into(),
+                default_branch: "main".into(),
+                gate_command: DEFAULT_GATE_COMMAND.into(),
+            },
+        )
+        .await
+        .unwrap();
+        let input: CreateRoomInput = serde_json::from_value(
+            json!({"name":"bot-room","repo_id":registered.id,"auto_merge":false}),
+        )
+        .unwrap();
+        let cwd = create_worktree(&repo, &registered.worktree_root, 1, "topic", "main")
+            .await
+            .unwrap();
+        let room = store::create_room(db, &registered, &input, "topic", cwd.to_str().unwrap())
+            .await
+            .unwrap();
+        let mut message = plan_write(
+            "room.message.send",
+            &json!({"room_id":room.id.to_string(),"content":"@all [[NO_REPLY]]"}),
+        )
+        .unwrap();
+        assert!(bind_write(&access, &mut message).await.is_err());
+        store::set_enabled(db, true).await.unwrap();
+        bind_write(&access, &mut message).await.unwrap();
+        assert!(bind_write(&access, &mut message).await.is_err());
+        let mut altered = message.params.clone();
+        altered["content"] = json!("另一条消息");
+        assert!(
+            execute_write(&access, &state, &message.tool_id, &altered)
+                .await
+                .is_err()
+        );
+        assert_eq!(store::count_messages(db, room.id).await.unwrap(), 0);
+        execute_write(&access, &state, &message.tool_id, &message.params)
+            .await
+            .unwrap();
+        assert!(
+            execute_write(&access, &state, &message.tool_id, &message.params)
+                .await
+                .is_err()
+        );
+        let member = store::create_member(
+            db,
+            room.id,
+            None,
+            &serde_json::from_value(json!({"display_name":"Alice","role_prompt":"internal-only"}))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut handoff=plan_write("room.handoff",&json!({"room_id":room.id.to_string(),"member_id":member.id.to_string(),"content":"review"})).unwrap();
+        bind_write(&access, &mut handoff).await.unwrap();
+        assert!(!handoff.params.to_string().contains("internal-only"));
+        store::update_member_status(db, room.id, member.id, "disabled")
+            .await
+            .unwrap();
+        assert!(
+            execute_write(&access, &state, &handoff.tool_id, &handoff.params)
+                .await
+                .is_err()
+        );
+        assert_eq!(store::count_messages(db, room.id).await.unwrap(), 1);
+        let mut revoked_message = plan_write(
+            "room.message.send",
+            &json!({"room_id":room.id.to_string(),"content":"revoked [[NO_REPLY]]"}),
+        )
+        .unwrap();
+        bind_write(&access, &mut revoked_message).await.unwrap();
+        state
+            .db
+            .update_user_role(user, "viewer".into())
+            .await
+            .unwrap();
+        assert!(
+            execute_write(
+                &access,
+                &state,
+                &revoked_message.tool_id,
+                &revoked_message.params
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(store::count_messages(db, room.id).await.unwrap(), 1);
+        state
+            .db
+            .update_user_role(user, "admin".into())
+            .await
+            .unwrap();
+        execute_write(
+            &access,
+            &state,
+            &revoked_message.tool_id,
+            &revoked_message.params,
+        )
+        .await
+        .unwrap();
+        assert_eq!(store::count_messages(db, room.id).await.unwrap(), 2);
+        std::fs::create_dir(cwd.join("scripts")).unwrap();
+        let gate = cwd.join("scripts/check.sh");
+        std::fs::write(&gate, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        git(&cwd, &["add", "scripts/check.sh"]);
+        git(&cwd, &["commit", "-q", "-m", "approved gate"]);
+        let job = runtime(&state)
+            .merge_queue()
+            .enqueue(room.id)
+            .await
+            .unwrap();
+        let request = json!({"room_id":room.id.to_string(),"job_id":job.id.to_string()});
+        let mut approved = plan_write("room.merge.approve", &request).unwrap();
+        bind_write(&access, &mut approved).await.unwrap();
+        let old = git(&repo, &["rev-parse", "HEAD"]);
+        std::fs::write(cwd.join("changed"), "after approval").unwrap();
+        git(&cwd, &["add", "changed"]);
+        git(&cwd, &["commit", "-q", "-m", "new revision"]);
+        assert!(
+            execute_write(&access, &state, &approved.tool_id, &approved.params)
+                .await
+                .is_err()
+        );
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), old);
+        assert_eq!(
+            store::get_merge_job(db, job.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "awaiting_approval"
+        );
+        let mut next = plan_write("room.merge.approve", &request).unwrap();
+        bind_write(&access, &mut next).await.unwrap();
+        state
+            .db
+            .update_user_role(user, "viewer".into())
+            .await
+            .unwrap();
+        assert!(
+            execute_write(&access, &state, &next.tool_id, &next.params)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store::get_merge_job(db, job.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "awaiting_approval"
+        );
+        state
+            .db
+            .update_user_role(user, "admin".into())
+            .await
+            .unwrap();
+        let outcome = execute_write(&access, &state, &next.tool_id, &next.params)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "succeeded");
+        assert_eq!(
+            git(&repo, &["rev-parse", "HEAD^2"]),
+            git(&cwd, &["rev-parse", "HEAD"])
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
     #[tokio::test]

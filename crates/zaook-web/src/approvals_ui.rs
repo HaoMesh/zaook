@@ -76,6 +76,305 @@ struct Outcome {
     tone: Tone,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalAvailability {
+    Active,
+    Expired,
+    Invalid,
+}
+
+pub(crate) fn availability_message(availability: ApprovalAvailability) -> Option<&'static str> {
+    match availability {
+        ApprovalAvailability::Active => None,
+        ApprovalAvailability::Expired => {
+            Some("审批已过期，无法再批准或拒绝。请刷新列表并重新发起请求。")
+        }
+        ApprovalAvailability::Invalid => {
+            Some("审批状态或内容已失效，无法再操作。请刷新列表查看最新状态。")
+        }
+    }
+}
+
+fn approval_availability(approval: &Approval, now: i64) -> ApprovalAvailability {
+    if approval.status != "pending" {
+        return ApprovalAvailability::Invalid;
+    }
+    if approval.expires_at <= now {
+        return ApprovalAvailability::Expired;
+    }
+    let complete = match approval.kind.as_str() {
+        "model_share" => !approval.preview.trim().is_empty(),
+        "tool_call" => reviewable_write(
+            &approval.tool_id,
+            &approval.classification,
+            approval.params.as_ref(),
+        ),
+        _ => false,
+    };
+    if complete && !approval.destination.trim().is_empty() {
+        ApprovalAvailability::Active
+    } else {
+        ApprovalAvailability::Invalid
+    }
+}
+
+pub(crate) fn reviewable_write(
+    tool_id: &str,
+    classification: &str,
+    params: Option<&serde_json::Value>,
+) -> bool {
+    !tool_id.trim().is_empty()
+        && matches!(classification, "write" | "sensitive_write")
+        && params
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|p| p.keys().any(|key| key != "_binding"))
+}
+
+pub(crate) fn parse_approval_params(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str(trimmed).ok()
+}
+
+fn param_order(tool_id: &str) -> &'static [&'static str] {
+    match tool_id {
+        "mail.send" => &[
+            "account_id",
+            "to_addrs",
+            "cc_addrs",
+            "bcc_addrs",
+            "subject",
+            "body_text",
+        ],
+        "room.handoff" => &["room_id", "member_id", "content"],
+        "room.message.send" => &["room_id", "content"],
+        "room.merge.approve" => &["room_id", "job_id"],
+        "certificate.renew" => &["certificate_id"],
+        "app.restart" => &["app_id", "variant_id"],
+        _ => &[],
+    }
+}
+
+fn param_label(name: &str) -> &str {
+    match name {
+        "account_id" => "发件账号 ID",
+        "to_addrs" => "收件人",
+        "cc_addrs" => "抄送",
+        "bcc_addrs" => "密送",
+        "subject" => "邮件主题",
+        "body_text" => "邮件正文（完整）",
+        "room_id" => "房间 ID",
+        "member_id" => "接收成员 ID",
+        "job_id" => "合并任务 ID",
+        "content" => "正文（完整）",
+        "certificate_id" => "证书库存 ID",
+        "app_id" => "应用目录 ID",
+        "variant_id" => "部署方案",
+        other => other,
+    }
+}
+
+fn is_multiline_param(name: &str, value: &str) -> bool {
+    matches!(name, "body_text" | "content") || value.contains('\n')
+}
+
+fn format_binding_detail(tool_id: &str, binding: &str) -> String {
+    if tool_id == "room.merge.approve"
+        && let Some((digest, detail)) = binding.split_once(':')
+        && let Some((head, tail)) = detail.split_once(':')
+        && let Some((base, gate)) = tail.split_once(':')
+    {
+        return format!("摘要：{digest}\n源提交：{head}\n目标提交：{base}\n门禁命令：{gate}");
+    }
+    binding.to_string()
+}
+
+fn param_value_block(name: &str, value: &serde_json::Value) -> View {
+    let raw = match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Null => "（空）".into(),
+        other => other.to_string(),
+    };
+    let mut col = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            text(param_label(name).to_string())
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    if raw.is_empty() {
+        col = col.child(
+            text("（未填写）")
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    } else if is_multiline_param(name, &raw) {
+        col = col.child(preview_block(raw));
+    } else {
+        col = col.child(
+            text(raw)
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(move || theme().foreground),
+        );
+    }
+    col
+}
+
+pub(crate) fn render_approval_params(tool_id: &str, params: Option<&serde_json::Value>) -> View {
+    let mut col = view().w_full().min_w(px(0.0)).flex_col().gap(px(8.0));
+    let Some(serde_json::Value::Object(map)) = params else {
+        return col.child(
+            text("无调用参数")
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    };
+    let mut keys: Vec<String> = Vec::new();
+    for &key in param_order(tool_id) {
+        if map.contains_key(key) && key != "_binding" {
+            keys.push(key.to_string());
+        }
+    }
+    let mut rest: Vec<String> = map
+        .keys()
+        .filter(|key| key.as_str() != "_binding" && !keys.iter().any(|k| k == *key))
+        .cloned()
+        .collect();
+    rest.sort();
+    keys.extend(rest);
+
+    if keys.is_empty() {
+        col = col.child(
+            text("无业务参数")
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+        );
+    } else {
+        let mut fields = view().w_full().min_w(px(0.0)).flex_col().gap(px(6.0));
+        for key in keys {
+            if let Some(value) = map.get(&key) {
+                fields = fields.child(param_value_block(&key, value));
+            }
+        }
+        col = col.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text("调用参数（完整业务参数）")
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(fields),
+        );
+    }
+
+    if let Some(binding) = map.get("_binding").and_then(serde_json::Value::as_str) {
+        let detail = format_binding_detail(tool_id, binding);
+        col = col.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text("审批锁定快照（_binding，非业务参数）")
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(code_block(detail)),
+        );
+    }
+    col
+}
+
+fn decide_outcome(
+    id: i64,
+    approve: bool,
+    classification: &str,
+    tool_id: &str,
+    run: &RunAck,
+) -> Outcome {
+    let snippet = clip(run.output.trim(), 180);
+    if !approve {
+        let status = run_status(&run.status).0;
+        let message = if run.status == "cancelled" {
+            format!("已拒绝审批 #{id}：运行已取消")
+        } else if snippet.is_empty() {
+            format!("已拒绝审批 #{id}：{status}")
+        } else {
+            format!("已拒绝审批 #{id}：{status} · {snippet}")
+        };
+        return Outcome {
+            message: SharedString::from(message),
+            tone: Tone::Info,
+        };
+    }
+    if run.status == "needs_attention" {
+        let detail = if snippet.is_empty() {
+            "审批已失效，未执行操作，请重新发起请求。".to_string()
+        } else {
+            format!("审批已失效，未执行操作：{snippet}")
+        };
+        return Outcome {
+            message: SharedString::from(format!("审批 #{id} 未执行：{detail}")),
+            tone: Tone::Warning,
+        };
+    }
+    if run.status == "running" || run.status == "queued" || run.status == "waiting_approval" {
+        let status = run_status(&run.status).0;
+        let detail = if tool_id == "mail.send" || classification == "sensitive_write" {
+            "已开始执行，尚未确认完成或送达，请核实结果"
+        } else {
+            "尚未确认完成"
+        };
+        let message = if snippet.is_empty() {
+            format!("已批准审批 #{id}：{status} · {detail}")
+        } else {
+            format!("已批准审批 #{id}：{status} · {detail} · {snippet}")
+        };
+        return Outcome {
+            message: SharedString::from(message),
+            tone: Tone::Info,
+        };
+    }
+    if tool_id == "mail.send" && run.status == "succeeded" {
+        let message = if snippet.is_empty() {
+            format!("已批准审批 #{id}：邮件已入队，尚未确认送达，请查看发件队列")
+        } else {
+            format!("已批准审批 #{id}：邮件已入队，尚未确认送达 · {snippet}")
+        };
+        return Outcome {
+            message: SharedString::from(message),
+            tone: Tone::Info,
+        };
+    }
+    let status = run_status(&run.status).0;
+    let message = if snippet.is_empty() {
+        format!("已批准审批 #{id}：{status}")
+    } else {
+        format!("已批准审批 #{id}：{status} · {snippet}")
+    };
+    Outcome {
+        message: SharedString::from(message),
+        tone: if run.status == "failed" {
+            Tone::Danger
+        } else {
+            Tone::Success
+        },
+    }
+}
+
 #[derive(Clone, Copy)]
 struct State {
     owner: Owner,
@@ -85,6 +384,7 @@ struct State {
     loaded: Signal<bool>,
     deciding: Signal<Option<i64>>,
     confirm: Signal<Option<i64>>,
+    expanded: Signal<Vec<i64>>,
     error: Signal<Option<SharedString>>,
     outcome: Signal<Option<Outcome>>,
     request_id: Signal<u64>,
@@ -101,11 +401,56 @@ impl State {
             loaded: signal(false),
             deciding: signal(None),
             confirm: signal(None),
+            expanded: signal(Vec::new()),
             error: signal(None),
             outcome: signal(None),
             request_id: signal(0),
             tick: signal(now_secs()),
         }
+    }
+
+    fn reconcile_confirm(self) {
+        let now = now_secs();
+        let current = self.confirm.get_untracked();
+        let next = current.filter(|id| {
+            self.items.with_untracked(|items| {
+                items
+                    .iter()
+                    .find(|item| item.id == *id)
+                    .is_some_and(|item| {
+                        approval_availability(item, now) == ApprovalAvailability::Active
+                    })
+            })
+        });
+        if next != current {
+            self.confirm.set(next);
+        }
+    }
+
+    fn request_confirm(self, id: i64) {
+        if self.deciding.get_untracked().is_some() {
+            return;
+        }
+        let now = now_secs();
+        self.tick.set(now);
+        let active = self.items.with_untracked(|items| {
+            items.iter().find(|item| item.id == id).is_some_and(|item| {
+                approval_availability(item, now) == ApprovalAvailability::Active
+            })
+        });
+        self.confirm.set(active.then_some(id));
+    }
+
+    fn toggle_expanded(self, id: i64) {
+        self.tick.set(now_secs());
+        self.reconcile_confirm();
+        self.expanded.update(|list| {
+            if let Some(pos) = list.iter().position(|item| *item == id) {
+                list.remove(pos);
+            } else {
+                list.push(id);
+            }
+        });
     }
 
     fn refresh(self) {
@@ -127,6 +472,8 @@ impl State {
                 }
                 Err(message) => self.error.set(Some(SharedString::from(message))),
             }
+            self.tick.set(now_secs());
+            self.reconcile_confirm();
             self.loaded.set(true);
             self.loading.set(false);
         });
@@ -136,6 +483,8 @@ impl State {
         if self.loading.get_untracked() || self.deciding.get_untracked().is_some() {
             return;
         }
+        self.tick.set(now_secs());
+        self.reconcile_confirm();
         let has_pending = self.pending_count.get_untracked() > 0
             || self
                 .items
@@ -143,7 +492,6 @@ impl State {
         if !has_pending {
             return;
         }
-        self.tick.set(now_secs());
         let request = self.request_id.get_untracked() + 1;
         self.request_id.set(request);
         crate::spawn_root(self.owner, async move {
@@ -156,6 +504,8 @@ impl State {
                 self.pending_count.set(list.pending_count);
                 self.error.set(None);
             }
+            self.tick.set(now_secs());
+            self.reconcile_confirm();
         });
     }
 
@@ -163,28 +513,55 @@ impl State {
         if self.deciding.get_untracked().is_some() {
             return;
         }
+        let now = now_secs();
+        self.tick.set(now);
+        let target = self
+            .items
+            .with_untracked(|items| items.iter().find(|item| item.id == id).cloned());
+        let Some(approval) = target else {
+            self.confirm.set(None);
+            return;
+        };
+        let availability = approval_availability(&approval, now);
+        if availability != ApprovalAvailability::Active {
+            self.confirm.set(None);
+            self.outcome.set(Some(Outcome {
+                message: SharedString::from(format!(
+                    "审批 #{id} 无法处理：{}",
+                    availability_message(availability).unwrap_or("审批已失效")
+                )),
+                tone: Tone::Warning,
+            }));
+            self.refresh();
+            return;
+        }
+        if approve
+            && approval.classification == "sensitive_write"
+            && self.confirm.get_untracked() != Some(id)
+        {
+            self.request_confirm(id);
+            return;
+        }
         self.deciding.set(Some(id));
         self.confirm.set(None);
         self.error.set(None);
+        let classification = approval.classification;
+        let tool_id = approval.tool_id;
         crate::spawn_root(self.owner, async move {
             let action = if approve { "approve" } else { "deny" };
             let path = format!("{API}/{id}/{action}");
             let result = api_post_authed::<RunAck>(&path, &json!({})).await;
             self.deciding.set(None);
+            self.confirm.set(None);
             match result {
                 Ok(run) => {
-                    let action_label = if approve { "已批准" } else { "已拒绝" };
-                    let status = run_status(&run.status).0;
-                    let snippet = clip(run.output.trim(), 180);
-                    let message = if snippet.is_empty() {
-                        format!("{action_label}审批 #{id}：{status}")
-                    } else {
-                        format!("{action_label}审批 #{id}：{status} · {snippet}")
-                    };
-                    self.outcome.set(Some(Outcome {
-                        message: SharedString::from(message),
-                        tone: if approve { Tone::Success } else { Tone::Info },
-                    }));
+                    self.outcome.set(Some(decide_outcome(
+                        id,
+                        approve,
+                        &classification,
+                        &tool_id,
+                        &run,
+                    )));
                     self.refresh();
                 }
                 Err(message) => {
@@ -199,7 +576,7 @@ impl State {
     }
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     (nsh_core::time::unix_ms() / 1000.0) as i64
 }
 
@@ -226,7 +603,7 @@ fn expiry_text(approval: &Approval, now: i64) -> String {
     pending_expiry(approval.expires_at, now)
 }
 
-fn pending_expiry(expires_at: i64, now: i64) -> String {
+pub(crate) fn pending_expiry(expires_at: i64, now: i64) -> String {
     let remaining = expires_at - now;
     let when = stamp(expires_at);
     if remaining <= 0 {
@@ -251,7 +628,7 @@ fn outcome_alert(outcome: Outcome) -> View {
     inline_alert(outcome.message, move || tone)
 }
 
-fn detail_line(label: &'static str, value: String) -> View {
+pub(crate) fn detail_line(label: &'static str, value: String) -> View {
     view()
         .w_full()
         .min_w(px(0.0))
@@ -272,7 +649,7 @@ fn detail_line(label: &'static str, value: String) -> View {
         )
 }
 
-fn preview_block(content: String) -> View {
+pub(crate) fn preview_block(content: String) -> View {
     view()
         .w_full()
         .min_w(px(0.0))
@@ -399,25 +776,10 @@ fn pending_card(st: State, approval: Approval, now: i64) -> View {
         if !approval.destination.trim().is_empty() {
             body = body.child(detail_line("作用目标", approval.destination.clone()));
         }
-        let pretty = approval
-            .params
-            .as_ref()
-            .filter(|value| !value.is_null())
-            .map(|value| serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()))
-            .unwrap_or_else(|| "{}".into());
-        body = body.child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    text("调用参数")
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(code_block(pretty)),
-        );
+        body = body.child(render_approval_params(
+            &approval.tool_id,
+            approval.params.as_ref(),
+        ));
     }
 
     let expiry = expiry_text(&approval, now);
@@ -433,7 +795,13 @@ fn pending_card(st: State, approval: Approval, now: i64) -> View {
     body = body.child(td_muted(format!("创建于 {}", stamp(approval.created_at))));
 
     let sensitive = approval.classification == "sensitive_write";
+    let availability = approval_availability(&approval, now);
+    let blocked = availability != ApprovalAvailability::Active;
+    let blocked_note = availability_message(availability);
     let sensitive_note = dynamic(move || {
+        if blocked {
+            return blocked_note.map(|msg| inline_alert(msg, || Tone::Warning).into_element());
+        }
         if sensitive && st.confirm.get() == Some(id) {
             Some(
                 inline_alert(
@@ -447,8 +815,13 @@ fn pending_card(st: State, approval: Approval, now: i64) -> View {
         }
     });
     let actions = dynamic(move || {
-        let busy = move || st.deciding.with(Option::is_some);
+        let disabled = move || st.deciding.with(Option::is_some) || blocked;
         let mut row = action_group().max_w_full();
+        if blocked {
+            return row
+                .child(td_muted("已过期或失效，操作已禁用"))
+                .into_element();
+        }
         if sensitive {
             if st.confirm.get() == Some(id) {
                 row = row
@@ -458,45 +831,49 @@ fn pending_card(st: State, approval: Approval, now: i64) -> View {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(move || theme().destructive),
                     )
-                    .child(button_secondary_state(
-                        "取消",
-                        move || st.deciding.with(Option::is_some),
-                        move || {
-                            if !busy() {
-                                st.confirm.set(None);
-                            }
-                        },
-                    ))
+                    .child(button_secondary_state("取消", disabled, move || {
+                        if !disabled() {
+                            st.confirm.set(None);
+                        }
+                    }))
                     .child(button_danger_outline(
                         "确认批准敏感操作",
-                        move || st.deciding.with(Option::is_some),
-                        move || st.decide(id, true),
+                        disabled,
+                        move || {
+                            if !disabled() {
+                                st.decide(id, true);
+                            }
+                        },
                     ));
             } else {
                 row = row
                     .child(button_danger_outline(
                         "批准敏感操作",
-                        move || st.deciding.with(Option::is_some),
-                        move || st.confirm.set(Some(id)),
+                        disabled,
+                        move || {
+                            if !disabled() {
+                                st.request_confirm(id);
+                            }
+                        },
                     ))
-                    .child(button_secondary_state(
-                        "拒绝",
-                        move || st.deciding.with(Option::is_some),
-                        move || st.decide(id, false),
-                    ));
+                    .child(button_secondary_state("拒绝", disabled, move || {
+                        if !disabled() {
+                            st.decide(id, false);
+                        }
+                    }));
             }
         } else {
             row = row
-                .child(button_secondary_state(
-                    "拒绝",
-                    move || st.deciding.with(Option::is_some),
-                    move || st.decide(id, false),
-                ))
-                .child(button_primary_state(
-                    "批准",
-                    move || st.deciding.with(Option::is_some),
-                    move || st.decide(id, true),
-                ));
+                .child(button_secondary_state("拒绝", disabled, move || {
+                    if !disabled() {
+                        st.decide(id, false);
+                    }
+                }))
+                .child(button_primary_state("批准", disabled, move || {
+                    if !disabled() {
+                        st.decide(id, true);
+                    }
+                }));
         }
         row.into_element()
     });
@@ -529,7 +906,8 @@ fn history_meta(approval: &Approval) -> String {
     }
 }
 
-fn history_card(approval: Approval) -> View {
+fn history_card(st: State, approval: Approval) -> View {
+    let id = approval.id;
     let (status_label, status_tone) = approval_status(&approval.status);
     let kind_tone_value = kind_tone(&approval.kind);
     let mut badges = action_group()
@@ -541,7 +919,8 @@ fn history_card(approval: Approval) -> View {
         let (risk_label, risk_tone) = classification_view(&approval.classification);
         badges = badges.child(status_badge(risk_label, move || risk_tone));
     }
-    card()
+    let expanded = st.expanded.with(|list| list.contains(&id));
+    let mut card_view = card()
         .overflow_hidden()
         .child(
             view()
@@ -567,8 +946,36 @@ fn history_card(approval: Approval) -> View {
                 .text_size(px(12.0))
                 .line_height(px(18.0))
                 .text_color(move || theme().foreground),
-        )
+        );
+    if expanded {
+        if approval.kind == "model_share" {
+            if !approval.destination.trim().is_empty() {
+                card_view = card_view.child(detail_line("分享目标", approval.destination.clone()));
+            }
+            if !approval.preview.trim().is_empty() {
+                card_view = card_view.child(preview_block(approval.preview.clone()));
+            }
+        } else {
+            if !approval.destination.trim().is_empty() {
+                card_view = card_view.child(detail_line("作用目标", approval.destination.clone()));
+            }
+            card_view = card_view.child(render_approval_params(
+                &approval.tool_id,
+                approval.params.as_ref(),
+            ));
+        }
+    }
+    card_view
         .child(td_muted(history_time(&approval)))
+        .child(action_group().max_w_full().child(button_secondary_state(
+            if expanded {
+                "收起详情"
+            } else {
+                "查看完整详情"
+            },
+            || false,
+            move || st.toggle_expanded(id),
+        )))
 }
 
 fn card_grid(cards: Vec<View>, wide: Memo<bool>) -> View {
@@ -642,7 +1049,10 @@ fn content(st: State, wide: Memo<bool>) -> AnyElement {
         .into_iter()
         .map(|item| pending_card(st, item, now))
         .collect();
-    let history_cards: Vec<View> = history.into_iter().map(history_card).collect();
+    let history_cards: Vec<View> = history
+        .into_iter()
+        .map(|item| history_card(st, item))
+        .collect();
     let empty = items.is_empty();
 
     let mut body = view()
@@ -763,5 +1173,133 @@ mod tests {
         assert_eq!(expiry_text(&approval, 0), "");
         approval.status = "pending".into();
         assert!(expiry_text(&approval, 9_600).contains("剩余约 7 分钟"));
+    }
+
+    fn sample_approval() -> Approval {
+        Approval {
+            id: 7,
+            kind: "tool_call".into(),
+            status: "pending".into(),
+            bot_name: "巡检".into(),
+            run_id: 9,
+            tool_id: "mail.send".into(),
+            classification: "sensitive_write".into(),
+            destination: "mail:account:3".into(),
+            summary: "发送邮件".into(),
+            preview: String::new(),
+            params: Some(json!({"account_id":"3", "to_addrs":"a@example.com", "body_text":"报告"})),
+            created_at: 100,
+            expires_at: 1_000,
+            decided_at: None,
+        }
+    }
+
+    #[test]
+    fn approval_availability_blocks_expired_and_non_pending() {
+        let mut approval = sample_approval();
+        assert_eq!(
+            approval_availability(&approval, 500),
+            ApprovalAvailability::Active
+        );
+        assert_eq!(
+            approval_availability(&approval, 1_000),
+            ApprovalAvailability::Expired
+        );
+        assert!(availability_message(ApprovalAvailability::Expired).is_some());
+        for params in [None, Some(json!({})), Some(json!({"_binding":"digest"}))] {
+            let mut incomplete = sample_approval();
+            incomplete.params = params;
+            assert_eq!(
+                approval_availability(&incomplete, 500),
+                ApprovalAvailability::Invalid
+            );
+        }
+        approval.status = "approved".into();
+        assert_eq!(
+            approval_availability(&approval, 500),
+            ApprovalAvailability::Invalid
+        );
+        assert!(availability_message(ApprovalAvailability::Invalid).is_some());
+    }
+
+    #[test]
+    fn long_mail_and_room_handoff_params_preserve_full_content_and_separate_binding() {
+        let long_body = format!("首行\n{}", "完整邮件正文-".repeat(400));
+        let mail = json!({
+            "account_id": "3",
+            "to_addrs": "a@example.com,b@example.com",
+            "cc_addrs": "",
+            "bcc_addrs": "",
+            "subject": "季度报告",
+            "body_text": long_body,
+            "_binding": "a".repeat(64),
+        });
+        let parsed = parse_approval_params(&mail.to_string()).unwrap();
+        assert_eq!(
+            parsed.get("body_text").and_then(serde_json::Value::as_str),
+            Some(long_body.as_str())
+        );
+        assert!(parsed.get("_binding").is_some());
+        let keys: Vec<_> = parsed.as_object().unwrap().keys().cloned().collect();
+        assert!(keys.iter().any(|k| k == "_binding"));
+
+        let long_handoff = "交接正文\n".repeat(500);
+        let room = json!({
+            "room_id": "12",
+            "member_id": "34",
+            "content": long_handoff,
+            "_binding": format!("{}:{}:{}:bash scripts/check.sh", "b".repeat(64), "c".repeat(40), "d".repeat(40)),
+        });
+        let parsed_room = parse_approval_params(&room.to_string()).unwrap();
+        assert_eq!(
+            parsed_room
+                .get("content")
+                .and_then(serde_json::Value::as_str),
+            Some(long_handoff.as_str())
+        );
+        let binding = parsed_room
+            .get("_binding")
+            .and_then(serde_json::Value::as_str)
+            .unwrap();
+        let detail = format_binding_detail("room.merge.approve", binding);
+        assert!(detail.contains("门禁命令：bash scripts/check.sh"));
+        assert!(detail.contains("源提交："));
+        assert!(detail.contains("目标提交："));
+    }
+
+    #[test]
+    fn queued_and_unverified_outcomes_do_not_claim_completion_or_delivery() {
+        let queued = RunAck {
+            status: "running".into(),
+            output: String::new(),
+        };
+        let outcome = decide_outcome(7, true, "sensitive_write", "mail.send", &queued);
+        assert!(outcome.message.contains("尚未确认完成或送达"));
+        assert!(!outcome.message.contains("已完成"));
+        assert!(!outcome.message.contains("已送达"));
+
+        let succeeded = RunAck {
+            status: "succeeded".into(),
+            output: "邮件已加入发送队列 #12，尚未确认送达".into(),
+        };
+        let outcome = decide_outcome(7, true, "sensitive_write", "mail.send", &succeeded);
+        assert!(outcome.message.contains("邮件已入队，尚未确认送达"));
+        assert!(!outcome.message.contains("已完成"));
+
+        let invalid = RunAck {
+            status: "needs_attention".into(),
+            output: "账号凭据或权限已变更，本次审批已失效".into(),
+        };
+        let outcome = decide_outcome(7, true, "sensitive_write", "mail.send", &invalid);
+        assert!(outcome.message.contains("未执行"));
+        assert!(!outcome.message.contains("已批准"));
+        assert!(outcome.tone == Tone::Warning);
+
+        let denied = RunAck {
+            status: "cancelled".into(),
+            output: String::new(),
+        };
+        let outcome = decide_outcome(7, false, "sensitive_write", "mail.send", &denied);
+        assert!(outcome.message.contains("运行已取消"));
     }
 }

@@ -26,6 +26,7 @@ pub enum Icon {
     Firewall,
     Ssh,
     Mail,
+    Bell,
     Modules,
     Settings,
     System,
@@ -297,6 +298,9 @@ impl Icon {
             Icon::Firewall => FIREWALL_SVG,
             Icon::Ssh => SSH_SVG,
             Icon::Mail => MAIL_SVG,
+            Icon::Bell => {
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17h16l-2-4V9a6 6 0 0 0-12 0v4zM10 21h4"/></svg>"#
+            }
             Icon::Modules => MODULES_SVG,
             Icon::Settings => SETTINGS_SVG,
             Icon::System => SYSTEM_SVG,

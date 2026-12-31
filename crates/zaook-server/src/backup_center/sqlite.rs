@@ -9,7 +9,7 @@ fn unsafe_path() -> AppError {
     )
 }
 
-fn database_name(name: &str) -> bool {
+pub(super) fn database_name(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ext)| {
         ["db", "sqlite", "sqlite3"]
             .iter()
