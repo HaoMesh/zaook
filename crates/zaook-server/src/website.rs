@@ -39,7 +39,7 @@ mod logs;
 mod rules;
 mod runtimes;
 pub use app::{AppLogs, AppStateItem};
-pub use rules::{App, Auth, Hotlink, Proxy, Redirect, Settings};
+pub use rules::{Access, App, Auth, Hotlink, Proxy, Redirect, Settings};
 pub use runtimes::{RuntimeInventory, RuntimeTool};
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -2734,5 +2734,128 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&bad_dir);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn access_rules_normalize_and_deduplicate() {
+        let mut input = sample_input();
+        input.settings = Some(Settings {
+            access: Access {
+                allow: vec![
+                    "2001:0db8::1".into(),
+                    "192.168.1.7".into(),
+                    "10.0.0.0/8".into(),
+                    "192.168.1.7/32".into(),
+                    "2001:db8::1/128".into(),
+                ],
+                deny: vec!["172.16.0.0/12".into(), "172.16.0.0/12".into()],
+            },
+            ..Default::default()
+        });
+        let site = validate_input(&input).unwrap();
+        assert_eq!(
+            site.settings.access.allow,
+            vec!["10.0.0.0/8", "192.168.1.7/32", "2001:db8::1/128"]
+        );
+        assert_eq!(site.settings.access.deny, vec!["172.16.0.0/12"]);
+    }
+
+    #[test]
+    fn access_rules_reject_invalid_entries() {
+        let with_rules = |allow: Vec<String>, deny: Vec<String>| {
+            let mut input = sample_input();
+            input.settings = Some(Settings {
+                access: Access { allow, deny },
+                ..Default::default()
+            });
+            validate_input(&input)
+        };
+        for raw in [
+            "192.168.1.0/33",
+            "2001:db8::/129",
+            "example.com",
+            "all",
+            "any",
+            "*",
+            "192.168.1.1;deny all;",
+            "127.0.0.1 # comment",
+            "10.0.0.1\nallow all;",
+            "192.168.1.0/-1",
+            "192.168.1.0/abc",
+            "192.168.1.0/8/8",
+            "",
+        ] {
+            let err = with_rules(vec![raw.into()], Vec::new()).unwrap_err();
+            assert_eq!(err.code(), "website_access_rule", "{raw}");
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{raw}");
+            assert!(err.to_string().contains("IPv4"));
+            assert!(err.to_string().contains("IPv6"));
+            assert!(err.to_string().contains("CIDR"));
+        }
+        for raw in ["::1/129", "bad host", "deny all;"] {
+            assert_eq!(
+                with_rules(Vec::new(), vec![raw.into()]).unwrap_err().code(),
+                "website_access_rule",
+                "{raw}"
+            );
+        }
+        let too_many = (0..65).map(|i| format!("10.0.{i}.0/24")).collect();
+        assert_eq!(
+            with_rules(too_many, Vec::new()).unwrap_err().code(),
+            "website_access_rule"
+        );
+        let too_many_deny = (0..65).map(|i| format!("10.1.{i}.0/24")).collect();
+        assert_eq!(
+            with_rules(Vec::new(), too_many_deny).unwrap_err().code(),
+            "website_access_rule"
+        );
+    }
+
+    #[test]
+    fn access_rules_render_in_nginx_order_with_defaults() {
+        let base = render_config(&validate_input(&sample_input()).unwrap());
+        let with_access = |allow: Vec<String>, deny: Vec<String>| {
+            let mut input = sample_input();
+            input.settings = Some(Settings {
+                access: Access { allow, deny },
+                ..Default::default()
+            });
+            render_config(&validate_input(&input).unwrap())
+        };
+        let cfg = with_access(
+            vec!["192.168.1.0/24".into(), "2001:db8::/32".into()],
+            vec!["192.168.1.5".into(), "10.0.0.0/8".into()],
+        );
+        assert!(cfg.contains(
+            "    deny 10.0.0.0/8;\n    deny 192.168.1.5/32;\n    allow 192.168.1.0/24;\n    allow 2001:db8::/32;\n    deny all;\n"
+        ));
+        assert!(!cfg.contains("allow all;"));
+        let deny_pos = cfg.find("    deny 10.0.0.0/8;\n").unwrap();
+        let allow_pos = cfg.find("    allow 192.168.1.0/24;\n").unwrap();
+        let fallback_pos = cfg.find("    deny all;\n").unwrap();
+        let location_pos = cfg.find("    location / {\n").unwrap();
+        assert!(deny_pos < allow_pos && allow_pos < fallback_pos && fallback_pos < location_pos);
+
+        let blacklist = with_access(Vec::new(), vec!["10.0.0.0/8".into()]);
+        assert!(blacklist.contains("    deny 10.0.0.0/8;\n    allow all;\n"));
+        assert!(!blacklist.contains("    deny all;\n"));
+
+        assert_eq!(with_access(Vec::new(), Vec::new()), base);
+    }
+
+    #[test]
+    fn access_rules_coexist_with_extra_directives() {
+        let mut input = sample_input();
+        input.settings = Some(Settings {
+            extra: "add_header X-Test 1;".into(),
+            access: Access {
+                allow: vec!["192.168.1.0/24".into()],
+                deny: Vec::new(),
+            },
+            ..Default::default()
+        });
+        let cfg = render_config(&validate_input(&input).unwrap());
+        assert!(cfg.contains("    allow 192.168.1.0/24;\n    deny all;\n"));
+        assert!(cfg.contains("    add_header X-Test 1;\n"));
     }
 }

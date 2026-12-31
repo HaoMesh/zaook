@@ -169,6 +169,16 @@ pub struct Auth {
     pub password: String,
 }
 
+/// Whole-site IP allow/deny rules (`settings.access`), rendered as Nginx
+/// server-level `allow`/`deny` directives.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Access {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
@@ -209,6 +219,9 @@ pub struct Settings {
     pub app: App,
     #[serde(default)]
     pub auth: Auth,
+    /// Structured IP allow/deny access rules; empty means no directives.
+    #[serde(default)]
+    pub access: Access,
 }
 
 impl Default for Settings {
@@ -233,6 +246,7 @@ impl Default for Settings {
             hsts: false,
             app: App::default(),
             auth: Auth::default(),
+            access: Access::default(),
         }
     }
 }
@@ -350,6 +364,55 @@ fn directives(raw: &str, rewrite: bool) -> Result<(), AppError> {
     Ok(())
 }
 
+const ACCESS_RULE_ERROR: &str =
+    "IP 访问规则仅支持 IPv4、IPv6 或 CIDR（IPv4 前缀 ≤32，IPv6 ≤128），每类最多 64 条";
+
+/// Parse each entry into a canonical `<ip>/<prefix>` string, dedup and sort.
+fn normalize_access(list: &mut Vec<String>) -> Result<(), AppError> {
+    let err = || invalid("website_access_rule", ACCESS_RULE_ERROR);
+    if list.len() > 64 {
+        return Err(err());
+    }
+    let mut normalized = Vec::with_capacity(list.len());
+    for raw in list.iter() {
+        if raw.is_empty()
+            || raw.len() > 64
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".:/".contains(&b))
+        {
+            return Err(err());
+        }
+        let mut parts = raw.split('/');
+        let ip = parts
+            .next()
+            .unwrap()
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| err())?;
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        let prefix = match parts.next() {
+            None => max,
+            Some(text)
+                if parts.next().is_none()
+                    && !text.is_empty()
+                    && text.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                let value = text.parse::<u8>().map_err(|_| err())?;
+                if value > max {
+                    return Err(err());
+                }
+                value
+            }
+            _ => return Err(err()),
+        };
+        normalized.push(format!("{ip}/{prefix}"));
+    }
+    normalized.sort();
+    normalized.dedup();
+    *list = normalized;
+    Ok(())
+}
+
 impl Settings {
     pub(super) fn validate(&mut self) -> Result<(), AppError> {
         match self.template.as_str() {
@@ -449,6 +512,8 @@ impl Settings {
                 "请检查资源后缀、Referer 域名和拦截码（403/404）",
             ));
         }
+        normalize_access(&mut self.access.allow)?;
+        normalize_access(&mut self.access.deny)?;
         Ok(())
     }
 }
@@ -483,6 +548,19 @@ pub(super) fn render(out: &mut String, site: &Website, htpasswd_dir: &Path) {
         let file = htpasswd_dir.join(format!("{}.htpasswd", site.name));
         out.push_str("    auth_basic \"zaook protected\";\n");
         writeln!(out, "    auth_basic_user_file {};", file.display()).unwrap();
+    }
+    if !s.access.deny.is_empty() || !s.access.allow.is_empty() {
+        for cidr in &s.access.deny {
+            writeln!(out, "    deny {cidr};").unwrap();
+        }
+        for cidr in &s.access.allow {
+            writeln!(out, "    allow {cidr};").unwrap();
+        }
+        if !s.access.allow.is_empty() {
+            out.push_str("    deny all;\n");
+        } else {
+            out.push_str("    allow all;\n");
+        }
     }
     if s.access_log {
         writeln!(
