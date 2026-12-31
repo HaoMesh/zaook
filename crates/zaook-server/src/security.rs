@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
     extract::{Path as AxumPath, rejection::JsonRejection},
     http::StatusCode,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,7 @@ use crate::{
 
 mod docker_guard;
 mod fail2ban;
+mod findings;
 mod geoip;
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -61,6 +62,10 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/security/scan", post(run_scan))
         .route("/security/scans", get(list_scans))
         .route("/security/scans/{id}", get(get_scan))
+        .route("/security/findings", get(findings::list))
+        .route("/security/findings/export", get(findings::export))
+        .route("/security/findings/{id}", patch(findings::update))
+        .route("/security/findings/{id}/retest", post(findings::retest))
         .route("/ssh/login-failures", get(ssh_login_failures))
 }
 
@@ -1763,6 +1768,24 @@ async fn run_scan(access: FileAccess) -> Result<Json<ApiResponse<Value>>, AppErr
                     Ok(c.last_insert_rowid())
                 })
                 .await?;
+            let sync =
+                findings::sync_from_scan(&state.db, access.user_id, &items, finished_at).await?;
+            let _ = write_audit(
+                &state.db,
+                &access.actor,
+                &access.ip,
+                "security.finding.sync",
+                &format!("security_scan:{id}"),
+                "success",
+                &json!({
+                    "scan_id": id,
+                    "created": sync.created,
+                    "updated": sync.updated,
+                    "total": sync.total,
+                }),
+                started.elapsed().as_millis() as i64,
+            )
+            .await;
             Ok(ScanReport {
                 id,
                 started_at,

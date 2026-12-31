@@ -1693,10 +1693,18 @@ mod tests {
             ("/firewall/forwards", &post),
             ("/firewall/forwards/1", &Method::DELETE),
             ("/security/scan", &post),
+            ("/security/findings/1/retest", &post),
+            ("/security/findings/1", &Method::PATCH),
         ] {
             assert_eq!(route_access(path, method), Permission("firewalls.manage"));
         }
-        for path in ["/firewall/forwards", "/security/scans", "/security/scans/1"] {
+        for path in [
+            "/firewall/forwards",
+            "/security/scans",
+            "/security/scans/1",
+            "/security/findings",
+            "/security/findings/export",
+        ] {
             assert_eq!(route_access(path, &get), Permission("firewalls.read"));
         }
         assert_eq!(

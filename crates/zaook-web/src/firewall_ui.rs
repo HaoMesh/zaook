@@ -3,6 +3,7 @@
 mod guard;
 use guard::{GuardEditor, GuardStatus, guard_view};
 mod fail2ban;
+mod findings;
 mod geoip;
 use std::{net::IpAddr, rc::Rc};
 
@@ -413,6 +414,8 @@ struct State {
     guard: Signal<Option<Result<Rc<GuardStatus>, SharedString>>>,
     scans: Signal<Option<Rc<ScansData>>>,
     selected_scan: Signal<Option<i64>>,
+    security_subtab: Signal<findings::SecuritySubTab>,
+    findings: findings::FindingsState,
     loading: Signal<bool>,
     busy: Signal<bool>,
     scan_busy: Signal<bool>,
@@ -437,6 +440,8 @@ impl State {
             guard: signal(None),
             scans: signal(None),
             selected_scan: signal(None),
+            security_subtab: signal(findings::SecuritySubTab::Report),
+            findings: findings::FindingsState::new(),
             loading: signal(false),
             busy: signal(false),
             scan_busy: signal(false),
@@ -484,6 +489,7 @@ impl State {
         self.load_forwards();
         self.load_guard();
         self.load_scans();
+        self.findings.load();
     }
 
     fn load_bans(self) {
@@ -741,6 +747,7 @@ impl State {
                         .set(Some(t!("firewall.scan_done", score = report.score).into()));
                     self.load_scans();
                     self.load_bans();
+                    self.findings.load();
                 }
                 Err(e) => self.error.set(Some(e.into())),
             }
@@ -940,6 +947,9 @@ fn page_view(state: State) -> View {
         .child(page_shell(body))
         .child(dynamic(move || {
             state.dialog.get().map(|dialog| modal(state, dialog))
+        }))
+        .child(dynamic(move || {
+            findings::detail_modal(state.findings, move || state.write_disabled())
         }))
 }
 
@@ -1385,6 +1395,38 @@ fn selected_report(state: State) -> Option<ScanReport> {
 }
 
 fn security_view(state: State) -> View {
+    let subtabs = chip_group()
+        .child(filter_chip(
+            t!("firewall.security_subtab_report"),
+            move || state.security_subtab.get() == findings::SecuritySubTab::Report,
+            move || state.security_subtab.set(findings::SecuritySubTab::Report),
+        ))
+        .child(filter_chip(
+            t!("firewall.security_subtab_findings"),
+            move || state.security_subtab.get() == findings::SecuritySubTab::Findings,
+            move || {
+                state
+                    .security_subtab
+                    .set(findings::SecuritySubTab::Findings);
+                if state.findings.items.with_untracked(Option::is_none) {
+                    state.findings.load();
+                }
+            },
+        ));
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(subtabs)
+        .child(dynamic(move || match state.security_subtab.get() {
+            findings::SecuritySubTab::Report => security_report_view(state),
+            findings::SecuritySubTab::Findings => {
+                findings::findings_view(state.findings, move || state.write_disabled())
+            }
+        }))
+}
+
+fn security_report_view(state: State) -> View {
     let history = state.scans.with(|data| {
         data.as_ref().map(|d| {
             chip_group().children(d.items.iter().take(8).map(|scan| {
@@ -2078,6 +2120,40 @@ mod tests {
             }))
             .unwrap(),
         ))));
+        state
+            .findings
+            .items
+            .set(Some(Rc::new(findings::FindingsData {
+                items: vec![findings::SecurityFinding {
+                    id: 21,
+                    code: "ssh_root_login".into(),
+                    title: "SSH 允许 root 密码登录".into(),
+                    severity: "high".into(),
+                    evidence: "[ssh_root_login] PermitRootLogin=yes".into(),
+                    poe: "direct".into(),
+                    status: "verified".into(),
+                    first_seen_at: 1_700_000_000,
+                    last_checked_at: 1_700_000_100,
+                    retest_count: 1,
+                    notes: "待变更窗口修复".into(),
+                    latest_retest: Some(findings::FindingRetest {
+                        id: 5,
+                        finding_id: 21,
+                        outcome: "still_reproducible".into(),
+                        evidence: "[ssh_root_login] PermitRootLogin=yes".into(),
+                        scan_id: Some(9),
+                        created_at: 1_700_000_100,
+                    }),
+                    retests: vec![findings::FindingRetest {
+                        id: 5,
+                        finding_id: 21,
+                        outcome: "still_reproducible".into(),
+                        evidence: "[ssh_root_login] PermitRootLogin=yes".into(),
+                        scan_id: Some(9),
+                        created_at: 1_700_000_100,
+                    }],
+                }],
+            })));
         state.selected_scan.set(Some(9));
         page_view(state)
     }
@@ -2218,6 +2294,33 @@ mod tests {
                 "firewall.scan_advice",
             ] {
                 assert!(has(&mounted, text), "missing {text}");
+            }
+            click(
+                &mut core,
+                &mut mounted,
+                "firewall.security_subtab_findings",
+                0,
+            );
+            for text in [
+                "SSH 允许 root 密码登录",
+                "firewall.finding_poe_direct",
+                "firewall.finding_status_verified",
+                "firewall.finding_outcome_still_reproducible",
+                "firewall.finding_export",
+            ] {
+                assert!(has(&mounted, text), "missing {text} at width={width}");
+            }
+            click(&mut core, &mut mounted, "firewall.finding_detail_btn", 0);
+            for text in [
+                "firewall.finding_detail_title",
+                "[ssh_root_login] PermitRootLogin=yes",
+                "firewall.finding_retest_history",
+                "firewall.finding_save",
+            ] {
+                assert!(
+                    has(&mounted, text),
+                    "missing {text} in detail modal at width={width}"
+                );
             }
         }
     }
