@@ -11,10 +11,10 @@ use crate::{
     monitor::{MonitorState, Sample, fmt_bytes},
     now_ms,
     ui::{
-        ModalFrame, Tone, button_danger, button_secondary_state, inline_alert, metrics_tone,
-        modal_frame, status_badge,
+        ModalFrame, Tone, button_danger_outline, button_secondary_state, inline_alert,
+        metrics_tone, modal_frame, status_badge,
     },
-    ui_layout::text_tooltip,
+    ui_layout::{action_group, text_tooltip},
 };
 
 fn rate(values: impl Iterator<Item = f64>) -> String {
@@ -111,34 +111,32 @@ fn logout_dialog(open: Signal<bool>, busy: Signal<bool>, logout: Rc<dyn Fn()>) -
         }
     };
     let body = inline_alert(t!("chrome5_logout_impact"), || Tone::Warning);
-    let footer = view()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
+    let working = move || busy.get();
+    let label = move || {
+        if busy.get() {
+            t!("auth.logout_busy")
+        } else {
+            t!("auth.logout")
+        }
+    };
+    let footer = action_group()
+        .justify_end()
         .child(button_secondary_state(
             t!("common.cancel"),
             move || busy.get(),
             close,
         ))
         .child(
-            when(
-                move || busy.get(),
-                || {
-                    status_badge(t!("auth.logout_busy"), || Tone::Info)
-                        .role(AccessibilityRole::Status)
-                },
-            )
-            .otherwise(move || {
-                let logout = logout.clone();
-                button_danger(t!("auth.logout"), move || {
-                    if !busy.get_untracked() {
-                        if let Some(toasts) = toasts {
-                            toasts.expect_auth(AuthSuccess::Logout);
-                        }
-                        logout();
+            button_danger_outline(label, working, move || {
+                if !busy.get_untracked() {
+                    if let Some(toasts) = toasts {
+                        toasts.expect_auth(AuthSuccess::Logout);
                     }
-                })
-            }),
+                    logout();
+                }
+            })
+            .accessibility_label(move || Some(SharedString::from(label())))
+            .busy(working),
         );
     modal_frame(ModalFrame::new(t!("auth.logout"), 400.0, Rc::new(close), body).footer(footer))
 }
@@ -157,7 +155,13 @@ pub(super) fn topbar(
 ) -> View {
     monitor.ensure_connected();
     let latest = monitor.latest;
+    let connected = monitor.connected;
+    let error = monitor.error;
+    let status = monitor.status;
     let compact = computed(move || desk.viewport.get().0 < 1000.0);
+    let waiting = move || !connected.get() || latest.with(Option::is_none);
+    let has_error = move || error.with(Option::is_some);
+    let load = move || latest.with(|sample| metrics_label(sample.as_ref(), compact.get()));
     let switch = t!("desktop_ui.mode_switch_classic");
     let logout_open = signal(false);
     let logout = Rc::new(on_logout);
@@ -220,11 +224,46 @@ pub(super) fn topbar(
                     },
                 ))
         })
-        .child(view().flex_1())
-        .child(view().flex_none().child(status_badge(
-            move || latest.with(|sample| metrics_label(sample.as_ref(), compact.get())),
-            move || latest.with(|sample| metrics_tone(sample.as_ref())),
-        )))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .justify_end()
+                .child(
+                    status_badge(
+                        move || {
+                            if has_error() {
+                                t!("chrome6_desktop_monitor_failed")
+                            } else if waiting() {
+                                t!("chrome3_desktop_widget_waiting")
+                            } else {
+                                load()
+                            }
+                        },
+                        move || {
+                            if has_error() {
+                                Tone::Danger
+                            } else if waiting() {
+                                Tone::Warning
+                            } else {
+                                latest.with(|sample| metrics_tone(sample.as_ref()))
+                            }
+                        },
+                    )
+                    .min_w(px(0.0))
+                    .max_w_full()
+                    .tooltip(text_tooltip(move || {
+                        error.get().unwrap_or_else(|| {
+                            if waiting() {
+                                status.get()
+                            } else {
+                                load().into()
+                            }
+                        })
+                    })),
+                ),
+        )
         .child(
             tool(t!("common.toggle_theme"), on_cycle_theme)
                 .child(crate::theme_icon(theme_mode))

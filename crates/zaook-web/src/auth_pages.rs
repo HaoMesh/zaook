@@ -8,7 +8,9 @@ use crate::ui::{
     Tone, button_primary_state, button_secondary_state, field_group, inline_alert, kv_row,
     password_field, status_badge, text_field, theme_option, tone_fg,
 };
-use crate::ui_layout::{CopyAction, error_state, loading_state, text_tooltip};
+use crate::ui_layout::{
+    CONTROL_H, CopyAction, action_group, error_state, loading_state, text_tooltip,
+};
 use crate::{HealthData, ThemeMode};
 
 #[derive(Clone, Copy)]
@@ -214,11 +216,24 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                 .text_color(move || theme().muted_foreground),
                                         )
                                         .child(
-                                            status_badge(
-                                                nsh_core::t!("chrome4_auth_login_badge"),
-                                                || Tone::Info,
-                                            )
-                                            .flex_none(),
+                                            action_group()
+                                                .justify_center()
+                                                .child(status_badge(
+                                                    nsh_core::t!("chrome4_auth_login_badge"),
+                                                    || Tone::Info,
+                                                ))
+                                                .child(when(
+                                                    move || ctx.totp_needed.get(),
+                                                    || {
+                                                        status_badge(
+                                                            nsh_core::t!(
+                                                                "chrome6_auth_totp_pending"
+                                                            ),
+                                                            || Tone::Warning,
+                                                        )
+                                                        .role(AccessibilityRole::Status)
+                                                    },
+                                                )),
                                         )
                                         .child(
                                             text(nsh_core::t!("auth.login.title"))
@@ -228,6 +243,7 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                         )
                                         .child(
                                             text(nsh_core::t!("auth.login.subtitle"))
+                                                .text_center()
                                                 .text_size(px(12.0))
                                                 .text_color(move || theme().muted_foreground),
                                         ),
@@ -400,7 +416,7 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                                             },
                                                         )
                                                         .busy(move || busy.get())
-                                                        .h(px(30.0))
+                                                        .h(px(CONTROL_H))
                                                         .flex_none(),
                                                     ),
                                             )
@@ -537,7 +553,7 @@ fn step_indicator(step: Signal<u8>) -> View {
                 } else if current == n {
                     Tone::Info
                 } else {
-                    Tone::Muted
+                    Tone::Warning
                 }
             })
             .accessibility_state(move || AccessibilityState {
@@ -619,58 +635,39 @@ fn step_check(
     on_check_health: impl Fn() + Copy + 'static,
     step: Signal<u8>,
 ) -> View {
-    let service_label = move || {
+    let service = computed(move || {
         if checking.get() {
-            nsh_core::t!("auth.onboarding.check.checking")
+            ("auth.onboarding.check.checking", Tone::Info)
+        } else if health_error.with(Option::is_some) {
+            ("auth.onboarding.check.offline", Tone::Danger)
         } else {
-            match health.get() {
-                Some(h) if h.status == "ok" => nsh_core::t!("auth.onboarding.check.healthy"),
-                Some(_) => nsh_core::t!("auth.onboarding.check.degraded"),
-                None => nsh_core::t!("auth.onboarding.check.offline"),
-            }
+            health.with(|data| match data.as_ref().map(|h| h.status.as_str()) {
+                Some("ok") => ("auth.onboarding.check.healthy", Tone::Success),
+                Some("degraded") => ("auth.onboarding.check.degraded", Tone::Warning),
+                Some(_) => ("common.unknown", Tone::Muted),
+                None => ("chrome6_onboarding_check_pending", Tone::Warning),
+            })
         }
-    };
-    let service_tone = move || {
+    });
+    let database = computed(move || {
         if checking.get() {
-            Tone::Info
+            ("auth.onboarding.check.db_checking", Tone::Info)
         } else {
-            match health.get() {
-                Some(h) if h.status == "ok" => Tone::Success,
-                Some(_) => Tone::Warning,
-                None => Tone::Danger,
-            }
+            health.with(|data| match data.as_ref().map(|h| h.database.as_str()) {
+                Some("ok") => ("auth.onboarding.check.db_ok", Tone::Success),
+                Some("error") => ("auth.onboarding.check.db_error", Tone::Danger),
+                _ => ("common.unknown", Tone::Muted),
+            })
         }
-    };
-    let db_label = move || {
-        if checking.get() {
-            nsh_core::t!("auth.onboarding.check.db_checking")
-        } else {
-            match health.get() {
-                Some(h) if h.database == "ok" => nsh_core::t!("auth.onboarding.check.db_ok"),
-                Some(_) => nsh_core::t!("auth.onboarding.check.db_error"),
-                None => nsh_core::t!("common.unknown"),
-            }
-        }
-    };
-    let db_tone = move || {
-        if checking.get() {
-            Tone::Info
-        } else {
-            match health.get() {
-                Some(h) if h.database == "ok" => Tone::Success,
-                Some(_) => Tone::Danger,
-                None => Tone::Muted,
-            }
-        }
-    };
+    });
     let version = computed(move || health.with(|data| data.as_ref().map(|h| h.version.clone())));
     let copy = CopyAction::new();
     let ready = move || health.with(Option::is_some);
     let degraded = move || {
-        health
-            .get()
-            .map(|h| h.status != "ok" || h.database != "ok")
-            .unwrap_or(false)
+        health.with(|data| {
+            data.as_ref()
+                .is_some_and(|h| h.status != "ok" || h.database != "ok")
+        })
     };
 
     view()
@@ -703,7 +700,10 @@ fn step_check(
                                 .text_size(px(12.0))
                                 .text_color(move || theme().foreground),
                         )
-                        .child(status_badge(service_label, service_tone)),
+                        .child(status_badge(
+                            move || nsh_core::t!(service.get().0),
+                            move || service.get().1,
+                        )),
                 )
                 .child(
                     view()
@@ -719,7 +719,10 @@ fn step_check(
                                 .text_size(px(12.0))
                                 .text_color(move || theme().foreground),
                         )
-                        .child(status_badge(db_label, db_tone)),
+                        .child(status_badge(
+                            move || nsh_core::t!(database.get().0),
+                            move || database.get().1,
+                        )),
                 )
                 .child(
                     view()
@@ -1073,14 +1076,28 @@ fn step_confirm(
                 .py(px(4.0))
                 .rounded(px(10.0))
                 .bg(move || theme().muted)
-                .child(kv_row(
-                    nsh_core::t!("auth.onboarding.confirm.username"),
-                    display_name,
-                ))
-                .child(kv_row(
-                    nsh_core::t!("auth.onboarding.confirm.theme"),
-                    move || selected_theme.get().label(),
-                )),
+                .child(
+                    kv_row(
+                        nsh_core::t!("auth.onboarding.confirm.username"),
+                        display_name,
+                    )
+                    .tooltip(text_tooltip(display_name)),
+                )
+                .child(
+                    action_group()
+                        .w_full()
+                        .justify_between()
+                        .py(px(6.0))
+                        .child(
+                            text(nsh_core::t!("auth.onboarding.confirm.theme"))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(status_badge(
+                            move || selected_theme.get().label(),
+                            || Tone::Info,
+                        )),
+                ),
         )
         .child(when(
             move || !error.get().is_empty(),
@@ -1167,7 +1184,7 @@ mod tests {
             .iter()
             .rev()
             .find_map(|item| match item {
-                MountItem::Text { id, text, .. } if text.text == label => Some(*id),
+                MountItem::Text { id, text, .. } if text.text.ends_with(label) => Some(*id),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing text: {label}"))
@@ -1191,6 +1208,44 @@ mod tests {
         }
         core.component_event(target, EventKind::Press, &EventPayload::None);
         core.commit().map(|b| b.items).unwrap_or_default()
+    }
+
+    #[component]
+    fn HealthCheckSurface() -> impl IntoElement {
+        let health = signal(None);
+        let error = signal(None);
+        let checking = signal(false);
+        view()
+            .child(step_check(
+                health,
+                error,
+                checking,
+                move || checking.set(true),
+                signal(1),
+            ))
+            .child(text("fail check").on_press(move || {
+                error.set(Some("connection lost".into()));
+                checking.set(false);
+            }))
+    }
+
+    #[test]
+    fn onboarding_health_check_distinguishes_pending_and_failed() {
+        let size = Size::new(Points(360.), Points(640.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<HealthCheckSurface>(|| ()));
+        let initial = core.commit().unwrap().items;
+        node_for(&initial, "chrome6_onboarding_check_pending");
+        let checking = press(&mut core, &initial, "auth.onboarding.check.retry");
+        node_for(&checking, "auth.onboarding.check.checking");
+        let failed = press(&mut core, &initial, "fail check");
+        node_for(&failed, "auth.onboarding.check.offline");
+        node_for(&failed, "chrome2_error");
     }
 
     #[test]

@@ -244,7 +244,11 @@ fn section_heading(
     count: usize,
     is_rail: impl Fn() -> bool + Copy + 'static,
 ) -> View {
-    let tooltip_label = SharedString::from(label.clone());
+    let tooltip_label = nsh_core::t!(
+        "chrome6_sidebar_section_count",
+        section = label.as_str(),
+        count = count
+    );
     view()
         .tooltip(text_tooltip(tooltip_label))
         .h(move || px(if is_rail() { 0.0 } else { 30.0 }))

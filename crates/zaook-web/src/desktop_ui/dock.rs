@@ -6,8 +6,8 @@ use nsh_core::prelude::*;
 use super::{AppId, CHROME_Z, Desktop, TOPBAR_HEIGHT, state::DOCK_RESERVE};
 use crate::{
     icons::{Icon, ui_icon},
-    ui::{ModalFrame, Tone, button_secondary_state, modal_frame, status_badge},
-    ui_layout::{empty_state, error_state, text_tooltip},
+    ui::{ModalFrame, Tone, button_secondary_state, modal_frame, status_badge, tone_dot},
+    ui_layout::{action_group, empty_state, error_state, text_tooltip},
 };
 
 fn tile(app: AppId, label_max_w: f32) -> View {
@@ -131,21 +131,19 @@ fn dock_button(desk: Desktop, app: AppId) -> nsh_base::ButtonElement {
             }
         }))
         .child(
-            view()
-                .w(px(5.0))
-                .h(px(5.0))
-                .rounded(px(3.0))
-                .style_when(
-                    move || !running.get() && !minimized.get(),
-                    |s| s.invisible(),
-                )
-                .bg(move || {
-                    if minimized.get() {
-                        theme().muted_foreground
-                    } else {
-                        theme().primary
-                    }
-                }),
+            tone_dot(move || {
+                if minimized.get() {
+                    Tone::Warning
+                } else {
+                    Tone::Success
+                }
+            })
+            .w(px(5.0))
+            .h(px(5.0))
+            .style_when(
+                move || !running.get() && !minimized.get(),
+                |s| s.invisible(),
+            ),
         )
 }
 
@@ -177,6 +175,7 @@ pub(super) fn dock(desk: Desktop) -> View {
                         .items_center()
                         .justify_center()
                         .hover(|s| s.bg(move || theme().accent))
+                        .focus_visible(|s| s.bg(move || theme().accent))
                         .accessibility_label(nsh_core::t!("desktop_ui.launchpad_title"))
                         .tooltip(text_tooltip(nsh_core::t!("desktop_ui.launchpad_title")))
                         .on_press(move || desk.show_launchpad())
@@ -288,6 +287,7 @@ pub(super) fn launchpad(desk: Desktop) -> impl IntoElement {
                             .items_center()
                             .justify_center()
                             .hover(|s| s.bg(move || theme().primary.opacity(0.12)))
+                            .focus_visible(|s| s.bg(move || theme().primary.opacity(0.12)))
                             .accessibility_label(page.title())
                             .tooltip(text_tooltip(page.title()))
                             .on_press(move || {
@@ -299,21 +299,30 @@ pub(super) fn launchpad(desk: Desktop) -> impl IntoElement {
                     })),
             )
     };
-    let footer = view().w_full().child(when(
-        move || {
-            desk.notice
-                .with(|notice| matches!(notice, Some((_, Tone::Danger))))
-        },
-        move || {
-            error_state(move || {
-                desk.notice.with(|notice| {
-                    notice
-                        .as_ref()
-                        .map_or_else(String::new, |(message, _)| message.clone())
+    let footer = view()
+        .w_full()
+        .flex_col()
+        .gap(px(8.0))
+        .child(when(
+            move || {
+                desk.notice
+                    .with(|notice| matches!(notice, Some((_, Tone::Danger))))
+            },
+            move || {
+                error_state(move || {
+                    desk.notice.with(|notice| {
+                        notice
+                            .as_ref()
+                            .map_or_else(String::new, |(message, _)| message.clone())
+                    })
                 })
-            })
-        },
-    ));
+            },
+        ))
+        .child(action_group().justify_end().child(button_secondary_state(
+            nsh_core::t!("common.close"),
+            || false,
+            close,
+        )));
     modal_frame(
         ModalFrame::new(
             nsh_core::t!("desktop_ui.launchpad_all"),
