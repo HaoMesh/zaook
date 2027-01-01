@@ -288,42 +288,53 @@ fn error_card(load_error: Signal<Option<SharedString>>) -> View {
         )
 }
 
+fn overview_usage_tone(ratio: f32) -> Tone {
+    if ratio >= 0.90 {
+        Tone::Danger
+    } else if ratio >= 0.75 {
+        Tone::Warning
+    } else {
+        Tone::Success
+    }
+}
+
 fn metric_line(label: String, value: impl Fn() -> String + 'static) -> View {
     view()
         .flex_1()
-        .min_w(px(160.0))
+        .min_w(px(168.0))
         .flex_col()
         .gap(px(6.0))
+        .rounded(px(8.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .bg(move || theme().muted.opacity(0.45))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    text(label)
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    text(value)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
-                ),
+            text(label)
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            text(value)
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
         )
 }
 
 fn usage_bar(
     label: String,
     value: impl Fn() -> String + 'static,
-    ratio: impl Fn() -> f32 + 'static,
+    ratio: impl Fn() -> f32 + Copy + 'static,
 ) -> View {
     view()
         .flex_1()
-        .min_w(px(160.0))
+        .min_w(px(168.0))
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(8.0))
+        .rounded(px(8.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .bg(move || theme().muted.opacity(0.45))
         .child(
             view()
                 .flex_row()
@@ -332,28 +343,29 @@ fn usage_bar(
                 .gap(px(6.0))
                 .child(
                     text(label)
-                        .text_size(px(12.0))
+                        .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(
                     text(value)
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(move || ui::tone_fg(overview_usage_tone(ratio()))),
                 ),
         )
         .child(
             view()
                 .w_full()
-                .h(px(5.0))
+                .h(px(6.0))
                 .rounded_full()
+                .overflow_hidden()
                 .bg(move || theme().muted)
                 .child(
                     view()
                         .w(move || relative(ratio().clamp(0.0, 1.0)))
                         .h_full()
                         .rounded_full()
-                        .bg(move || theme().primary),
+                        .bg(move || ui::tone_fg(overview_usage_tone(ratio()))),
                 ),
         )
 }
@@ -393,15 +405,43 @@ fn live_history_charts(monitor: MonitorState) -> View {
         .w_full()
         .flex_row()
         .flex_wrap()
-        .gap(px(20.0))
+        .gap(px(12.0))
         .child(
             view()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
+                .rounded(px(8.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .bg(move || theme().muted.opacity(0.3))
                 .child(
-                    text(nsh_core::t!("pages.cpu_history"))
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text(nsh_core::t!("pages.cpu_history"))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(
+                            text(move || {
+                                cpu_hist
+                                    .get()
+                                    .last()
+                                    .map(|v| format!("{v:.1}%"))
+                                    .unwrap_or_else(dash)
+                            })
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || {
+                                let r =
+                                    cpu_hist.get().last().copied().unwrap_or(0.0) as f32 / 100.0;
+                                ui::tone_fg(overview_usage_tone(r))
+                            }),
+                        ),
                 )
                 .child(
                     canvas(move || sparkline(cpu_hist, 320.0, 56.0))
@@ -413,11 +453,39 @@ fn live_history_charts(monitor: MonitorState) -> View {
         .child(
             view()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(6.0))
+                .rounded(px(8.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .bg(move || theme().muted.opacity(0.3))
                 .child(
-                    text(nsh_core::t!("pages.memory_history"))
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text(nsh_core::t!("pages.memory_history"))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(
+                            text(move || {
+                                mem_hist
+                                    .get()
+                                    .last()
+                                    .map(|v| format!("{v:.1}%"))
+                                    .unwrap_or_else(dash)
+                            })
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || {
+                                let r =
+                                    mem_hist.get().last().copied().unwrap_or(0.0) as f32 / 100.0;
+                                ui::tone_fg(overview_usage_tone(r))
+                            }),
+                        ),
                 )
                 .child(
                     canvas(move || sparkline(mem_hist, 320.0, 56.0))
@@ -436,10 +504,33 @@ fn live_monitor_card(monitor: MonitorState) -> View {
         .flex_col()
         .gap(px(12.0))
         .child(
-            text(nsh_core::t!("desktop_ui.widget_title"))
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(nsh_core::t!("desktop_ui.widget_title"))
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(status_badge(
+                    move || {
+                        if latest.get().is_some() {
+                            nsh_core::t!("app.online")
+                        } else {
+                            nsh_core::t!("app.checking")
+                        }
+                    },
+                    move || {
+                        if latest.get().is_some() {
+                            Tone::Success
+                        } else {
+                            Tone::Muted
+                        }
+                    },
+                )),
         )
         .child(
             view()
