@@ -1,6 +1,6 @@
 # zaook 部署与运维指南
 
-适用版本：`0.1.3`。当前开发分支采用单一 SQLite schema 快照（`SCHEMA_EPOCH = 2`），不维护旧版本迁移链；旧库启动会先归档原库及 WAL 文件，再从当前快照重建。下文的计划保留、扩展业务备份、主密钥预检和 Agent CLI 配置指当前源码，不代表旧发布包已包含这些变更。
+适用版本：`0.1.3`。当前开发分支采用单一 SQLite schema 快照（`SCHEMA_EPOCH = 2`），不维护旧版本迁移链；正式启动会保全已有数据库与主密钥，遇到结构不兼容或密钥不可用时中止并给出诊断，不会自动归档重建或静默生成新密钥。确需重建时执行显式 `zaook-server db reset --yes`（原库及 WAL 文件会归档保留）。下文的计划保留、扩展业务备份、主密钥预检和 Agent CLI 配置指当前源码，不代表旧发布包已包含这些变更。
 仓库地址：<https://github.com/HaoMesh/zaook>
 
 > 说明：`zaook` 当前处于 `0.1.x` 开发阶段；`v0.1.3` 已提供 GitHub Release 双架构资产，可通过 `install.sh --version v0.1.3` 在线安装，或使用 `--package` 离线安装本地构建包，详见[第 3 章](#3-安装)。
@@ -468,10 +468,12 @@ scripts/upgrade.sh [--version vX.Y.Z | --package PATH]
 5. **替换二进制**：写入新版本 `/usr/local/bin/zaook-server`（`0755`）；
 6. **更新单元文件**：如果包内 `zaook.service` 有更新，就同步到 `/etc/systemd/system/zaook.service` 并 `daemon-reload`；
 7. **启动服务**：`systemctl start zaook.service`；
-8. **健康检查**：轮询回环地址的 `/api/v1/health`，最多 20 秒；
+8. **健康检查**：轮询回环地址的 `/api/v1/health`，最多 20 秒；除 HTTP 200 外，还要求 `data.status == "ok"`、`data.database == "ok"` 且 `data.version` 与新二进制版本一致，避免旧进程仍在监听或数据库异常时被误判为成功；
 9. **失败回滚**：替换后若启动或健康检查失败，脚本尝试恢复旧二进制和单元，不自动降级数据库。
 
 > 配置文件 `/etc/zaook/config.toml` 在升级过程中**不会被覆盖**，升级脚本保留你的既有配置。若新版本引入了新的配置项，请对照包内 `config.example.toml` 手动补齐。
+>
+> 安装脚本会把二进制、配置和单元路径记录到 `/etc/zaook/install.env`；升级与卸载优先读取该文件，因此 `--prefix` 自定义安装也能走完整生命周期。文件缺失时回退到默认 `/usr/local` 路径。
 
 ### 5.2 使用 `--package` 升级（当前阶段）
 
@@ -726,6 +728,8 @@ sudo /usr/local/bin/zaook-server --config /etc/zaook/config.toml \
 ---
 
 ## 8. 日志与轮转
+
+系统日志页支持按时间范围（全部 / 近 15 分钟 / 近 1 小时 / 近 24 小时）、systemd 单元名、级别和关键词组合查询；限定范围后会显示范围提示，结果截断时保留“仅显示最后 N 行”的明确标记。
 
 ### 8.1 应用日志：按天切分
 

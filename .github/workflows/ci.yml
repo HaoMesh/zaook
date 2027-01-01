@@ -119,3 +119,18 @@ jobs:
             dist-release/zaook-*-linux-${{ matrix.arch }}.tar.gz
             dist-release/zaook-*-linux-${{ matrix.arch }}.tar.gz.sha256
           if-no-files-found: error
+
+  release-regression:
+    needs: build-release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zaook-x86_64
+          path: dist-release
+      - name: Exercise install, upgrade, restore and uninstall with the released tarball
+        run: |
+          set -euo pipefail
+          pkg=$(ls dist-release/zaook-*-linux-x86_64.tar.gz)
+          sudo python3 scripts/regress-fhs.py --package "$pkg" --port 18088
