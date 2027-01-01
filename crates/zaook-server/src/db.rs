@@ -1419,7 +1419,7 @@ impl Db {
         rule_id: i64,
     ) -> Result<Option<AlertEventRecord>, AppError> {
         let sql = format!(
-            "{ALERT_EVENT_SELECT} WHERE e.rule_id = ?1 AND e.status = 'open' ORDER BY e.id DESC LIMIT 1"
+            "{ALERT_EVENT_SELECT} WHERE e.rule_id = ?1 AND e.status IN ('open', 'acknowledged') ORDER BY e.id DESC LIMIT 1"
         );
         self.with_conn(move |c| {
             let mut stmt = c.prepare(&sql)?;
@@ -1528,13 +1528,13 @@ impl Db {
         .await
     }
 
-    pub async fn ack_alert_event(&self, id: i64, ts: i64) -> Result<bool, AppError> {
+    pub async fn ack_alert_event(&self, id: i64) -> Result<bool, AppError> {
         let updated = self
             .with_conn(move |c| {
                 Ok(c.execute(
-                    "UPDATE alert_events SET status = 'resolved', event = 'resolved', resolved_at = ?2
+                    "UPDATE alert_events SET status = 'acknowledged', resolved_at = NULL
                      WHERE id = ?1 AND status = 'open'",
-                    params![id, ts],
+                    params![id],
                 )?)
             })
             .await?;

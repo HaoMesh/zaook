@@ -1416,7 +1416,7 @@ fn normalized_filter(
 }
 
 async fn list_events(access: FileAccess, Query(query): Query<EventsQuery>) -> Reply<EventList> {
-    let status = normalized_filter(query.status, &["open", "resolved"], "状态")?;
+    let status = normalized_filter(query.status, &["open", "acknowledged", "resolved"], "状态")?;
     let level = normalized_filter(query.level, &LEVELS, "级别")?;
     let metric = normalized_filter(query.metric, &METRICS, "指标")?;
     let items = access
@@ -1448,7 +1448,7 @@ async fn ack_event(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Reply<Val
         detail["rule_id"] = json!(event.rule_id);
         detail["metric"] = json!(event.metric);
         detail["level"] = json!(event.level);
-        let updated = db.ack_alert_event(id, now_unix()).await?;
+        let updated = db.ack_alert_event(id).await?;
         Ok(json!({ "ok": true, "updated": updated }))
     }
     .await;
@@ -2296,9 +2296,23 @@ mod tests {
         .await;
         assert_eq!(status, 200, "{raw}");
         assert_eq!(acked["data"]["updated"], true);
+        let (status, events, raw) =
+            send(addr, "GET", "/alerts/events?status=acknowledged", "").await;
+        assert_eq!(status, 200, "{raw}");
+        assert_eq!(events["data"]["items"].as_array().unwrap().len(), 1);
+        let (status, events, raw) = send(addr, "GET", "/alerts/events?status=resolved", "").await;
+        assert_eq!(status, 200, "{raw}");
+        assert_eq!(events["data"]["items"].as_array().unwrap().len(), 0);
+        db.mark_rule_event_resolved(event_id, now + 1)
+            .await
+            .unwrap();
         let (status, events, raw) = send(addr, "GET", "/alerts/events?status=resolved", "").await;
         assert_eq!(status, 200, "{raw}");
         assert_eq!(events["data"]["items"].as_array().unwrap().len(), 1);
+        let (status, events, raw) =
+            send(addr, "GET", "/alerts/events?status=acknowledged", "").await;
+        assert_eq!(status, 200, "{raw}");
+        assert_eq!(events["data"]["items"].as_array().unwrap().len(), 0);
         let (status, _, raw) =
             send(addr, "DELETE", &format!("/alerts/events/{event_id}"), "").await;
         assert_eq!(status, 200, "{raw}");
@@ -2402,13 +2416,32 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 4096];
-            let len = socket.read(&mut buffer).await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let len = socket.read(&mut chunk).await.unwrap();
+                if len == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..len]);
+                let text = String::from_utf8_lossy(&buffer);
+                if let Some((head, body)) = text.split_once("\r\n\r\n")
+                    && head.to_ascii_lowercase().contains("content-length:")
+                    && let Some(length) = head.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        (k.trim().eq_ignore_ascii_case("content-length"))
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    && body.len() >= length
+                {
+                    break;
+                }
+            }
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
                 .await
                 .unwrap();
-            String::from_utf8_lossy(&buffer[..len]).to_string()
+            String::from_utf8_lossy(&buffer).into_owned()
         });
         let configured = crate::notify::Channel {
             id: "ch1".into(),
@@ -2451,5 +2484,43 @@ mod tests {
         assert!(request.starts_with("POST /hook HTTP/1.1"));
         assert!(request.contains("\"event\":\"firing\""));
         assert!(request.contains("\"rule\":\"cpu high\""));
+    }
+
+    #[tokio::test]
+    async fn acknowledgement_keeps_event_firing_until_metric_recovers() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let input = RuleInput::parse(&json!({
+            "name": "cpu high",
+            "metric": "cpu",
+            "operator": "gt",
+            "threshold": 90,
+            "duration_sec": 30,
+            "level": "warning",
+            "enabled": true,
+            "channels": []
+        }))
+        .unwrap();
+        let rule = db.insert_alert_rule(&input).await.unwrap();
+        let id = db
+            .insert_rule_alert_event(&rule, "firing", 95.0, 1000, "open", "title body")
+            .await
+            .unwrap();
+        assert!(db.ack_alert_event(id).await.unwrap());
+        let acked = db.get_alert_event(id).await.unwrap().unwrap();
+        assert_eq!(acked.status, "acknowledged");
+        assert_eq!(acked.event, "firing");
+        assert_eq!(
+            db.latest_open_rule_event(rule.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            id
+        );
+        db.mark_rule_event_resolved(id, 1020).await.unwrap();
+        let resolved = db.get_alert_event(id).await.unwrap().unwrap();
+        assert_eq!(resolved.status, "resolved");
+        assert_eq!(resolved.event, "resolved");
+        assert!(db.latest_open_rule_event(rule.id).await.unwrap().is_none());
     }
 }

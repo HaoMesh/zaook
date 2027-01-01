@@ -2920,9 +2920,10 @@ const CHANNEL_KIND_OPTIONS: [(&str, &str); 3] = [
     ("dashboard", "monitor.channel_kind_dashboard"),
 ];
 
-const EVENT_STATUS_OPTIONS: [(&str, &str); 3] = [
+const EVENT_STATUS_OPTIONS: [(&str, &str); 4] = [
     ("all", "monitor.events_status_all"),
     ("open", "monitor.events_status_open"),
+    ("acknowledged", "monitor.events_status_acknowledged"),
     ("resolved", "monitor.events_status_resolved"),
 ];
 
@@ -4765,10 +4766,10 @@ fn channel_kind_label(kind: &str) -> String {
 }
 
 fn event_status_label(status: &str) -> String {
-    if status == "resolved" {
-        t!("monitor.events_status_resolved").to_string()
-    } else {
-        t!("monitor.events_status_open").to_string()
+    match status {
+        "resolved" => t!("monitor.events_status_resolved").to_string(),
+        "acknowledged" => t!("monitor.events_status_acknowledged").to_string(),
+        _ => t!("monitor.events_status_open").to_string(),
     }
 }
 
@@ -5353,12 +5354,12 @@ fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
     let level_text = level_label(&event.level);
     let level_tone_value = level_tone(&event.level);
     let status_text = event_status_label(&event.status);
-    let status_tone = if event.status == "resolved" {
-        Tone::Success
-    } else {
-        Tone::Danger
+    let status_tone = match event.status.as_str() {
+        "resolved" => Tone::Success,
+        "acknowledged" => Tone::Warning,
+        _ => Tone::Danger,
     };
-    let is_open = event.status == "open";
+    let can_ack = event.status == "open";
     let rule_name = if event.rule_name.is_empty() {
         format!("#{}", event.rule_id.unwrap_or(0))
     } else {
@@ -5438,7 +5439,7 @@ fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
                 .items_center()
                 .gap(px(6.0))
                 .child(when(
-                    move || is_open,
+                    move || can_ack,
                     move || {
                         let ack_state = ack_state.clone();
                         button_secondary_state(
@@ -5572,6 +5573,10 @@ fn events_tab(state: MonitorState, _wide: Memo<bool>) -> View {
                 return None;
             }
             let open = list.iter().filter(|event| event.status == "open").count();
+            let acknowledged = list
+                .iter()
+                .filter(|event| event.status == "acknowledged")
+                .count();
             let resolved = list
                 .iter()
                 .filter(|event| event.status == "resolved")
@@ -5587,6 +5592,14 @@ fn events_tab(state: MonitorState, _wide: Memo<bool>) -> View {
                     .child(status_badge(
                         format!("{} {}", t!("monitor.events_status_open"), open),
                         || Tone::Danger,
+                    ))
+                    .child(status_badge(
+                        format!(
+                            "{} {}",
+                            t!("monitor.events_status_acknowledged"),
+                            acknowledged
+                        ),
+                        || Tone::Warning,
                     ))
                     .child(status_badge(
                         format!("{} {}", t!("monitor.events_status_resolved"), resolved),

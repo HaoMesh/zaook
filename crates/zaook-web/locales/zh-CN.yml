@@ -573,6 +573,7 @@ monitor:
   events_delete: "删除"
   events_status_all: "全部状态"
   events_status_open: "未恢复"
+  events_status_acknowledged: "已确认待恢复"
   events_status_resolved: "已恢复"
   events_level_all: "全部级别"
   events_metric_all: "全部指标"
