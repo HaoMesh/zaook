@@ -179,6 +179,11 @@ fn confirm_modal(
     let cancel = close.clone();
     let title = target.title.clone();
     let label = title.clone();
+    let (badge_label, badge_tone) = match target.path {
+        "/ban" => (t!("dlginfra_badge_danger"), Tone::Danger),
+        "/unban" => (t!("dlginfra_badge_restore"), Tone::Success),
+        _ => (t!("dlginfra_badge_warning"), Tone::Warning),
+    };
     let body = view()
         .w_full()
         .min_w(px(0.0))
@@ -205,7 +210,11 @@ fn confirm_modal(
             disabled,
             move || st.submit(target.clone()),
         ));
-    modal_frame(ModalFrame::new(title, 480.0, close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 480.0, close, body)
+            .badge(badge_label, badge_tone)
+            .footer(footer),
+    )
 }
 
 fn f2b_body(st: F2b, data: Rc<F2bStatus>, disabled: impl Fn() -> bool + Copy + 'static) -> View {

@@ -732,6 +732,11 @@ fn editor_modal(state: DatabaseState, ed: Editor) -> impl IntoElement {
     } else {
         nsh_core::t!("database.create")
     };
+    let (badge_label, badge_tone) = if ed.id.is_some() {
+        (nsh_core::t!("dlginfra_badge_edit"), Tone::Info)
+    } else {
+        (nsh_core::t!("dlginfra_badge_create"), Tone::Info)
+    };
     let field = move |hint: String, value: Signal<String>| {
         text_field(hint, value, move |v| value.set(v)).on_submit(move |_: &str| state.submit(ed))
     };
@@ -822,6 +827,7 @@ fn editor_modal(state: DatabaseState, ed: Editor) -> impl IntoElement {
         ));
     modal_frame(
         ModalFrame::new(title, 600.0, on_close, body)
+            .badge(badge_label, badge_tone)
             .subtitle(nsh_core::t!("infra3_database_editor_hint"))
             .footer(footer),
     )
@@ -1029,7 +1035,11 @@ fn delete_modal(state: DatabaseState, target: DeleteTarget) -> impl IntoElement 
             move || state.busy.get() || read_only(),
             move || state.confirm_delete(target.clone()),
         ));
-    modal_frame(ModalFrame::new(title, 440.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 440.0, on_close, body)
+            .badge(nsh_core::t!("dlginfra_badge_delete"), Tone::Danger)
+            .footer(footer),
+    )
 }
 
 #[cfg(test)]

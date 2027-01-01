@@ -1562,6 +1562,16 @@ fn acme_editor(state: State) -> View {
 
 fn modal(state: State, dialog: Dialog) -> impl IntoElement {
     let title = dialog.title();
+    let badge = match &dialog {
+        Dialog::Issue | Dialog::Upload | Dialog::Acme => {
+            Some((t!("dlginfra_badge_create"), Tone::Info))
+        }
+        Dialog::Renew(_) => Some((t!("dlginfra_badge_warning"), Tone::Warning)),
+        Dialog::Delete(_) | Dialog::DeleteAcmeAccount(..) | Dialog::DeleteDnsAccount(..) => {
+            Some((t!("dlginfra_badge_delete"), Tone::Danger))
+        }
+        _ => None,
+    };
     let account_deletion = dialog.account_deletion();
     let close: Rc<dyn Fn()> = Rc::new(move || {
         if account_deletion {
@@ -1613,6 +1623,9 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
         .gap(px(10.0))
         .child(content);
     let mut frame = ModalFrame::new(title, 600.0, close, body);
+    if let Some((label, tone)) = badge {
+        frame = frame.badge(label, tone);
+    }
     if !matches!(dialog, Dialog::Details(_)) {
         let binding = matches!(dialog, Dialog::Bind(_));
         let acme = matches!(dialog, Dialog::Acme);

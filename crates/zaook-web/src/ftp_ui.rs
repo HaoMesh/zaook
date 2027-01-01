@@ -888,6 +888,11 @@ fn editor_modal(state: FtpState, ed: AccountEditor) -> impl IntoElement {
     } else {
         nsh_core::t!("ftp.create_account")
     };
+    let (badge_label, badge_tone) = if ed.id.is_some() {
+        (nsh_core::t!("dlginfra_badge_edit"), Tone::Info)
+    } else {
+        (nsh_core::t!("dlginfra_badge_create"), Tone::Info)
+    };
     let password_hint = if ed.id.is_some() {
         nsh_core::t!("ftp.keep_password")
     } else {
@@ -968,7 +973,11 @@ fn editor_modal(state: FtpState, ed: AccountEditor) -> impl IntoElement {
             move || state.busy.get() || read_only(),
             move || state.submit(ed),
         ));
-    modal_frame(ModalFrame::new(title, 620.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 620.0, on_close, body)
+            .badge(badge_label, badge_tone)
+            .footer(footer),
+    )
 }
 
 fn confirm_modal(state: FtpState, target: ActionTarget) -> impl IntoElement {
@@ -1005,6 +1014,11 @@ fn confirm_modal(state: FtpState, target: ActionTarget) -> impl IntoElement {
         .child(dynamic(move || state.dialog_error.get().map(error_state)));
     let deleting = matches!(&target, ActionTarget::Delete(..));
     let dangerous = !matches!(&target, ActionTarget::Enable(..));
+    let (badge_label, badge_tone) = match &target {
+        ActionTarget::Delete(..) => (nsh_core::t!("dlginfra_badge_delete"), Tone::Danger),
+        ActionTarget::Enable(..) => (nsh_core::t!("dlginfra_badge_restore"), Tone::Success),
+        ActionTarget::Disable(..) => (nsh_core::t!("dlginfra_badge_warning"), Tone::Warning),
+    };
     let mut footer = action_group()
         .w_full()
         .justify_end()
@@ -1030,7 +1044,11 @@ fn confirm_modal(state: FtpState, target: ActionTarget) -> impl IntoElement {
     } else {
         footer.child(button_primary_state(label, disabled, press))
     };
-    modal_frame(ModalFrame::new(title, 440.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 440.0, on_close, body)
+            .badge(badge_label, badge_tone)
+            .footer(footer),
+    )
 }
 
 fn install_plan_modal(state: FtpState, plan: AppPlanView) -> impl IntoElement {
@@ -1110,6 +1128,7 @@ fn install_plan_modal(state: FtpState, plan: AppPlanView) -> impl IntoElement {
             on_close,
             body,
         )
+        .badge(nsh_core::t!("dlginfra_badge_warning"), Tone::Warning)
         .footer(footer),
     )
 }
