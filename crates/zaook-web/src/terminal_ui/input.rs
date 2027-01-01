@@ -187,6 +187,10 @@ pub(super) fn dialogs(state: State) -> AnyElement {
                 confirm.set(None);
             }
         };
+        let (badge_label, badge_tone) = match question.as_ref() {
+            Confirm::Close { .. } => (t!("chrome2_command_danger"), Tone::Danger),
+            Confirm::Paste { .. } => (t!("dlginfra_badge_warning"), Tone::Warning),
+        };
         let buttons = row()
             .w_full()
             .flex_wrap()
@@ -314,7 +318,9 @@ pub(super) fn dialogs(state: State) -> AnyElement {
                 .map(|reason| inline_alert(reason, || Tone::Danger))
         }));
         Some(modal_frame(
-            ModalFrame::new(title, 560.0, Rc::new(cancel), body).footer(footer),
+            ModalFrame::new(title, 560.0, Rc::new(cancel), body)
+                .badge(badge_label, badge_tone)
+                .footer(footer),
         ))
     })
 }

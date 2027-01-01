@@ -863,10 +863,16 @@ fn domain_modal(state: MailState, ed: DomainEditor) -> impl IntoElement {
         }
     });
     let cancel = on_close.clone();
-    let title = if ed.id.is_some() {
+    let editing = ed.id.is_some();
+    let title = if editing {
         nsh_core::t!("mail.edit_domain")
     } else {
         nsh_core::t!("mail.create_domain")
+    };
+    let (badge_label, badge_tone) = if editing {
+        (nsh_core::t!("dlginfra_badge_edit"), Tone::Info)
+    } else {
+        (nsh_core::t!("dlginfra_badge_create"), Tone::Info)
     };
     let body = view()
         .w_full()
@@ -917,6 +923,7 @@ fn domain_modal(state: MailState, ed: DomainEditor) -> impl IntoElement {
         ));
     modal_frame(
         ModalFrame::new(title, 520.0, on_close, body)
+            .badge(badge_label, badge_tone)
             .subtitle(nsh_core::t!("platform3_mail_domain_dialog_desc"))
             .footer(footer),
     )
@@ -930,10 +937,16 @@ fn mailbox_modal(state: MailState, ed: MailboxEditor) -> impl IntoElement {
         }
     });
     let cancel = on_close.clone();
-    let title = if ed.id.is_some() {
+    let editing = ed.id.is_some();
+    let title = if editing {
         nsh_core::t!("mail.edit_mailbox")
     } else {
         nsh_core::t!("mail.create_mailbox")
+    };
+    let (badge_label, badge_tone) = if editing {
+        (nsh_core::t!("dlginfra_badge_edit"), Tone::Info)
+    } else {
+        (nsh_core::t!("dlginfra_badge_create"), Tone::Info)
     };
     let domains = dynamic(move || {
         let items = state.domains.get();
@@ -1028,6 +1041,7 @@ fn mailbox_modal(state: MailState, ed: MailboxEditor) -> impl IntoElement {
         ));
     modal_frame(
         ModalFrame::new(title, 600.0, on_close, body)
+            .badge(badge_label, badge_tone)
             .subtitle(nsh_core::t!("platform3_mail_mailbox_dialog_desc"))
             .footer(footer),
     )
@@ -1084,6 +1098,7 @@ fn delete_modal(state: MailState, target: DeleteTarget) -> impl IntoElement {
         ));
     modal_frame(
         ModalFrame::new(title, 440.0, on_close, body)
+            .badge(nsh_core::t!("dlginfra_badge_delete"), Tone::Danger)
             .subtitle(nsh_core::t!("platform3_mail_delete_subtitle"))
             .footer(footer),
     )

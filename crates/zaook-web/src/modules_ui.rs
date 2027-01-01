@@ -549,6 +549,7 @@ pub fn module_disabled_card(
                         on_close,
                         body,
                     )
+                    .badge(t!("dlgplat_badge_install"), Tone::Info)
                     .height(260.0)
                     .footer(footer),
                 )

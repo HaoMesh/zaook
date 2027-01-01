@@ -3165,6 +3165,7 @@ fn new_repo_modal(state: AgentsState) -> impl IntoElement {
         ));
     modal_frame(
         ModalFrame::new(nsh_core::t!("agents_ui.new_repo"), 460.0, on_close, body)
+            .badge(t!("dlginfra_badge_create"), Tone::Info)
             .subtitle(t!("platform6_agents_new_repo_modal_subtitle"))
             .footer(
                 view()
@@ -3288,6 +3289,7 @@ fn new_room_modal(state: AgentsState) -> impl IntoElement {
         );
     modal_frame(
         ModalFrame::new(nsh_core::t!("agents_ui.new_room"), 480.0, on_close, body)
+            .badge(t!("dlginfra_badge_create"), Tone::Info)
             .subtitle(t!("platform6_agents_new_room_modal_subtitle"))
             .footer(
                 view()
@@ -3619,7 +3621,11 @@ fn disable_workbench_modal(state: AgentsState) -> impl IntoElement {
         .child(danger_confirmation(title.clone(), busy, move || {
             state.toggle_enabled(false)
         }));
-    modal_frame(ModalFrame::new(title, 460.0, close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 460.0, close, body)
+            .badge(t!("dlginfra_badge_warning"), Tone::Warning)
+            .footer(footer),
+    )
 }
 
 fn room_action_modal(state: AgentsState, action: RoomAction) -> impl IntoElement {
@@ -3684,7 +3690,11 @@ fn room_action_modal(state: AgentsState, action: RoomAction) -> impl IntoElement
         .child(danger_confirmation(title.clone(), busy, move || {
             state.confirm_room_action(action)
         }));
-    modal_frame(ModalFrame::new(title, 460.0, close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 460.0, close, body)
+            .badge(t!("chrome2_command_danger"), Tone::Danger)
+            .footer(footer),
+    )
 }
 
 fn handoff_modal(state: AgentsState) -> impl IntoElement {

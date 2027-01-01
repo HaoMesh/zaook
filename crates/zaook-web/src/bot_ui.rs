@@ -3350,6 +3350,7 @@ fn dialog_frame(
     st: Console,
     title: impl Into<SharedString>,
     subtitle: Option<String>,
+    badge: Option<(String, Tone)>,
     width: f32,
     body: View,
     submit: impl IntoElement,
@@ -3369,6 +3370,9 @@ fn dialog_frame(
         .child(body);
     let mut modal =
         ModalFrame::new(title, width, Rc::new(move || st.close()), content).footer(footer);
+    if let Some((label, tone)) = badge {
+        modal = modal.badge(label, tone);
+    }
     if let Some(subtitle) = subtitle {
         modal = modal.subtitle(subtitle);
     }
@@ -3380,6 +3384,7 @@ fn bot_delete_dialog(st: Console, id: i64, name: String) -> impl IntoElement {
         st,
         t!("platform6_bot_workspace_2"),
         Some(t!("platform6_bot_bot_delete_dialog")),
+        Some((t!("dlginfra_badge_delete"), Tone::Danger)),
         420.0,
         column().child(paragraph(t!(
             "platform6_bot_bot_delete_dialog_2",
@@ -3403,6 +3408,7 @@ fn bot_disable_dialog(st: Console, id: i64, config: Config) -> impl IntoElement 
         st,
         title.clone(),
         None,
+        Some((t!("dlginfra_badge_warning"), Tone::Warning)),
         440.0,
         body,
         danger_confirmation(
@@ -3418,6 +3424,7 @@ fn run_cancel_dialog(st: Console, id: i64) -> impl IntoElement {
         st,
         t!("platform6_bot_run_cancel_dialog"),
         None,
+        Some((t!("chrome2_command_danger"), Tone::Danger)),
         440.0,
         column().child(inline_alert(
             t!("platform5_bot_cancel_run_scope", id = id),
@@ -3457,6 +3464,7 @@ fn session_create_dialog(st: Console, bot: i64) -> impl IntoElement {
         st,
         t!("platform6_bot_session_bar_3"),
         Some(t!("platform6_bot_session_create_dialog")),
+        Some((t!("dlginfra_badge_create"), Tone::Info)),
         420.0,
         column().child(field_group(
             t!("platform6_bot_session_create_dialog_2"),
@@ -3515,6 +3523,7 @@ fn session_rename_dialog(st: Console, session: Session) -> impl IntoElement {
         st,
         t!("platform6_bot_session_rename_dialog"),
         Some(t!("platform6_bot_session_rename_dialog_2")),
+        None,
         420.0,
         column().child(field_group(
             t!("platform6_bot_session_create_dialog_2"),
@@ -3543,6 +3552,7 @@ fn session_delete_dialog(st: Console, session: Session) -> impl IntoElement {
         st,
         t!("platform6_bot_session_bar_5"),
         Some(t!("platform6_bot_session_delete_dialog")),
+        Some((t!("dlginfra_badge_delete"), Tone::Danger)),
         420.0,
         column().child(paragraph(t!(
             "platform6_bot_session_delete_dialog_2",
@@ -3619,6 +3629,7 @@ fn memory_editor(st: Console, memory: Memory) -> impl IntoElement {
         st,
         t!("platform6_bot_memory_row_7"),
         Some(t!("platform6_bot_memory_editor")),
+        None,
         520.0,
         column()
             .gap(px(8.0))
@@ -3654,6 +3665,7 @@ fn memory_delete_dialog(st: Console, memory: Memory) -> impl IntoElement {
         st,
         t!("platform6_bot_memory_row_8"),
         Some(t!("platform6_bot_memory_delete_dialog")),
+        None,
         420.0,
         column()
             .child(paragraph(t!("platform6_bot_memory_delete_dialog_2")))
@@ -4043,6 +4055,14 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
         st,
         title,
         Some(t!("platform6_bot_bot_editor_27")),
+        Some((
+            if id.is_some() {
+                t!("dlginfra_badge_edit")
+            } else {
+                t!("dlginfra_badge_create")
+            },
+            Tone::Info,
+        )),
         620.0,
         body,
         button_primary_state(
@@ -4321,6 +4341,14 @@ fn trigger_editor(
             t!("platform6_bot_triggers_view_3")
         },
         Some(t!("platform6_bot_trigger_editor_18")),
+        Some((
+            if editing {
+                t!("dlginfra_badge_edit")
+            } else {
+                t!("dlginfra_badge_create")
+            },
+            Tone::Info,
+        )),
         620.0,
         body,
         button_primary_state(
@@ -4345,6 +4373,7 @@ fn trigger_delete_dialog(st: Console, trigger: Trigger) -> impl IntoElement {
         st,
         t!("platform6_bot_trigger_row_5"),
         Some(t!("platform6_bot_trigger_delete_dialog")),
+        Some((t!("dlginfra_badge_delete"), Tone::Danger)),
         420.0,
         column().child(paragraph(t!(
             "platform6_bot_trigger_delete_dialog_2",

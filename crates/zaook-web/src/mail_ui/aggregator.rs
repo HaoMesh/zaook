@@ -2408,6 +2408,7 @@ fn modal_shell(
     state: AggState,
     title: String,
     subtitle: Option<String>,
+    badge: (String, Tone),
     width: f32,
     body: View,
     footer: View,
@@ -2418,6 +2419,7 @@ fn modal_shell(
         }
     });
     let mut modal = ModalFrame::new(title, width, on_close, body).footer(footer);
+    modal = modal.badge(badge.0, badge.1);
     if let Some(subtitle) = subtitle {
         modal = modal.subtitle(subtitle);
     }
@@ -2444,6 +2446,11 @@ fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
         t("mailagg_ui.edit_account")
     } else {
         t("mailagg_ui.add_account")
+    };
+    let (badge_label, badge_tone) = if ed.id.is_some() {
+        (t("dlginfra_badge_edit"), Tone::Info)
+    } else {
+        (t("dlginfra_badge_create"), Tone::Info)
     };
     let body = view()
         .w_full()
@@ -2584,6 +2591,7 @@ fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
         state,
         title,
         Some(t("platform3_mailagg_account_dialog_desc")),
+        (badge_label, badge_tone),
         620.0,
         body,
         footer,
@@ -2796,7 +2804,11 @@ fn confirm_modal(state: AggState, action: MailAction) -> impl IntoElement {
         .child(danger_confirmation(title.clone(), busy, move || {
             state.confirm(action.clone())
         }));
-    modal_frame(ModalFrame::new(title, 440.0, close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 440.0, close, body)
+            .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
+            .footer(footer),
+    )
 }
 
 fn form_cell(control: impl IntoElement) -> View {

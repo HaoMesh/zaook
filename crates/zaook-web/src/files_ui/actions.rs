@@ -1227,6 +1227,24 @@ fn confirmation(state: Files, action: Rc<Action>) -> impl IntoElement {
         }
     }
 
+    let (badge_label, badge_tone) = match action.as_ref() {
+        Action::NewFile(_) | Action::Mkdir(_) => {
+            (nsh_core::t!("dlginfra_badge_create"), Tone::Info)
+        }
+        Action::Rename(_) | Action::Chmod(..) | Action::Extract(_) => {
+            (nsh_core::t!("dlginfra_badge_edit"), Tone::Info)
+        }
+        Action::Transfer { moving: true, .. } => {
+            (nsh_core::t!("dlginfra_badge_warning"), Tone::Warning)
+        }
+        Action::Transfer { .. } => (nsh_core::t!("dlginfra_badge_edit"), Tone::Info),
+        Action::Quarantine(cleanup::Operation::Purge(..)) | Action::Delete(_) => {
+            (nsh_core::t!("chrome2_command_danger"), Tone::Danger)
+        }
+        Action::Quarantine(_) => (nsh_core::t!("dlginfra_badge_warning"), Tone::Warning),
+        Action::Ancestors(..) => (nsh_core::t!("dlginfra_badge_config"), Tone::Info),
+    };
+
     let mut buttons = row()
         .w_full()
         .flex_wrap()
@@ -1282,7 +1300,11 @@ fn confirmation(state: Files, action: Rc<Action>) -> impl IntoElement {
     let body = body.child(errors(modal_error)).child(when(stale_plan, || {
         hint(nsh_core::t!("system5_files_review_again"))
     }));
-    modal_frame(ModalFrame::new(title, 540.0, on_close, body).footer(buttons))
+    modal_frame(
+        ModalFrame::new(title, 540.0, on_close, body)
+            .badge(badge_label, badge_tone)
+            .footer(buttons),
+    )
 }
 
 pub(super) fn dialogs(state: Files) -> impl IntoElement {

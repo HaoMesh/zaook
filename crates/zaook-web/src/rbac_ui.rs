@@ -778,10 +778,16 @@ fn role_row(state: &RolesCardState, confirm: RoleConfirm, role: RoleItem) -> Vie
 
 fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
     let editing_id = state.editing_id;
-    let title = if editing_id.get().is_some() {
+    let editing = editing_id.get().is_some();
+    let title = if editing {
         nsh_core::t!("rbac.roles_edit_title")
     } else {
         nsh_core::t!("rbac.roles_new_title")
+    };
+    let (badge_label, badge_tone) = if editing {
+        (nsh_core::t!("dlginfra_badge_edit"), Tone::Info)
+    } else {
+        (nsh_core::t!("dlginfra_badge_create"), Tone::Info)
     };
     let cancel = state.on_close_modal.clone();
     let busy = state.busy;
@@ -880,6 +886,7 @@ fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
         ));
     modal_frame(
         ModalFrame::new(title, 680.0, close_confirm, body)
+            .badge(badge_label, badge_tone)
             .subtitle(nsh_core::t!("platform3_rbac_role_dialog_desc"))
             .footer(footer),
     )
@@ -979,6 +986,7 @@ fn role_delete_confirm_modal(
             cancel_close,
             body,
         )
+        .badge(nsh_core::t!("dlginfra_badge_delete"), Tone::Danger)
         .subtitle(nsh_core::t!("platform3_rbac_delete_role_subtitle"))
         .footer(footer),
     )
@@ -1367,6 +1375,7 @@ fn api_key_create_modal(state: ApiKeysCardState) -> impl IntoElement {
             on_close,
             body,
         )
+        .badge(nsh_core::t!("dlginfra_badge_create"), Tone::Info)
         .subtitle(nsh_core::t!("platform3_rbac_apikey_create_desc"))
         .footer(footer),
     )
@@ -1433,6 +1442,7 @@ fn api_key_created_modal(state: ApiKeysCardState) -> impl IntoElement {
             on_close,
             body,
         )
+        .badge(nsh_core::t!("dlgplat_badge_success"), Tone::Success)
         .subtitle(nsh_core::t!("platform3_rbac_apikey_created_desc"))
         .footer(footer),
     )
@@ -1523,6 +1533,7 @@ fn api_key_confirm_modal(
         ));
     modal_frame(
         ModalFrame::new(title, 460.0, on_close, body)
+            .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
             .subtitle(subtitle)
             .footer(footer),
     )
