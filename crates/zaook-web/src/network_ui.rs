@@ -2660,6 +2660,7 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                 };
                 modal_frame(
                     ModalFrame::new(t!("network_ui.rule_title"), 520.0, on_close, content)
+                        .badge(t!("dlgcore_new"), Tone::Info)
                         .subtitle(t!("system3_net_fw_form_subtitle")),
                 )
                 .into_element()
@@ -2701,9 +2702,6 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                     .min_w(px(0.0))
                     .flex_col()
                     .gap(px(10.0))
-                    .child(when(danger, || {
-                        status_badge(t!("chrome2_command_danger"), || Tone::Danger)
-                    }))
                     .child(
                         text(body)
                             .text_size(px(13.0))
@@ -2811,11 +2809,14 @@ fn firewall_modal(state: NetState) -> impl IntoElement {
                         }
                     })
                 };
-                modal_frame(
-                    ModalFrame::new(title, 460.0, on_close, content)
-                        .subtitle(t!("system3_net_fw_confirm_subtitle")),
-                )
-                .into_element()
+                let frame = ModalFrame::new(title, 460.0, on_close, content)
+                    .subtitle(t!("system3_net_fw_confirm_subtitle"));
+                let frame = if danger {
+                    frame.badge(t!("chrome2_command_danger"), Tone::Danger)
+                } else {
+                    frame.badge(t!("dlgcore_new"), Tone::Info)
+                };
+                modal_frame(frame).into_element()
             }
         },
     )

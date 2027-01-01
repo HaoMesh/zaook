@@ -5347,6 +5347,11 @@ fn rule_modal(state: MonitorState) -> impl IntoElement {
     let error = state.rule_form_error;
     let saving = state.rule_saving;
     let editing = state.rule_editing;
+    let badge = if editing.get_untracked() > 0 {
+        t!("dlgcore_edit")
+    } else {
+        t!("dlgcore_new")
+    };
     let channels = state.channels;
 
     let mut metric_row = view()
@@ -5564,7 +5569,9 @@ fn rule_modal(state: MonitorState) -> impl IntoElement {
             move || save_state.save_rule(),
         ));
     modal_frame(
-        ModalFrame::new(t!("monitor.rule_modal_title"), 560.0, on_close, body).footer(footer),
+        ModalFrame::new(t!("monitor.rule_modal_title"), 560.0, on_close, body)
+            .badge(badge, Tone::Info)
+            .footer(footer),
     )
 }
 
@@ -5586,6 +5593,11 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
     let error = state.channel_form_error;
     let saving = state.channel_saving;
     let editing = state.channel_editing;
+    let badge = if editing.get_untracked() > 0 {
+        t!("dlgcore_edit")
+    } else {
+        t!("dlgcore_new")
+    };
     let password_placeholder = if has_password.get_untracked() {
         t!("monitor.channels_password_keep").to_string()
     } else {
@@ -5785,7 +5797,9 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
             move || save_state.save_channel(),
         ));
     modal_frame(
-        ModalFrame::new(t!("monitor.channel_modal_title"), 560.0, on_close, body).footer(footer),
+        ModalFrame::new(t!("monitor.channel_modal_title"), 560.0, on_close, body)
+            .badge(badge, Tone::Info)
+            .footer(footer),
     )
 }
 
@@ -6073,7 +6087,9 @@ fn delete_confirm_modal(state: MonitorState, target: DeleteTarget) -> impl IntoE
             move || state.execute_delete(),
         ));
     modal_frame(
-        ModalFrame::new(t!("monitor.delete_confirm_title"), 440.0, on_close, body).footer(footer),
+        ModalFrame::new(t!("monitor.delete_confirm_title"), 440.0, on_close, body)
+            .badge(t!("chrome2_command_danger"), Tone::Danger)
+            .footer(footer),
     )
 }
 

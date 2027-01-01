@@ -2119,6 +2119,7 @@ fn supervisor_confirm_modal(state: ToolboxState) -> AnyElement {
             on_close,
             body,
         )
+        .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
         .footer(footer),
     )
     .into_element()
@@ -2197,6 +2198,7 @@ fn cleanup_confirm_modal(state: ToolboxState) -> impl IntoElement {
             on_close,
             body,
         )
+        .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
         .footer(footer),
     )
 }
@@ -3027,6 +3029,7 @@ fn swap_remove_confirm_modal(state: ToolboxState) -> impl IntoElement {
             on_close,
             body,
         )
+        .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
         .footer(footer),
     )
 }

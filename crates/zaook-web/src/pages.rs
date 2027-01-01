@@ -1579,7 +1579,9 @@ fn settings_confirmations<T: Clone + PartialEq + 'static>(
                 },
             ));
         Some(modal_frame(
-            ModalFrame::new(title, 460.0, close, body).footer(footer),
+            ModalFrame::new(title, 460.0, close, body)
+                .badge(t!("chrome2_command_danger"), Tone::Danger)
+                .footer(footer),
         ))
     });
     (target, modal)

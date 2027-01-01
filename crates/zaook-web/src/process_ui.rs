@@ -2329,6 +2329,7 @@ fn confirm_modal(state: ProcessState) -> impl IntoElement {
             modal_frame(
                 ModalFrame::new(title, 480.0, on_close, body)
                     .subtitle(nsh_core::t!("system6_process_confirm_subtitle"))
+                    .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
                     .footer(footer),
             )
         },
@@ -2593,6 +2594,7 @@ fn batch_modal(state: ProcessState) -> impl IntoElement {
             modal_frame(
                 ModalFrame::new(title, 460.0, on_close, body)
                     .subtitle(nsh_core::t!("system6_process_batch_subtitle"))
+                    .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
                     .footer(footer),
             )
         },

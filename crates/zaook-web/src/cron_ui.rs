@@ -1579,9 +1579,12 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
             _ => None,
         }));
 
-    let title = match form.editing {
-        Some(_) => nsh_core::t!("cron.dialog_edit", name = form.name.get_untracked()),
-        None => nsh_core::t!("cron.dialog_new"),
+    let (title, badge) = match form.editing {
+        Some(_) => (
+            nsh_core::t!("cron.dialog_edit", name = form.name.get_untracked()),
+            nsh_core::t!("dlgcore_edit"),
+        ),
+        None => (nsh_core::t!("cron.dialog_new"), nsh_core::t!("dlgcore_new")),
     };
     let footer = actions()
         .child(button_secondary_state(
@@ -1603,7 +1606,11 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
             },
         ));
 
-    modal_frame(ModalFrame::new(title, 560.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 560.0, on_close, body)
+            .badge(badge, Tone::Info)
+            .footer(footer),
+    )
 }
 
 fn logs_dialog(state: CronState, dialog: CronDialog) -> impl IntoElement {
@@ -1865,7 +1872,12 @@ fn confirm_dialog(
             close,
         ))
         .child(danger_confirm_button(label, busy, submit));
-    modal_frame(ModalFrame::new(title, 460.0, Rc::new(close), body).footer(footer)).into_element()
+    modal_frame(
+        ModalFrame::new(title, 460.0, Rc::new(close), body)
+            .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
+            .footer(footer),
+    )
+    .into_element()
 }
 
 pub fn cron_overlays(state: CronState) -> View {
