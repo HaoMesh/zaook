@@ -1,8 +1,183 @@
 use super::*;
+#[cfg(target_arch = "wasm32")]
+use futures_channel::mpsc;
 use nsh_base::{PopoverEvent, menu, menu_item, menu_separator, popover};
 use panes::Entry;
+#[cfg(target_arch = "wasm32")]
+use std::cell::RefCell;
 
+// 上传状态机只接受浏览器真实字节进度与传输结果，不使用定时动画。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UploadPhase {
+    Checking,
+    AwaitingConfirm,
+    Uploading,
+    Cancelled,
+    Failed,
+    Succeeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UploadState {
+    pub(super) phase: UploadPhase,
+    pub(super) loaded: u64,
+    pub(super) total: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UploadEvent {
+    TargetFound,
+    NoTarget,
+    Confirm(bool),
+    Bytes(u64),
+    Succeeded,
+    Failed,
+    Cancelled,
+    Retry,
+}
+
+impl UploadState {
+    pub(super) fn new(total: u64) -> Self {
+        Self {
+            phase: UploadPhase::Checking,
+            loaded: 0,
+            total,
+        }
+    }
+
+    pub(super) fn apply(&self, event: UploadEvent) -> Self {
+        match (self.phase, event) {
+            (UploadPhase::Checking, UploadEvent::TargetFound) => Self {
+                phase: UploadPhase::AwaitingConfirm,
+                ..self.clone()
+            },
+            (UploadPhase::Checking, UploadEvent::NoTarget) => Self {
+                phase: UploadPhase::Uploading,
+                ..self.clone()
+            },
+            (UploadPhase::AwaitingConfirm, UploadEvent::Confirm(true)) => Self {
+                phase: UploadPhase::Uploading,
+                ..self.clone()
+            },
+            (UploadPhase::AwaitingConfirm, UploadEvent::Confirm(false)) => Self {
+                phase: UploadPhase::Cancelled,
+                ..self.clone()
+            },
+            (UploadPhase::Uploading, UploadEvent::Bytes(bytes)) => Self {
+                loaded: self.loaded.max(bytes.min(self.total)),
+                ..self.clone()
+            },
+            (UploadPhase::Uploading, UploadEvent::Succeeded) => Self {
+                phase: UploadPhase::Succeeded,
+                loaded: self.total,
+                total: self.total,
+            },
+            (
+                UploadPhase::Uploading | UploadPhase::AwaitingConfirm | UploadPhase::Checking,
+                UploadEvent::Failed,
+            ) => Self {
+                phase: UploadPhase::Failed,
+                ..self.clone()
+            },
+            (
+                UploadPhase::Uploading | UploadPhase::AwaitingConfirm | UploadPhase::Checking,
+                UploadEvent::Cancelled,
+            ) => Self {
+                phase: UploadPhase::Cancelled,
+                ..self.clone()
+            },
+            (UploadPhase::Cancelled | UploadPhase::Failed, UploadEvent::Retry) => {
+                Self::new(self.total)
+            }
+            _ => self.clone(),
+        }
+    }
+
+    pub(super) fn fraction(&self) -> f64 {
+        if self.total == 0
+            || matches!(
+                self.phase,
+                UploadPhase::Checking | UploadPhase::AwaitingConfirm
+            )
+        {
+            0.0
+        } else {
+            (self.loaded.min(self.total) as f64) / (self.total as f64)
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 #[derive(PartialEq)]
+pub(super) enum UploadCommand {
+    Confirm(bool),
+    Skip,
+    Retry,
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) struct UploadHandle {
+    cancel: Rc<dyn Fn()>,
+    #[allow(dead_code)]
+    pub(super) keep_alive: Rc<dyn std::any::Any>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl UploadHandle {
+    pub(super) fn new(
+        cancel: impl Fn() + 'static,
+        keep_alive: impl std::any::Any + 'static,
+    ) -> Self {
+        Self {
+            cancel: Rc::new(cancel),
+            keep_alive: Rc::new(keep_alive),
+        }
+    }
+
+    pub(super) fn cancel(&self) {
+        (self.cancel)();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) struct UploadDialog {
+    pub(super) progress: Signal<Option<UploadState>>,
+    pub(super) message: Signal<Option<String>>,
+    pub(super) handle: Rc<RefCell<Option<UploadHandle>>>,
+    pub(super) commands: mpsc::UnboundedSender<UploadCommand>,
+}
+
+impl PartialEq for Action {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ancestors(a, x), Self::Ancestors(b, y)) => a == b && x == y,
+            (Self::Mkdir(a), Self::Mkdir(b))
+            | (Self::NewFile(a), Self::NewFile(b))
+            | (Self::Rename(a), Self::Rename(b))
+            | (Self::Extract(a), Self::Extract(b)) => a == b,
+            (Self::Chmod(a, x), Self::Chmod(b, y)) => a == b && x == y,
+            (
+                Self::Transfer {
+                    sources: sa,
+                    dest: da,
+                    moving: ma,
+                },
+                Self::Transfer {
+                    sources: sb,
+                    dest: db,
+                    moving: mb,
+                },
+            ) => sa == sb && da == db && ma == mb,
+            (Self::Quarantine(a), Self::Quarantine(b)) => a == b,
+            (Self::Delete(a), Self::Delete(b)) => a == b,
+            #[cfg(target_arch = "wasm32")]
+            (Self::Upload(a), Self::Upload(b)) => Rc::ptr_eq(&a.handle, &b.handle),
+            _ => false,
+        }
+    }
+}
+
 pub(super) enum Action {
     Ancestors(usize, Vec<String>),
     Mkdir(String),
@@ -16,6 +191,8 @@ pub(super) enum Action {
     },
     Quarantine(cleanup::Operation),
     Delete(Vec<Value>),
+    #[cfg(target_arch = "wasm32")]
+    Upload(UploadDialog),
     Extract(String),
 }
 
@@ -30,7 +207,9 @@ impl Action {
             Self::Transfer { moving: true, .. } => nsh_core::t!("files_ui.move"),
             Self::Transfer { .. } => nsh_core::t!("files_ui.copy"),
             Self::Quarantine(op) => op.title(),
-            Self::Delete(_) => nsh_core::t!("files_ui.delete_confirm"),
+            Self::Delete(_) => "移入回收站".into(),
+            #[cfg(target_arch = "wasm32")]
+            Self::Upload(_) => nsh_core::t!("files_ui.upload"),
             Self::Extract(_) => nsh_core::t!("files_ui.extract"),
         }
     }
@@ -186,7 +365,7 @@ fn selection_menu(state: &Files, p: Pane) -> impl IntoElement {
                     .into_element(),
             );
             items.push(selection_menu_item(
-                nsh_core::t!("files_ui.delete"),
+                "移入回收站".into(),
                 true,
                 act(|st, e| {
                     plan(st.clone(), vec![e.path.clone()]);
@@ -523,7 +702,7 @@ pub(super) fn batch_bar(state: Files) -> impl IntoElement {
                 ))
                 .child(
                     button_danger_outline(
-                        nsh_core::t!("files_ui.batch_delete"),
+                        "移入回收站",
                         move || busy.get(),
                         move || {
                             let paths = delete_state.current().marked.get_untracked();
@@ -571,28 +750,196 @@ pub(super) fn start_upload(state: Files) {
         if !state.start() {
             return;
         }
-        let total = files.len();
+        let (commands, mut rx) = mpsc::unbounded::<UploadCommand>();
+        let progress: Signal<Option<UploadState>> = signal(None);
+        let message: Signal<Option<String>> = signal(None);
+        let handle: Rc<RefCell<Option<UploadHandle>>> = Rc::new(RefCell::new(None));
+        state.action.set(Some(Rc::new(Action::Upload(UploadDialog {
+            progress,
+            message,
+            handle: Rc::clone(&handle),
+            commands,
+        }))));
+
+        let count = files.len();
         let mut success = 0usize;
         let mut failures = Vec::new();
         for (idx, file) in files.iter().enumerate() {
-            state.upload_progress.set(Some((idx + 1, total)));
             let name = file.name();
             let dest = child_path(&dir, &name);
-            match browser::upload_file(&dest, file).await {
-                Ok(()) => success += 1,
-                Err(err) => failures.push(nsh_core::t!(
-                    "files_ui.upload_failed",
-                    name = name,
-                    detail = err
-                )),
+            state.upload_progress.set(Some((idx + 1, count)));
+            let mut st = UploadState::new(file.size());
+            progress.set(Some(st.clone()));
+            message.set(Some(format!("{name} · 0 / {}", fmt_bytes(file.size()))));
+
+            let initial = match browser::stat_target(&dest).await {
+                Ok(target) => target,
+                Err(e) => {
+                    progress.set(Some(st.apply(UploadEvent::Failed)));
+                    failures.push(nsh_core::t!(
+                        "files_ui.upload_failed",
+                        name = name,
+                        detail = e
+                    ));
+                    continue;
+                }
+            };
+            let mut confirmed_target = None;
+            if let Some(existing) = initial {
+                st = st.apply(UploadEvent::TargetFound);
+                progress.set(Some(st.clone()));
+                message.set(Some(format!(
+                    "{name} 已存在（{}），是否覆盖？",
+                    fmt_bytes(existing.size)
+                )));
+                match rx.recv().await {
+                    Ok(UploadCommand::Confirm(true)) => {
+                        // 确认后目标可能已变化，必须重新核对再发送覆盖参数。
+                        match browser::stat_target(&dest).await {
+                            Ok(Some(current)) if current == existing => {
+                                confirmed_target = Some(existing);
+                                st = st.apply(UploadEvent::Confirm(true));
+                                progress.set(Some(st.clone()));
+                            }
+                            _ => {
+                                st = st.apply(UploadEvent::Failed);
+                                progress.set(Some(st.clone()));
+                                message.set(Some(format!("{name}：目标已变化，未覆盖")));
+                                failures.push(nsh_core::t!(
+                                    "files_ui.upload_failed",
+                                    name = name,
+                                    detail = "目标已变化，未覆盖"
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {
+                        st = st.apply(UploadEvent::Confirm(false));
+                        progress.set(Some(st));
+                        failures.push(format!("{name}：已取消覆盖"));
+                        continue;
+                    }
+                }
+            } else {
+                st = st.apply(UploadEvent::NoTarget);
+                progress.set(Some(st.clone()));
+            }
+
+            let confirm_overwrite = confirmed_target.is_some();
+            loop {
+                let confirm_ok = match confirmed_target {
+                    Some(target) => match browser::stat_target(&dest).await {
+                        Ok(Some(current)) if current == target => true,
+                        _ => {
+                            failures.push(nsh_core::t!(
+                                "files_ui.upload_failed",
+                                name = name,
+                                detail = "目标已变化，未覆盖"
+                            ));
+                            break;
+                        }
+                    },
+                    None => true,
+                };
+                if !confirm_ok {
+                    break;
+                }
+                let p = progress;
+                let msg = message;
+                let label = name.clone();
+                let bytes = file.size();
+                let started = browser::start_upload_bytes(
+                    &dest,
+                    file,
+                    confirm_overwrite,
+                    move |loaded, total| {
+                        p.update(|cur| {
+                            let base = cur.clone().unwrap_or_else(|| UploadState::new(bytes));
+                            *cur = Some(base.apply(UploadEvent::Bytes(loaded)));
+                        });
+                        msg.set(Some(format!(
+                            "{label} · {} / {}",
+                            fmt_bytes(loaded),
+                            fmt_bytes(total)
+                        )));
+                    },
+                );
+                let (active, done) = match started {
+                    Ok(started) => started,
+                    Err(err) => {
+                        if let Some(current) = progress.with(|s| s.clone()) {
+                            st = current;
+                        }
+                        progress.set(Some(st.apply(UploadEvent::Failed)));
+                        failures.push(nsh_core::t!(
+                            "files_ui.upload_failed",
+                            name = name,
+                            detail = err.message
+                        ));
+                        break;
+                    }
+                };
+                *handle.borrow_mut() = Some(active);
+                let outcome = done.await;
+                *handle.borrow_mut() = None;
+                match outcome {
+                    Ok(Ok(())) => {
+                        success += 1;
+                        progress.set(Some(st.apply(UploadEvent::Succeeded)));
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(current) = progress.with(|s| s.clone()) {
+                            st = current;
+                        }
+                        let detail = if err.cancelled {
+                            "已取消上传，原文件未改动"
+                        } else {
+                            "上传失败，原文件未改动"
+                        };
+                        st = st.apply(if err.cancelled {
+                            UploadEvent::Cancelled
+                        } else {
+                            UploadEvent::Failed
+                        });
+                        progress.set(Some(st.clone()));
+                        message.set(Some(format!("{name}：{detail}（{}）", err.message)));
+                        match rx.recv().await {
+                            Ok(UploadCommand::Retry) => {
+                                st = st.apply(UploadEvent::Retry);
+                                progress.set(Some(st.clone()));
+                            }
+                            _ => {
+                                failures.push(nsh_core::t!(
+                                    "files_ui.upload_failed",
+                                    name = name.clone(),
+                                    detail = err.message.clone()
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        failures.push(nsh_core::t!(
+                            "files_ui.upload_failed",
+                            name = name,
+                            detail = "上传中断"
+                        ));
+                        break;
+                    }
+                }
             }
         }
+        progress.set(None);
+        message.set(None);
+        state.action.set(None);
         state.upload_progress.set(None);
         state.busy.set(false);
-        if success == total {
+        if failures.is_empty() && success == count {
             state.notice.set(Some((
                 Tone::Success,
-                nsh_core::t!("files_ui.upload_done", count = total),
+                nsh_core::t!("files_ui.upload_done", count = count),
             )));
         } else {
             state.error(failures.join("\n"));
@@ -909,7 +1256,7 @@ pub(super) fn transfer_to(
     if confirm || moving {
         state.action.set(Some(action));
     } else {
-        execute(state.clone(), action, String::new(), None);
+        execute(state.clone(), action, String::new(), None, false);
     }
 }
 
@@ -965,6 +1312,7 @@ fn execute(
     action: Rc<Action>,
     input: String,
     modal_error: Option<Signal<Option<String>>>,
+    permanent: bool,
 ) {
     if !valid_input(&action, &input) {
         return;
@@ -990,10 +1338,12 @@ fn execute(
         ),
         Action::Delete(items) => (
             "delete",
-            json!({"items":items, "confirm":true, "recursive":true}),
+            json!({"items":items, "confirm":true, "recursive":true, "permanent":permanent}),
         ),
         Action::Extract(path) => ("extract", json!({"path": path, "confirm": true})),
         Action::Ancestors(..) | Action::Quarantine(_) => return,
+        #[cfg(target_arch = "wasm32")]
+        Action::Upload(_) => return,
     };
     if !state.start() {
         return;
@@ -1032,9 +1382,14 @@ fn execute(
                     });
                     state.scan.invalidate();
                 }
+                let label = if permanent {
+                    "永久删除".into()
+                } else {
+                    action.title()
+                };
                 state.notice.set(Some((
                     Tone::Success,
-                    nsh_core::t!("files_ui.completed", action = action.title()),
+                    nsh_core::t!("files_ui.completed", action = label),
                 )));
             }
             Err(e) => match modal_error {
@@ -1124,6 +1479,121 @@ fn confirmation(state: Files, action: Rc<Action>) -> impl IntoElement {
                     .footer(row().child(button_secondary(nsh_core::t!("files_ui.close"), dismiss))),
             );
         }
+        #[cfg(target_arch = "wasm32")]
+        Action::Upload(dlg) => {
+            let bar = dlg.progress;
+            let msg = dlg.message;
+            let cmds = dlg.commands.clone();
+            let handle = Rc::clone(&dlg.handle);
+            let percent = move || {
+                bar.with(|s| (s.as_ref().map_or(0.0, UploadState::fraction) * 100.0).round())
+            };
+            let body = body
+                .child(hint(move || msg.with(|m| m.clone().unwrap_or_default())))
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(move || theme().border)
+                        .child(
+                            view()
+                                .h_full()
+                                .rounded_full()
+                                .bg(move || theme().primary)
+                                .w(move || px(percent() as f32)),
+                        ),
+                )
+                .child(hint(move || {
+                    bar.with(|s| match s {
+                        Some(v) => format!(
+                            "{}% · {} / {}",
+                            (v.fraction() * 100.0).round() as u32,
+                            fmt_bytes(v.loaded),
+                            fmt_bytes(v.total)
+                        ),
+                        None => String::new(),
+                    })
+                }));
+            let primary_cmds = cmds.clone();
+            let secondary_cmds = cmds.clone();
+            let cancel_handle = Rc::clone(&handle);
+            let primary = Rc::new(move || {
+                let phase = bar.with(|s| s.as_ref().map(|v| v.phase));
+                match phase {
+                    Some(UploadPhase::AwaitingConfirm) => {
+                        let _ = primary_cmds.unbounded_send(UploadCommand::Confirm(true));
+                    }
+                    Some(UploadPhase::Cancelled | UploadPhase::Failed) => {
+                        let _ = primary_cmds.unbounded_send(UploadCommand::Retry);
+                    }
+                    _ => {}
+                }
+            });
+            let secondary = move || {
+                let phase = bar.with(|s| s.as_ref().map(|v| v.phase));
+                match phase {
+                    Some(UploadPhase::Uploading) => {
+                        if let Some(h) = cancel_handle.borrow().as_ref() {
+                            h.cancel();
+                        }
+                    }
+                    Some(UploadPhase::AwaitingConfirm) => {
+                        let _ = secondary_cmds.unbounded_send(UploadCommand::Confirm(false));
+                    }
+                    _ => {
+                        let _ = secondary_cmds.unbounded_send(UploadCommand::Skip);
+                    }
+                }
+            };
+            let footer = row()
+                .w_full()
+                .flex_wrap()
+                .justify_end()
+                .child(button_secondary_state(
+                    move || match bar.with(|s| s.as_ref().map(|v| v.phase)) {
+                        Some(UploadPhase::Uploading) => "取消上传".to_owned(),
+                        Some(UploadPhase::AwaitingConfirm) => "不覆盖".to_owned(),
+                        _ => "跳过".to_owned(),
+                    },
+                    || false,
+                    secondary,
+                ))
+                .child(when(
+                    move || {
+                        bar.with(|s| {
+                            s.as_ref().is_some_and(|v| {
+                                matches!(
+                                    v.phase,
+                                    UploadPhase::AwaitingConfirm
+                                        | UploadPhase::Cancelled
+                                        | UploadPhase::Failed
+                                )
+                            })
+                        })
+                    },
+                    move || {
+                        let p = primary.clone();
+                        button_primary_state(
+                            move || {
+                                if bar.with(|s| {
+                                    s.as_ref()
+                                        .is_some_and(|v| v.phase == UploadPhase::AwaitingConfirm)
+                                }) {
+                                    "覆盖".to_owned()
+                                } else {
+                                    "重试".to_owned()
+                                }
+                            },
+                            || false,
+                            move || p.as_ref()(),
+                        )
+                    },
+                ));
+            return modal_frame(
+                ModalFrame::new(action.title(), 540.0, on_close, body).footer(footer),
+            );
+        }
         Action::NewFile(path) => {
             let check = action.clone();
             let submit_state = state.clone();
@@ -1141,6 +1611,7 @@ fn confirmation(state: Files, action: Rc<Action>) -> impl IntoElement {
                             submit_action.clone(),
                             input.get_untracked(),
                             Some(modal_error),
+                            false,
                         );
                     }),
                 )
@@ -1201,9 +1672,10 @@ fn confirmation(state: Files, action: Rc<Action>) -> impl IntoElement {
                 .filter_map(|i| i["size"].as_u64())
                 .fold(0, u64::saturating_add);
             body = body
-                .child(inline_alert(nsh_core::t!("files_ui.warning"), || {
-                    Tone::Danger
-                }))
+                .child(inline_alert(
+                    "将移入回收站；可在隔离区恢复，或在那里执行永久清理。",
+                    || Tone::Warning,
+                ))
                 .child(hint(nsh_core::t!(
                     "files_ui.plan_total",
                     count = items.len(),
@@ -1214,6 +1686,9 @@ fn confirmation(state: Files, action: Rc<Action>) -> impl IntoElement {
                         .iter()
                         .filter_map(|i| i["path"].as_str().map(str::to_owned))
                         .collect(),
+                ))
+                .child(hint(
+                    "如需立即销毁且不可恢复，请使用“永久删除”（需再次确认）。",
                 ));
         }
         Action::Extract(path) => {
@@ -1234,10 +1709,14 @@ fn confirmation(state: Files, action: Rc<Action>) -> impl IntoElement {
             (nsh_core::t!("dlginfra_badge_warning"), Tone::Warning)
         }
         Action::Transfer { .. } => (nsh_core::t!("dlginfra_badge_edit"), Tone::Info),
-        Action::Quarantine(cleanup::Operation::Purge(..)) | Action::Delete(_) => {
+        Action::Quarantine(cleanup::Operation::Purge(..)) => {
             (nsh_core::t!("chrome2_command_danger"), Tone::Danger)
         }
-        Action::Quarantine(_) => (nsh_core::t!("dlginfra_badge_warning"), Tone::Warning),
+        Action::Delete(_) | Action::Quarantine(_) => {
+            (nsh_core::t!("dlginfra_badge_warning"), Tone::Warning)
+        }
+        #[cfg(target_arch = "wasm32")]
+        Action::Upload(_) => (nsh_core::t!("files_ui.upload"), Tone::Info),
         Action::Ancestors(..) => (nsh_core::t!("dlginfra_badge_config"), Tone::Info),
     };
 
@@ -1265,6 +1744,23 @@ fn confirmation(state: Files, action: Rc<Action>) -> impl IntoElement {
                 confirm.clone(),
                 input.get_untracked(),
                 Some(modal_error),
+                false,
+            );
+        }
+    };
+    let submit_permanent = {
+        let confirm = action.clone();
+        let submit_state = state.clone();
+        move || {
+            if stale_plan() {
+                return;
+            }
+            execute(
+                submit_state.clone(),
+                confirm.clone(),
+                String::new(),
+                Some(modal_error),
+                true,
             );
         }
     };
@@ -1279,6 +1775,12 @@ fn confirmation(state: Files, action: Rc<Action>) -> impl IntoElement {
             move || !stale_plan(),
             move || danger_confirm_button(label.clone(), busy, submit.clone()),
         ));
+        if matches!(&*action, Action::Delete(_)) {
+            buttons = buttons.child(when(
+                move || !stale_plan(),
+                move || danger_confirm_button("永久删除", busy, submit_permanent.clone()),
+            ));
+        }
     } else {
         let invalid = computed(move || input.with(|s| !valid_input(&action, s)));
         buttons = buttons.child(button_primary_state(
@@ -1306,4 +1808,64 @@ fn confirmation(state: Files, action: Rc<Action>) -> impl IntoElement {
 pub(super) fn dialogs(state: Files) -> impl IntoElement {
     let action = state.action;
     dynamic(move || action.get().map(|a| confirmation(state.clone(), a)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_state_machine_preserves_bytes_cancel_and_retry() {
+        let start = UploadState::new(1000);
+        assert_eq!(start.phase, UploadPhase::Checking);
+        // No progress may be reported before the transfer starts.
+        assert_eq!(start.apply(UploadEvent::Bytes(400)), start);
+        assert_eq!(start.fraction(), 0.0);
+
+        let awaiting = start.apply(UploadEvent::TargetFound);
+        assert_eq!(awaiting.phase, UploadPhase::AwaitingConfirm);
+        assert_eq!(
+            awaiting.apply(UploadEvent::Confirm(false)).phase,
+            UploadPhase::Cancelled
+        );
+        assert_eq!(awaiting.apply(UploadEvent::Succeeded), awaiting);
+
+        let uploading = awaiting.apply(UploadEvent::Confirm(true));
+        assert_eq!(uploading.phase, UploadPhase::Uploading);
+        let progressed = uploading
+            .apply(UploadEvent::Bytes(400))
+            .apply(UploadEvent::Bytes(250));
+        assert_eq!(progressed.loaded, 400);
+        assert_eq!(progressed.fraction(), 0.4);
+        let clamped = progressed.apply(UploadEvent::Bytes(1200));
+        assert_eq!(clamped.loaded, 1000);
+        assert_ne!(clamped.phase, UploadPhase::Succeeded);
+
+        // Cancellation preserves the last real byte count and never commits.
+        let cancelled = progressed.apply(UploadEvent::Cancelled);
+        assert_eq!(cancelled.phase, UploadPhase::Cancelled);
+        assert_eq!(cancelled.loaded, 400);
+        assert_eq!(cancelled.apply(UploadEvent::Succeeded), cancelled);
+        assert_eq!(cancelled.apply(UploadEvent::Bytes(900)), cancelled);
+
+        // Failure preserves bytes and can also be retried.
+        let failed = progressed.apply(UploadEvent::Failed);
+        assert_eq!(failed.phase, UploadPhase::Failed);
+        assert_eq!(failed.loaded, 400);
+        assert_eq!(failed.apply(UploadEvent::Succeeded), failed);
+
+        // Retry restarts from zero bytes and can reach a real success.
+        let retry = failed.apply(UploadEvent::Retry);
+        assert_eq!(retry.phase, UploadPhase::Checking);
+        assert_eq!(retry.loaded, 0);
+        let retry_cancelled = cancelled.apply(UploadEvent::Retry);
+        assert_eq!(retry_cancelled.phase, UploadPhase::Checking);
+        let done = retry
+            .apply(UploadEvent::NoTarget)
+            .apply(UploadEvent::Bytes(1000))
+            .apply(UploadEvent::Succeeded);
+        assert_eq!(done.phase, UploadPhase::Succeeded);
+        assert_eq!(done.loaded, 1000);
+        assert_eq!(done.fraction(), 1.0);
+    }
 }

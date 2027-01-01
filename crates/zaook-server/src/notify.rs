@@ -587,6 +587,39 @@ pub fn compose(
     }
 }
 
+/// Shared outbound entry for alert rules and unified notify channels.
+/// `extra` adds structured fields to JSON webhook payloads while keeping one
+/// provider-specific composition/transport path for every HTTP channel.
+pub fn compose_with_extra(
+    channel: &Channel,
+    event: &str,
+    message: &Message,
+    alert: Option<&AlertEvent>,
+    extra: Option<&Value>,
+) -> Outgoing {
+    let mut out = compose(channel, event, message, alert);
+    if channel.kind == ChannelKind::Webhook
+        && let Some(fields) = extra.and_then(Value::as_object)
+        && let Ok(Value::Object(mut payload)) = serde_json::from_str::<Value>(&out.body)
+    {
+        for (key, value) in fields {
+            payload.insert(key.clone(), value.clone());
+        }
+        out.body = serde_json::to_string(&payload).unwrap_or(out.body);
+    }
+    out
+}
+
+pub fn deliver_with_extra(
+    channel: &Channel,
+    event: &str,
+    message: &Message,
+    extra: Option<&Value>,
+) -> Result<(), String> {
+    let out = compose_with_extra(channel, event, message, None, extra);
+    send(&notification_agent(REQUEST_TIMEOUT), channel.kind, &out)
+}
+
 fn request_error(error: ureq::Error) -> String {
     // Transport errors may contain request URLs, including credentials.
     match error {

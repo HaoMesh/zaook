@@ -1,6 +1,6 @@
 use super::{
     AppError, Path, ScanResult, StatusCode, TreeNode, bad, error, lock_unpoisoned,
-    vault::{Bin, Original, Stamp, Vault},
+    vault::{Bin, NAME, Original, Stamp, Vault},
 };
 use crate::{
     api::{ApiResponse, AppState, json_body},
@@ -18,11 +18,44 @@ use axum::{
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 const DAY: i64 = 86400;
 const BATCH: usize = 500;
 const MAX_ACTIVE: usize = 1000;
+const DEFAULT_RECYCLE_DAYS: i64 = 30;
+pub(crate) const RECYCLE_SUFFIX: &str = ".recycle.json";
+
+// One process-wide gate for all quarantine and recycle operations. File
+// deletions are synchronous (`spawn_blocking`), so they cannot share the
+// per-request `Access` that holds `Vault::gate`.
+static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static STATE: RwLock<Option<AppState>> = RwLock::new(None);
+
+fn set_state(state: Option<AppState>) {
+    *STATE.write().unwrap_or_else(|e| e.into_inner()) = state;
+}
+
+fn state() -> Option<AppState> {
+    STATE.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(test)]
+pub(crate) fn set_recycle_state(state: Option<AppState>) {
+    set_state(state);
+}
+
+pub(crate) fn recycle_enabled() -> bool {
+    state().is_some_and(|s| s.modules.is_enabled("files"))
+}
 
 pub(crate) fn quarantine_routes() -> Router<AppState> {
     Router::new()
@@ -36,13 +69,38 @@ pub(crate) fn quarantine_routes() -> Router<AppState> {
 type Body<T> = Result<Json<T>, JsonRejection>;
 type Response<T> = Result<Json<ApiResponse<T>>, AppError>;
 
-fn vault(access: &Access) -> Result<Arc<Vault>, AppError> {
-    access
-        .state
+fn state_vault(state: &AppState) -> Result<Arc<Vault>, AppError> {
+    state
         .diskscan
         .vault
         .clone()
         .ok_or_else(|| AppError::Internal("quarantine not configured".into()))
+}
+
+fn vault(access: &Access) -> Result<Arc<Vault>, AppError> {
+    state_vault(&access.state)
+}
+
+// Matches Vault::register's data_dir resolution so the sidecar directory is
+// always the same `.zaook-quarantine` that Vault::open pins.
+fn recycle_dir(state: &AppState) -> Result<PathBuf, AppError> {
+    let data_dir = state
+        .config
+        .storage
+        .db_path
+        .parent()
+        .unwrap_or(super::Path::new("."));
+    let absolute = if data_dir.as_os_str().is_empty() {
+        std::env::current_dir()?
+    } else {
+        std::path::absolute(data_dir)?
+    };
+    let data = match fs::canonicalize(&absolute) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => absolute,
+        Err(e) => return Err(e.into()),
+    };
+    Ok(data.join(NAME))
 }
 
 fn conflict(message: &'static str) -> AppError {
@@ -105,8 +163,7 @@ async fn retention(access: Access, payload: Body<Policy>) -> Response<Value> {
     if body.days > 365 {
         return Err(bad("bad_request"));
     }
-    let root = vault(&access)?;
-    let _guard = root.gate.lock().await;
+    let _guard = GATE.lock().await;
     let owner = access.user_id;
     let result = access.state.db.with_conn(move |c| {
         let tx = c.unchecked_transaction()?;
@@ -263,7 +320,7 @@ async fn plan(access: Access, payload: Body<PlanRequest>) -> Response<Plan> {
     }))
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Entry {
     id: String,
     original: String,
@@ -307,13 +364,22 @@ struct Inventory {
 async fn list(access: Access) -> Response<Inventory> {
     let owner = access.user_id;
     let db = &access.state.db;
-    let entries = db.with_conn(move |c| {
+    let mut entries = db.with_conn(move |c| {
         let mut stmt = c.prepare(&format!("SELECT {COLUMNS} FROM disk_quarantine
              WHERE user_id=?1 AND (status NOT IN ('purged','expired','restored') OR id IN (
                  SELECT id FROM disk_quarantine WHERE user_id=?1 AND status IN ('purged','expired','restored')
                  ORDER BY updated_at DESC,rowid DESC LIMIT 20)) ORDER BY updated_at DESC,rowid DESC"))?;
         Ok(stmt.query_map([owner],row)?.collect::<rusqlite::Result<Vec<_>>>()?)
     }).await?;
+    // Plain file deletions use sidecar manifests in the same vault; expose
+    // them through the existing quarantine inventory and restore/purge routes.
+    let st = access.state.clone();
+    entries.extend(
+        blocking(move || recycle_entries(&st))
+            .await?
+            .into_iter()
+            .map(|(_, item)| item),
+    );
     let items = if resource_scope::allowed_resource_ids(db, owner, &access.role, "files")
         .await?
         .is_none()
@@ -344,6 +410,266 @@ async fn list(access: Access) -> Response<Inventory> {
             items,
         },
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Recycle bin for plain file deletions. Uses the same Vault/Bin paths, Stamp
+// identity and expiry worker as scan-based quarantine. Sidecar manifests are
+// created exclusively before rename, so no existing quarantined item is ever
+// overwritten, and unfinished moves remain visible for recovery.
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RecycleMeta {
+    pub(crate) id: String,
+    pub(crate) original: String,
+    pub(crate) size: u64,
+    pub(crate) created_at: i64,
+    pub(crate) expires_at: Option<i64>,
+    pub(crate) stamp: String,
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn recycle_meta_path(dir: &super::Path, id: &str) -> Result<PathBuf, AppError> {
+    if !valid_id(id) {
+        return Err(bad("invalid_path"));
+    }
+    Ok(dir.join(format!("{id}{RECYCLE_SUFFIX}")))
+}
+
+fn create_manifest(path: &super::Path, bytes: &[u8]) -> Result<(), AppError> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                conflict("回收站中已存在该隔离项，未覆盖。")
+            } else {
+                tracing::error!(error = %e, "recycle manifest failed");
+                AppError::api(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "file_io_error",
+                    rust_i18n::t!("files.file_io_error").to_string(),
+                )
+            }
+        })?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn recycle_entry(dir: &super::Path, id: &str) -> Result<Option<(RecycleMeta, Entry)>, AppError> {
+    let path = recycle_meta_path(dir, id)?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(AppError::from(e)),
+    };
+    let meta: RecycleMeta = serde_json::from_slice(&bytes)
+        .map_err(|_| AppError::Internal("corrupt recycle manifest".into()))?;
+    let entry = Entry {
+        id: meta.id.clone(),
+        original: meta.original.clone(),
+        allocated: i64::try_from(meta.size).map_err(|_| conflict("隔离对象大小超出存储范围"))?,
+        created_at: meta.created_at,
+        expires_at: meta.expires_at,
+        status: "stored".into(),
+        updated_at: meta.created_at,
+        before_bytes: None,
+        after_bytes: None,
+        error: None,
+        stamp: meta.stamp.clone(),
+    };
+    Ok(Some((meta, entry)))
+}
+
+fn recycle_entries_in(dir: &super::Path) -> Result<Vec<(RecycleMeta, Entry)>, AppError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(AppError::from(e)),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(id) = name.strip_suffix(RECYCLE_SUFFIX) else {
+            continue;
+        };
+        if !valid_id(id) {
+            continue;
+        }
+        if let Some(item) = recycle_entry(dir, id)? {
+            out.push(item);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.1.created_at
+            .cmp(&a.1.created_at)
+            .then_with(|| b.0.id.cmp(&a.0.id))
+    });
+    Ok(out)
+}
+
+fn recycle_entries(state: &AppState) -> Result<Vec<(RecycleMeta, Entry)>, AppError> {
+    recycle_entries_in(&recycle_dir(state)?)
+}
+
+pub(crate) fn recycle_put(raw: &str) -> Result<String, AppError> {
+    let id = random_hex(16);
+    recycle_put_as(&id, raw)?;
+    Ok(id)
+}
+
+pub(crate) fn recycle_put_as(id: &str, raw: &str) -> Result<(), AppError> {
+    if !valid_id(id) {
+        return Err(bad("invalid_path"));
+    }
+    let _guard = GATE.blocking_lock();
+    let state = state().ok_or_else(|| AppError::Internal("quarantine not configured".into()))?;
+    let root = state_vault(&state)?;
+    root.check_original(raw)?;
+    let dir = recycle_dir(&state)?;
+    let bin = root.open(true)?;
+    let original = Original::open(raw)?;
+    let stamp = original.stamp()?;
+    let meta_path = recycle_meta_path(&dir, id)?;
+    if bin.exists(id)? || meta_path.exists() {
+        return Err(conflict("回收站中已存在该隔离项，未覆盖。"));
+    }
+    let existing = recycle_entries_in(&dir)?;
+    if existing.len() >= MAX_ACTIVE {
+        return Err(conflict("隔离区最多保留 1000 项，请先恢复或清除部分对象。"));
+    }
+    if existing.iter().any(|(meta, _)| meta.original == raw) {
+        return Err(conflict("该路径已在回收站中。"));
+    }
+    let at = now_unix();
+    let meta = RecycleMeta {
+        id: id.into(),
+        original: raw.into(),
+        size: stamp.size,
+        created_at: at,
+        expires_at: Some(at + DEFAULT_RECYCLE_DAYS * DAY),
+        stamp: encode(&stamp)?,
+    };
+    let bytes = serde_json::to_vec(&meta).map_err(|_| bad("invalid_path"))?;
+    create_manifest(&meta_path, &bytes)?;
+    let result = bin.preflight(&original, stamp).and_then(|_| {
+        let updated = bin.put(id, &original, stamp)?;
+        if !bin.exists(id)? {
+            return Err(conflict("隔离对象状态不一致，请检查清单。"));
+        }
+        let updated_meta = RecycleMeta {
+            stamp: encode(&updated)?,
+            ..meta
+        };
+        let updated_bytes = serde_json::to_vec(&updated_meta).map_err(|_| bad("invalid_path"))?;
+        fs::write(&meta_path, &updated_bytes).map_err(AppError::from)?;
+        Ok(())
+    });
+    if let Err(e) = result {
+        let _ = fs::remove_file(&meta_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn recycle_apply(id: &str, op: Op) -> Result<(), AppError> {
+    let _guard = GATE.blocking_lock();
+    let state = state().ok_or_else(|| AppError::Internal("quarantine not configured".into()))?;
+    let root = state_vault(&state)?;
+    let dir = recycle_dir(&state)?;
+    let Some((_, mut item)) = recycle_entry(&dir, id)? else {
+        return Err(error(StatusCode::NOT_FOUND, "file_not_found"));
+    };
+    let bin = root.open(false)?;
+    act(&bin, op, &mut item)?;
+    fs::remove_file(recycle_meta_path(&dir, id)?).map_err(AppError::from)?;
+    Ok(())
+}
+
+pub(crate) fn recycle_restore(id: &str) -> Result<(), AppError> {
+    recycle_apply(id, Op::Restore)
+}
+
+async fn recycle_apply_locked(
+    access: &Access,
+    root: &Arc<Vault>,
+    item: &Entry,
+    op: Op,
+) -> Result<(), AppError> {
+    let dir = recycle_dir(&access.state)?;
+    let id = item.id.clone();
+    let original = item.original.clone();
+    let mut item = Entry::clone(item);
+    let open = root.clone();
+    let result = blocking(move || Ok(act(&open.open(false)?, op, &mut item))).await?;
+    if result.is_ok() {
+        let path = recycle_meta_path(&dir, &id)?;
+        blocking(move || fs::remove_file(path).map_err(AppError::from)).await?;
+    }
+    access
+        .audit(
+            op.action(),
+            &original,
+            if result.is_ok() { "success" } else { "failure" },
+            json!({"id":id,"recycle":true}),
+        )
+        .await;
+    result
+}
+
+async fn recycle_sweep(state: &AppState) -> Result<(), AppError> {
+    let root = state_vault(state)?;
+    let _guard = GATE.lock().await;
+    let dir = recycle_dir(state)?;
+    let db = state.db.clone();
+    let policy = db
+        .with_conn(move |c| {
+            Ok(
+                c.query_row("SELECT MAX(days) FROM disk_retention", [], |r| {
+                    r.get::<_, Option<i64>>(0)
+                })
+                .optional()?
+                .flatten(),
+            )
+        })
+        .await?;
+    let effective_days = policy.unwrap_or(DEFAULT_RECYCLE_DAYS);
+    let now = now_unix();
+    blocking(move || {
+        let items = recycle_entries_in(&dir)?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        let bin = root.open(false)?;
+        for (meta, mut item) in items {
+            let Some(expires) = (effective_days > 0).then(|| {
+                meta.created_at
+                    .saturating_add(effective_days.saturating_mul(DAY))
+            }) else {
+                continue;
+            };
+            if expires > now || expires < meta.created_at.saturating_add(DAY) {
+                continue;
+            }
+            match act(&bin, Op::Expire, &mut item) {
+                Ok(()) => {
+                    let _ = fs::remove_file(recycle_meta_path(&dir, &meta.id)?);
+                }
+                Err(e) => tracing::warn!(id = %meta.id, code = e.code(), "回收站过期清理未完成"),
+            }
+        }
+        Ok(())
+    })
+    .await
 }
 
 // A committed intent always precedes rename/unlink. Unfinished operations are
@@ -479,7 +805,7 @@ async fn perform(access: &Access, bin: Arc<Bin>, mut item: Entry, op: Op) -> Res
 
 async fn put_batch(access: Access, body: Store) -> Result<(), AppError> {
     let root = vault(&access)?;
-    let _guard = root.gate.lock().await;
+    let _guard = GATE.lock().await;
     let sizes = selection(
         &access,
         &body.scan_id,
@@ -565,7 +891,7 @@ async fn purge(access: Access, payload: Body<Target>) -> Response<Value> {
 
 async fn change(access: Access, id: String, op: Op) -> Result<(), AppError> {
     let root = vault(&access)?;
-    let _guard = root.gate.lock().await;
+    let _guard = GATE.lock().await;
     change_locked(&access, &root, id, op).await
 }
 
@@ -577,7 +903,26 @@ async fn change_locked(
 ) -> Result<(), AppError> {
     let db = &access.state.db;
     let owner = access.user_id;
-    let item = db.with_conn(move |c| Ok(c.query_row(&format!("SELECT {COLUMNS} FROM disk_quarantine WHERE user_id=?1 AND id=?2 AND status NOT IN ('restored','purged','expired')"),params![owner,id],row).optional()?)).await?.ok_or_else(|| error(StatusCode::NOT_FOUND,"file_not_found"))?;
+    let lookup = id.clone();
+    let stored = db.with_conn(move |c| Ok(c.query_row(&format!("SELECT {COLUMNS} FROM disk_quarantine WHERE user_id=?1 AND id=?2 AND status NOT IN ('restored','purged','expired')"),params![owner,lookup],row).optional()?)).await?;
+    let (item, recycled) = match stored {
+        Some(item) => (item, false),
+        None => {
+            let st = access.state.clone();
+            let entry = blocking(move || {
+                recycle_entries(&st)
+                    .map(|items| items.into_iter().find(|(m, _)| m.id == id).map(|(_, e)| e))
+            })
+            .await?
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "file_not_found"))?;
+            (entry, true)
+        }
+    };
+    if recycled {
+        root.check_original(&item.original)?;
+        authorize(access, &item.original).await?;
+        return recycle_apply_locked(access, root, &item, op).await;
+    }
     if matches!(op, Op::Expire)
         && (item.status != "stored"
             || item
@@ -639,6 +984,7 @@ async fn sweep(state: &AppState) -> Result<(), AppError> {
             Ok(query.query_map(params![cursor,now], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
         }).await?;
         if batch.is_empty() {
+            recycle_sweep(state).await?;
             return Ok(());
         }
         for (rowid, owner, id) in batch {
@@ -649,7 +995,7 @@ async fn sweep(state: &AppState) -> Result<(), AppError> {
             let Some(root) = &state.diskscan.vault else {
                 return Err(AppError::Internal("quarantine not configured".into()));
             };
-            let _guard = root.gate.lock().await;
+            let _guard = GATE.lock().await;
             let access = user_access(state, owner).await?;
             if let Err(e) = change_locked(&access, root, id, Op::Expire).await {
                 tracing::warn!(owner, code = e.code(), "隔离区过期清理未完成");
@@ -663,6 +1009,12 @@ async fn sweep(state: &AppState) -> Result<(), AppError> {
 mod tests;
 
 pub(crate) fn spawn_retention(state: AppState) {
+    // In tests, synthetic AppState instances are created across many parallel
+    // cases; only the recycle fixture may publish the process-wide gate.
+    #[cfg(not(test))]
+    set_state(Some(state.clone()));
+    #[cfg(test)]
+    let _ = &state;
     tokio::spawn(async move {
         loop {
             if let Err(e) = sweep(&state).await {

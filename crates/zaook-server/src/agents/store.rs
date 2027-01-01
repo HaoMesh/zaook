@@ -968,6 +968,59 @@ pub async fn has_active_merge_for_base(db: &Db, base: &str) -> Result<bool, AppE
     db.with_conn(move |c| Ok(active_merge(c, &base)?)).await
 }
 
+/// 服务重启对账：释放残留活跃合并任务对目标分支的占用（claim），
+/// 标记为失败并保留门禁输出、重试批次与原错误作为审计证据，不自动重试写操作。
+/// 操作者核对后可经 `MergeQueue::retry` 决定是否重试。
+pub async fn reconcile_interrupted_merges(db: &crate::db::Db) {
+    const REASON: &str =
+        "服务重启导致合并结果未知，已中断并释放目标分支占用；请操作者核对后决定是否重试";
+    let result = db
+        .with_conn(|c| {
+            let tx =
+                rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+            let mut stmt = tx.prepare(
+                "SELECT m.id, m.status, m.error, r.base_branch, r.branch
+                 FROM merge_queue m JOIN rooms r ON r.id = m.room_id
+                 WHERE m.status IN ('queued','gating','awaiting_approval','merging')
+                 ORDER BY m.id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+            let ts = now();
+            for (id, status, error, base, branch) in rows {
+                let detail = format!(
+                    "{}（重启前状态：{status}，目标分支：{base}，来源分支：{branch}）",
+                    if error.is_empty() {
+                        REASON.to_owned()
+                    } else {
+                        format!("{error}；{REASON}")
+                    }
+                );
+                tx.execute(
+                    "UPDATE merge_queue SET status = 'failed', error = ?2, finished_at = ?3
+                     WHERE id = ?1",
+                    params![id, detail, ts],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await;
+    if let Err(err) = result {
+        tracing::warn!(%err, "interrupted merge reconciliation failed");
+    }
+}
+
 pub async fn update_merge_job(
     db: &Db,
     id: i64,
@@ -1499,5 +1552,66 @@ mod tests {
                 .unwrap();
             assert!(has_active_merge_for_base(&db, "main").await.unwrap());
         });
+    }
+
+    #[tokio::test]
+    async fn reconcile_interrupted_merges_releases_branch_claim_and_keeps_evidence() {
+        let db = temp_db("merge-reconcile");
+        let repo = create_repo(&db, &sample_repo("/repo")).await.unwrap();
+        let room = create_room(&db, &repo, &sample_room(), "feat/demo", "/room")
+            .await
+            .unwrap();
+        let member = create_member(&db, room.id, None, &sample_member("A", "agy"))
+            .await
+            .unwrap();
+        claim_lock(
+            &db,
+            room.id,
+            &ClaimLockInput {
+                member_id: member.id,
+                path_glob: "src/*.rs".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let job = create_merge_job(&db, room.id, repo.id, &room.branch, "queued")
+            .await
+            .unwrap();
+        update_merge_job(
+            &db,
+            job.id,
+            "gating",
+            Some("exit=1"),
+            Some("gate failed"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(has_active_merge_for_base(&db, "main").await.unwrap());
+
+        reconcile_interrupted_merges(&db).await;
+
+        let updated = get_merge_job(&db, job.id).await.unwrap().unwrap();
+        assert_eq!(updated.status, "failed");
+        assert!(updated.finished_at.is_some());
+        assert_eq!(updated.gate_output, "exit=1");
+        assert!(updated.error.contains("gate failed"));
+        assert!(updated.error.contains("服务重启"));
+        assert!(updated.error.contains("gating"));
+        assert!(!has_active_merge_for_base(&db, "main").await.unwrap());
+        assert_eq!(list_locks(&db, room.id).await.unwrap().len(), 1);
+
+        let next = create_merge_job(&db, room.id, repo.id, &room.branch, "awaiting_approval")
+            .await
+            .unwrap();
+        reconcile_interrupted_merges(&db).await;
+        assert_eq!(
+            get_merge_job(&db, job.id).await.unwrap().unwrap().error,
+            updated.error
+        );
+        assert_eq!(
+            get_merge_job(&db, next.id).await.unwrap().unwrap().status,
+            "failed"
+        );
     }
 }

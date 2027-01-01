@@ -216,6 +216,10 @@ struct Pane {
     out_buf: RefCell<Vec<u8>>,
     #[cfg(target_arch = "wasm32")]
     draining: Cell<bool>,
+    #[cfg(target_arch = "wasm32")]
+    closing: Cell<bool>,
+    #[cfg(target_arch = "wasm32")]
+    retries: Cell<u8>,
 }
 
 struct Tab {
@@ -352,6 +356,10 @@ impl Pane {
                 out_buf: RefCell::new(Vec::new()),
                 #[cfg(target_arch = "wasm32")]
                 draining: Cell::new(false),
+                #[cfg(target_arch = "wasm32")]
+                closing: Cell::new(false),
+                #[cfg(target_arch = "wasm32")]
+                retries: Cell::new(0),
             })
         })
         .1
@@ -380,7 +388,10 @@ impl Pane {
 
     fn retire(&self, state: &TerminalState, delete: bool) {
         #[cfg(target_arch = "wasm32")]
-        self.socket.take();
+        {
+            self.closing.set(true);
+            self.socket.take();
+        }
         if delete {
             state.delete(&self.session_id);
         }

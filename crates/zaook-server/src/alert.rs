@@ -4,11 +4,7 @@
 //! - 通知失败只记录到事件 detail，不阻塞指标采集。
 //! - SMTP 密码仅在服务端配置中使用，接口与审计均不回显。
 
-use std::{
-    io::{BufRead, BufReader, Write},
-    net::{TcpStream, ToSocketAddrs},
-    time::{Duration, Instant},
-};
+use std::time::Instant;
 
 use axum::{
     Json, Router,
@@ -16,7 +12,6 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use base64::Engine as _;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,8 +33,7 @@ const MAX_NAME_CHARS: usize = 64;
 const MAX_TEXT_CHARS: usize = 512;
 const MAX_URL_CHARS: usize = 2048;
 const MAX_RECIPIENTS: usize = 20;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-const SMTP_TIMEOUT: Duration = Duration::from_secs(8);
+const NOTIFY_CHANNEL_NAME_MAX: usize = 64;
 
 fn invalid(code: &'static str, message: impl Into<String>) -> AppError {
     AppError::api(StatusCode::BAD_REQUEST, code, message)
@@ -758,274 +752,149 @@ pub fn test_message() -> Message {
     }
 }
 
-fn base64_encode(data: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(data)
-}
-
-fn encode_header(text: &str) -> String {
-    if text.is_ascii() && !text.chars().any(char::is_control) {
-        text.to_string()
-    } else {
-        format!("=?UTF-8?B?{}?=", base64_encode(text.as_bytes()))
-    }
-}
-
-fn sanitize_error(text: &str, secret: &str) -> String {
-    let mut out = text.replace(['\r', '\n'], " ");
-    if !secret.is_empty() {
-        out = out.replace(secret, "***");
-    }
-    out.chars().take(160).collect()
-}
-
-fn read_smtp_reply(reader: &mut BufReader<TcpStream>) -> Result<(u16, String), String> {
-    let mut text = String::new();
-    let code = loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("SMTP 读取失败: {e}"))?;
-        if read == 0 {
-            return Err("SMTP 连接已关闭".to_string());
-        }
-        if line.len() > 4096 {
-            return Err("SMTP 响应过长".to_string());
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.len() < 3 {
-            return Err("SMTP 响应格式错误".to_string());
-        }
-        let code = trimmed[..3]
-            .parse::<u16>()
-            .map_err(|_| "SMTP 响应格式错误".to_string())?;
-        if text.len() < 2048 {
-            text.push_str(trimmed);
-            text.push('\n');
-        }
-        if trimmed.as_bytes().get(3) != Some(&b'-') {
-            break code;
-        }
-    };
-    Ok((code, text))
-}
-
-fn smtp_expect(
-    stream: &mut TcpStream,
-    reader: &mut BufReader<TcpStream>,
-    command: &str,
-    expected: &[u16],
-    secret: &str,
-) -> Result<(u16, String), String> {
-    if !command.is_empty() {
-        stream
-            .write_all(command.as_bytes())
-            .and_then(|_| stream.write_all(b"\r\n"))
-            .and_then(|_| stream.flush())
-            .map_err(|e| format!("SMTP 写入失败: {e}"))?;
-    }
-    let (code, text) = read_smtp_reply(reader)?;
-    if !expected.contains(&code) {
-        return Err(format!(
-            "SMTP 命令被拒绝（{code}）：{}",
-            sanitize_error(text.trim(), secret)
-        ));
-    }
-    Ok((code, text))
-}
-
-/// 最小 SMTP 客户端：明文连接，支持 AUTH LOGIN / AUTH PLAIN 与多收件人。
-fn send_smtp(config: &ChannelConfig, subject: &str, body: &str) -> Result<(), String> {
-    let host = config.host.trim();
+/// TLS selection for the shared `mailagg::smtp_client` transport.
+/// Credentialed SMTP is always wrapped (465) or upgraded via STARTTLS.
+fn smtp_tls_mode(config: &ChannelConfig) -> &'static str {
     let port = if config.port == 0 { 25 } else { config.port };
-    let address = format!("{host}:{port}");
-    let socket = address
-        .to_socket_addrs()
-        .map_err(|e| format!("SMTP 地址解析失败: {e}"))?
-        .next()
-        .ok_or_else(|| "SMTP 地址解析为空".to_string())?;
-    let stream = TcpStream::connect_timeout(&socket, SMTP_TIMEOUT)
-        .map_err(|e| format!("SMTP 连接失败: {e}"))?;
-    stream
-        .set_read_timeout(Some(SMTP_TIMEOUT))
-        .map_err(|e| format!("SMTP 超时设置失败: {e}"))?;
-    stream
-        .set_write_timeout(Some(SMTP_TIMEOUT))
-        .map_err(|e| format!("SMTP 超时设置失败: {e}"))?;
-    let mut stream = stream;
-    let read_stream = stream
-        .try_clone()
-        .map_err(|e| format!("SMTP 连接复制失败: {e}"))?;
-    let mut reader = BufReader::new(read_stream);
-    let secret = config.pass.as_str();
-
-    let (_, _) = smtp_expect(&mut stream, &mut reader, "", &[220], secret)?;
-    let (_, capabilities) =
-        smtp_expect(&mut stream, &mut reader, "EHLO zaook.local", &[250], secret)?;
-
-    if !config.user.is_empty() {
-        let caps = capabilities.to_ascii_uppercase();
-        if caps.contains("PLAIN") && !caps.contains("LOGIN") {
-            let token = base64_encode(format!("\0{}\0{}", config.user, config.pass).as_bytes());
-            smtp_expect(
-                &mut stream,
-                &mut reader,
-                &format!("AUTH PLAIN {token}"),
-                &[235],
-                secret,
-            )?;
-        } else {
-            smtp_expect(&mut stream, &mut reader, "AUTH LOGIN", &[334], secret)?;
-            smtp_expect(
-                &mut stream,
-                &mut reader,
-                &base64_encode(config.user.as_bytes()),
-                &[334],
-                secret,
-            )?;
-            smtp_expect(
-                &mut stream,
-                &mut reader,
-                &base64_encode(config.pass.as_bytes()),
-                &[235],
-                secret,
-            )?;
-        }
+    let has_auth = !config.user.trim().is_empty() || !config.pass.is_empty();
+    if port == 465 {
+        "tls"
+    } else if has_auth || port == 587 {
+        "starttls"
+    } else {
+        "none"
     }
-
-    smtp_expect(
-        &mut stream,
-        &mut reader,
-        &format!("MAIL FROM:<{}>", config.from),
-        &[250],
-        secret,
-    )?;
-    let mut accepted = 0usize;
-    for recipient in config
-        .to
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if smtp_expect(
-            &mut stream,
-            &mut reader,
-            &format!("RCPT TO:<{recipient}>"),
-            &[250, 251],
-            secret,
-        )
-        .is_ok()
-        {
-            accepted += 1;
-        }
-    }
-    if accepted == 0 {
-        return Err("SMTP 所有收件人均被拒绝".to_string());
-    }
-    smtp_expect(&mut stream, &mut reader, "DATA", &[354], secret)?;
-
-    let body_b64 = base64_encode(body.as_bytes());
-    let mut data = String::new();
-    data.push_str(&format!("From: <{}>\r\n", config.from));
-    data.push_str(&format!("To: <{}>\r\n", config.to.replace(',', ">, <")));
-    data.push_str(&format!("Subject: {}\r\n", encode_header(subject)));
-    data.push_str("MIME-Version: 1.0\r\n");
-    data.push_str("Content-Type: text/plain; charset=UTF-8\r\n");
-    data.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
-    for chunk in body_b64.as_bytes().chunks(76) {
-        data.push_str(std::str::from_utf8(chunk).unwrap_or_default());
-        data.push_str("\r\n");
-    }
-    data.push_str(".\r\n");
-    stream
-        .write_all(data.as_bytes())
-        .and_then(|_| stream.flush())
-        .map_err(|e| format!("SMTP 发送正文失败: {e}"))?;
-    let (code, text) = read_smtp_reply(&mut reader)?;
-    if code != 250 {
-        return Err(format!(
-            "SMTP 正文被拒绝（{code}）：{}",
-            sanitize_error(text.trim(), secret)
-        ));
-    }
-    let _ = stream.write_all(b"QUIT\r\n");
-    let _ = stream.flush();
-    Ok(())
 }
 
-fn send_webhook(
-    config: &ChannelConfig,
-    event: &str,
-    message: &Message,
-    extra: Option<&Value>,
-) -> Result<(), String> {
-    let url = config.url.trim();
-    let mut payload = json!({
-        "source": "zaook",
-        "event": event,
-        "title": message.title,
-        "message": message.body,
-    });
-    if let Some(extra) = extra
-        && let (Some(target), Some(extra)) = (payload.as_object_mut(), extra.as_object())
-    {
-        for (key, value) in extra {
-            target.insert(key.clone(), value.clone());
-        }
+fn smtp_account(config: &ChannelConfig) -> crate::mailagg::model::AccountRow {
+    crate::mailagg::model::AccountRow {
+        id: 0,
+        name: String::new(),
+        email: config.from.clone(),
+        provider: "custom".into(),
+        imap_host: String::new(),
+        imap_port: 993,
+        imap_tls: "tls".into(),
+        smtp_host: config.host.clone(),
+        smtp_port: i64::from(config.port),
+        smtp_tls: smtp_tls_mode(config).into(),
+        pop3_host: String::new(),
+        pop3_port: 995,
+        username: config.user.clone(),
+        password_enc: String::new(),
+        enabled: true,
+        sync_interval_sec: 900,
+        cache_limit_mb: 256,
+        last_sync_at: None,
+        last_error: String::new(),
+        created_at: 0,
+        updated_at: 0,
     }
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .timeout_global(Some(REQUEST_TIMEOUT))
-            .build(),
-    );
-    let mut response = match agent
-        .post(url)
-        .header("Content-Type", "application/json; charset=utf-8")
-        .send(payload.to_string().as_str())
-    {
-        Ok(response) => response,
-        Err(ureq::Error::StatusCode(code)) => return Err(format!("HTTP {code}")),
-        Err(error) => {
-            return Err(sanitize_error(
-                &error.to_string().replace(url, "<url>"),
-                &config.pass,
-            ));
-        }
+}
+
+async fn deliver_smtp(config: &ChannelConfig, message: &Message) -> Result<(), String> {
+    let has_auth = !config.user.trim().is_empty() || !config.pass.is_empty();
+    let tls = smtp_tls_mode(config);
+    if has_auth && tls == "none" {
+        return Err("SMTP 认证必须使用 STARTTLS/TLS，拒绝明文发送凭据".into());
+    }
+    let account = smtp_account(config);
+    let outgoing = crate::mailagg::model::OutgoingMessage {
+        from: config.from.clone(),
+        to_addrs: config.to.clone(),
+        cc_addrs: String::new(),
+        bcc_addrs: String::new(),
+        subject: message.title.clone(),
+        body_text: message.body.clone(),
+        attachments: Vec::new(),
+        idempotency_key: String::new(),
     };
-    let status = response.status().as_u16();
-    let _ = response.body_mut().read_to_string();
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}"));
+    match crate::mailagg::smtp_client::send_with_password(&account, &config.pass, &outgoing).await {
+        Ok(crate::mailagg::model::SendOutcome::Accepted) => Ok(()),
+        Ok(crate::mailagg::model::SendOutcome::Failed(error))
+        | Ok(crate::mailagg::model::SendOutcome::Unknown(error)) => Err(error),
+        Err(error) => Err(error.message),
     }
-    Ok(())
 }
 
-pub fn deliver_channel(
+/// A custom rule channel adopts the unified `alerts.notify` channel when names
+/// or webhook URLs match, so there is only one effective configuration.
+pub(crate) fn unified_notify_channel(
+    channel: &NotifyChannel,
+    configured: &[crate::notify::Channel],
+) -> Option<crate::notify::Channel> {
+    if channel.kind != "webhook" || !channel.enabled {
+        return None;
+    }
+    let name = channel.name.trim();
+    let url = channel.config.url.trim();
+    configured
+        .iter()
+        .filter(|candidate| candidate.enabled)
+        .find(|candidate| {
+            (!name.is_empty() && candidate.name == name)
+                || (!url.is_empty()
+                    && candidate.kind == crate::notify::ChannelKind::Webhook
+                    && (candidate.url == url
+                        || candidate.url.trim_end_matches('/') == url.trim_end_matches('/')))
+        })
+        .cloned()
+}
+
+fn fallback_notify_channel(channel: &NotifyChannel) -> crate::notify::Channel {
+    let mut name = channel.name.trim().to_owned();
+    name.truncate(NOTIFY_CHANNEL_NAME_MAX);
+    crate::notify::Channel {
+        id: channel.id.to_string(),
+        name,
+        kind: crate::notify::ChannelKind::Webhook,
+        enabled: true,
+        url: channel.config.url.clone(),
+        token: String::new(),
+        target: String::new(),
+    }
+}
+
+/// Unified delivery entry for custom alert rule channels.
+pub async fn deliver_channel(
     channel: &NotifyChannel,
     event: &str,
     message: &Message,
     extra: Option<&Value>,
+    configured: &[crate::notify::Channel],
 ) -> Result<(), String> {
     match channel.kind.as_str() {
-        "smtp" => send_smtp(&channel.config, &message.title, &message.body),
-        "webhook" => send_webhook(&channel.config, event, message, extra),
+        "smtp" => deliver_smtp(&channel.config, message).await,
+        "webhook" => {
+            let target = unified_notify_channel(channel, configured)
+                .unwrap_or_else(|| fallback_notify_channel(channel));
+            let message = crate::notify::Message {
+                title: message.title.clone(),
+                body: message.body.clone(),
+            };
+            let extra = extra.cloned();
+            let event = event.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::notify::deliver_with_extra(&target, &event, &message, extra.as_ref())
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("worker: {error}")))
+        }
         "dashboard" => Ok(()),
         other => Err(format!("不支持的渠道类型：{other}")),
     }
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct TestResult {
-    pub ok: bool,
-    pub error: Option<String>,
-}
-
-pub fn test_channel(channel: &NotifyChannel) -> TestResult {
-    match deliver_channel(channel, "test", &test_message(), None) {
-        Ok(()) => TestResult {
+pub async fn test_channel(
+    channel: &NotifyChannel,
+    configured: &[crate::notify::Channel],
+) -> crate::notify::TestResult {
+    match deliver_channel(channel, "test", &test_message(), None, configured).await {
+        Ok(()) => crate::notify::TestResult {
             ok: true,
             error: None,
         },
-        Err(error) => TestResult {
+        Err(error) => crate::notify::TestResult {
             ok: false,
             error: Some(error),
         },
@@ -1133,20 +1002,18 @@ async fn dispatch_rule_event(
             })
             .collect();
 
+        let configured = &notify_config.channels;
         let jobs = targets.into_iter().map(|channel| {
             let message = message.clone();
             let extra = extra.clone();
             async move {
-                let name = channel.name.clone();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    deliver_channel(&channel, event_kind, &message, Some(&extra))
-                })
-                .await;
-                let error = match outcome {
-                    Ok(Ok(())) => None,
-                    Ok(Err(error)) => Some(error),
-                    Err(error) => Some(format!("worker: {error}")),
-                };
+                let name = unified_notify_channel(&channel, configured)
+                    .map(|unified| unified.name)
+                    .unwrap_or_else(|| channel.name.clone());
+                let error =
+                    deliver_channel(&channel, event_kind, &message, Some(&extra), configured)
+                        .await
+                        .err();
                 (name, error)
             }
         });
@@ -1484,7 +1351,7 @@ async fn delete_channel(access: FileAccess, AxumPath(id): AxumPath<i64>) -> Repl
 async fn test_channel_handler(
     access: FileAccess,
     AxumPath(id): AxumPath<i64>,
-) -> Reply<TestResult> {
+) -> Reply<crate::notify::TestResult> {
     let started = Instant::now();
     let mut target = format!("notify-channel#{id}");
     let mut detail = json!({ "id": id });
@@ -1499,12 +1366,10 @@ async fn test_channel_handler(
         target = channel.name.clone();
         detail["name"] = json!(channel.name);
         detail["kind"] = json!(channel.kind);
-        let outcome = tokio::task::spawn_blocking(move || test_channel(&channel))
+        let configured = crate::notify::NotifyConfig::load(&access.state.db)
             .await
-            .unwrap_or_else(|e| TestResult {
-                ok: false,
-                error: Some(format!("worker: {e}")),
-            });
+            .channels;
+        let outcome = test_channel(&channel, &configured).await;
         detail["ok"] = json!(outcome.ok);
         if let Some(error) = &outcome.error {
             detail["error"] = json!(error);
@@ -1939,7 +1804,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn smtp_client_sends_auth_and_message_to_mock_server() {
+    async fn credentialed_smtp_never_sends_auth_over_plaintext() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
@@ -1956,28 +1821,9 @@ mod tests {
                 if reader.read_line(&mut line).await.unwrap() == 0 {
                     break;
                 }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                lines.push(trimmed.to_string());
-                if trimmed.starts_with("EHLO") {
-                    write
-                        .write_all(b"250-mock\r\n250-AUTH LOGIN PLAIN\r\n250 OK\r\n")
-                        .await
-                        .unwrap();
-                } else if trimmed == "AUTH LOGIN" {
-                    write.write_all(b"334 VXNlcm5hbWU6\r\n").await.unwrap();
-                } else if lines.last().map(|l| l.as_str()) == Some("b3Bz") {
-                    write.write_all(b"334 UGFzc3dvcmQ6\r\n").await.unwrap();
-                } else if lines.last().map(|l| l.as_str()) == Some("c2VjcmV0") {
-                    write.write_all(b"235 ok\r\n").await.unwrap();
-                } else if trimmed.starts_with("MAIL FROM") || trimmed.starts_with("RCPT TO") {
-                    write.write_all(b"250 ok\r\n").await.unwrap();
-                } else if trimmed == "DATA" {
-                    write.write_all(b"354 go\r\n").await.unwrap();
-                } else if trimmed == "." {
-                    write.write_all(b"250 queued\r\n").await.unwrap();
-                } else if trimmed == "QUIT" {
-                    break;
-                }
+                lines.push(line.trim_end_matches(['\r', '\n']).to_string());
+                // Deliberately advertise neither STARTTLS nor AUTH.
+                write.write_all(b"250 mock\r\n").await.unwrap();
             }
             lines.join("\n")
         });
@@ -1991,17 +1837,13 @@ mod tests {
             to: "a@example.com,b@example.com".into(),
             url: String::new(),
         };
-        let outcome =
-            tokio::task::spawn_blocking(move || send_smtp(&config, "测试主题", "正文内容"))
-                .await
-                .unwrap();
-        assert_eq!(outcome, Ok(()));
+        assert_eq!(smtp_tls_mode(&config), "starttls");
+        assert!(deliver_smtp(&config, &test_message()).await.is_err());
         let transcript = server.await.unwrap();
-        assert!(transcript.contains("AUTH LOGIN"));
-        assert!(transcript.contains("MAIL FROM:<ops@example.com>"));
-        assert!(transcript.contains("RCPT TO:<a@example.com>"));
-        assert!(transcript.contains("RCPT TO:<b@example.com>"));
-        assert!(transcript.contains("Subject: =?UTF-8?B?"));
+        assert!(transcript.contains("EHLO"));
+        assert!(!transcript.contains("AUTH"));
+        assert!(!transcript.contains("c2VjcmV0"));
+        assert!(!transcript.contains("secret"));
     }
 
     #[tokio::test]
@@ -2057,10 +1899,7 @@ mod tests {
             updated_at: 0,
         };
         let message = test_message();
-        let outcome =
-            tokio::task::spawn_blocking(move || deliver_channel(&channel, "test", &message, None))
-                .await
-                .unwrap();
+        let outcome = deliver_channel(&channel, "test", &message, None, &[]).await;
         assert_eq!(outcome, Ok(()));
         let request = server.await.unwrap();
         assert!(request.starts_with("POST /hook HTTP/1.1"));
@@ -2520,5 +2359,97 @@ mod tests {
         }
         assert!(logs.iter().all(|log| !log.detail.contains("smtp-secret")));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn smtp_tls_mode_requires_encryption_for_credentials() {
+        let auth = ChannelConfig {
+            host: "smtp.example.com".into(),
+            port: 25,
+            user: "ops".into(),
+            pass: "secret".into(),
+            from: "ops@example.com".into(),
+            to: "a@example.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(smtp_tls_mode(&auth), "starttls");
+        assert_eq!(smtp_account(&auth).smtp_tls, "starttls");
+        assert_eq!(smtp_account(&auth).smtp_host, "smtp.example.com");
+
+        let mut implicit = auth.clone();
+        implicit.port = 465;
+        assert_eq!(smtp_tls_mode(&implicit), "tls");
+
+        let mut submission = auth.clone();
+        submission.port = 587;
+        assert_eq!(smtp_tls_mode(&submission), "starttls");
+
+        let mut password_only = auth.clone();
+        password_only.user.clear();
+        assert_eq!(smtp_tls_mode(&password_only), "starttls");
+
+        let mut relay = auth;
+        relay.user.clear();
+        relay.pass.clear();
+        assert_eq!(smtp_tls_mode(&relay), "none");
+        assert_eq!(smtp_account(&relay).smtp_tls, "none");
+    }
+
+    #[tokio::test]
+    async fn rule_webhook_reuses_configured_notify_channel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 4096];
+            let len = socket.read(&mut buffer).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&buffer[..len]).to_string()
+        });
+        let configured = crate::notify::Channel {
+            id: "ch1".into(),
+            name: "ops".into(),
+            kind: crate::notify::ChannelKind::Webhook,
+            enabled: true,
+            url: format!("http://{addr}/hook"),
+            token: String::new(),
+            target: String::new(),
+        };
+        let custom = NotifyChannel {
+            id: 1,
+            name: "ops".into(),
+            kind: "webhook".into(),
+            enabled: true,
+            config: ChannelConfig {
+                url: "http://127.0.0.1:1/stale".into(),
+                ..Default::default()
+            },
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert_eq!(
+            unified_notify_channel(&custom, std::slice::from_ref(&configured))
+                .unwrap()
+                .url,
+            configured.url
+        );
+        let extra = json!({ "rule": "cpu high", "rule_id": 4 });
+        let outcome = deliver_channel(
+            &custom,
+            "firing",
+            &test_message(),
+            Some(&extra),
+            &[configured],
+        )
+        .await;
+        assert_eq!(outcome, Ok(()));
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /hook HTTP/1.1"));
+        assert!(request.contains("\"event\":\"firing\""));
+        assert!(request.contains("\"rule\":\"cpu high\""));
     }
 }

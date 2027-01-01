@@ -3,8 +3,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use super::actions::UploadHandle;
 use futures_channel::oneshot;
 use js_sys::{Object, Promise, Reflect};
+use serde_json::Value;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, prelude::*};
 
@@ -64,8 +66,6 @@ extern "C" {
     fn name(this: &File) -> String;
     #[wasm_bindgen(method, getter = size)]
     fn size(this: &File) -> f64;
-    #[wasm_bindgen(method, js_name = arrayBuffer)]
-    fn array_buffer(this: &File) -> Promise;
 
     type Response;
     #[wasm_bindgen(method, getter)]
@@ -74,6 +74,39 @@ extern "C" {
     fn blob(this: &Response) -> Promise;
     #[wasm_bindgen(method, js_name = text)]
     fn body_text(this: &Response) -> Promise;
+
+    #[wasm_bindgen(js_name = XMLHttpRequest)]
+    type Xhr;
+    #[wasm_bindgen(constructor)]
+    fn new() -> Xhr;
+    #[wasm_bindgen(method, js_name = open, catch)]
+    fn open(this: &Xhr, method: &str, url: &str, async_: bool) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, js_name = setRequestHeader, catch)]
+    fn set_request_header(this: &Xhr, name: &str, value: &str) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, js_name = addEventListener)]
+    fn add_event_listener(this: &Xhr, event: &str, callback: &JsValue);
+    #[wasm_bindgen(method, js_name = send, catch)]
+    fn send(this: &Xhr, body: &JsValue) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, js_name = abort, catch)]
+    fn abort(this: &Xhr) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, getter)]
+    fn status(this: &Xhr) -> u16;
+    #[wasm_bindgen(method, getter = responseText, catch)]
+    fn response_text(this: &Xhr) -> Result<String, JsValue>;
+    #[wasm_bindgen(method, getter = upload)]
+    fn upload(this: &Xhr) -> XhrUpload;
+
+    #[wasm_bindgen(js_name = XMLHttpRequestUpload)]
+    type XhrUpload;
+    #[wasm_bindgen(method, js_name = addEventListener)]
+    fn add_upload_listener(this: &XhrUpload, event: &str, callback: &JsValue);
+
+    #[wasm_bindgen(js_name = ProgressEvent)]
+    type ProgressEvent;
+    #[wasm_bindgen(method, getter = loaded)]
+    fn loaded(this: &ProgressEvent) -> f64;
+    #[wasm_bindgen(method, getter = total)]
+    fn total(this: &ProgressEvent) -> f64;
 
     #[wasm_bindgen(js_name = HTMLAnchorElement)]
     type Anchor;
@@ -123,8 +156,36 @@ impl PickedFile {
         self.file.size() as u64
     }
 
-    fn array_buffer(&self) -> Promise {
-        self.file.array_buffer()
+    fn as_js(&self) -> &JsValue {
+        AsRef::<JsValue>::as_ref(&self.file)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TargetState {
+    pub(super) size: u64,
+    pub(super) mtime_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct UploadError {
+    pub(super) cancelled: bool,
+    pub(super) message: String,
+}
+
+impl UploadError {
+    fn cancelled() -> Self {
+        Self {
+            cancelled: true,
+            message: "已取消上传".into(),
+        }
+    }
+
+    fn failed(message: String) -> Self {
+        Self {
+            cancelled: false,
+            message,
+        }
     }
 }
 
@@ -183,14 +244,9 @@ pub(super) async fn pick_files() -> Result<Vec<PickedFile>, String> {
     result
 }
 
-pub(super) async fn upload_file(dest_path: &str, file: &PickedFile) -> Result<(), String> {
-    if file.size() > 1024 * 1024 * 1024 {
-        return Err(nsh_core::t!("files_ui.upload_too_large"));
-    }
-
-    let buf = file.array_buffer().await.map_err(js_error)?;
+// 复用现有 /files/stat 检查同名目标；确认前后都核对快照，避免误覆盖。
+pub(super) async fn stat_target(dest_path: &str) -> Result<Option<TargetState>, String> {
     let win = window().ok_or_else(|| nsh_core::t!("files_ui.upload_browser_only"))?;
-
     let headers = Object::new();
     let init = Object::new();
     if let Some(token) = crate::session_token() {
@@ -201,21 +257,9 @@ pub(super) async fn upload_file(dest_path: &str, file: &PickedFile) -> Result<()
         )
         .map_err(js_error)?;
     }
-    if let Some(csrf) = crate::session_csrf() {
-        Reflect::set(&headers, &"X-CSRF-Token".into(), &csrf.into()).map_err(js_error)?;
-    }
-    Reflect::set(
-        &headers,
-        &"Content-Type".into(),
-        &"application/octet-stream".into(),
-    )
-    .map_err(js_error)?;
-    Reflect::set(&init, &"method".into(), &"PUT".into()).map_err(js_error)?;
-    Reflect::set(&init, &"body".into(), &buf).map_err(js_error)?;
     Reflect::set(&init, &"headers".into(), &headers).map_err(js_error)?;
-
     let url = format!(
-        "{}/api/v1/files/upload?path={}&confirm=true",
+        "{}/api/v1/files/stat?path={}",
         crate::api_base(),
         super::encode(dest_path)
     );
@@ -225,16 +269,12 @@ pub(super) async fn upload_file(dest_path: &str, file: &PickedFile) -> Result<()
         .await
         .map_err(js_error)?
         .unchecked_into();
-
     let status = response.status();
-    if (200..300).contains(&status) {
-        return Ok(());
+    if status == 404 {
+        return Ok(None);
     }
     if status == 401 {
         crate::handle_unauthorized();
-    }
-    if status == 413 {
-        return Err(nsh_core::t!("files_ui.upload_too_large"));
     }
     let raw = response
         .body_text()
@@ -242,7 +282,137 @@ pub(super) async fn upload_file(dest_path: &str, file: &PickedFile) -> Result<()
         .map_err(js_error)?
         .as_string()
         .unwrap_or_default();
-    Err(crate::decode_api_error(status, &raw))
+    if !(200..300).contains(&status) {
+        return Err(crate::decode_api_error(status, &raw));
+    }
+    let data: Value = serde_json::from_str(&raw).map_err(|_| "无法读取目标文件信息".to_string())?;
+    Ok(Some(TargetState {
+        size: data["data"]["size"].as_u64().unwrap_or(0),
+        mtime_ms: data["data"]["mtime_ms"].as_i64().unwrap_or(0),
+    }))
+}
+
+// XHR streams the File directly (no full-file arrayBuffer allocation) and
+// reports real upload progress / abort, which fetch cannot provide.
+pub(super) fn start_upload_bytes(
+    dest_path: &str,
+    file: &PickedFile,
+    confirm_overwrite: bool,
+    on_progress: impl Fn(u64, u64) + 'static,
+) -> Result<(UploadHandle, oneshot::Receiver<Result<(), UploadError>>), UploadError> {
+    let limit = 1024 * 1024 * 1024;
+    if file.size() > limit {
+        return Err(UploadError::failed(nsh_core::t!(
+            "files_ui.upload_too_large"
+        )));
+    }
+
+    let xhr = Xhr::new();
+    let url = format!(
+        "{}/api/v1/files/upload?path={}&confirm={}",
+        crate::api_base(),
+        super::encode(dest_path),
+        if confirm_overwrite { "true" } else { "false" }
+    );
+    xhr.open("PUT", &url, true)
+        .map_err(|e| UploadError::failed(js_error(e)))?;
+    if let Some(token) = crate::session_token() {
+        xhr.set_request_header("Authorization", &format!("Bearer {token}"))
+            .map_err(|e| UploadError::failed(js_error(e)))?;
+    }
+    if let Some(csrf) = crate::session_csrf() {
+        xhr.set_request_header("X-CSRF-Token", &csrf)
+            .map_err(|e| UploadError::failed(js_error(e)))?;
+    }
+    xhr.set_request_header("Content-Type", "application/octet-stream")
+        .map_err(|e| UploadError::failed(js_error(e)))?;
+
+    let (tx, rx) = oneshot::channel::<Result<(), UploadError>>();
+    let tx = Rc::new(RefCell::new(Some(tx)));
+    type JsClosure = Closure<dyn FnMut(JsValue)>;
+    let closures: Rc<RefCell<Vec<JsClosure>>> = Rc::new(RefCell::new(Vec::new()));
+    let progress_cb = Rc::new(on_progress);
+    let xhr_js: JsValue = AsRef::<JsValue>::as_ref(&xhr).clone();
+    let total = file.size();
+
+    let finish = {
+        let tx = Rc::clone(&tx);
+        Rc::new(move |result: Result<(), UploadError>| {
+            if let Some(tx) = tx.borrow_mut().take() {
+                let _ = tx.send(result);
+            }
+        })
+    };
+    let add = |event: &str, closure: Closure<dyn FnMut(JsValue)>| {
+        xhr.add_event_listener(event, closure.as_ref());
+        closures.borrow_mut().push(closure);
+    };
+
+    let on_bytes = Closure::<dyn FnMut(JsValue)>::new({
+        let progress_cb = Rc::clone(&progress_cb);
+        move |event: JsValue| {
+            let event: ProgressEvent = event.unchecked_into();
+            let loaded = event.loaded() as u64;
+            let reported = event.total() as u64;
+            (progress_cb)(loaded, if reported > 0 { reported } else { total });
+        }
+    });
+    xhr.upload()
+        .add_upload_listener("progress", on_bytes.as_ref());
+    closures.borrow_mut().push(on_bytes);
+
+    let done = Rc::clone(&finish);
+    let current = xhr_js.clone();
+    add(
+        "load",
+        Closure::<dyn FnMut(JsValue)>::new(move |_| {
+            let xhr: Xhr = current.clone().unchecked_into();
+            let status = xhr.status();
+            let result = if (200..300).contains(&status) {
+                Ok(())
+            } else {
+                if status == 401 {
+                    crate::handle_unauthorized();
+                }
+                let raw = xhr.response_text().unwrap_or_default();
+                let message = if status == 413 {
+                    nsh_core::t!("files_ui.upload_too_large")
+                } else {
+                    crate::decode_api_error(status, &raw)
+                };
+                Err(UploadError::failed(message))
+            };
+            done(result);
+        }),
+    );
+
+    let done = Rc::clone(&finish);
+    add(
+        "abort",
+        Closure::<dyn FnMut(JsValue)>::new(move |_| done(Err(UploadError::cancelled()))),
+    );
+    let done = Rc::clone(&finish);
+    for event in ["error", "timeout"] {
+        let done = Rc::clone(&done);
+        add(
+            event,
+            Closure::<dyn FnMut(JsValue)>::new(move |_| {
+                done(Err(UploadError::failed("网络中断，原文件未改动".into())))
+            }),
+        );
+    }
+
+    let cancel_xhr = xhr_js.clone();
+    let handle = UploadHandle::new(
+        move || {
+            let xhr: Xhr = cancel_xhr.clone().unchecked_into();
+            let _ = xhr.abort();
+        },
+        closures,
+    );
+    xhr.send(file.as_js())
+        .map_err(|e| UploadError::failed(js_error(e)))?;
+    Ok((handle, rx))
 }
 
 pub(super) fn bookmarks() -> Option<Vec<String>> {

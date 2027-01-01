@@ -56,15 +56,64 @@ impl Source {
         }
     }
 
-    fn url(&self, level: &str, keyword: &str, lines: usize) -> String {
+    fn url(
+        &self,
+        level: &str,
+        keyword: &str,
+        lines: usize,
+        since: Option<i64>,
+        unit: &str,
+    ) -> String {
         let source = match self {
             Self::Journal => "journald".into(),
             Self::File(name) => format!("file&name={}", encode_segment(name)),
         };
-        format!(
+        let mut url = format!(
             "/api/v1/syslogs/query?source={source}&level={level}&keyword={}&lines={lines}",
             encode_segment(keyword)
-        )
+        );
+        if let Some(since) = since {
+            url.push_str(&format!("&since={since}"));
+        }
+        if !unit.is_empty() {
+            url.push_str(&format!("&unit={}", encode_segment(unit)));
+        }
+        url
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Range {
+    All,
+    Last15m,
+    Last1h,
+    Last24h,
+}
+
+impl Range {
+    fn since(self) -> Option<i64> {
+        let seconds = match self {
+            Self::All => return None,
+            Self::Last15m => 900,
+            Self::Last1h => 3600,
+            Self::Last24h => 86_400,
+        };
+        let now = now_secs();
+        Some(now.saturating_sub(seconds))
+    }
+}
+
+fn now_secs() -> i64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        (js_sys::Date::now() / 1000.0) as i64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
     }
 }
 
@@ -98,6 +147,8 @@ struct Logs {
     lines: Vec<Line>,
     total: usize,
     truncated: bool,
+    #[serde(default)]
+    bounded: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -130,6 +181,8 @@ pub(crate) struct SyslogState {
     level: Signal<&'static str>,
     lines: Signal<usize>,
     keyword: Signal<String>,
+    range: Signal<Range>,
+    unit: Signal<String>,
     results: Signal<Results>,
     dialog: Signal<Option<Dialog>>,
     generation: Signal<u64>,
@@ -146,6 +199,8 @@ impl SyslogState {
             level: signal("all"),
             lines: signal(200),
             keyword: signal(String::new()),
+            range: signal(Range::All),
+            unit: signal(String::new()),
             results: signal(Results::NoSources),
             dialog: signal(None),
             generation: signal(0),
@@ -215,6 +270,8 @@ impl SyslogState {
                     self.level.get_untracked(),
                     keyword,
                     self.lines.get_untracked(),
+                    self.range.get_untracked().since(),
+                    &self.unit.get_untracked(),
                 )
             }))
         });
@@ -289,6 +346,37 @@ pub(crate) fn page_view(state: SyslogState, wide: Memo<bool>) -> View {
             },
         )
     }));
+    let ranges = chip_group().max_w_full().children(
+        [
+            (Range::All, t!("syslog.range_all")),
+            (Range::Last15m, t!("syslog.range_15m")),
+            (Range::Last1h, t!("syslog.range_1h")),
+            (Range::Last24h, t!("syslog.range_24h")),
+        ]
+        .into_iter()
+        .map(|(range, label)| {
+            filter_chip(
+                label,
+                move || state.range.get() == range,
+                move || {
+                    if !state.loading() && state.range.get_untracked() != range {
+                        state.range.set(range);
+                        state.load(false);
+                    }
+                },
+            )
+        }),
+    );
+    let unit = text_field(t!("syslog.unit"), state.unit, move |mut value| {
+        value.retain(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | ':' | '-' | '_'));
+        value.truncate(128);
+        state.unit.set(value);
+    })
+    .on_submit(move |_: &str| {
+        if !disabled() {
+            state.load(false);
+        }
+    });
     let levels = chip_group().max_w_full().children(LEVELS.map(|level| {
         filter_chip(
             if level == "all" {
@@ -330,6 +418,19 @@ pub(crate) fn page_view(state: SyslogState, wide: Memo<bool>) -> View {
                     busy,
                     move || state.load(true),
                 )),
+        ))
+        .child(toolbar(
+            action_group()
+                .child(ranges)
+                .child(view().w(px(190.0)).max_w_full().child(unit)),
+            dynamic(move || {
+                state.results.with(|result| match result {
+                    Results::Ready(data) if data.bounded => {
+                        Some(status_badge(t!("syslog.range_bounded"), || Tone::Info))
+                    }
+                    _ => None,
+                })
+            }),
         ))
         .child(toolbar(
             levels,
@@ -786,11 +887,11 @@ mod tests {
     #[test]
     fn query_encodes_file_and_keyword_separately() {
         assert_eq!(
-            Source::File("a&b+ #.log".into()).url("err", "中&lines=1", 500),
+            Source::File("a&b+ #.log".into()).url("err", "中&lines=1", 500, None, ""),
             "/api/v1/syslogs/query?source=file&name=a%26b%2B%20%23.log&level=err&keyword=%E4%B8%AD%26lines%3D1&lines=500"
         );
         assert_eq!(
-            Source::Journal.url("all", "", 200),
+            Source::Journal.url("all", "", 200, None, ""),
             "/api/v1/syslogs/query?source=journald&level=all&keyword=&lines=200"
         );
     }
@@ -1137,6 +1238,7 @@ mod tests {
                     lines: Vec::new(),
                     total: 0,
                     truncated: false,
+                    bounded: false,
                 }));
             })
         });

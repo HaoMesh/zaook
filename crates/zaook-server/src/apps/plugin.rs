@@ -23,6 +23,84 @@ const MAX_FILE_BYTES: usize = 512 * 1024;
 const MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 const INVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT_BYTES: u64 = 64 * 1024;
+const PLUGIN_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+const PLUGIN_FSIZE_BYTES: u64 = 64 * 1024 * 1024;
+const PLUGIN_NOFILE: u64 = 64;
+const PLUGIN_NPROC: u64 = 16;
+const ISOLATED_GRANTS: &[&str] = &["notify.send", "tasks.submit"];
+
+/// Only capabilities with an enforced host boundary may be granted to a plugin.
+/// Filesystem, systemd and outbound-network capabilities are rejected until
+/// directory, network and privilege isolation are implemented.
+fn check_isolated_grants(grants: &[String]) -> Result<(), String> {
+    for grant in grants {
+        if !ISOLATED_GRANTS.contains(&grant.as_str()) {
+            return Err(format!(
+                "插件能力 {grant} 尚未实现宿主隔离，已拒绝执行；仅支持 {}",
+                ISOLATED_GRANTS.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_process_isolation(cmd: &mut Command) {
+    for (key, _) in env::vars_os() {
+        let key = key.to_string_lossy();
+        if key.starts_with("ZAOOK_")
+            || matches!(
+                key.as_ref(),
+                "DATABASE_URL" | "LD_PRELOAD" | "LD_AUDIT" | "BASH_ENV" | "ENV"
+            )
+        {
+            cmd.env_remove(key.as_ref());
+        }
+    }
+    cmd.env("PATH", "/usr/bin:/bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let limits = [
+            (libc::RLIMIT_CPU, 8u64, 10u64),
+            (libc::RLIMIT_AS, PLUGIN_MEMORY_BYTES, PLUGIN_MEMORY_BYTES),
+            (libc::RLIMIT_FSIZE, PLUGIN_FSIZE_BYTES, PLUGIN_FSIZE_BYTES),
+            (libc::RLIMIT_NOFILE, PLUGIN_NOFILE, PLUGIN_NOFILE),
+        ];
+        // SAFETY: only async-signal-safe setsid/setrlimit calls, no allocations or locks.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for (resource, soft, hard) in limits {
+                    let rlim = libc::rlimit {
+                        rlim_cur: soft as libc::rlim_t,
+                        rlim_max: hard as libc::rlim_t,
+                    };
+                    if libc::setrlimit(resource, &rlim) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                let nproc = libc::rlimit {
+                    rlim_cur: PLUGIN_NPROC as libc::rlim_t,
+                    rlim_max: PLUGIN_NPROC as libc::rlim_t,
+                };
+                let _ = libc::setrlimit(libc::RLIMIT_NPROC, &nproc);
+                Ok(())
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if pid <= i32::MAX as u32 {
+        // SAFETY: targets only the process group started by apply_process_isolation.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PluginManifest {
@@ -385,6 +463,7 @@ pub fn invoke(plugin: &InstalledPlugin, method: &str, params: Value) -> Result<V
     if !matches!(method, "health" | "ui" | "action") {
         return Err("不支持的插件 RPC 方法".into());
     }
+    check_isolated_grants(&plugin.grants)?;
     let exe = plugin.dir.join(&plugin.manifest.executable);
     let request = json!({
         "jsonrpc": "2.0",
@@ -393,12 +472,16 @@ pub fn invoke(plugin: &InstalledPlugin, method: &str, params: Value) -> Result<V
         "params": params,
     })
     .to_string();
-    let mut child = Command::new(&exe)
+    let mut command = Command::new(&exe);
+    command
         .current_dir(&plugin.dir)
         .env("ZAAOK_GRANTED_CAPABILITIES", plugin.grants.join(","))
+        .env("HOME", &plugin.dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_process_isolation(&mut command);
+    let mut child = command
         .spawn()
         .map_err(|e| format!("启动插件进程失败: {e}"))?;
     {
@@ -436,6 +519,9 @@ pub fn invoke(plugin: &InstalledPlugin, method: &str, params: Value) -> Result<V
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if started.elapsed() > INVOKE_TIMEOUT {
+                    #[cfg(unix)]
+                    kill_process_group(child.id());
+                    #[cfg(not(unix))]
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err("插件响应超时（超过 5 秒）".into());
@@ -498,6 +584,13 @@ mod tests {
         assert!(safe_relative("bin/hello.sh"));
         assert!(!safe_relative("/etc/passwd"));
         assert!(!safe_relative("a/../../b"));
+    }
+
+    #[test]
+    fn plugin_grants_require_host_isolation() {
+        assert!(check_isolated_grants(&["notify.send".into(), "tasks.submit".into()]).is_ok());
+        assert!(check_isolated_grants(&["fs.read:/var/log".into()]).is_err());
+        assert!(check_isolated_grants(&["net.outbound".into()]).is_err());
     }
 
     #[test]

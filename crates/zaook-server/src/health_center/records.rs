@@ -74,6 +74,51 @@ pub(super) async fn backup(state: &AppState) -> Finding {
             {
                 detail.push_str("最早的完成记录已超过 30 天，请确认留存周期。");
             }
+            for (kind, label) in [
+                ("system", "系统"),
+                ("website", "站点"),
+                ("database", "数据库"),
+            ] {
+                let row = conn
+                    .query_row(
+                        "SELECT name, created_at, \
+                         (SELECT COUNT(*) FROM backup_remote_copies WHERE backup_id=backup_jobs.id) \
+                         FROM backup_jobs WHERE kind=?1 AND status='completed' \
+                         ORDER BY created_at DESC, id DESC LIMIT 1",
+                        [kind],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+                    )
+                    .optional()?;
+                if let Some((name, created, copies)) = row {
+                    let age = (now - created) / DAY;
+                    detail.push_str(&format!(
+                        "{label}最近成功：{name}（{age} 天前，远程副本 {copies} 份）。"
+                    ));
+                } else {
+                    detail.push_str(&format!("{label}暂无成功备份。"));
+                }
+            }
+            let drill = conn
+                .query_row(
+                    "SELECT status, failure FROM backup_drill_reports ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?;
+            match drill {
+                Some((drill_status, failure))
+                    if failure.is_none() && drill_status == "verified_only" =>
+                {
+                    detail.push_str("最近演练通过，归档内容已校验（非实际恢复）。");
+                }
+                Some((_drill_status, Some(failure))) => {
+                    detail.push_str(&format!("最近演练失败：{failure}。"));
+                }
+                Some((drill_status, None)) => {
+                    detail.push_str(&format!("最近演练状态 {drill_status}，需核对恢复能力。"));
+                }
+                None => detail.push_str("尚未执行恢复演练。"),
+            }
             Ok((status, detail))
         })
         .await;
@@ -254,6 +299,65 @@ pub(super) fn connections(conn: &Connection, user_id: i64) -> Finding {
         detail.push_str("请在连接中心核对状态、额度与有效期。");
     }
     (status, detail)
+}
+
+/// Resource identifiers for the health patrol inbox notifications. Only names
+/// and IDs are included; raw diagnostic strings never leave the database.
+fn resource_labels(rows: Vec<(i64, String)>) -> String {
+    rows.into_iter()
+        .map(|(id, name)| format!("#{id} {}", name.chars().take(48).collect::<String>()))
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+pub(super) fn certificate_resources(conn: &Connection, now: i64) -> String {
+    let rows = conn
+        .prepare(
+            "SELECT id, name FROM ssl_certificates \
+             WHERE valid_to <= ?1 ORDER BY valid_to ASC LIMIT 3",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([now + 30 * DAY], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        });
+    rows.map(resource_labels).unwrap_or_default()
+}
+
+pub(super) fn backup_resource(conn: &Connection) -> String {
+    let row = conn.query_row(
+        "SELECT id, name FROM backup_jobs ORDER BY created_at DESC, id DESC LIMIT 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    );
+    row.map(|entry| resource_labels(vec![entry]))
+        .unwrap_or_default()
+}
+
+pub(super) fn website_resources(conn: &Connection) -> String {
+    let rows = conn
+        .prepare("SELECT id, name FROM websites WHERE enabled = 1 ORDER BY id LIMIT 8")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        });
+    rows.map(resource_labels).unwrap_or_default()
+}
+
+/// `mailagg::sync` persists each account's last sync error in `mail_accounts`.
+pub(super) fn mail_sync_patrol(conn: &Connection) -> (bool, String) {
+    let rows = conn
+        .prepare(
+            "SELECT id, name FROM mail_accounts \
+             WHERE enabled = 1 AND last_error <> '' ORDER BY id LIMIT 3",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        });
+    match rows {
+        Ok(rows) if !rows.is_empty() => (true, resource_labels(rows)),
+        _ => (false, String::new()),
+    }
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ use crate::error::AppError;
 use crate::tasks::TaskItem;
 
 mod cleanup;
-mod quarantine;
+pub(crate) mod quarantine;
 mod vault;
 pub use cleanup::{CleanupGroup, CleanupItem};
 pub(crate) use quarantine::{quarantine_routes, spawn_retention};

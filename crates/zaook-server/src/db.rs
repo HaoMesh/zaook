@@ -643,6 +643,29 @@ pub struct AuditRow {
     pub created_at: i64,
 }
 
+/// 图表序列与原始导出的硬性内存上限：SQLite 侧用 LIMIT 约束，避免整批物化。
+pub const MAX_HISTORY_SERIES_POINTS: usize = 720;
+pub const MAX_HISTORY_EXPORT_POINTS: usize = 20_000;
+
+const METRIC_POINT_COLUMNS: &str = "ts, cpu_percent, mem_used_bytes, mem_total_bytes, load1,
+     net_rx_bytes, net_tx_bytes, disk_used_bytes, disk_total_bytes, top_procs";
+
+fn metric_point_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetricPoint> {
+    let top_raw: String = row.get(9)?;
+    Ok(MetricPoint {
+        ts: row.get(0)?,
+        cpu_percent: row.get(1)?,
+        mem_used_bytes: row.get(2)?,
+        mem_total_bytes: row.get(3)?,
+        load1: row.get(4)?,
+        net_rx_bytes: row.get(5)?,
+        net_tx_bytes: row.get(6)?,
+        disk_used_bytes: row.get(7)?,
+        disk_total_bytes: row.get(8)?,
+        top_procs: serde_json::from_str(&top_raw).unwrap_or_default(),
+    })
+}
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
@@ -950,35 +973,98 @@ impl Db {
         .await
     }
 
+    /// 保留的短区间/小数据量原始查询；调用方需自行确认范围足够小。
     pub async fn metric_samples(
         &self,
         from_ts: i64,
         to_ts: i64,
     ) -> Result<Vec<MetricPoint>, AppError> {
         self.with_conn(move |c| {
-            let mut stmt = c.prepare(
-                "SELECT ts, cpu_percent, mem_used_bytes, mem_total_bytes, load1,
-                        net_rx_bytes, net_tx_bytes, disk_used_bytes, disk_total_bytes, top_procs
-                 FROM metric_samples WHERE ts BETWEEN ?1 AND ?2 ORDER BY ts",
-            )?;
-            let rows = stmt.query_map([from_ts, to_ts], |row| {
-                let top_raw: String = row.get(9)?;
-                Ok(MetricPoint {
-                    ts: row.get(0)?,
-                    cpu_percent: row.get(1)?,
-                    mem_used_bytes: row.get(2)?,
-                    mem_total_bytes: row.get(3)?,
-                    load1: row.get(4)?,
-                    net_rx_bytes: row.get(5)?,
-                    net_tx_bytes: row.get(6)?,
-                    disk_used_bytes: row.get(7)?,
-                    disk_total_bytes: row.get(8)?,
-                    top_procs: serde_json::from_str(&top_raw).unwrap_or_default(),
-                })
-            })?;
+            let mut stmt = c.prepare(&format!(
+                "SELECT {METRIC_POINT_COLUMNS} FROM metric_samples
+                 WHERE ts BETWEEN ?1 AND ?2 ORDER BY ts, id"
+            ))?;
+            let rows = stmt.query_map([from_ts, to_ts], metric_point_from_row)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
         .await
+    }
+
+    /// 最多读取 `limit` 行原始点，调用方可通过多取一行检测溢出。
+    async fn metric_samples_limit(
+        &self,
+        from_ts: i64,
+        to_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<MetricPoint>, AppError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_conn(move |c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {METRIC_POINT_COLUMNS} FROM metric_samples
+                 WHERE ts BETWEEN ?1 AND ?2 ORDER BY ts, id LIMIT ?3"
+            ))?;
+            let rows = stmt.query_map([from_ts, to_ts, limit], metric_point_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    /// 有界图表序列：小数据量返回原始点；超限时按步长在 SQLite 内分段聚合，
+    /// 每桶保留 CPU 峰值与谷值两条真实记录，缺测桶不合成点，返回 <= 720 行。
+    pub async fn metric_history_series(
+        &self,
+        from_ts: i64,
+        to_ts: i64,
+        max_points: usize,
+    ) -> Result<Vec<MetricPoint>, AppError> {
+        let max_points = max_points.clamp(1, MAX_HISTORY_SERIES_POINTS);
+        // 多取一行用于检测溢出，避免截断尾部采样点。
+        let raw = self
+            .metric_samples_limit(from_ts, to_ts, max_points + 1)
+            .await?;
+        if raw.len() <= max_points {
+            return Ok(raw);
+        }
+        let max_buckets = (max_points / 2).max(1) as i64;
+        let width = (to_ts.saturating_sub(from_ts).max(1) / max_buckets).max(1);
+        let limit = max_points as i64;
+        self.with_conn(move |c| {
+            let sql = format!(
+                "WITH bucketed AS (
+                   SELECT id, {METRIC_POINT_COLUMNS},
+                          min((ts - ?1) / ?3, ?4 - 1) AS bucket
+                   FROM metric_samples WHERE ts BETWEEN ?1 AND ?2
+                 ),
+                 ranked AS (
+                   SELECT *,
+                     row_number() OVER (PARTITION BY bucket ORDER BY cpu_percent DESC, ts ASC, id ASC) AS peak_rank,
+                     row_number() OVER (PARTITION BY bucket ORDER BY cpu_percent ASC,  ts ASC, id ASC) AS valley_rank
+                   FROM bucketed
+                 )
+                 SELECT {METRIC_POINT_COLUMNS} FROM ranked
+                 WHERE peak_rank = 1 OR valley_rank = 1
+                 ORDER BY bucket, ts, peak_rank LIMIT ?5"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(
+                [from_ts, to_ts, width, max_buckets, limit],
+                metric_point_from_row,
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
+    /// 有界原始点导出：最多物化 `max_points + 1` 行，调用方据此判断是否超限。
+    pub async fn metric_history_export(
+        &self,
+        from_ts: i64,
+        to_ts: i64,
+        max_points: usize,
+    ) -> Result<Vec<MetricPoint>, AppError> {
+        let max_points = max_points.clamp(1, MAX_HISTORY_EXPORT_POINTS);
+        self.metric_samples_limit(from_ts, to_ts, max_points + 1)
+            .await
     }
 
     pub async fn recent_alerts(&self) -> Result<Vec<(i64, String)>, AppError> {

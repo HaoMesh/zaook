@@ -131,6 +131,16 @@ impl AppState {
         crate::diskscan::spawn_retention(state.clone());
         crate::resources::spawn_daily(state.clone());
         crate::servers::spawn_inspection_scheduler(state.clone());
+        crate::terminal::TerminalManager::spawn_reaper(
+            state.terminal.clone(),
+            std::time::Duration::from_secs(30),
+        );
+        if !cfg!(test) {
+            crate::health_center::spawn_health_notifications(&state);
+        }
+        state.tasks.attach_db(state.db.clone());
+        state.tasks.recover_on_startup().await;
+        crate::agents::store::reconcile_interrupted_merges(&state.db).await;
         Ok(state)
     }
 }
@@ -3436,12 +3446,20 @@ pub async fn get_terminal_recording(
 
 struct TerminalWsGuard {
     manager: crate::terminal::TerminalManager,
-    session_id: String,
+    session: Arc<crate::terminal::TerminalSession>,
+}
+
+impl TerminalWsGuard {
+    fn close_now(&self) {
+        self.manager.close(self.session.session_id());
+    }
 }
 
 impl Drop for TerminalWsGuard {
     fn drop(&mut self) {
-        self.manager.close(&self.session_id);
+        // A short transport drop detaches rather than kills the PTY, allowing
+        // the same operator to reconnect within the reaper grace period.
+        self.session.detach_ws();
     }
 }
 
@@ -3480,7 +3498,7 @@ pub async fn ws_terminal_handler(
 
     let guard = TerminalWsGuard {
         manager: state.terminal.clone(),
-        session_id,
+        session: session.clone(),
     };
     let monitor = WsSessionMonitor::new(&state, headers);
 
@@ -3567,6 +3585,7 @@ async fn handle_terminal_socket(
             }
             invalidated = monitor.wait_invalidated() => {
                 if invalidated {
+                    _guard.close_now();
                     break;
                 }
             }

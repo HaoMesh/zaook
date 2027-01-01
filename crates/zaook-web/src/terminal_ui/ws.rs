@@ -33,6 +33,7 @@ impl Pane {
         #[cfg(target_arch = "wasm32")]
         match Socket::open(self) {
             Ok(socket) => {
+                self.retries.set(0);
                 self.socket.replace(Some(socket));
             }
             Err(()) => self.disconnected(t!("terminal_ui.connect_failed")),
@@ -40,6 +41,33 @@ impl Pane {
         #[cfg(not(target_arch = "wasm32"))]
         self.status
             .set(Status::Error(t!("terminal_ui.browser_only")));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn reconnect(self: &Rc<Self>) {
+        if self.closing.get() {
+            self.disconnected(t!("terminal_ui.disconnected"));
+            return;
+        }
+        let attempt = self.retries.get();
+        if attempt >= 3 {
+            self.disconnected(t!("terminal_ui.disconnected"));
+            return;
+        }
+        self.retries.set(attempt + 1);
+        self.status.set(Status::Connecting);
+        let weak = Rc::downgrade(self);
+        let owner = self.owner;
+        let delay = Duration::from_millis(500 * (1 << attempt));
+        set_timeout(delay, move || {
+            owner.run(|| {
+                if let Some(pane) = weak.upgrade()
+                    && !pane.closing.get()
+                {
+                    pane.connect();
+                }
+            });
+        });
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -162,7 +190,7 @@ mod web {
                             _ => {}
                         },
                         Frame::Closed => {
-                            p.disconnected(t!("terminal_ui.disconnected"));
+                            p.reconnect();
                             break;
                         }
                     }

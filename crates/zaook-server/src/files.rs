@@ -551,7 +551,7 @@ pub struct RenameBody {
     confirm: bool,
 }
 
-fn c_path(path: &Path) -> Result<CString, AppError> {
+pub(crate) fn c_path(path: &Path) -> Result<CString, AppError> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| bad("invalid_path"))
 }
 
@@ -676,6 +676,9 @@ pub struct DeleteBody {
     pub confirm: bool,
     #[serde(default)]
     pub recursive: bool,
+    /// 普通删除移入回收站；仅在显式确认后传入 true 才直接永久删除。
+    #[serde(default)]
+    pub permanent: bool,
 }
 
 fn file_changed(path: &Path) -> AppError {
@@ -716,7 +719,17 @@ pub fn delete(body: DeleteBody) -> Result<(), AppError> {
     }
     for (path, stamp) in checked {
         // 批次预检后，紧邻实际删除再次 lstat（目录只校验顶层）。
-        if verify_item(&path, stamp, body.recursive)? {
+        let is_dir = verify_item(&path, stamp, body.recursive)?;
+        if !body.permanent && crate::diskscan::quarantine::recycle_enabled() {
+            let meta = fs::symlink_metadata(&path).map_err(io_error)?;
+            // 只允许普通文件与目录进入回收站；软链等特殊对象按原样 unlink。
+            if meta.is_file() || meta.is_dir() {
+                let raw = path.to_str().ok_or_else(|| bad("invalid_path"))?;
+                crate::diskscan::quarantine::recycle_put(raw)?;
+                continue;
+            }
+        }
+        if is_dir {
             fs::remove_dir_all(&path)
         } else {
             fs::remove_file(&path)
@@ -978,3 +991,196 @@ fn append_tar(out: &mut impl Write, path: &Path, relative: &Path) -> Result<(), 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod recycle_tests {
+    use super::tests::Temp;
+    use super::*;
+    use crate::{
+        api::AppState,
+        auth::now_unix,
+        config::Config,
+        db::Db,
+        diskscan::quarantine::{
+            RECYCLE_SUFFIX, recycle_put_as, recycle_restore, set_recycle_state,
+        },
+        metrics::MetricsHub,
+    };
+    use std::os::unix::fs::symlink;
+
+    static RECYCLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct StateGuard;
+
+    impl Drop for StateGuard {
+        fn drop(&mut self) {
+            set_recycle_state(None);
+        }
+    }
+
+    async fn fixture(dir: &Temp) -> StateGuard {
+        fs::create_dir(dir.path("panel")).unwrap();
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let _owner = db
+            .create_user("owner".into(), "!".into(), now_unix())
+            .await
+            .unwrap();
+        let mut config = Config::default();
+        config.storage.db_path = dir.0.join("panel/state.db");
+        let state = AppState::new(
+            config,
+            dir.0.join("panel/config.toml"),
+            db,
+            MetricsHub::new(),
+        )
+        .await
+        .unwrap();
+        state
+            .modules
+            .change(&state, "files", crate::modules::Change::Enable)
+            .await
+            .unwrap();
+        set_recycle_state(Some(state));
+        StateGuard
+    }
+
+    fn deletion(paths: Vec<String>, permanent: bool, confirm: bool) -> DeleteBody {
+        let plan = delete_plan(paths).unwrap();
+        let mut json = serde_json::to_value(plan).unwrap();
+        json["recursive"] = json!(false);
+        json["confirm"] = json!(confirm);
+        json["permanent"] = json!(permanent);
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn rejected<T>(result: Result<T, AppError>, status: StatusCode, code: &str) {
+        let err = result.err().expect("request should fail");
+        assert_eq!(err.status(), status);
+        assert_eq!(err.code(), code);
+    }
+
+    async fn delete_async(body: DeleteBody) -> Result<(), AppError> {
+        tokio::task::spawn_blocking(move || delete(body))
+            .await
+            .unwrap()
+    }
+
+    async fn restore_async(id: &str) -> Result<(), AppError> {
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || recycle_restore(&id))
+            .await
+            .unwrap()
+    }
+
+    async fn put_as_async(id: &str, path: &str) -> Result<(), AppError> {
+        let id = id.to_owned();
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || recycle_put_as(&id, &path))
+            .await
+            .unwrap()
+    }
+
+    fn bin_dir(dir: &Temp) -> PathBuf {
+        dir.path("panel/.zaook-quarantine").into()
+    }
+
+    fn manifests(dir: &Temp) -> Vec<Value> {
+        let bin = bin_dir(dir);
+        let entries = match fs::read_dir(&bin) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => panic!("{e}"),
+        };
+        entries
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name()?.to_str()?;
+                name.strip_suffix(RECYCLE_SUFFIX)?;
+                Some(serde_json::from_slice(&fs::read(path).unwrap()).unwrap())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn recycle_delete_restores_without_overwriting_existing_items() {
+        let _serial = RECYCLE_LOCK.lock().await;
+        let temp = Temp::new();
+        let _guard = fixture(&temp).await;
+        assert!(crate::diskscan::quarantine::recycle_enabled());
+        let path = temp.path("item");
+        fs::write(&path, b"original").unwrap();
+        delete_async(deletion(vec![path.clone()], false, true))
+            .await
+            .unwrap();
+        assert!(!Path::new(&path).exists());
+
+        let items = manifests(&temp);
+        assert_eq!(items.len(), 1);
+        let meta = &items[0];
+        assert_eq!(meta["original"], path);
+        assert_eq!(meta["size"], 8);
+        assert!(meta["created_at"].as_i64().unwrap() > 0);
+        assert!(meta["expires_at"].as_i64().unwrap() > meta["created_at"].as_i64().unwrap());
+        assert!(meta["stamp"].as_str().unwrap().contains("dev"));
+        let id = meta["id"].as_str().unwrap().to_owned();
+        assert_eq!(fs::read(bin_dir(&temp).join(&id)).unwrap(), b"original");
+
+        // A same-name replacement is preserved: restore never overwrites it.
+        fs::write(&path, b"replacement").unwrap();
+        let err = restore_async(&id).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert_eq!(fs::read(bin_dir(&temp).join(&id)).unwrap(), b"original");
+
+        fs::remove_file(&path).unwrap();
+        restore_async(&id).await.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert!(manifests(&temp).is_empty());
+        assert!(!bin_dir(&temp).join(&id).exists());
+
+        // A second deletion gets its own id; reusing an active id is rejected.
+        let other = temp.path("other");
+        fs::write(&other, b"second").unwrap();
+        delete_async(deletion(vec![other.clone()], false, true))
+            .await
+            .unwrap();
+        let id2 = manifests(&temp)[0]["id"].as_str().unwrap().to_owned();
+        assert_ne!(id, id2);
+        let third = temp.path("third");
+        fs::write(&third, b"third").unwrap();
+        let err = put_as_async(&id2, &third).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+        assert_eq!(fs::read(&third).unwrap(), b"third");
+        assert_eq!(fs::read(bin_dir(&temp).join(&id2)).unwrap(), b"second");
+        assert_eq!(manifests(&temp).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn permanent_delete_requires_confirm_and_bypasses_recycle() {
+        let _serial = RECYCLE_LOCK.lock().await;
+        let temp = Temp::new();
+        let _guard = fixture(&temp).await;
+        let path = temp.path("gone");
+        fs::write(&path, b"data").unwrap();
+        rejected(
+            delete_async(deletion(vec![path.clone()], true, false)).await,
+            StatusCode::BAD_REQUEST,
+            "confirm_required",
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"data");
+        delete_async(deletion(vec![path.clone()], true, true))
+            .await
+            .unwrap();
+        assert!(!Path::new(&path).exists());
+        assert!(manifests(&temp).is_empty());
+
+        // Symlinks are unlinked directly; the vault only holds regular objects.
+        let link = temp.path("link");
+        symlink(temp.path("gone"), &link).unwrap();
+        delete_async(deletion(vec![link.clone()], false, true))
+            .await
+            .unwrap();
+        assert!(lstat(Path::new(&link)).unwrap().is_none());
+        assert!(manifests(&temp).is_empty());
+    }
+}

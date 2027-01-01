@@ -4,10 +4,11 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Sample, round1};
-use crate::{db::Db, error::AppError};
-
-const MAX_POINTS: usize = 360;
+use super::Sample;
+use crate::{
+    db::{Db, MAX_HISTORY_EXPORT_POINTS, MAX_HISTORY_SERIES_POINTS},
+    error::AppError,
+};
 const CSV_HEADER: &str = "ts,cpu_percent,mem_used_bytes,mem_total_bytes,load1,net_rx_bytes,net_tx_bytes,disk_used_bytes,disk_total_bytes\n";
 
 pub const CONFIG_KEY: &str = "metrics.history.config";
@@ -99,7 +100,7 @@ pub struct TopProc {
     pub mem_pct: f64,
 }
 
-#[derive(Debug, Default, PartialEq, Serialize)]
+#[derive(Debug, Default, PartialEq, Serialize, Clone)]
 pub struct MetricPoint {
     pub ts: i64,
     pub cpu_percent: f64,
@@ -132,34 +133,9 @@ impl MetricPoint {
             top_procs: Vec::new(),
         })
     }
-
-    fn average(bucket: &[Self]) -> Self {
-        let bytes = |field: fn(&Self) -> i64| {
-            let sum: i128 = bucket.iter().map(|p| i128::from(field(p))).sum();
-            (sum / bucket.len() as i128) as i64
-        };
-        let mean = |field: fn(&Self) -> f64| {
-            round1(bucket.iter().map(field).sum::<f64>() / bucket.len() as f64)
-        };
-        Self {
-            ts: bucket[0].ts,
-            cpu_percent: mean(|p| p.cpu_percent),
-            mem_used_bytes: bytes(|p| p.mem_used_bytes),
-            mem_total_bytes: bytes(|p| p.mem_total_bytes),
-            load1: mean(|p| p.load1),
-            net_rx_bytes: bytes(|p| p.net_rx_bytes),
-            net_tx_bytes: bytes(|p| p.net_tx_bytes),
-            disk_used_bytes: bytes(|p| p.disk_used_bytes),
-            disk_total_bytes: bytes(|p| p.disk_total_bytes),
-            top_procs: bucket
-                .last()
-                .map(|p| p.top_procs.clone())
-                .unwrap_or_default(),
-        }
-    }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 pub enum HistoryRange {
     #[default]
     #[serde(rename = "1h")]
@@ -182,7 +158,7 @@ pub struct History {
     points: Vec<MetricPoint>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct HistoryExport {
     range: HistoryRange,
     from_ts: i64,
@@ -236,22 +212,32 @@ impl HistoryRange {
         }
     }
 
+    /// 图表统一走 SQLite 有界聚合：小数据量原样返回，大数据量按步长保留峰/谷且缺测不补点。
     pub async fn query(self, db: &Db, to_ts: i64) -> Result<History, AppError> {
-        let seconds = self.seconds();
-        let from_ts = to_ts - seconds;
-        let points = db.metric_samples(from_ts, to_ts).await?;
+        let from_ts = to_ts - self.seconds();
+        let points = db
+            .metric_history_series(from_ts, to_ts, MAX_HISTORY_SERIES_POINTS)
+            .await?;
         Ok(History {
             range: self,
             from_ts,
             to_ts,
-            points: downsample(points, from_ts, seconds),
+            points,
         })
     }
 
-    /// 导出使用原始采样点，不做前端图表用的降采样。
+    /// 导出保留原始采样点，但硬性限制最多 `MAX_HISTORY_EXPORT_POINTS` 行；
+    /// 超出时返回中文 Validation 错误，不做静默截断或全量载入。
     pub async fn export(self, db: &Db, to_ts: i64) -> Result<HistoryExport, AppError> {
         let from_ts = to_ts - self.seconds();
-        let points = db.metric_samples(from_ts, to_ts).await?;
+        let points = db
+            .metric_history_export(from_ts, to_ts, MAX_HISTORY_EXPORT_POINTS)
+            .await?;
+        if points.len() > MAX_HISTORY_EXPORT_POINTS {
+            return Err(AppError::Validation(format!(
+                "导出点数超过 {MAX_HISTORY_EXPORT_POINTS} 上限，请缩短查询时间范围后重试"
+            )));
+        }
         Ok(HistoryExport {
             range: self,
             from_ts,
@@ -289,25 +275,44 @@ impl HistoryExport {
     }
 }
 
-fn downsample(points: Vec<MetricPoint>, from_ts: i64, seconds: i64) -> Vec<MetricPoint> {
-    if points.len() <= MAX_POINTS {
-        return points;
-    }
-    // 三个范围分别对应 10、60、240 秒；闭区间的右端点归入最后一桶。
-    let width = seconds / MAX_POINTS as i64;
-    let bucket = |ts: i64| ((ts - from_ts) / width).min(MAX_POINTS as i64 - 1);
-    points
-        .chunk_by(|a, b| bucket(a.ts) == bucket(b.ts))
-        .map(MetricPoint::average)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    async fn seed_metrics(db: &Db, points: &[MetricPoint]) {
+        let points = points.to_vec();
+        db.with_conn(move |c| {
+            let tx = c.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO metric_samples
+                     (ts, cpu_percent, mem_used_bytes, mem_total_bytes, load1,
+                      net_rx_bytes, net_tx_bytes, disk_used_bytes, disk_total_bytes, top_procs)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '[]')",
+                )?;
+                for p in &points {
+                    stmt.execute(rusqlite::params![
+                        p.ts,
+                        p.cpu_percent,
+                        p.mem_used_bytes,
+                        p.mem_total_bytes,
+                        p.load1,
+                        p.net_rx_bytes,
+                        p.net_tx_bytes,
+                        p.disk_used_bytes,
+                        p.disk_total_bytes,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
-    async fn history_filters_then_averages_time_buckets_including_both_endpoints() {
+    async fn history_aggregates_bounded_buckets_preserving_peaks_and_endpoints() {
         let db = Db::open(std::path::Path::new(":memory:")).unwrap();
         let start = 10_000;
         let end = start + 21_600;
@@ -330,25 +335,38 @@ mod tests {
         }
         let history = HistoryRange::SixHours.query(&db, end).await.unwrap();
         assert_eq!((history.from_ts, history.to_ts), (start, end));
-        assert_eq!(history.points.len(), 360);
+        assert_eq!(history.points.len(), MAX_HISTORY_SERIES_POINTS);
+        // 每 60 秒一桶，分别保留谷值与峰值两条真实记录。
         assert_eq!(
             history.points[0],
             MetricPoint {
                 ts: start,
-                cpu_percent: 3.0,
-                load1: 0.3,
-                mem_used_bytes: 3,
-                mem_total_bytes: 6,
-                net_rx_bytes: 9,
-                net_tx_bytes: 12,
-                disk_used_bytes: 15,
-                disk_total_bytes: 18,
+                cpu_percent: 2.0,
+                load1: 0.2,
+                mem_used_bytes: 2,
+                mem_total_bytes: 4,
+                net_rx_bytes: 6,
+                net_tx_bytes: 8,
+                disk_used_bytes: 10,
+                disk_total_bytes: 12,
                 top_procs: Vec::new(),
             }
         );
+        assert_eq!(
+            (history.points[1].ts, history.points[1].cpu_percent),
+            (start + 30, 4.0)
+        );
         let last = history.points.last().unwrap();
-        assert_eq!(last.ts, end - 60);
-        assert_eq!(last.mem_used_bytes, 1440);
+        assert_eq!(last.ts, end);
+        assert_eq!(last.mem_used_bytes, 1442);
+        assert_eq!(
+            history
+                .points
+                .iter()
+                .map(|p| p.cpu_percent)
+                .fold(0.0_f64, f64::max),
+            98.0
+        );
         assert!(
             history
                 .points
@@ -423,16 +441,106 @@ mod tests {
         }
     }
 
-    #[test]
-    fn small_history_preserves_samples_even_in_same_bucket() {
+    #[tokio::test]
+    async fn small_history_preserves_samples_even_in_same_bucket() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
         let points: Vec<_> = (0..360)
             .map(|ts| MetricPoint {
                 ts,
+                cpu_percent: ts as f64,
                 ..Default::default()
             })
             .collect();
-        let points = downsample(points, 0, 86_400);
-        assert_eq!(points.len(), 360);
-        assert_eq!(points[359].ts, 359);
+        seed_metrics(&db, &points).await;
+        db.record_metric(MetricPoint {
+            ts: 0,
+            cpu_percent: 99.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let series = db
+            .metric_history_series(0, 86_400, MAX_HISTORY_SERIES_POINTS)
+            .await
+            .unwrap();
+        assert_eq!(series.len(), 361);
+        assert_eq!(series[0].ts, 0);
+        assert_eq!((series[1].ts, series[1].cpu_percent), (0, 99.0));
+        assert_eq!(series[360].ts, 359);
+    }
+
+    #[tokio::test]
+    async fn long_range_series_is_bounded_preserves_peak_and_gaps() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let end = 10_000_000;
+        let start = end - 86_400;
+        let spike_ts = start + 6_001 * 7;
+        let gap = 4_000..4_500;
+        let points: Vec<_> = (0..12_000)
+            .filter(|i| !gap.contains(i))
+            .map(|i| {
+                let ts = start + i * 7;
+                MetricPoint {
+                    ts,
+                    cpu_percent: if ts == spike_ts {
+                        99.9
+                    } else {
+                        10.0 + (i % 50) as f64 / 10.0
+                    },
+                    ..Default::default()
+                }
+            })
+            .collect();
+        seed_metrics(&db, &points).await;
+
+        let history = HistoryRange::Day.query(&db, end).await.unwrap();
+        assert_eq!((history.from_ts, history.to_ts), (start, end));
+        assert!(history.points.len() <= MAX_HISTORY_SERIES_POINTS);
+        assert!(history.points.len() > 600);
+        assert_eq!(
+            history
+                .points
+                .iter()
+                .filter(|p| p.cpu_percent == 99.9)
+                .count(),
+            1
+        );
+        let gap_start = start + 4_000 * 7;
+        let gap_end = start + 4_500 * 7;
+        assert!(
+            history
+                .points
+                .iter()
+                .all(|p| !(gap_start..gap_end).contains(&p.ts))
+        );
+        assert!(
+            history
+                .points
+                .windows(2)
+                .all(|pair| pair[0].ts < pair[1].ts)
+        );
+    }
+
+    #[tokio::test]
+    async fn export_rejects_over_limit_raw_points_with_chinese_validation_error() {
+        let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+        let end = 10_000_000;
+        let start = end - 86_400;
+        let points: Vec<_> = (0..=MAX_HISTORY_EXPORT_POINTS)
+            .map(|i| MetricPoint {
+                ts: start + i as i64,
+                cpu_percent: 10.0,
+                ..Default::default()
+            })
+            .collect();
+        seed_metrics(&db, &points).await;
+
+        let err = HistoryRange::Day.export(&db, end).await.unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)));
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert!(err.public_message().contains("导出点数超过"));
+        // 数据库侧只读 limit + 1 行，不物化全量。
+        let bounded = db.metric_history_export(start, end, 100).await.unwrap();
+        assert_eq!(bounded.len(), 101);
     }
 }

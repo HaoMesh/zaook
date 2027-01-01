@@ -20,7 +20,7 @@ mod extract;
 mod find;
 mod preview;
 
-pub(super) struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 
 impl Temp {
     pub(super) fn new() -> Self {

@@ -354,12 +354,45 @@ fn claim(conn: &mut Connection, now: i64) -> Result<Option<(i64, BackupJob)>, Ap
         tx.commit()?;
         return Ok(None);
     }
-    let Some(job) = get_job(&tx, id)?.filter(|job| job.status == "completed") else {
+    let Some(kind) = get_job(&tx, id)?.map(|job| job.kind) else {
         save_period(&tx, owner, id, 0, now)?;
         tx.commit()?;
         return Ok(None);
     };
-    tx.execute("UPDATE backup_drill_schedules SET next_at=?1+interval_days*86400 WHERE owner_id=?2 AND job_id=?3",params![now,owner,id])?;
+    let Some(job) = tx
+        .query_row(
+            "SELECT id, kind, target_id, name, filename, size_bytes, status, created_at, finished_at, note \
+             FROM backup_jobs WHERE status='completed' AND kind=?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+            [&kind],
+            |row| Ok(BackupJob {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                target_id: row.get(2)?,
+                name: row.get(3)?,
+                filename: row.get(4)?,
+                size_bytes: row.get::<_, i64>(5)? as u64,
+                status: row.get(6)?,
+                created_at: row.get(7)?,
+                finished_at: row.get(8)?,
+                note: row.get(9)?,
+            }),
+        )
+        .optional()?
+    else {
+        save_period(&tx, owner, id, 0, now)?;
+        tx.commit()?;
+        return Ok(None);
+    };
+    if job.id != id {
+        tx.execute(
+            "UPDATE backup_drill_schedules SET job_id=?1 WHERE owner_id=?2 AND job_id=?3",
+            params![job.id, owner, id],
+        )?;
+    }
+    tx.execute(
+        "UPDATE backup_drill_schedules SET next_at=?1+interval_days*86400 WHERE owner_id=?2 AND job_id=?3",
+        params![now, owner, job.id],
+    )?;
     tx.commit()?;
     Ok(Some((owner, job)))
 }

@@ -513,6 +513,7 @@ pub fn overview_page(
     monitor: MonitorState,
     monitor_enabled: impl Fn() -> bool + 'static,
     on_refresh: impl Fn() + Copy + 'static,
+    setup: crate::setup_ui::SetupChecklist,
 ) -> impl IntoElement {
     page_shell(
         view()
@@ -524,6 +525,7 @@ pub fn overview_page(
                 move || load_error.get().is_some(),
                 move || error_card(load_error),
             ))
+            .child(setup.view())
             .child(
                 when(monitor_enabled, move || live_monitor_card(monitor.clone()))
                     .otherwise(monitor_disabled_hint),

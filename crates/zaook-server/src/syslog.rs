@@ -261,6 +261,9 @@ struct Params {
     #[serde(default)]
     keyword: String,
     lines: Option<i64>,
+    since: Option<i64>,
+    until: Option<i64>,
+    unit: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -280,21 +283,124 @@ struct Logs {
     lines: VecDeque<LogLine>,
     total: usize,
     truncated: bool,
+    since: Option<i64>,
+    until: Option<i64>,
+    bounded: bool,
 }
 
 struct Filter {
     level: &'static str,
     needle: String,
     limit: usize,
+    unit: String,
+    since: Option<i64>,
+    until: Option<i64>,
+    now_secs: i64,
 }
 
 impl Filter {
     fn matches(&self, level: &str, message: &str, unit: &str) -> bool {
         (self.level == "all" || self.level == level)
+            && (self.unit.is_empty() || unit.to_lowercase() == self.unit)
             && (self.needle.is_empty()
                 || message.to_lowercase().contains(&self.needle)
                 || unit.to_lowercase().contains(&self.needle))
     }
+
+    fn matches_file_time(&self, line: &str) -> bool {
+        if self.since.is_none() && self.until.is_none() {
+            return true;
+        }
+        let Some(ts) = file_timestamp(line, self.now_secs) else {
+            return false;
+        };
+        self.since.is_none_or(|since| ts >= since) && self.until.is_none_or(|until| ts <= until)
+    }
+}
+
+fn days_from_civil(y: i64, m: u64, d: u64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let shifted = if m > 2 { m - 3 } else { m + 9 };
+    let doy = ((153 * shifted + 2) / 5 + d) as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_year(secs: i64) -> i64 {
+    let z = secs.div_euclid(86_400) + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    yoe + era * 400
+        + if doe >= 365 * yoe + yoe / 4 - yoe / 100 {
+            1
+        } else {
+            0
+        }
+}
+
+fn hms_seconds(h: &str, m: &str, s: &str) -> Option<i64> {
+    let h: i64 = h.parse().ok()?;
+    let m: i64 = m.parse().ok()?;
+    let s: i64 = s.parse().ok()?;
+    if h < 24 && m < 60 && s <= 60 {
+        Some(h * 3600 + m * 60 + s)
+    } else {
+        None
+    }
+}
+
+fn parse_iso_timestamp(text: &str) -> Option<i64> {
+    let head = text.get(..19)?;
+    let year: i64 = head.get(..4)?.parse().ok()?;
+    let month: u64 = head.get(5..7)?.parse().ok()?;
+    let day: u64 = head.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let secs = hms_seconds(&head[11..13], &head[14..16], &head[17..19])?;
+    let mut epoch = days_from_civil(year, month, day) * 86_400 + secs;
+    let zone = text[19..].trim_start_matches(['.', ',']);
+    if zone.starts_with(|c: char| c.is_ascii_digit()) {
+        let digits: String = zone.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let _ = digits.parse::<u64>();
+    }
+    if let Some(rest) = zone.strip_prefix('Z') {
+        let _ = rest;
+    } else if let Some(sign) = zone.strip_prefix('+').or_else(|| zone.strip_prefix('-')) {
+        let mut chars = sign.chars();
+        let hh: i64 = chars.by_ref().take(2).collect::<String>().parse().ok()?;
+        if chars.next() != Some(':') {
+            return None;
+        }
+        let mm: i64 = chars.take(2).collect::<String>().parse().ok()?;
+        let offset = hh * 3600 + mm * 60;
+        epoch -= if zone.starts_with('+') {
+            offset
+        } else {
+            -offset
+        };
+    }
+    Some(epoch)
+}
+
+fn file_timestamp(line: &str, now_secs: i64) -> Option<i64> {
+    let text = file_time(line);
+    if text.is_empty() {
+        return None;
+    }
+    if text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return parse_iso_timestamp(text);
+    }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS.iter().position(|m| *m == &text[..3])? as u64 + 1;
+    let day: u64 = text[4..6].trim_start().parse().ok()?;
+    let secs = hms_seconds(&text[7..9], &text[10..12], &text[13..15])?;
+    Some(days_from_civil(civil_year(now_secs), month, day) * 86_400 + secs)
 }
 
 fn number(value: &Value) -> Option<u64> {
@@ -357,8 +463,18 @@ struct Matches {
 
 async fn journal_logs(bin: &Path, filter: &Filter) -> Result<Matches, AppError> {
     let fetch = (filter.limit * 5).min(2000);
-    let mut child = tokio::process::Command::new(bin)
-        .args(["-o", "json", "--no-pager", "-n", &fetch.to_string()])
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["-o", "json", "--no-pager", "-n", &fetch.to_string()]);
+    if let Some(since) = filter.since {
+        cmd.args(["--since", &format!("@{since}")]);
+    }
+    if let Some(until) = filter.until {
+        cmd.args(["--until", &format!("@{until}")]);
+    }
+    if !filter.unit.is_empty() {
+        cmd.args(["-u", &filter.unit]);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -487,7 +603,10 @@ fn file_logs(dir: &Path, name: &str, filter: &Filter) -> Result<Matches, AppErro
     for line in tail.lines().rev() {
         let lower = line.to_lowercase();
         let level = file_level(&lower);
-        if (filter.level != "all" && filter.level != level) || !lower.contains(&filter.needle) {
+        if (filter.level != "all" && filter.level != level)
+            || !lower.contains(&filter.needle)
+            || !filter.matches_file_time(line)
+        {
             continue;
         }
         matches.total += 1;
@@ -524,11 +643,32 @@ async fn run_query(paths: SyslogPaths, params: Params) -> Result<Logs, AppError>
         .filter(|c| !c.is_control())
         .take(128)
         .collect();
+    let (since, until) = match (params.since, params.until) {
+        (Some(s), Some(u)) if s > u => {
+            return Err(AppError::Validation(
+                "日志时间范围无效：开始时间不能晚于结束时间".into(),
+            ));
+        }
+        (s, u) => (s, u),
+    };
+    let unit: String = params
+        .unit
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | ':' | '-' | '_'))
+        .take(128)
+        .collect();
+    let now_secs = crate::auth::now_unix();
     let filter = Filter {
         level,
         needle: keyword.to_lowercase(),
         limit,
+        unit: unit.to_lowercase(),
+        since,
+        until,
+        now_secs,
     };
+    let bounded = since.is_some() || until.is_some();
     let matches = match params.source {
         Source::Journald => tokio::time::timeout(
             Duration::from_secs(10),
@@ -550,6 +690,9 @@ async fn run_query(paths: SyslogPaths, params: Params) -> Result<Logs, AppError>
         lines: matches.lines,
         total: matches.total,
         truncated: matches.total > limit,
+        since,
+        until,
+        bounded,
     })
 }
 
@@ -607,6 +750,27 @@ mod tests {
         Query::try_from_uri(&format!("/syslogs/query?{query}").parse().unwrap())
             .unwrap()
             .0
+    }
+
+    #[test]
+    fn syslog_time_bounds_parse_iso_and_syslog_prefixes() {
+        let iso = 1_767_268_800;
+        assert_eq!(parse_iso_timestamp("2026-01-01T12:00:00Z"), Some(iso));
+        assert_eq!(parse_iso_timestamp("2026-01-01T12:00:00"), Some(iso));
+        assert_eq!(parse_iso_timestamp("bad"), None);
+        let line = "Jan 01 12:00:00 host app: started";
+        assert_eq!(file_timestamp(line, iso), Some(iso));
+        let filter = Filter {
+            level: "all",
+            needle: String::new(),
+            limit: 10,
+            unit: String::new(),
+            since: Some(iso - 10),
+            until: Some(iso + 10),
+            now_secs: iso,
+        };
+        assert!(filter.matches_file_time(line));
+        assert!(!filter.matches_file_time("no timestamp here"));
     }
 
     #[test]

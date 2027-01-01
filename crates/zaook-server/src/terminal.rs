@@ -284,6 +284,7 @@ pub struct TerminalSession {
     output_tx: broadcast::Sender<Vec<u8>>,
     exit_tx: watch::Sender<Option<i32>>,
     ws_attached: AtomicBool,
+    detached_at: Mutex<Option<std::time::Instant>>,
     recorder: Mutex<Option<AsciicastRecorder>>,
 }
 
@@ -330,6 +331,9 @@ impl TerminalSession {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
+            if let Ok(mut slot) = self.detached_at.lock() {
+                *slot = None;
+            }
             Ok(())
         } else {
             Err(AppError::api(
@@ -338,6 +342,28 @@ impl TerminalSession {
                 rust_i18n::t!("terminal.terminal_busy").to_string(),
             ))
         }
+    }
+
+    pub fn detach_ws(&self) {
+        if self
+            .ws_attached
+            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+            && let Ok(mut slot) = self.detached_at.lock()
+        {
+            *slot = Some(std::time::Instant::now());
+        }
+    }
+
+    pub fn detached_longer_than(&self, grace: std::time::Duration) -> bool {
+        if self.ws_attached.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.detached_at
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .is_some_and(|at| at.elapsed() >= grace)
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -721,6 +747,7 @@ impl TerminalManager {
             output_tx,
             exit_tx,
             ws_attached: AtomicBool::new(false),
+            detached_at: Mutex::new(None),
             recorder: Mutex::new(None),
         });
 
@@ -833,6 +860,35 @@ impl TerminalManager {
         } else {
             false
         }
+    }
+
+    /// Reap sessions that were detached by a short network drop and never reattached.
+    pub fn reap_detached(&self, grace: std::time::Duration) {
+        let expired: Vec<_> = {
+            let map = self
+                .inner
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .filter(|s| s.detached_longer_than(grace))
+                .map(|s| s.session_id().to_owned())
+                .collect()
+        };
+        for id in expired {
+            self.close(&id);
+        }
+    }
+
+    pub fn spawn_reaper(manager: Self, grace: std::time::Duration) {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(grace.min(std::time::Duration::from_secs(5)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                manager.reap_detached(grace);
+            }
+        });
     }
 
     #[allow(dead_code)]

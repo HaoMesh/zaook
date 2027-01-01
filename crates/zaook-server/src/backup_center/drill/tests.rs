@@ -31,3 +31,17 @@ fn claims_once_rechecks_permissions_and_isolates_history() {
     assert!(read_history(&db, 1).unwrap().schedules.is_empty());
     assert_eq!(get_report(&db, 1, report.id).unwrap().job_id, 5);
 }
+
+#[test]
+fn scheduled_drill_follows_newest_completed_archive_of_same_kind() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE users(id INTEGER PRIMARY KEY, role TEXT); CREATE TABLE roles(name TEXT PRIMARY KEY, permissions_json TEXT); INSERT INTO users VALUES (1,'admin');
+        CREATE TABLE backup_jobs(id INTEGER PRIMARY KEY,kind TEXT,target_id TEXT,name TEXT,filename TEXT,size_bytes INTEGER,status TEXT,created_at INTEGER,finished_at INTEGER,note TEXT);
+        INSERT INTO backup_jobs VALUES(5,'system','','old','a.tar.gz',12,'completed',10,10,''),(8,'system','','new','b.tar.gz',12,'completed',20,20,''),(9,'website','','site','c.tar.gz',12,'completed',30,30,'');").unwrap();
+    db.execute_batch(include_str!("../drills.sql")).unwrap();
+    save_period(&db, 1, 5, 1, 0).unwrap();
+    let (owner, job) = claim(&mut db, 86_400).unwrap().unwrap();
+    assert_eq!(owner, 1);
+    assert_eq!(job.id, 8);
+    assert_eq!(read_history(&db, 1).unwrap().schedules[0].job_id, 8);
+}

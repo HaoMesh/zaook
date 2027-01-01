@@ -37,6 +37,7 @@ mod pages;
 mod process_ui;
 mod rbac_ui;
 mod resources_ui;
+mod setup_ui;
 mod sidebar_ui;
 mod ssh_ui;
 mod syslog_ui;
@@ -1559,6 +1560,7 @@ fn authed_shell(
     });
     set_goto_page(on_sidebar_select.clone());
     let files = files_ui::FilesState::new();
+    let setup = setup_ui::SetupChecklist::new();
     let files_request = signal(0_u64);
     let workspace = workspace_ui::WorkspaceState::new(active.get_untracked());
     workspace_ui::set_nav_state(Some(workspace));
@@ -1631,6 +1633,7 @@ fn authed_shell(
                 monitor_for_overview.clone(),
                 move || overview_monitor.is_page_enabled("monitor"),
                 refresh_all,
+                setup,
             )
             .into_element(),
             Page::Apps => apps_page(apps_state.clone()).into_element(),

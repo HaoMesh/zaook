@@ -1,7 +1,7 @@
 //! Only the database supplies storage keys. Resolve user paths without symlinks,
 //! then operate on a single basename below a pinned directory descriptor.
 use super::{AppError, Path, PathBuf, StatusCode, bad, error, fs, io, io_error};
-use crate::files::rename_new;
+use crate::files::{c_path, rename_new};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CString, OsStr},
@@ -10,7 +10,7 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::{
             ffi::OsStrExt,
-            fs::{DirBuilderExt, MetadataExt},
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         },
     },
     sync::{Arc, RwLock},
@@ -196,7 +196,7 @@ pub(super) fn read_scan_dir(path: &Path) -> io::Result<fs::ReadDir> {
 pub(super) struct Stamp {
     dev: u64,
     ino: u64,
-    size: u64,
+    pub(super) size: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
     pub is_dir: bool,
@@ -288,11 +288,13 @@ impl Bin {
     }
 
     pub fn preflight(&self, src: &Original, stamp: Stamp) -> Result<(), AppError> {
-        if stamp.dev != self.0.metadata().map_err(io_error)?.dev() {
-            return Err(bad("cross_device_move"));
-        }
         if src.stamp()? != stamp {
             return Err(changed());
+        }
+        if stamp.dev != self.0.metadata().map_err(io_error)?.dev() && stamp.is_dir {
+            return Err(AppError::Validation(
+                "不支持跨设备移入目录，请使用同分区目录或先压缩后再移入回收站".into(),
+            ));
         }
         if stamp.is_dir {
             let dir = open_dir(
@@ -314,8 +316,55 @@ impl Bin {
         if src.stamp()? != stamp {
             return Err(changed());
         }
-        rename_new(&src.path, &target)?;
-        stamp.verify_identity(&target)?;
+        let same_device = stamp.dev == self.0.metadata().map_err(io_error)?.dev();
+        if same_device {
+            rename_new(&src.path, &target)?;
+            stamp.verify_identity(&target)?;
+            return Stamp::read(&target);
+        }
+        if stamp.is_dir {
+            return Err(AppError::Validation(
+                "不支持跨设备移入目录，请使用同分区目录或先压缩后再移入回收站".into(),
+            ));
+        }
+        let temp = fd_path(&self.0).join(format!(".copy-{id}"));
+        let copy = (|| -> Result<(), AppError> {
+            let mut reader = File::open(&src.path).map_err(io_error)?;
+            let mode = reader.metadata().map_err(io_error)?.permissions();
+            let mut writer = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)
+                .map_err(io_error)?;
+            io::copy(&mut reader, &mut writer).map_err(io_error)?;
+            writer.sync_all().map_err(io_error)?;
+            drop(writer);
+            let path = c_path(&temp)?;
+            let times = libc::timespec {
+                tv_sec: stamp.mtime.0,
+                tv_nsec: stamp.mtime.1,
+            };
+            // SAFETY: path is a valid NUL-terminated C string; times is two valid timespecs.
+            if unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), [times, times].as_ptr(), 0) }
+                != 0
+            {
+                return Err(io_error(io::Error::last_os_error()));
+            }
+            fs::set_permissions(&temp, mode).map_err(io_error)?;
+            let copied = Stamp::read(&temp)?;
+            if copied.size != stamp.size || copied.mtime != stamp.mtime {
+                return Err(changed());
+            }
+            src.verify_identity(stamp)?;
+            rename_new(&temp, &target)?;
+            fs::remove_file(&src.path).map_err(io_error)?;
+            Ok(())
+        })();
+        if copy.is_err() {
+            let _ = fs::remove_file(&temp);
+            copy?;
+        }
         Stamp::read(&target)
     }
 
@@ -330,6 +379,50 @@ impl Bin {
     pub fn restore(&self, id: &str, stamp: Stamp, dest: &Original) -> Result<(), AppError> {
         let path = self.object(id)?;
         stamp.verify_identity(&path)?;
+        let dest_meta = match fs::symlink_metadata(&dest.path) {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(io_error(err)),
+        };
+        if dest_meta
+            .as_ref()
+            .is_some_and(|m| stamp.dev == m.dev() && stamp.ino == m.ino())
+        {
+            return Ok(());
+        }
+        if dest_meta.is_none_or(|m| stamp.dev != m.dev()) {
+            if stamp.is_dir {
+                return Err(AppError::Validation(
+                    "不支持跨设备恢复目录，请先将文件复制到目标分区".into(),
+                ));
+            }
+            let mut reader = File::open(&path).map_err(io_error)?;
+            let mode = reader.metadata().map_err(io_error)?.permissions();
+            let mut writer = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&dest.path)
+                .map_err(io_error)?;
+            io::copy(&mut reader, &mut writer).map_err(io_error)?;
+            writer.sync_all().map_err(io_error)?;
+            drop(writer);
+            fs::set_permissions(&dest.path, mode).map_err(io_error)?;
+            let times = libc::timespec {
+                tv_sec: stamp.mtime.0,
+                tv_nsec: stamp.mtime.1,
+            };
+            let c_dest = c_path(&dest.path)?;
+            // SAFETY: c_dest is a valid NUL-terminated path; times holds two timespecs.
+            if unsafe {
+                libc::utimensat(libc::AT_FDCWD, c_dest.as_ptr(), [times, times].as_ptr(), 0)
+            } != 0
+            {
+                return Err(io_error(io::Error::last_os_error()));
+            }
+            fs::remove_file(&path).map_err(io_error)?;
+            return Ok(());
+        }
         rename_new(&path, &dest.path)?;
         stamp.verify_identity(&dest.path)
     }

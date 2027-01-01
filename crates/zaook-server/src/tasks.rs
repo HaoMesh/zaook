@@ -9,12 +9,31 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+use rusqlite::params;
 use serde::Serialize;
+use tokio::runtime::Handle;
 
-use crate::error::AppError;
+use crate::{db::Db, error::AppError};
 
 /// 已完成任务最多保留的条数，超出后淘汰最早完成的一条。
 pub const MAX_FINISHED_TASKS: usize = 100;
+
+/// 随首次持久化惰性创建，不纳入 `db.rs` 的 SCHEMA 快照。
+const BACKGROUND_TASKS_TABLE: &str = "CREATE TABLE IF NOT EXISTS background_tasks (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    target TEXT NOT NULL,
+    status TEXT NOT NULL,
+    progress INTEGER,
+    detail TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    finished_at_ms INTEGER,
+    ref_id TEXT
+)";
+
+const INTERRUPTED_DETAIL: &str =
+    "服务重启导致任务结果未知，已标记为中断；请操作者核对后决定是否重试";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskItem {
@@ -70,12 +89,19 @@ pub struct TaskManager {
     inner: Arc<Mutex<TaskState>>,
 }
 
+#[derive(Clone, Default)]
+struct TaskPersistence {
+    db: Option<Db>,
+    queue: Arc<tokio::sync::Mutex<()>>,
+}
+
 #[derive(Default)]
 struct TaskState {
     seq: u64,
     last_started_at_ms: u64,
     running: HashMap<u64, TaskRecord>,
     finished: VecDeque<Arc<TaskItem>>,
+    persistence: TaskPersistence,
 }
 
 struct TaskRecord {
@@ -84,9 +110,129 @@ struct TaskRecord {
     lifetime: Weak<TaskLifetime>,
 }
 
+#[derive(Clone)]
+enum TaskWrite {
+    Upsert(TaskItem),
+    Delete(Vec<String>),
+}
+
 impl TaskManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 可选绑定数据库；未绑定时所有持久化写入直接跳过。
+    pub fn attach_db(&self, db: crate::db::Db) {
+        lock(&self.inner).persistence.db = Some(db);
+    }
+
+    /// 重启对账：把上次进程遗留的运行中任务标记为 interrupted，
+    /// 保留目标、时间与进度，不自动重试任何写操作。
+    pub async fn recover_on_startup(&self) {
+        let Some(db) = lock(&self.inner).persistence.db.clone() else {
+            return;
+        };
+        let recovered = match db
+            .with_conn(|c| {
+                c.execute_batch(BACKGROUND_TASKS_TABLE)?;
+                let mut stmt = c.prepare(
+                    "SELECT id, kind, title, target, status, progress, detail, started_at_ms, finished_at_ms, ref_id
+                     FROM background_tasks ORDER BY started_at_ms, id",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<i64>>(5)?.map(|v| v.clamp(0, 100) as u8),
+                            r.get::<_, String>(6)?,
+                            r.get::<_, i64>(7)?,
+                            r.get::<_, Option<i64>>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(stmt);
+                let finished_at_ms = now_ms() as i64;
+                let tx =
+                    rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+                for (id, status, ..) in &rows {
+                    if status == "running" {
+                        tx.execute(
+                            "UPDATE background_tasks SET status = 'interrupted', detail = ?2, finished_at_ms = ?3
+                             WHERE id = ?1",
+                            params![id.as_str(), INTERRUPTED_DETAIL, finished_at_ms],
+                        )?;
+                    }
+                }
+                tx.commit()?;
+                Ok(rows)
+            })
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(%err, "background task recovery failed");
+                return;
+            }
+        };
+
+        let mut state = lock(&self.inner);
+        for (
+            id,
+            kind,
+            title,
+            target,
+            stored_status,
+            progress,
+            previous,
+            started_at_ms,
+            finished_at_ms,
+            ref_id,
+        ) in recovered
+        {
+            let started_at_ms = started_at_ms.max(0) as u64;
+            let finished_at_ms =
+                Some((finished_at_ms.unwrap_or(now_ms() as i64).max(0) as u64).max(started_at_ms));
+            state.seq = state.seq.max(task_seq(&id).unwrap_or(0));
+            state.last_started_at_ms = state.last_started_at_ms.max(started_at_ms);
+            if state.running.values().any(|r| r.item.id == id)
+                || state.finished.iter().any(|item| item.id == id)
+            {
+                continue;
+            }
+            let (status, detail) = if stored_status == "running" {
+                let detail = if previous.is_empty() {
+                    INTERRUPTED_DETAIL.to_owned()
+                } else {
+                    format!("{INTERRUPTED_DETAIL}（重启前：{previous}）")
+                };
+                ("interrupted".to_owned(), detail)
+            } else {
+                (stored_status, previous)
+            };
+            let item = Arc::new(TaskItem {
+                id,
+                kind,
+                title,
+                target,
+                status,
+                progress,
+                detail,
+                started_at_ms,
+                finished_at_ms,
+                elapsed_ms: 0,
+                cancellable: false,
+                ref_id,
+            });
+            if state.finished.len() == MAX_FINISHED_TASKS {
+                state.finished.pop_front();
+            }
+            state.finished.push_back(item);
+        }
     }
 
     pub fn start(
@@ -102,42 +248,51 @@ impl TaskManager {
         let started = Instant::now();
         let started_at_ms = now_ms();
 
-        let mut state = lock(&self.inner);
-        state.seq += 1;
-        let seq = state.seq;
-        let id = format!("task-{seq}");
-        let started_at_ms = started_at_ms.max(state.last_started_at_ms.saturating_add(1));
-        state.last_started_at_ms = started_at_ms;
-        let lifetime = Arc::new(TaskLifetime {
-            registry: Arc::downgrade(&self.inner),
-            seq,
-            finished: AtomicBool::new(false),
-        });
-        state.running.insert(
-            seq,
-            TaskRecord {
-                item: Arc::new(TaskItem {
-                    id: id.clone(),
-                    kind,
-                    title,
-                    target,
-                    status,
-                    progress: None,
-                    detail: String::new(),
-                    started_at_ms,
-                    finished_at_ms: None,
-                    elapsed_ms: 0,
-                    cancellable: false,
-                    ref_id: None,
-                }),
-                started,
-                lifetime: Arc::downgrade(&lifetime),
-            },
-        );
-        TaskHandle {
-            id,
-            _lifetime: lifetime,
-        }
+        let (persistence, item, handle) = {
+            let mut state = lock(&self.inner);
+            state.seq += 1;
+            let seq = state.seq;
+            let id = format!("task-{seq}");
+            let started_at_ms = started_at_ms.max(state.last_started_at_ms.saturating_add(1));
+            state.last_started_at_ms = started_at_ms;
+            let lifetime = Arc::new(TaskLifetime {
+                registry: Arc::downgrade(&self.inner),
+                seq,
+                finished: AtomicBool::new(false),
+            });
+            let item = Arc::new(TaskItem {
+                id: id.clone(),
+                kind,
+                title,
+                target,
+                status,
+                progress: None,
+                detail: String::new(),
+                started_at_ms,
+                finished_at_ms: None,
+                elapsed_ms: 0,
+                cancellable: false,
+                ref_id: None,
+            });
+            state.running.insert(
+                seq,
+                TaskRecord {
+                    item: Arc::clone(&item),
+                    started,
+                    lifetime: Arc::downgrade(&lifetime),
+                },
+            );
+            (
+                state.persistence.clone(),
+                item,
+                TaskHandle {
+                    id,
+                    _lifetime: lifetime,
+                },
+            )
+        };
+        persist(&persistence, TaskWrite::Upsert(Arc::unwrap_or_clone(item)));
+        handle
     }
 
     pub fn update_progress(&self, id: &str, progress: Option<u8>, detail: impl Into<String>) {
@@ -146,15 +301,19 @@ impl TaskManager {
         };
         let progress = progress.map(|value| value.min(100));
         let detail = detail.into();
-        let replaced = {
+        let updated = {
             let mut state = lock(&self.inner);
+            let persistence = state.persistence.clone();
             state.running.get_mut(&seq).map(|record| {
                 let item = Arc::make_mut(&mut record.item);
                 item.progress = progress;
-                std::mem::replace(&mut item.detail, detail)
+                item.detail = detail;
+                (persistence.clone(), Arc::clone(&record.item))
             })
         };
-        drop(replaced);
+        if let Some((persistence, item)) = updated {
+            persist(&persistence, TaskWrite::Upsert(Arc::unwrap_or_clone(item)));
+        }
     }
 
     pub fn succeed(&self, id: &str, detail: impl Into<String>) {
@@ -198,7 +357,17 @@ impl TaskManager {
     }
 
     pub fn clear_finished(&self) -> usize {
-        let finished = std::mem::take(&mut lock(&self.inner).finished);
+        let (persistence, finished) = {
+            let mut state = lock(&self.inner);
+            (
+                state.persistence.clone(),
+                std::mem::take(&mut state.finished),
+            )
+        };
+        let ids: Vec<String> = finished.iter().map(|item| item.id.clone()).collect();
+        if !ids.is_empty() {
+            persist(&persistence, TaskWrite::Delete(ids));
+        }
         finished.len()
     }
 
@@ -221,7 +390,7 @@ fn task_seq(id: &str) -> Option<u64> {
 }
 
 fn finish_task(registry: &Mutex<TaskState>, seq: u64, status: String, detail: String) {
-    let evicted = {
+    let (persistence, item, evicted) = {
         let mut state = lock(registry);
         let Some(mut record) = state.running.remove(&seq) else {
             return;
@@ -243,10 +412,77 @@ fn finish_task(registry: &Mutex<TaskState>, seq: u64, status: String, detail: St
         } else {
             None
         };
-        state.finished.push_back(record.item);
-        evicted
+        state.finished.push_back(record.item.clone());
+        (state.persistence.clone(), Arc::clone(&record.item), evicted)
     };
-    drop(evicted);
+    persist(&persistence, TaskWrite::Upsert(Arc::unwrap_or_clone(item)));
+    if let Some(evicted) = evicted {
+        persist(
+            &persistence,
+            TaskWrite::Delete(vec![evicted.id.to_string()]),
+        );
+    }
+}
+
+/// 数据库写入失败只记警告，内存中的任务状态始终保持一致。
+fn persist(persistence: &TaskPersistence, write: TaskWrite) {
+    let Some(db) = persistence.db.clone() else {
+        return;
+    };
+    let queue = Arc::clone(&persistence.queue);
+    let fut = async move {
+        let _ordered = queue.lock().await;
+        let result = db
+            .with_conn(move |c| {
+                c.execute_batch(BACKGROUND_TASKS_TABLE)?;
+                match write {
+                    TaskWrite::Upsert(item) => {
+                        c.execute(
+                            "INSERT INTO background_tasks
+                             (id, kind, title, target, status, progress, detail, started_at_ms, finished_at_ms, ref_id)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                             ON CONFLICT(id) DO UPDATE SET
+                               status = excluded.status,
+                               progress = excluded.progress,
+                               detail = excluded.detail,
+                               finished_at_ms = excluded.finished_at_ms",
+                            params![
+                                item.id,
+                                item.kind,
+                                item.title,
+                                item.target,
+                                item.status,
+                                item.progress.map(i64::from),
+                                item.detail,
+                                item.started_at_ms as i64,
+                                item.finished_at_ms.map(|ms| ms as i64),
+                                item.ref_id,
+                            ],
+                        )?;
+                    }
+                    TaskWrite::Delete(ids) => {
+                        for id in ids {
+                            c.execute("DELETE FROM background_tasks WHERE id = ?1", [id])?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(err) = result {
+            tracing::warn!(%err, "background task persistence failed");
+        }
+    };
+    if let Ok(handle) = Handle::try_current() {
+        handle.spawn(fut);
+    } else if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        runtime.block_on(fut);
+    } else {
+        tracing::warn!("background task persistence runtime unavailable");
+    }
 }
 
 /// 运行中的任务排在最前，同类任务按开始时间倒序。
@@ -486,5 +722,74 @@ mod tests {
         assert_eq!(manager.clear_finished(), 0);
         manager.fail(&running.id, "失败");
         assert_eq!(manager.list().len(), 1);
+    }
+
+    #[test]
+    fn persisted_tasks_recover_as_interrupted_after_restart() {
+        let db = crate::agents::store::temp_db("task-restart");
+        let manager = TaskManager::new();
+        manager.attach_db(db.clone());
+        let done = manager.start("backup", "创建系统备份", "/tmp/a.db");
+        let running = manager.start("file_upload", "文件上传", "/tmp/b.bin");
+        manager.update_progress(&running.id, Some(45), "写入中");
+        manager.succeed(&done.id, "备份完成");
+        let started_at_ms = manager
+            .list()
+            .into_iter()
+            .find(|item| item.id == running.id)
+            .unwrap()
+            .started_at_ms;
+
+        let restarted = TaskManager::new();
+        restarted.attach_db(db.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(restarted.recover_on_startup());
+
+        let items = restarted.list();
+        assert_eq!(items.len(), 2);
+        let interrupted = items.iter().find(|item| item.id == "task-2").unwrap();
+        assert_eq!(interrupted.status, "interrupted");
+        assert_eq!(interrupted.title, "文件上传");
+        assert_eq!(interrupted.target, "/tmp/b.bin");
+        assert_eq!(interrupted.progress, Some(45));
+        assert_eq!(interrupted.started_at_ms, started_at_ms);
+        assert!(interrupted.finished_at_ms.is_some());
+        assert!(interrupted.detail.contains("服务重启"));
+        assert!(interrupted.detail.contains("核对"));
+        let done = items.iter().find(|item| item.id == done.id).unwrap();
+        assert_eq!(done.status, "done");
+        assert_eq!(done.detail, "备份完成");
+        let fresh = restarted.start("backup", "新任务", "/tmp/c.db");
+        assert_ne!(fresh.id, interrupted.id);
+    }
+
+    #[test]
+    fn dropped_handle_persists_failure_and_clear_deletes_rows() {
+        let db = crate::agents::store::temp_db("task-clear");
+        let manager = TaskManager::new();
+        manager.attach_db(db.clone());
+        let abandoned = manager.start("backup", "abandoned", "/tmp/a.db");
+        let finished = manager.start("file_upload", "finished", "/tmp/b.bin");
+        manager.succeed(&finished.id, "完成");
+        assert_eq!(manager.clear_finished(), 1);
+        drop(abandoned);
+
+        let restarted = TaskManager::new();
+        restarted.attach_db(db.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(restarted.recover_on_startup());
+        runtime.block_on(restarted.recover_on_startup());
+
+        let items = restarted.list();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "task-1");
+        assert_eq!(items[0].status, "failed");
+        assert_eq!(items[0].target, "/tmp/a.db");
     }
 }
