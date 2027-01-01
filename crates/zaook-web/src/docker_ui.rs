@@ -1484,7 +1484,6 @@ fn confirm_overlay(state: DockerState) -> AnyElement {
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .child(status_badge(t!("chrome2_command_danger"), || Tone::Danger))
                         .child(when(
                             move || busy.get(),
                             || status_badge(t!("system4_processing"), || Tone::Warning),
@@ -1526,6 +1525,7 @@ fn confirm_overlay(state: DockerState) -> AnyElement {
                 }));
             modal_frame(
                 ModalFrame::new(title, 460.0, on_close, body)
+                    .badge(t!("chrome2_command_danger"), Tone::Danger)
                     .subtitle(t!("system3_docker_confirm_warning"))
                     .footer(footer),
             )

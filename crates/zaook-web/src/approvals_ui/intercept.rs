@@ -405,6 +405,7 @@ impl State {
         self,
         title: String,
         subtitle: String,
+        badge: (String, Tone),
         body: View,
         submit: impl IntoElement,
     ) -> impl IntoElement {
@@ -424,6 +425,7 @@ impl State {
                 Rc::new(move || self.show(None)),
                 body.child(dynamic(move || self.error.get().map(error_state))),
             )
+            .badge(badge.0, badge.1)
             .subtitle(subtitle)
             .footer(footer),
         )
@@ -466,12 +468,25 @@ impl State {
                 )
             }
         };
+        let (badge_label, badge_tone) = if delete {
+            (t!("dlginfra_badge_delete"), Tone::Danger)
+        } else if spec.enabled {
+            (t!("dlginfra_badge_warning"), Tone::Warning)
+        } else {
+            (t!("dlginfra_badge_restore"), Tone::Success)
+        };
         let body = column()
             .child(paragraph(format!("#{id} · {}", spec.name)))
             .child(rule_pattern(spec))
             .child(decision_badge(&spec.action))
             .child(paragraph(prompt));
-        self.modal(title, t!("platform3_intercept_confirm_desc"), body, submit)
+        self.modal(
+            title,
+            t!("platform3_intercept_confirm_desc"),
+            (badge_label, badge_tone),
+            body,
+            submit,
+        )
     }
 
     fn editor(self, rule: Option<&Rule>) -> impl IntoElement {
@@ -575,6 +590,11 @@ impl State {
                         clear,
                     ))),
             );
+        let (badge_label, badge_tone) = if id.is_some() {
+            (t!("dlginfra_badge_edit"), Tone::Info)
+        } else {
+            (t!("dlginfra_badge_create"), Tone::Info)
+        };
         self.modal(
             if id.is_some() {
                 t!("intercept.edit_title")
@@ -582,6 +602,7 @@ impl State {
                 t!("intercept.new")
             },
             t!("intercept.description"),
+            (badge_label, badge_tone),
             body,
             button_primary_state(working_label(t!("intercept.save"), busy), busy, save),
         )

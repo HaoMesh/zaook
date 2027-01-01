@@ -204,7 +204,11 @@ pub(super) fn dialog(state: Files) -> impl IntoElement {
                     close_state.batch_rename.set(None);
                 }
             });
-            modal_frame(ModalFrame::new(title, 620.0, on_close, body).footer(footer))
+            modal_frame(
+                ModalFrame::new(title, 620.0, on_close, body)
+                    .badge(nsh_core::t!("dlginfra_badge_batch"), Tone::Warning)
+                    .footer(footer),
+            )
         })
     })
 }

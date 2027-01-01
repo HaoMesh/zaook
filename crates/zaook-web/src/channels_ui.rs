@@ -376,6 +376,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                         state,
                         t!("platform6_channels_page_8"),
                         Some(t!("platform6_channels_page_9")),
+                        Some((t!("dlginfra_badge_delete"), Tone::Danger)),
                         stack()
                             .child(
                                 view()
@@ -407,6 +408,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                     state,
                     t!("platform6_channels_page_11"),
                     Some(t!("platform6_channels_page_12")),
+                    None,
                     github(find(id)?, &summary),
                     None,
                 ),
@@ -414,6 +416,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                     state,
                     t!("platform6_channels_page_13"),
                     Some(t!("platform6_channels_page_14")),
+                    None,
                     tools(find(id)?, &catalog),
                     None,
                 ),
@@ -540,6 +543,7 @@ fn frame(
     state: State,
     title: String,
     subtitle: Option<String>,
+    badge: Option<(String, Tone)>,
     body: View,
     action: Option<AnyElement>,
 ) -> AnyElement {
@@ -573,6 +577,9 @@ fn frame(
         ModalFrame::new(title, 560.0, Rc::new(move || state.open(None)), body).footer(footer);
     if let Some(subtitle) = subtitle {
         modal = modal.subtitle(subtitle);
+    }
+    if let Some((label, tone)) = badge {
+        modal = modal.badge(label, tone);
     }
     modal_frame(modal).into_element()
 }
@@ -698,6 +705,14 @@ fn editor(state: State, item: Option<&Channel>) -> AnyElement {
         } else {
             t!("platform6_channels_editor_19")
         }),
+        Some((
+            if id.is_some() {
+                t!("dlginfra_badge_edit")
+            } else {
+                t!("dlginfra_badge_create")
+            },
+            Tone::Info,
+        )),
         body,
         Some(
             button_primary_state(
@@ -725,6 +740,7 @@ fn choose(state: State, channel: &Channel, events: &Events) -> AnyElement {
             state,
             t!("platform6_channels_row_6"),
             Some(t!("platform6_channels_choose")),
+            None,
             body.child(empty_state(
                 t!("platform6_channels_choose_2"),
                 Some(t!("platform6_channels_choose_3")),
@@ -771,6 +787,7 @@ fn choose(state: State, channel: &Channel, events: &Events) -> AnyElement {
         state,
         t!("platform6_channels_row_6"),
         Some(t!("platform6_channels_choose_7")),
+        None,
         body,
         Some(
             button_primary_state(
@@ -808,6 +825,7 @@ fn approve(state: State, id: i64, preview: Rc<Preview>) -> AnyElement {
         state,
         t!("platform6_channels_approve_4"),
         Some(t!("platform6_channels_approve_5")),
+        Some((t!("dlginfra_badge_warning"), Tone::Warning)),
         body,
         Some(
             when(

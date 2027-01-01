@@ -1180,8 +1180,14 @@ fn plan_modal(state: AppsState, plan: PlanView) -> impl IntoElement {
             .h(move || px(((window().height.0 - 32.0).clamp(240.0, 540.0) - 150.0).max(120.0)))
             .child(body),
     );
+    let (badge_label, badge_tone) = if disruptive {
+        (t!("chrome2_command_danger"), Tone::Danger)
+    } else {
+        (t!("dlginfra_badge_warning"), Tone::Warning)
+    };
     modal_frame(
         ModalFrame::new(t!("apps_ui.plan_confirm_title"), 800.0, on_close, body)
+            .badge(badge_label, badge_tone)
             .height(540.0)
             .subtitle(SharedString::from(title))
             .footer(footer),

@@ -1517,6 +1517,7 @@ pub(super) fn create_overlay(state: DockerState) -> impl IntoElement {
                 ));
             modal_frame(
                 ModalFrame::new(t!("docker_ui.compose_create_title"), 640.0, on_close, body)
+                    .badge(t!("dlginfra_badge_create"), Tone::Info)
                     .footer(footer),
             )
         },

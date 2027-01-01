@@ -1412,8 +1412,14 @@ fn editor(state: State, item: Option<&Account>) -> impl IntoElement {
     } else {
         t!("platform6_connections_page_2")
     };
+    let (badge_label, badge_tone) = if editing {
+        (t!("dlginfra_badge_edit"), Tone::Info)
+    } else {
+        (t!("dlginfra_badge_create"), Tone::Info)
+    };
     modal_frame(
         ModalFrame::new(title, 580.0, Rc::new(move || state.close()), body)
+            .badge(badge_label, badge_tone)
             .subtitle(t!("platform6_connections_editor_subtitle"))
             .footer(dialog_actions(state).child(button_primary_state(
                 move || {
@@ -1501,6 +1507,7 @@ fn rotate_dialog(state: State, item: &Account) -> impl IntoElement {
             Rc::new(move || state.close()),
             body,
         )
+        .badge(t!("dlginfra_badge_warning"), Tone::Warning)
         .subtitle(t!("platform6_connections_rotate_dialog_subtitle"))
         .footer(dialog_actions(state).child(dynamic(move || {
             if !state.busy.get() && token.with(String::is_empty) {
@@ -1829,6 +1836,7 @@ fn confirm_remove(state: State, item: &Account) -> impl IntoElement {
             Rc::new(move || state.close()),
             body,
         )
+        .badge(t!("dlginfra_badge_delete"), Tone::Danger)
         .subtitle(t!("platform6_connections_confirm_remove_subtitle"))
         .footer(dialog_actions(state).child(danger_confirmation(
             t!("platform6_connections_confirm_remove_2"),
