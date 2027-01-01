@@ -1,6 +1,9 @@
 use std::rc::Rc;
 
-use nsh_base::{SelectItem, theme};
+use nsh_base::{
+    SelectItem, alert_dialog, collapsible, number_input, switch, tab, table, table_body,
+    table_cell, table_head, table_header, tabs, theme,
+};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -11,14 +14,14 @@ use crate::{
     icons::Icon,
     ui::{
         ModalFrame, Tone, button_primary_state, button_secondary, button_secondary_state,
-        choice_field, field_group, filter_chip, icon_button, icon_button_danger, inline_alert,
-        modal_frame, password_field, status_badge, text_field,
+        choice_field, field_group, icon_button, icon_button_danger, inline_alert, modal_frame,
+        password_field, status_badge, text_field,
     },
     ui_layout::{
-        PAGE_GAP, SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell,
-        form_grid, loading_state, page_shell, table_head, table_panel, table_row, td, td_muted,
-        text_tooltip, th, toolbar,
+        PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
+        loading_state, page_shell, table_panel, td, td_muted, text_tooltip, th, toolbar,
     },
+    website_ui::feedback::{data_row, head_row},
 };
 
 const API: &str = "/api/v1/connections";
@@ -62,6 +65,78 @@ fn unit_choices() -> Vec<SelectItem> {
             SelectItem::new(value, key.map_or_else(|| value.to_owned(), |key| t!(key)))
         })
         .collect()
+}
+
+/// 服务类型过滤页签：选中态用主题主色，与页面其余原生 `tabs()` 一致。
+fn filter_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+/// 额度数字输入：范围与整数校验留在 `Form::payload`，输入框只负责数字与步进。
+fn quota_number_input(
+    label: String,
+    placeholder: String,
+    value: Signal<Option<f64>>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    number_input()
+        .w_full()
+        .h(px(32.0))
+        .app_class(
+            "flex-row items-center rounded-md border border-input bg-background disabled:opacity-50",
+        )
+        .input_class("flex-1 text-center text-foreground text-sm")
+        .input_style(|s| s.h(px(30.0)))
+        .accessibility_label(label)
+        .placeholder(placeholder)
+        .step(1.0)
+        .decrement_button(td("—"))
+        .increment_button(td("+"))
+        .decrement_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+        .increment_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+        .disabled(disabled)
+        .value(move || value.get())
+        .on_change(move |v: &Option<f64>| value.set(*v))
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -160,7 +235,6 @@ enum Dialog {
     Rotate(i64),
     Import(i64),
     Muse(i64),
-    Remove(i64),
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +252,8 @@ struct State {
     checks_error: Signal<String>,
     data_request: Signal<u64>,
     checks_request: Signal<u64>,
+    // 同一时间只允许一个原生删除确认弹窗。
+    confirming: Signal<bool>,
 }
 
 impl State {
@@ -289,6 +365,34 @@ impl State {
         self.load_checks(id);
     }
 
+    /// 删除是原生确认弹窗：只有显式确认才发 DELETE，取消不发任何请求。
+    fn ask_remove(self, id: i64, name: String) {
+        if self.busy.get_untracked() || self.confirming.get_untracked() {
+            return;
+        }
+        let shown = alert_dialog()
+            .title(t!("platform6_connections_account_row_14", name = name))
+            .description(format!(
+                "{}{}",
+                t!("platform6_connections_confirm_remove_subtitle"),
+                t!("platform6_connections_confirm_remove")
+            ))
+            .cancel("cancel", t!("common.cancel"))
+            .destructive("delete", t!("platform6_connections_confirm_remove_2"))
+            .close_on_escape(true)
+            .show();
+        self.confirming.set(true);
+        crate::spawn_root(self.owner, async move {
+            let confirmed = shown
+                .await
+                .is_ok_and(|result| result.action.as_deref() == Some("delete"));
+            self.confirming.set(false);
+            if confirmed {
+                self.remove(id);
+            }
+        });
+    }
+
     fn remove(self, id: i64) {
         if self.busy.get_untracked() {
             return;
@@ -396,6 +500,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         checks_error: signal(String::new()),
         data_request: signal(0),
         checks_request: signal(0),
+        confirming: signal(false),
     };
     state.refresh();
     let filters = dynamic(move || {
@@ -411,23 +516,27 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             })
         };
         let loaded = state.data.with(Option::is_some);
-        chip_group().children(
-            std::iter::once(("", "platform6_connections_all"))
-                .chain(KINDS)
-                .map(|(kind, key)| {
-                    let title = t!(key);
-                    let label = if loaded {
-                        format!("{title} {}", count(kind))
-                    } else {
-                        title
-                    };
-                    filter_chip(
-                        label,
-                        move || state.filter.get() == kind,
-                        move || state.filter.set(kind),
-                    )
-                }),
-        )
+        let mut list = tabs()
+            .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+            .accessibility_label(t!("nav.connections"))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        for (kind, key) in std::iter::once(("", "platform6_connections_all")).chain(KINDS) {
+            let title = t!(key);
+            let label = if loaded {
+                format!("{title} {}", count(kind))
+            } else {
+                title
+            };
+            list = list.child(filter_tab(
+                label,
+                move || state.filter.get() == kind,
+                move || state.filter.set(kind),
+            ));
+        }
+        list
     });
     let actions = action_group()
         .child(
@@ -513,7 +622,6 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             let find = |id| data.items.iter().find(|item| item.id == id);
             Some(match dialog {
                 Dialog::Edit(id) => editor(state, id.and_then(find)).into_element(),
-                Dialog::Remove(id) => confirm_remove(state, find(id)?).into_element(),
                 Dialog::Rotate(id) => rotate_dialog(state, find(id)?).into_element(),
                 Dialog::Import(id) => import_dialog(state, find(id)?).into_element(),
                 Dialog::Muse(id) => muse_dialog(state, find(id)?).into_element(),
@@ -526,7 +634,7 @@ fn column() -> View {
 }
 
 fn account_table(state: State, data: &Data, filter: &str, wide: bool) -> View {
-    let mut panel = table_panel();
+    let panel = table_panel();
     let mut rows = data
         .items
         .iter()
@@ -564,22 +672,48 @@ fn account_table(state: State, data: &Data, filter: &str, wide: bool) -> View {
             action,
         ));
     }
+    let mut list = table()
+        .w_full()
+        .min_w(px(0.0))
+        .accessibility_label(t!("nav.connections"));
     if wide {
-        panel = panel.child(
-            table_head()
-                .child(column().child(th(t!("platform6_connections_account_table_7"))))
-                .child(column().child(th(t!("platform6_connections_account_table_8"))))
-                .child(column().child(th(t!("platform6_connections_account_table_9"))))
-                .child(
-                    view()
-                        .w(px(224.0))
-                        .flex_none()
-                        .items_end()
-                        .child(th(t!("mail.actions"))),
-                ),
+        list = list.child(
+            table_header().child(
+                head_row()
+                    .child(
+                        table_head()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(th(t!("platform6_connections_account_table_7"))),
+                    )
+                    .child(
+                        table_head()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(th(t!("platform6_connections_account_table_8"))),
+                    )
+                    .child(
+                        table_head()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(th(t!("platform6_connections_account_table_9"))),
+                    )
+                    .child(
+                        table_head()
+                            .w(px(224.0))
+                            .flex_none()
+                            .flex_row()
+                            .justify_end()
+                            .child(th(t!("mail.actions"))),
+                    ),
+            ),
         );
     }
-    panel.children(rows.map(|a| account_row(state, a, data.can_manage, wide)))
+    panel.child(
+        list.child(
+            table_body().children(rows.map(|a| account_row(state, a, data.can_manage, wide))),
+        ),
+    )
 }
 
 fn health_badge(health: &str) -> (String, Tone) {
@@ -682,8 +816,9 @@ fn check_history_row(check: &CheckRow) -> View {
         })
 }
 
-fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
+fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> impl IntoElement {
     let id = a.id;
+    let delete_name = a.name.clone();
     let (kind, kind_tone) = service_label(&a.kind);
     let mut identity = column()
         .child(
@@ -868,20 +1003,23 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
         )
         .child(
             icon_button_danger(Icon::Trash2, delete.clone(), disabled, move || {
-                state.open(Dialog::Remove(id))
+                state.ask_remove(id, delete_name.clone())
             })
             .disabled(disabled)
             .tooltip(text_tooltip(delete)),
         );
     let row = if wide {
-        table_row()
-            .child(identity)
-            .child(status)
-            .child(quota)
-            .child(actions.w(px(224.0)).flex_none())
+        data_row()
+            .child(table_cell().flex_1().min_w(px(0.0)).child(identity))
+            .child(table_cell().flex_1().min_w(px(0.0)).child(status))
+            .child(table_cell().flex_1().min_w(px(0.0)).child(quota))
+            .child(table_cell().w(px(224.0)).flex_none().child(actions))
     } else {
-        table_row().child(
-            column()
+        data_row().child(
+            table_cell()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
                 .gap(px(8.0))
                 .child(toolbar(identity, actions))
                 .child(
@@ -895,14 +1033,11 @@ fn account_row(state: State, a: &Account, manage: bool, wide: bool) -> View {
                 ),
         )
     };
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
+    collapsible()
+        .open(move || state.expanded.get() == Some(id))
+        .reveal(true)
+        .content(history_panel(state))
         .child(row)
-        .child(dynamic(move || {
-            (state.expanded.get() == Some(id)).then(|| history_panel(state).into_element())
-        }))
 }
 
 fn quota_suffix(a: &Account) -> Option<String> {
@@ -1083,7 +1218,7 @@ fn mail_table(accounts: &[Mailbox], wide: bool) -> View {
             None,
         ));
     }
-    panel = panel.children(accounts.iter().map(|m| {
+    let rows = accounts.iter().map(|m| {
         let (label, tone) = match m.status.as_str() {
             "disabled" => (t!("intercept.disabled"), Tone::Danger),
             "synced" => (t!("platform6_connections_mail_table_synced"), Tone::Success),
@@ -1114,11 +1249,27 @@ fn mail_table(accounts: &[Mailbox], wide: bool) -> View {
             )));
         }
         if wide {
-            table_row().child(identity).child(status)
+            data_row()
+                .child(table_cell().flex_1().min_w(px(0.0)).child(identity))
+                .child(table_cell().flex_1().min_w(px(0.0)).child(status))
         } else {
-            table_row().child(column().child(identity).child(status))
+            data_row().child(
+                table_cell()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(column().child(identity).child(status)),
+            )
         }
-    }));
+    });
+    if !accounts.is_empty() {
+        panel = panel.child(
+            table()
+                .w_full()
+                .min_w(px(0.0))
+                .accessibility_label(t!("mail.mailboxes_title"))
+                .child(table_body().children(rows)),
+        );
+    }
     view()
         .w_full()
         .flex_col()
@@ -1142,11 +1293,11 @@ struct Form {
     kind: Signal<String>,
     name: Signal<String>,
     account: Signal<String>,
-    enabled: Signal<String>,
+    enabled: Signal<bool>,
     model: Signal<String>,
     token: Signal<String>,
-    used: Signal<String>,
-    limit: Signal<String>,
+    used: Signal<Option<f64>>,
+    limit: Signal<Option<f64>>,
     unit: Signal<String>,
     period: Signal<String>,
     reset: Signal<String>,
@@ -1168,26 +1319,11 @@ impl Form {
             kind: signal(item.map_or(preset, |a| &a.kind).to_owned()),
             name: signal(item.map(|a| a.name.clone()).unwrap_or_default()),
             account: signal(item.map(|a| a.account.clone()).unwrap_or_default()),
-            enabled: signal(
-                if item.is_some_and(|a| !a.enabled) {
-                    "off"
-                } else {
-                    "on"
-                }
-                .into(),
-            ),
+            enabled: signal(item.is_none_or(|a| a.enabled)),
             model: signal(item.map(|a| a.model.clone()).unwrap_or_default()),
             token: signal(String::new()),
-            used: signal(
-                item.and_then(|a| a.quota_used)
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
-            ),
-            limit: signal(
-                item.and_then(|a| a.quota_limit)
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
-            ),
+            used: signal(item.and_then(|a| a.quota_used).map(|n| n as f64)),
+            limit: signal(item.and_then(|a| a.quota_limit).map(|n| n as f64)),
             unit: signal(item.map_or(UNITS[0].0, |a| &a.quota_unit).to_owned()),
             period: signal(item.map_or("none", |a| a.quota_period.as_str()).to_owned()),
             reset: signal(
@@ -1200,16 +1336,12 @@ impl Form {
     }
 
     fn payload(self) -> Result<Value, String> {
-        let number = |field: Signal<String>| {
-            let raw = field.get_untracked();
-            if raw.trim().is_empty() {
-                Ok(None)
-            } else {
-                raw.trim()
-                    .parse::<i64>()
-                    .map(Some)
-                    .map_err(|_| t!("platform6_connections_payload"))
+        let number = |field: Signal<Option<f64>>| match field.get_untracked() {
+            None => Ok(None),
+            Some(value) if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0 => {
+                Ok(Some(value as i64))
             }
+            Some(_) => Err(t!("platform6_connections_payload")),
         };
         let expires = self.expires.get_untracked();
         let expires = expires.trim();
@@ -1218,7 +1350,7 @@ impl Form {
         Ok(json!({
             "revision":self.revision,
             "name":self.name.get_untracked(), "account":self.account.get_untracked(),
-            "enabled":self.enabled.get_untracked() == "on", "kind":self.kind.get_untracked(),
+            "enabled":self.enabled.get_untracked(), "kind":self.kind.get_untracked(),
             "model":self.model.get_untracked(), "token":self.token.get_untracked(),
             "quota_used":number(self.used)?, "quota_limit":number(self.limit)?,
             "quota_unit":self.unit.get_untracked(), "quota_period":self.period.get_untracked(),
@@ -1292,15 +1424,34 @@ fn editor(state: State, item: Option<&Account>) -> impl IntoElement {
                         state.error.set(String::new());
                     },
                 )))
-                .child(form_cell(choice_field(
+                .child(form_cell(field_group(
                     t!("platform6_connections_editor_2"),
-                    form.enabled,
-                    vec![
-                        SelectItem::new("on", t!("mail.enabled")),
-                        SelectItem::new("off", t!("mail.disabled")),
-                    ],
-                    busy,
-                    |_| {},
+                    switch()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .checked(move || form.enabled.get())
+                        .disabled(busy)
+                        .accessibility_label(t!("platform6_connections_editor_2"))
+                        .track_class(
+                            "w-10 h-6 rounded-full bg-input checked:bg-primary transition-colors",
+                        )
+                        .thumb_class(
+                            "w-5 h-5 rounded-full bg-background checked:translate-x-4 transition-transform",
+                        )
+                        .on_change(move |checked: &bool| form.enabled.set(*checked))
+                        .child(
+                            text(move || {
+                                if form.enabled.get() {
+                                    t!("mail.enabled")
+                                } else {
+                                    t!("mail.disabled")
+                                }
+                            })
+                            .text_size(px(12.0))
+                            .text_color(move || theme().foreground),
+                        ),
+                    None,
                 ))),
         )
         .child(
@@ -1361,15 +1512,25 @@ fn editor(state: State, item: Option<&Account>) -> impl IntoElement {
         .child(td_muted(t!("platform6_connections_editor_11")))
         .child(
             form_grid()
-                .child(form_cell(field(
-                    &t!("platform6_connections_editor_12"),
-                    &t!("platform6_connections_editor_used"),
-                    form.used,
+                .child(form_cell(field_group(
+                    t!("platform6_connections_editor_12"),
+                    quota_number_input(
+                        t!("platform6_connections_editor_12"),
+                        t!("platform6_connections_editor_used"),
+                        form.used,
+                        busy,
+                    ),
+                    None,
                 )))
-                .child(form_cell(field(
-                    &t!("platform6_connections_editor_13"),
-                    &t!("platform6_connections_editor_limit"),
-                    form.limit,
+                .child(form_cell(field_group(
+                    t!("platform6_connections_editor_13"),
+                    quota_number_input(
+                        t!("platform6_connections_editor_13"),
+                        t!("platform6_connections_editor_limit"),
+                        form.limit,
+                        busy,
+                    ),
+                    None,
                 ))),
         )
         .child(
@@ -1814,36 +1975,6 @@ fn period_choices() -> Vec<SelectItem> {
         SelectItem::new("month", t!("platform6_connections_period_choices_3")),
         SelectItem::new("one_time", t!("platform6_connections_quota_suffix_4")),
     ]
-}
-
-fn confirm_remove(state: State, item: &Account) -> impl IntoElement {
-    let id = item.id;
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(SECTION_GAP))
-        .child(account_header(item))
-        .child(dialog_error(state))
-        .child(inline_alert(
-            t!("platform6_connections_confirm_remove"),
-            || Tone::Danger,
-        ));
-    modal_frame(
-        ModalFrame::new(
-            t!("platform6_connections_confirm_remove_2"),
-            420.0,
-            Rc::new(move || state.close()),
-            body,
-        )
-        .badge(t!("dlginfra_badge_delete"), Tone::Danger)
-        .subtitle(t!("platform6_connections_confirm_remove_subtitle"))
-        .footer(dialog_actions(state).child(danger_confirmation(
-            t!("platform6_connections_confirm_remove_2"),
-            move || state.busy.get(),
-            move || state.remove(id),
-        ))),
-    )
 }
 
 #[cfg(test)]

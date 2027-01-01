@@ -2,15 +2,12 @@
 
 use std::rc::Rc;
 
-use nsh_base::theme;
+use nsh_base::{alert_dialog, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::ui::{
-    ModalFrame, Tone, button_primary, button_primary_state, button_secondary,
-    button_secondary_state, card, inline_alert, modal_frame, status_badge,
-};
+use crate::ui::{Tone, button_primary_state, button_secondary, card, inline_alert, status_badge};
 
 // ---------------------------------------------------------------------------
 // 后端 API 数据类型
@@ -340,8 +337,9 @@ pub fn module_disabled_card(
     let items = state.inner.items;
     let busy: Signal<bool> = signal(false);
     let re_error: Signal<Option<String>> = signal(None);
-    let install_open: Signal<bool> = signal(false);
     let install_busy: Signal<bool> = signal(false);
+    // 同一时间只允许一个原生安装确认弹窗，重复点击不会弹出第二个。
+    let install_asking: Signal<bool> = signal(false);
     let install_error: Signal<Option<String>> = signal(None);
 
     let name_state = state.clone();
@@ -450,7 +448,7 @@ pub fn module_disabled_card(
         .child(when(
             move || !has_module(),
             move || {
-                let open_modal = install_open;
+                let request_install = modal_state.clone();
                 let label_state = label_state.clone();
                 view()
                     .gap(px(10.0))
@@ -473,87 +471,53 @@ pub fn module_disabled_card(
                         .text_size(px(13.0))
                         .text_color(move || theme().muted_foreground),
                     )
-                    .child(button_primary(
-                        t!("modules_ui.btn_install_module"),
-                        move || open_modal.set(true),
-                    ))
-            },
-        ))
-        .child(when(
-            move || install_open.get(),
-            move || {
-                let st = modal_state.clone();
-                let on_close: Rc<dyn Fn()> = Rc::new(move || {
-                    if !install_busy.get_untracked() {
-                        install_open.set(false);
-                    }
-                });
-                let cancel = on_close.clone();
-                let footer = view()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .justify_end()
-                    .child(button_secondary_state(
-                        t!("modules_ui.close"),
-                        move || install_busy.get(),
-                        move || cancel(),
-                    ))
                     .child(button_primary_state(
                         move || {
                             if install_busy.get() {
                                 t!("modules_ui.installing")
                             } else {
-                                t!("modules_ui.btn_confirm_install_module")
+                                t!("modules_ui.btn_install_module")
                             }
                         },
-                        move || install_busy.get(),
+                        move || install_busy.get() || install_asking.get(),
                         move || {
-                            if install_busy.get_untracked() {
+                            if install_busy.get_untracked() || install_asking.get_untracked() {
                                 return;
                             }
-                            let st = st.clone();
-                            let slug = slug;
-                            install_busy.set(true);
-                            install_error.set(None);
-                            st.confirm_install(slug, move |err| {
-                                install_busy.set(false);
-                                let ok = err.is_none();
-                                install_error.set(err);
-                                if ok {
-                                    install_open.set(false);
+                            install_asking.set(true);
+                            let st = request_install.clone();
+                            let shown = alert_dialog()
+                                .title(t!("modules_ui.install_confirm_title"))
+                                .description(t!("modules_ui.install_confirm_desc"))
+                                .cancel("cancel", t!("modules_ui.close"))
+                                .action("install", t!("modules_ui.btn_confirm_install_module"))
+                                .close_on_escape(true)
+                                .show();
+                            crate::spawn_root(owner, async move {
+                                let confirmed = shown.await.is_ok_and(|result| {
+                                    result.action.as_deref() == Some("install")
+                                });
+                                install_asking.set(false);
+                                if confirmed {
+                                    install_busy.set(true);
+                                    install_error.set(None);
+                                    st.confirm_install(slug, move |err| {
+                                        install_busy.set(false);
+                                        install_error.set(err);
+                                    });
                                 }
                             });
                         },
-                    ));
-                let body = view()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(when(
-                        move || install_error.with(Option::is_some),
-                        move || {
-                            inline_alert(
-                                move || install_error.get().unwrap_or_default(),
-                                || Tone::Danger,
-                            )
-                        },
                     ))
-                    .child(
-                        text(t!("modules_ui.install_confirm_desc"))
-                            .text_size(px(13.0))
-                            .text_color(move || theme().muted_foreground),
-                    );
-                modal_frame(
-                    ModalFrame::new(
-                        t!("modules_ui.install_confirm_title"),
-                        480.0,
-                        on_close,
-                        body,
-                    )
-                    .badge(t!("dlgplat_badge_install"), Tone::Info)
-                    .height(260.0)
-                    .footer(footer),
+            },
+        ))
+        .child(when(
+            move || install_error.with(Option::is_some),
+            move || {
+                inline_alert(
+                    move || install_error.get().unwrap_or_default(),
+                    || Tone::Danger,
                 )
-                .into_element()
             },
         ))
 }
@@ -561,7 +525,10 @@ pub fn module_disabled_card(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+    use nsh_core::{
+        ApproxTextEngine, Command, Core, MountItem, PayloadValue, ROOT_ID, element::Root,
+        platform::Os,
+    };
 
     fn has_text(items: &[MountItem], needle: &str) -> bool {
         items.iter().any(|item| {
@@ -652,8 +619,31 @@ mod tests {
             .child(module_disabled_card(state, "docker", || {}))
     }
 
+    /// 本次提交里的原生弹窗请求（标题与按钮）；确认后才会发起安装计划。
+    fn install_dialog(items: &[MountItem]) -> Option<(u32, nsh_core::AlertDialogRequest)> {
+        items.iter().rev().find_map(|item| match item {
+            MountItem::Command {
+                command: Command::Dialog(request),
+                ..
+            } => Some((request.id, (**request).clone())),
+            _ => None,
+        })
+    }
+
+    fn answer_dialog(core: &mut Core<ApproxTextEngine>, id: u32, index: i32) -> Vec<MountItem> {
+        core.component_event(
+            ROOT_ID,
+            EventKind::Dialog,
+            &EventPayload::Map(vec![
+                ("id", PayloadValue::Number(f64::from(id))),
+                ("index", PayloadValue::Number(f64::from(index))),
+            ]),
+        );
+        core.commit().map(|batch| batch.items).unwrap_or_default()
+    }
+
     #[test]
-    fn disabled_card_install_requires_confirmation_and_can_cancel() {
+    fn disabled_card_install_requires_native_confirmation() {
         let size = Size::new(Points(900.), Points(700.));
         let mut core = Core::new(ApproxTextEngine, size);
         core.set_environment(Environment {
@@ -664,12 +654,32 @@ mod tests {
         core.mount_root(&Root::new::<DisabledCardSurface>(|| ()));
         let init = core.commit().unwrap().items;
         assert!(has_text(&init, "modules_ui.btn_install_module"));
-        assert!(!has_text(&init, "modules_ui.install_confirm_title"));
+        assert!(install_dialog(&init).is_none(), "no dialog before asking");
+
         let opened = press(&mut core, &init, "modules_ui.btn_install_module");
-        assert!(has_text(&opened, "modules_ui.install_confirm_title"));
-        assert!(has_text(&opened, "modules_ui.btn_confirm_install_module"));
-        let title = text_node(&opened, "modules_ui.install_confirm_title");
-        let _closed = press(&mut core, &opened, "modules_ui.close");
-        assert!(core.measure(title).is_none());
+        let (id, dialog) = install_dialog(&opened).expect("native install confirmation");
+        assert!(
+            dialog
+                .title
+                .as_deref()
+                .is_some_and(|title| title.ends_with("modules_ui.install_confirm_title")),
+            "title: {:?}",
+            dialog.title
+        );
+        assert!(!dialog.sheet, "a confirmation alert, not an action sheet");
+        assert_eq!(dialog.buttons.len(), 2);
+        assert!(dialog.buttons[0].text.ends_with("modules_ui.close"));
+        assert!(
+            dialog.buttons[1]
+                .text
+                .ends_with("modules_ui.btn_confirm_install_module")
+        );
+
+        let closed = answer_dialog(&mut core, id, 0);
+        assert!(install_dialog(&closed).is_none());
+        let mut started = Vec::new();
+        let mut abandoned = Vec::new();
+        core.take_fetches(&mut started, &mut abandoned);
+        assert!(started.is_empty(), "cancelling starts no install request");
     }
 }

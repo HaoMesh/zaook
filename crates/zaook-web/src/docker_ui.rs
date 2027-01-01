@@ -5,13 +5,16 @@ mod containers;
 mod logs;
 mod resources;
 
-use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
 use std::time::Duration;
 
-use nsh_base::theme;
+use nsh_base::text_view::PartStyle;
+use nsh_base::{
+    DataTableColumn, DataTableStyles, alert_dialog, tab, tabs, theme, toggle, toggle_group,
+};
+use nsh_core::element::StyleRefinement;
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -19,12 +22,15 @@ use serde_json::{Value, json};
 
 use crate::encode_segment;
 use crate::files_ui::copy_button;
-use crate::process_ui::danger_confirm_button;
-use crate::ui::mono_font;
+// 子模块（compose / logs）经 `use super::*` 复用这些弹窗原语。
+#[allow(unused_imports)]
+use crate::ui::{ModalFrame, filter_chip, modal, modal_frame, mono_font};
 use crate::ui::{
-    ModalFrame, Tone, button_danger_outline, button_primary, button_secondary_state, card,
-    filter_chip, inline_alert, modal, modal_frame, status_badge,
+    Tone, button_danger_outline, button_primary, button_secondary_state, card, inline_alert,
+    status_badge,
 };
+// text_tooltip 由子模块经 `use super::*` 使用。
+#[allow(unused_imports)]
 use crate::ui_layout::{page_shell, text_tooltip};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(8);
@@ -336,6 +342,118 @@ pub(super) fn small_danger_btn(
         .px(px(10.0))
 }
 
+/// 原生筛选组：`toggle_group()` + `toggle()`，选中项由调用方的 Signal 决定。
+pub(super) fn filter_group<T: Copy + PartialEq + 'static>(
+    current: Signal<T>,
+    accessibility_label: impl Into<SharedString>,
+    items: Vec<(T, String)>,
+) -> impl IntoElement {
+    toggle_group()
+        .axis(nsh_core::geometry::Axis::Horizontal)
+        .accessibility_label(accessibility_label.into())
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .children(items.into_iter().map(move |(value, label)| {
+            let shown = label.clone();
+            let active = move || current.get() == value;
+            toggle()
+                .pressed(active)
+                .accessibility_label(label)
+                .h(px(26.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || {
+                    if active() {
+                        theme().primary
+                    } else {
+                        theme().border
+                    }
+                })
+                .bg(move || {
+                    if active() {
+                        theme().primary
+                    } else {
+                        theme().background
+                    }
+                })
+                .on_change(move |_: &bool| current.set(value))
+                .child(
+                    text(shown)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if active() {
+                                theme().primary_foreground
+                            } else {
+                                theme().foreground
+                            }
+                        }),
+                )
+                .into_element()
+        }))
+}
+
+/// 原生数据表列：键名、表头与宽度（宽度可被用户拖拽改变）。
+pub(super) fn dt_column(key: &str, title: impl Into<SharedString>, width: f32) -> DataTableColumn {
+    let mut column = DataTableColumn::default();
+    column.key = key.to_string().into();
+    column.title = Some(title.into());
+    column.width = Some(px(width));
+    column.min_width = Some(px(48.0));
+    column
+}
+
+/// 原生数据表的部件样式：卡片底、表头与单元格分隔线，颜色全部取自 theme()。
+pub(super) fn dt_styles() -> DataTableStyles {
+    let mut styles = DataTableStyles::default();
+    styles.root = Some(PartStyle(
+        StyleRefinement::default()
+            .bg(move || theme().card)
+            .border_1()
+            .border_color(move || theme().border)
+            .rounded(px(8.0))
+            .into(),
+    ));
+    styles.header = Some(PartStyle(
+        StyleRefinement::default()
+            .bg(move || theme().background)
+            .border_b_1()
+            .border_color(move || theme().border)
+            .into(),
+    ));
+    styles.header_cell = Some(PartStyle(
+        StyleRefinement::default()
+            .px(px(8.0))
+            .py(px(6.0))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().muted_foreground)
+            .into(),
+    ));
+    styles.cell = Some(PartStyle(
+        StyleRefinement::default()
+            .px(px(8.0))
+            .border_b_1()
+            .border_color(move || theme().border)
+            .text_size(px(12.0))
+            .text_color(move || theme().foreground)
+            .into(),
+    ));
+    styles.row_hover = Some(PartStyle(
+        StyleRefinement::default().bg(move || theme().accent).into(),
+    ));
+    styles.row_selected = Some(PartStyle(
+        StyleRefinement::default().bg(move || theme().accent).into(),
+    ));
+    styles
+}
+
 // ---------------------------------------------------------------------------
 // 状态与确认弹窗定义
 // ---------------------------------------------------------------------------
@@ -520,17 +638,22 @@ pub(crate) struct DockerInner {
     notice: Signal<Option<SharedString>>,
     containers: Signal<Vec<ContainerView>>,
     containers_loaded: Signal<bool>,
-    collapsed_groups: Signal<BTreeSet<String>>,
+    container_filter: Signal<containers::ContainerFilter>,
     images: Signal<Vec<ImageView>>,
     images_loaded: Signal<bool>,
+    image_filter: Signal<resources::ImageFilter>,
     networks: Signal<Vec<NetworkView>>,
     networks_loaded: Signal<bool>,
+    network_filter: Signal<resources::NetworkFilter>,
     volumes: Signal<Vec<VolumeView>>,
     volumes_loaded: Signal<bool>,
+    volume_filter: Signal<resources::VolumeFilter>,
     compose_projects: Signal<Vec<ComposeProject>>,
     compose_loaded: Signal<bool>,
     confirm: Signal<Option<ConfirmModal>>,
     confirm_error: Signal<Option<SharedString>>,
+    /// 原生确认弹窗的关闭句柄：卸载或重置时把它从屏幕上撤下。
+    confirm_closer: RefCell<Option<DialogCloser>>,
     logs: logs::LogModalState,
     editor: compose::ComposeEditorState,
     pub(super) create_open: Signal<bool>,
@@ -577,17 +700,21 @@ impl DockerState {
                 notice: signal(None),
                 containers: signal(Vec::new()),
                 containers_loaded: signal(false),
-                collapsed_groups: signal(BTreeSet::new()),
+                container_filter: signal(containers::ContainerFilter::All),
                 images: signal(Vec::new()),
                 images_loaded: signal(false),
+                image_filter: signal(resources::ImageFilter::All),
                 networks: signal(Vec::new()),
                 networks_loaded: signal(false),
+                network_filter: signal(resources::NetworkFilter::All),
                 volumes: signal(Vec::new()),
                 volumes_loaded: signal(false),
+                volume_filter: signal(resources::VolumeFilter::All),
                 compose_projects: signal(Vec::new()),
                 compose_loaded: signal(false),
                 confirm: signal(None),
                 confirm_error: signal(None),
+                confirm_closer: RefCell::new(None),
                 logs: logs::LogModalState::new(owner),
                 editor: compose::ComposeEditorState::new(owner),
                 create_open: signal(false),
@@ -633,6 +760,10 @@ impl DockerState {
         self.paused.set(false);
         self.poll_gen.set(self.poll_gen.get().wrapping_add(1));
         self.logs.close();
+        self.confirm.set(None);
+        if let Some(closer) = self.confirm_closer.borrow_mut().take() {
+            closer.close();
+        }
     }
 
     pub(super) fn set_error(&self, msg: String) {
@@ -888,11 +1019,41 @@ impl DockerState {
         });
     }
 
+    /// 危险操作统一走原生确认弹窗：只接受明确的确认动作，其余答案一律不发请求。
     pub(super) fn open_confirm(&self, modal: ConfirmModal) {
-        if !self.busy.get_untracked() {
-            self.confirm_error.set(None);
-            self.confirm.set(Some(modal));
+        if self.busy.get_untracked() {
+            return;
         }
+        self.confirm_error.set(None);
+        let title = modal.title();
+        let description = modal.body();
+        let confirm_label = modal.confirm_label();
+        self.confirm.set(Some(modal));
+        let shown = alert_dialog()
+            .title(title)
+            .description(description)
+            .cancel("cancel", t!("docker_ui.cancel"))
+            .destructive("confirm", confirm_label)
+            .close_on_escape(true)
+            .show();
+        let Some(closer) = shown.closer() else {
+            self.confirm.set(None);
+            return;
+        };
+        self.confirm_closer.replace(Some(closer));
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let reply = shown.await;
+            st.confirm_closer.borrow_mut().take();
+            if !st.alive.get() {
+                return;
+            }
+            if reply.is_ok_and(|answer| answer.action.as_deref() == Some("confirm")) {
+                st.execute_confirm();
+            } else {
+                st.confirm.set(None);
+            }
+        });
     }
 
     pub(super) fn open_logs(&self, id: String, short_id: String, name: String) {
@@ -1124,7 +1285,10 @@ impl DockerState {
                     st.set_notice(msg);
                     st.refresh_all(true);
                 }
-                Err(e) => st.confirm_error.set(Some(SharedString::from(e.message))),
+                Err(e) => {
+                    st.confirm.set(None);
+                    st.confirm_error.set(Some(SharedString::from(e.message)));
+                }
             }
         });
     }
@@ -1304,7 +1468,52 @@ fn status_bar(state: DockerState) -> View {
         .child(tab_chips(state))
 }
 
-fn tab_chips(state: DockerState) -> View {
+/// 原生页签：选中态、键盘行为与读屏语义由 `tab()` / `tabs()` 提供。
+fn view_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+fn tab_chips(state: DockerState) -> impl IntoElement {
     let tab_sig = state.tab;
     let items: [(DockerTab, &'static str); 5] = [
         (DockerTab::Containers, "docker_ui.tab_containers"),
@@ -1313,21 +1522,23 @@ fn tab_chips(state: DockerState) -> View {
         (DockerTab::Volumes, "docker_ui.tab_volumes"),
         (DockerTab::Compose, "docker_ui.tab_compose"),
     ];
-    let mut row = view()
+    let mut bar = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_label(t!("docker_ui.tabs_label"))
         .w_full()
         .flex_row()
         .items_center()
         .flex_wrap()
-        .gap(px(8.0));
+        .gap(px(6.0));
     for (target, key) in items {
         let st = state.clone();
-        row = row.child(filter_chip(
+        bar = bar.child(view_tab(
             t!(key),
             move || tab_sig.get() == target,
             move || st.select_tab(target),
         ));
     }
-    row
+    bar
 }
 
 fn unavailable_card(state: DockerState) -> View {
@@ -1388,6 +1599,7 @@ fn unavailable_card(state: DockerState) -> View {
 fn banners(state: DockerState) -> View {
     let error = state.error;
     let notice = state.notice;
+    let confirm_error = state.confirm_error;
     view()
         .w_full()
         .flex_col()
@@ -1450,88 +1662,40 @@ fn banners(state: DockerState) -> View {
                     ))
             },
         ))
-}
-
-fn confirm_overlay(state: DockerState) -> AnyElement {
-    let confirm = state.confirm;
-    let error = state.confirm_error;
-    let busy = state.busy;
-    when(
-        move || confirm.with(Option::is_some),
-        move || {
-            let st_exec = state.clone();
-            let st_close = state.clone();
-            let on_close: Rc<dyn Fn()> = Rc::new(move || {
-                if !busy.get_untracked() {
-                    st_close.confirm.set(None);
-                }
-            });
-            let action = confirm.get();
-            let title = action.as_ref().map(ConfirmModal::title).unwrap_or_default();
-            let label = action
-                .as_ref()
-                .map(ConfirmModal::confirm_label)
-                .unwrap_or_else(|| t!("docker_ui.confirm"));
-            let body = view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(when(
-                            move || busy.get(),
-                            || status_badge(t!("system4_processing"), || Tone::Warning),
-                        )),
-                )
-                .child(
-                    text(action.as_ref().map(ConfirmModal::body).unwrap_or_default())
-                        .text_size(px(13.0))
-                        .line_height(px(20.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(when(
-                    move || error.with(Option::is_some),
-                    move || {
-                        inline_alert(
-                            move || error.get().map(|msg| msg.to_string()).unwrap_or_default(),
-                            || Tone::Danger,
-                        )
-                    },
-                ));
-            let footer = view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(button_secondary_state(
-                    t!("docker_ui.cancel"),
-                    move || busy.get(),
-                    move || {
-                        if !busy.get_untracked() {
-                            confirm.set(None);
-                        }
-                    },
-                ))
-                .child(danger_confirm_button(label, busy, move || {
-                    st_exec.execute_confirm()
-                }));
-            modal_frame(
-                ModalFrame::new(title, 460.0, on_close, body)
-                    .badge(t!("chrome2_command_danger"), Tone::Danger)
-                    .subtitle(t!("system3_docker_confirm_warning"))
-                    .footer(footer),
-            )
-        },
-    )
-    .into_element()
+        .child(when(
+            move || confirm_error.with(Option::is_some),
+            move || {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .min_w(px(0.0))
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(inline_alert(
+                                move || {
+                                    confirm_error
+                                        .get()
+                                        .map(|msg| msg.to_string())
+                                        .unwrap_or_default()
+                                },
+                                || Tone::Danger,
+                            )),
+                    )
+                    .child(small_btn(
+                        t!("docker_ui.close"),
+                        || false,
+                        move || {
+                            confirm_error.set(None);
+                        },
+                    ))
+            },
+        ))
 }
 
 /// 独立挂载时，页面自身拥有会话；经典与桌面布局使用 App 传入的状态。
@@ -1556,7 +1720,6 @@ pub(crate) fn page_with_state(state: DockerState) -> View {
     let st_unavail = state.clone();
     let st_bar = state.clone();
     let st_banners = state.clone();
-    let st_confirm = state.clone();
     let st_editor = state.clone();
     let st_logs = state.clone();
     let st_create = state.clone();
@@ -1630,7 +1793,6 @@ pub(crate) fn page_with_state(state: DockerState) -> View {
         .child(logs::overlay(st_logs))
         .child(compose::create_overlay(st_create))
         .child(resources::pull_overlay(st_pull))
-        .child(confirm_overlay(st_confirm))
 }
 
 #[cfg(test)]
