@@ -1301,8 +1301,8 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
                                     loading.get() || saving.get() || discard_confirm.get()
                                 })
                                 .value(move || draft.get())
-                                .on_change(move |v: &SharedString| {
-                                    draft.set(v.clone());
+                                .on_change(move |c: &nsh_base::EditorChange| {
+                                    draft.set(c.value.clone());
                                 }),
                         ),
                 )
@@ -1473,8 +1473,8 @@ pub(super) fn create_overlay(state: DockerState) -> impl IntoElement {
                                 .language("yaml")
                                 .line_numbers(true)
                                 .value(move || SharedString::from(content.get()))
-                                .on_change(move |v: &SharedString| {
-                                    st_content.create_content.set(v.to_string());
+                                .on_change(move |c: &nsh_base::EditorChange| {
+                                    st_content.create_content.set(c.value.to_string());
                                 }),
                         ),
                     None,

@@ -4,7 +4,7 @@
 
 ## 项目状态
 
-当前版本 **`0.1.3`**（见 `Cargo.toml`）。支持 Debian 12/13 与 Ubuntu 24.04，目标环境为 1C1G 低配 VPS；后端 Rust（tokio + axum + rusqlite），前端 NSH 0.11.1 纯 Rust WASM，前端资源经 `rust-embed` 内嵌为单二进制交付。历史实测见 [性能与稳定性基线](docs/performance.md)。
+当前版本 **`0.1.3`**（见 `Cargo.toml`）。支持 Debian 12/13 与 Ubuntu 24.04，目标环境为 1C1G 低配 VPS；后端 Rust（tokio + axum + rusqlite），前端 NSH 0.12.0 纯 Rust WASM，前端资源经 `rust-embed` 内嵌为单二进制交付。历史实测见 [性能与稳定性基线](docs/performance.md)。
 
 ## 功能一览
 
@@ -123,7 +123,7 @@
 
 **前端**
 
-- 纯 Rust [longbridge/nsh](https://github.com/longbridge/nsh) `0.11.1`（编译为 WASM 静态产物，由后端 `rust-embed` 内嵌进单二进制，无 Node/React/TSX 业务代码）
+- 纯 Rust [longbridge/nsh](https://github.com/longbridge/nsh) `0.12.0`（编译为 WASM 静态产物，由后端 `rust-embed` 内嵌进单二进制，无 Node/React/TSX 业务代码）
 
 ## 目录结构
 
@@ -197,7 +197,7 @@ zaook 以单个可执行文件交付，前端静态资源由 `rust-embed` 内嵌
 | 组件 | 版本 / 说明 |
 | --- | --- |
 | Rust | `1.101.0`（见 `rust-toolchain.toml`），目标 `wasm32-unknown-unknown` |
-| nsh | `0.11.1` |
+| nsh | `0.12.0` |
 | wasm-bindgen-cli | `0.2.131` |
 | LLVM | 提供 `clang`、`llvm-ar` |
 | Cargo | 使用 [huacnlee/cargo](https://github.com/huacnlee/cargo)，并设置 `CARGO_FORK_AUTO_UPDATE=0` |

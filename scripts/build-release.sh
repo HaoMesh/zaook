@@ -26,7 +26,7 @@ usage() {
 
 依赖工具:
   cargo                        Rust 构建工具链
-  nsh (0.11.1)                 前端打包工具（未使用 --skip-frontend 时必需）
+  nsh (0.12.0)                 前端打包工具（未使用 --skip-frontend 时必需）
   wasm-bindgen (0.2.131)       wasm 绑定生成工具（未使用 --skip-frontend 时必需）
 
 产物位置:
@@ -91,7 +91,7 @@ require_tool() {
 require_tool "cargo" "请先安装 Rust 工具链，推荐使用 rustup：curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
 
 if (( SKIP_FRONTEND == 0 )); then
-  require_tool "nsh" "请参考 README 安装 nsh 0.11.1，例如：cargo install nsh --version 0.11.1 --locked"
+  require_tool "nsh" "请参考 README 安装 nsh 0.12.0，例如：cargo install nsh --version 0.12.0 --locked"
   require_tool "wasm-bindgen" "请参考 README 安装 wasm-bindgen-cli 0.2.131，例如：cargo install wasm-bindgen-cli --version 0.2.131 --locked"
 else
   log "已指定 --skip-frontend，跳过 nsh / wasm-bindgen 检查"

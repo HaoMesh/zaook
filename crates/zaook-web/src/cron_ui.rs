@@ -1086,8 +1086,8 @@ fn crontab_card(st: CronState) -> View {
                                     .line_numbers(true)
                                     .soft_wrap(true)
                                     .value(move || SharedString::from(draft.get()))
-                                    .on_change(move |value: &SharedString| {
-                                        draft.set(value.to_string());
+                                    .on_change(move |c: &nsh_base::EditorChange| {
+                                        draft.set(c.value.to_string());
                                         validation.set(None);
                                     }),
                             ),

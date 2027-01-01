@@ -94,11 +94,11 @@ jobs:
             libjavascriptcoregtk-6.0-dev libsoup-3.0-dev \
             libpango1.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev
           cargo install wasm-bindgen-cli --version 0.2.131 --locked
-      - name: Install NSH 0.11.1
+      - name: Install NSH 0.12.0
         run: |
-          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.11.1 sh
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.12.0 sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/nsh" --version | tee /dev/stderr | grep -Eq '^nsh 0\.11\.1( |$)'
+          "$HOME/.local/bin/nsh" --version | tee /dev/stderr | grep -Eq '^nsh 0\.12\.0( |$)'
       - name: Package on Debian 12 and exercise the actual tarball
         env:
           CARGO_FORK_AUTO_UPDATE: '0'
