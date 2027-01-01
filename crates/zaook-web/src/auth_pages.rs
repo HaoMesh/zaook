@@ -303,23 +303,15 @@ pub fn login_page(ctx: LoginContext, on_submit: impl Fn() + Copy + 'static) -> i
                                             move || {
                                                 field_group(
                                                     nsh_core::t!("auth.login.totp"),
-                                                    text_field(
-                                                        nsh_core::t!("auth.login.totp_placeholder"),
+                                                    crate::interaction::otp(
+                                                        nsh_core::t!("auth.login.totp"),
                                                         ctx.totp_code,
-                                                        move |value| {
-                                                            if !ctx.error.get_untracked().is_empty()
-                                                            {
-                                                                ctx.error
-                                                                    .set(SharedString::from(""));
-                                                            }
-                                                            ctx.totp_code.set(value);
+                                                        busy,
+                                                        move || {
+                                                            ctx.error.set(SharedString::default())
                                                         },
-                                                    )
-                                                    .label(nsh_core::t!("auth.login.totp"))
-                                                    .auto_focus(true)
-                                                    .disabled(move || busy.get())
-                                                    .disabled_style(|s| s.opacity(0.6))
-                                                    .on_submit(move |_: &str| on_submit()),
+                                                        on_submit,
+                                                    ),
                                                     Some(nsh_core::t!("auth.login.totp_hint")),
                                                 )
                                             },

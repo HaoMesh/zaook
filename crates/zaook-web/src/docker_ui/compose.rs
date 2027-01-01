@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use nsh_base::{editor, theme};
+use nsh_base::{DiffLayout, DiffView, DiffViewApi, diff_view, editor, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::json;
@@ -12,7 +12,7 @@ use super::*;
 use crate::monitor::fmt_bytes;
 use crate::ui::{
     Tone, button_danger, button_primary_state, button_secondary, button_secondary_state, card,
-    field_group, filter_chip, inline_alert, status_badge, text_field, tone_fg,
+    field_group, filter_chip, inline_alert, status_badge, text_field,
 };
 
 // ---------------------------------------------------------------------------
@@ -56,6 +56,230 @@ struct ComposeDiffData {
     removed: u32,
     #[serde(default)]
     lines: Vec<ComposeDiffLine>,
+}
+
+/// 显示用 unified patch，只在回包通过格式检查时生成一次。
+#[derive(Clone, Debug, PartialEq)]
+struct ComposeDiffPatch {
+    patch: String,
+    added: u32,
+    removed: u32,
+    hunks: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DiffPreview {
+    Empty,
+    Patch(ComposeDiffPatch),
+    Invalid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffLineKind {
+    Add,
+    Del,
+    Context,
+}
+
+fn parse_diff_kind(kind: &str) -> Option<DiffLineKind> {
+    match kind {
+        "add" => Some(DiffLineKind::Add),
+        "del" => Some(DiffLineKind::Del),
+        "context" | "ctx" | "" | " " => Some(DiffLineKind::Context),
+        _ => None,
+    }
+}
+
+/// 稳定且安全的补丁文件头显示名：换行、制表符、引号和反斜杠都不能被误读为补丁头。
+fn diff_display_name(path: &str) -> String {
+    let cleaned: String = path
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '"' | '\\') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let name = cleaned.trim();
+    if name.is_empty() || name == "/dev/null" || name.starts_with("/dev/null ") {
+        "compose.yaml".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn push_diff_hunk(
+    out: &mut String,
+    body: &mut String,
+    old_start: u32,
+    old_count: u32,
+    new_start: u32,
+    new_count: u32,
+    hunks: &mut usize,
+) {
+    if old_count == 0 && new_count == 0 {
+        body.clear();
+        return;
+    }
+    // patch 约定：零侧长度时起始行是变更前的行号（0 基，即该侧已有行数）。
+    let old_header = if old_count == 0 {
+        old_start.saturating_sub(1)
+    } else {
+        old_start
+    };
+    let new_header = if new_count == 0 {
+        new_start.saturating_sub(1)
+    } else {
+        new_start
+    };
+    out.push_str(&format!(
+        "@@ -{old_header},{old_count} +{new_header},{new_count} @@\n"
+    ));
+    out.push_str(body);
+    body.clear();
+    *hunks += 1;
+}
+
+/// 把服务端 `ComposeDiffLine` 转成 `DiffView` 可解析的 unified patch。
+/// 未知 kind、缺少/反向编号、两侧跳行数不一致或行内换行都视为无法准确表示。
+fn compose_diff_to_patch(data: &ComposeDiffData, path: &str) -> Result<ComposeDiffPatch, ()> {
+    if !data.changed {
+        return Ok(ComposeDiffPatch {
+            patch: String::new(),
+            added: 0,
+            removed: 0,
+            hunks: 0,
+        });
+    }
+    let mut out = String::new();
+    let name = diff_display_name(path);
+    out.push_str("--- ");
+    out.push_str(&name);
+    out.push('\n');
+    out.push_str("+++ ");
+    out.push_str(&name);
+    out.push('\n');
+
+    let mut next_old: u32 = 1;
+    let mut next_new: u32 = 1;
+    let mut hunk_old_start = next_old;
+    let mut hunk_new_start = next_new;
+    let mut body = String::new();
+    let mut old_count: u32 = 0;
+    let mut new_count: u32 = 0;
+    let mut added = 0u32;
+    let mut removed = 0u32;
+    let mut hunks = 0usize;
+
+    for line in &data.lines {
+        if line.text.contains('\n') {
+            return Err(());
+        }
+        let kind = parse_diff_kind(&line.kind).ok_or(())?;
+        let (old_no, new_no): (Option<u32>, Option<u32>) = match kind {
+            DiffLineKind::Add => {
+                if line.old_line.is_some() {
+                    return Err(());
+                }
+                (None, Some(line.new_line.ok_or(())?))
+            }
+            DiffLineKind::Del => {
+                if line.new_line.is_some() {
+                    return Err(());
+                }
+                (Some(line.old_line.ok_or(())?), None)
+            }
+            DiffLineKind::Context => (
+                Some(line.old_line.ok_or(())?),
+                Some(line.new_line.ok_or(())?),
+            ),
+        };
+        let old_delta = match old_no {
+            Some(no) => no.checked_sub(next_old).ok_or(())?,
+            None => 0,
+        };
+        let new_delta = match new_no {
+            Some(no) => no.checked_sub(next_new).ok_or(())?,
+            None => 0,
+        };
+        if old_delta != new_delta {
+            return Err(());
+        }
+        let gap = old_delta;
+        if gap > 0 {
+            push_diff_hunk(
+                &mut out,
+                &mut body,
+                hunk_old_start,
+                old_count,
+                hunk_new_start,
+                new_count,
+                &mut hunks,
+            );
+            old_count = 0;
+            new_count = 0;
+            next_old = next_old.checked_add(gap).ok_or(())?;
+            next_new = next_new.checked_add(gap).ok_or(())?;
+            hunk_old_start = next_old;
+            hunk_new_start = next_new;
+        } else if old_count == 0 && new_count == 0 {
+            hunk_old_start = next_old;
+            hunk_new_start = next_new;
+        }
+        let marker = match kind {
+            DiffLineKind::Add => {
+                if new_no != Some(next_new) {
+                    return Err(());
+                }
+                next_new = next_new.checked_add(1).ok_or(())?;
+                new_count += 1;
+                added += 1;
+                '+'
+            }
+            DiffLineKind::Del => {
+                if old_no != Some(next_old) {
+                    return Err(());
+                }
+                next_old = next_old.checked_add(1).ok_or(())?;
+                old_count += 1;
+                removed += 1;
+                '-'
+            }
+            DiffLineKind::Context => {
+                if old_no != Some(next_old) || new_no != Some(next_new) {
+                    return Err(());
+                }
+                next_old = next_old.checked_add(1).ok_or(())?;
+                next_new = next_new.checked_add(1).ok_or(())?;
+                old_count += 1;
+                new_count += 1;
+                ' '
+            }
+        };
+        body.push(marker);
+        body.push_str(&line.text);
+        body.push('\n');
+    }
+    push_diff_hunk(
+        &mut out,
+        &mut body,
+        hunk_old_start,
+        old_count,
+        hunk_new_start,
+        new_count,
+        &mut hunks,
+    );
+    if added == 0 && removed == 0 {
+        return Err(());
+    }
+    Ok(ComposeDiffPatch {
+        patch: out,
+        added,
+        removed,
+        hunks,
+    })
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -129,9 +353,11 @@ struct EditorInner {
     conflict: Signal<bool>,
     error: Signal<Option<SharedString>>,
     notice: Signal<Option<SharedString>>,
+    diff_gen: Cell<u64>,
     diff_open: Signal<bool>,
     diff_loading: Signal<bool>,
-    diff_data: Signal<Option<ComposeDiffData>>,
+    diff_data: Signal<Option<DiffPreview>>,
+    diff_width: Signal<f32>,
     backups_open: Signal<bool>,
     backups_loading: Signal<bool>,
     backups: Signal<Vec<ComposeBackupItem>>,
@@ -163,9 +389,11 @@ impl ComposeEditorState {
                 conflict: signal(false),
                 error: signal(None),
                 notice: signal(None),
+                diff_gen: Cell::new(0),
                 diff_open: signal(false),
                 diff_loading: signal(false),
                 diff_data: signal(None),
+                diff_width: signal(0.0),
                 backups_open: signal(false),
                 backups_loading: signal(false),
                 backups: signal(Vec::new()),
@@ -187,6 +415,15 @@ impl ComposeEditorState {
         self.inner.draft.get_untracked() != self.inner.original.get_untracked()
     }
 
+    /// 换稿、换文件、隐藏或关闭预览时作废旧回包，要求重新点按钮复查。
+    fn invalidate_diff(&self) {
+        let i = &self.inner;
+        i.diff_gen.set(i.diff_gen.get().wrapping_add(1));
+        i.diff_open.set(false);
+        i.diff_loading.set(false);
+        i.diff_data.set(None);
+    }
+
     pub(super) fn open(&self, project: String, config_files: Vec<String>) {
         let i = &self.inner;
         let next_gen = i.generation.get().wrapping_add(1);
@@ -201,8 +438,7 @@ impl ComposeEditorState {
         i.conflict.set(false);
         i.error.set(None);
         i.notice.set(None);
-        i.diff_open.set(false);
-        i.diff_data.set(None);
+        self.invalidate_diff();
         i.backups_open.set(false);
         i.backups.set(Vec::new());
         i.discard_confirm.set(false);
@@ -221,7 +457,7 @@ impl ComposeEditorState {
         i.opened.set(false);
         i.discard_confirm.set(false);
         i.pending_switch_path.set(None);
-        i.diff_open.set(false);
+        self.invalidate_diff();
         i.backups_open.set(false);
         i.conflict.set(false);
         i.error.set(None);
@@ -275,8 +511,7 @@ impl ComposeEditorState {
         i.conflict.set(false);
         i.error.set(None);
         i.notice.set(None);
-        i.diff_open.set(false);
-        i.diff_data.set(None);
+        self.invalidate_diff();
         i.backups_open.set(false);
         i.backups.set(Vec::new());
         i.discard_confirm.set(false);
@@ -313,7 +548,7 @@ impl ComposeEditorState {
     fn toggle_diff(&self) {
         let i = &self.inner;
         if i.diff_open.get_untracked() {
-            i.diff_open.set(false);
+            self.invalidate_diff();
             return;
         }
         let path = i.current_path.get_untracked();
@@ -325,20 +560,36 @@ impl ComposeEditorState {
         i.diff_loading.set(true);
         i.diff_data.set(None);
         i.error.set(None);
+        let preview_gen = i.diff_gen.get().wrapping_add(1);
+        i.diff_gen.set(preview_gen);
         let generation = i.generation.get();
         let content = i.draft.get_untracked();
-        let body = json!({ "path": path, "content": content.as_ref() });
+        let body = json!({ "path": path.clone(), "content": content.as_ref() });
         let ed = self.clone();
         crate::spawn_root(i.owner, async move {
             let res = api_req::<ComposeDiffData>("POST", "compose/diff", Some(&body)).await;
-            if ed.inner.generation.get() != generation || !ed.inner.opened.get_untracked() {
+            if ed.inner.diff_gen.get() != preview_gen
+                || ed.inner.generation.get() != generation
+                || !ed.inner.diff_open.get_untracked()
+                || !ed.inner.opened.get_untracked()
+                || ed.inner.current_path.get_untracked() != path
+            {
                 return;
             }
             ed.inner.diff_loading.set(false);
             match res {
-                Ok(data) => ed.inner.diff_data.set(Some(data)),
+                Ok(data) => {
+                    if !data.changed {
+                        ed.inner.diff_data.set(Some(DiffPreview::Empty));
+                    } else {
+                        match compose_diff_to_patch(&data, &path) {
+                            Ok(patch) => ed.inner.diff_data.set(Some(DiffPreview::Patch(patch))),
+                            Err(()) => ed.inner.diff_data.set(Some(DiffPreview::Invalid)),
+                        }
+                    }
+                }
                 Err(e) => {
-                    ed.inner.diff_open.set(false);
+                    ed.invalidate_diff();
                     ed.inner.error.set(Some(SharedString::from(e.message)));
                 }
             }
@@ -375,7 +626,7 @@ impl ComposeEditorState {
             i.backups_open.set(false);
             return;
         }
-        i.diff_open.set(false);
+        self.invalidate_diff();
         i.backups_open.set(true);
         self.load_backups();
     }
@@ -421,8 +672,7 @@ impl ComposeEditorState {
                     ed.inner.original.set(draft);
                     ed.inner.conflict.set(false);
                     ed.inner.error.set(None);
-                    ed.inner.diff_open.set(false);
-                    ed.inner.diff_data.set(None);
+                    ed.invalidate_diff();
                     let backup_name = if saved.backup.trim().is_empty() {
                         t!("common.unknown")
                     } else {
@@ -498,8 +748,7 @@ impl ComposeEditorState {
                             ed.inner.sha256.set(file.sha256);
                             ed.inner.size.set(file.size);
                             ed.inner.conflict.set(false);
-                            ed.inner.diff_open.set(false);
-                            ed.inner.diff_data.set(None);
+                            ed.invalidate_diff();
                             if ed.inner.backups_open.get_untracked() {
                                 ed.load_backups();
                             }
@@ -886,10 +1135,33 @@ fn diff_panel(ed: ComposeEditorState) -> AnyElement {
     let diff_open = ed.inner.diff_open;
     let diff_loading = ed.inner.diff_loading;
     let diff_data = ed.inner.diff_data;
+    let diff_width = ed.inner.diff_width;
 
     when(
         move || diff_open.get(),
         move || {
+            let diff_ref = component_ref::<DiffView>();
+            let prev_ref = diff_ref;
+            let next_ref = diff_ref;
+            let nav_keys = KeyOptions {
+                when: nsh_core::keymap::When::NotEditing,
+                ..Default::default()
+            };
+            on_key_with("alt+[", nav_keys, move |_| {
+                if let Some(api) = prev_ref.api::<DiffViewApi>()
+                    && api.stats().hunks > 0
+                {
+                    let _ = api.previous_hunk();
+                }
+            });
+            on_key_with("alt+]", nav_keys, move |_| {
+                if let Some(api) = next_ref.api::<DiffViewApi>()
+                    && api.stats().hunks > 0
+                {
+                    let _ = api.next_hunk();
+                }
+            });
+
             view()
                 .w_full()
                 .flex_col()
@@ -899,6 +1171,9 @@ fn diff_panel(ed: ComposeEditorState) -> AnyElement {
                 .bg(move || theme().background)
                 .border_1()
                 .border_color(move || theme().border)
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    diff_width.set(bounds.size.width.0);
+                })
                 .child(dynamic(move || {
                     if diff_loading.get() {
                         return text(t!("docker_ui.loading"))
@@ -906,68 +1181,26 @@ fn diff_panel(ed: ComposeEditorState) -> AnyElement {
                             .text_color(move || theme().muted_foreground)
                             .into_element();
                     }
-                    let Some(diff) = diff_data.get() else {
+                    let Some(preview) = diff_data.get() else {
                         return view().into_element();
                     };
-                    if !diff.changed {
-                        return text(t!("docker_ui.editor_diff_empty"))
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground)
+                    let diff = match preview {
+                        DiffPreview::Empty => {
+                            return text(t!("docker_ui.editor_diff_empty"))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground)
+                                .into_element();
+                        }
+                        DiffPreview::Invalid => {
+                            return inline_alert(t!("docker_ui.editor_diff_invalid"), || {
+                                Tone::Danger
+                            })
                             .into_element();
-                    }
-                    let mut rows = view().w_full().flex_col();
-                    for line in diff.lines {
-                        let kind = line.kind.as_str();
-                        let (marker, row_bg, fg_mode) = match kind {
-                            "add" => ("+", 1u8, 1u8),
-                            "del" => ("-", 2u8, 2u8),
-                            _ => (" ", 0u8, 0u8),
-                        };
-                        let old_no = line.old_line.map(|n| n.to_string()).unwrap_or_default();
-                        let new_no = line.new_line.map(|n| n.to_string()).unwrap_or_default();
-                        let text_line = format!("{marker} {}", line.text);
-                        rows = rows.child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .bg(move || match row_bg {
-                                    1 => tone_fg(Tone::Success).opacity(0.12),
-                                    2 => theme().destructive.opacity(0.12),
-                                    _ => theme().background,
-                                })
-                                .child(
-                                    text(old_no)
-                                        .w(px(36.0))
-                                        .flex_none()
-                                        .text_size(px(11.0))
-                                        .font_family(mono_font)
-                                        .text_color(move || theme().muted_foreground),
-                                )
-                                .child(
-                                    text(new_no)
-                                        .w(px(36.0))
-                                        .flex_none()
-                                        .text_size(px(11.0))
-                                        .font_family(mono_font)
-                                        .text_color(move || theme().muted_foreground),
-                                )
-                                .child(
-                                    text(text_line)
-                                        .flex_1()
-                                        .text_size(px(12.0))
-                                        .font_family(mono_font)
-                                        .text_color(move || match fg_mode {
-                                            1 => tone_fg(Tone::Success),
-                                            2 => theme().destructive,
-                                            _ => theme().foreground,
-                                        }),
-                                ),
-                        );
-                    }
+                        }
+                        DiffPreview::Patch(diff) => diff,
+                    };
+                    let prev_ref = diff_ref;
+                    let next_ref = diff_ref;
                     view()
                         .w_full()
                         .min_w(px(0.0))
@@ -975,21 +1208,65 @@ fn diff_panel(ed: ComposeEditorState) -> AnyElement {
                         .flex_col()
                         .gap(px(6.0))
                         .child(
-                            text(t!(
-                                "docker_ui.editor_diff_stats",
-                                added = diff.added,
-                                removed = diff.removed
-                            ))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || theme().foreground),
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .child(
+                                    text(t!(
+                                        "docker_ui.editor_diff_stats",
+                                        added = diff.added,
+                                        removed = diff.removed
+                                    ))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(button_secondary(
+                                            t!("docker_ui.editor_diff_previous"),
+                                            move || {
+                                                if let Some(api) = prev_ref.api::<DiffViewApi>()
+                                                    && api.stats().hunks > 0
+                                                {
+                                                    let _ = api.previous_hunk();
+                                                }
+                                            },
+                                        ))
+                                        .child(button_secondary(
+                                            t!("docker_ui.editor_diff_next"),
+                                            move || {
+                                                if let Some(api) = next_ref.api::<DiffViewApi>()
+                                                    && api.stats().hunks > 0
+                                                {
+                                                    let _ = api.next_hunk();
+                                                }
+                                            },
+                                        )),
+                                ),
                         )
                         .child(
-                            scroll()
+                            diff_view()
+                                .component_ref(&diff_ref)
+                                .patch(diff.patch)
+                                .layout(move || {
+                                    if diff_width.get() >= 680.0 {
+                                        DiffLayout::Split
+                                    } else {
+                                        DiffLayout::Unified
+                                    }
+                                })
+                                .line_numbers(true)
                                 .w_full()
-                                .h(px(200.0))
-                                .min_w(px(0.0))
-                                .child(scroll().horizontal().w_full().child(rows)),
+                                .h(px(240.0))
+                                .min_w(px(0.0)),
                         )
                         .into_element()
                 }))
@@ -1125,6 +1402,7 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
             let ed_diff_btn = ed.clone();
             let ed_bak_btn = ed.clone();
             let ed_save_btn = ed.clone();
+            let ed_change = ed.clone();
 
             let panel = card()
                 .w_full()
@@ -1303,6 +1581,7 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
                                 .value(move || draft.get())
                                 .on_change(move |c: &nsh_base::EditorChange| {
                                     draft.set(c.value.clone());
+                                    ed_change.invalidate_diff();
                                 }),
                         ),
                 )
@@ -1522,4 +1801,302 @@ pub(super) fn create_overlay(state: DockerState) -> impl IntoElement {
             )
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(
+        kind: &str,
+        old_line: Option<u32>,
+        new_line: Option<u32>,
+        text: &str,
+    ) -> ComposeDiffLine {
+        ComposeDiffLine {
+            kind: kind.into(),
+            old_line,
+            new_line,
+            text: text.into(),
+        }
+    }
+
+    fn diff(lines: Vec<ComposeDiffLine>) -> ComposeDiffData {
+        let added = lines.iter().filter(|l| l.kind == "add").count() as u32;
+        let removed = lines.iter().filter(|l| l.kind == "del").count() as u32;
+        ComposeDiffData {
+            changed: added + removed > 0,
+            added,
+            removed,
+            lines,
+        }
+    }
+
+    /// 按 `nsh_base::diff::patch::read_hunk` 的计数约定校验生成的补丁。
+    fn hunks_of(patch: &str, name: &str) -> Vec<(u32, u32, u32, u32, Vec<String>)> {
+        let lines: Vec<&str> = patch.split('\n').collect();
+        assert_eq!(lines.first().copied(), Some(format!("--- {name}").as_str()));
+        assert_eq!(lines.get(1).copied(), Some(format!("+++ {name}").as_str()));
+        let mut out = Vec::new();
+        let mut i = 2;
+        while i < lines.len() && !lines[i].is_empty() {
+            let header = lines[i];
+            let body = header
+                .strip_prefix("@@ -")
+                .and_then(|s| s.strip_suffix(" @@"))
+                .unwrap_or_else(|| panic!("bad hunk header {header:?}"));
+            let (old, new) = body.split_once(" +").unwrap();
+            let (old_start, old_count) = old.split_once(',').unwrap();
+            let (new_start, new_count) = new.split_once(',').unwrap();
+            let parsed = (
+                old_start.parse::<u32>().unwrap(),
+                old_count.parse::<u32>().unwrap(),
+                new_start.parse::<u32>().unwrap(),
+                new_count.parse::<u32>().unwrap(),
+            );
+            i += 1;
+            let mut body_lines = Vec::new();
+            let (mut seen_old, mut seen_new) = (0u32, 0u32);
+            while i < lines.len() && !lines[i].is_empty() && !lines[i].starts_with("@@ -") {
+                match lines[i].as_bytes().first() {
+                    Some(b'+') => seen_new += 1,
+                    Some(b'-') => seen_old += 1,
+                    Some(b' ') => {
+                        seen_old += 1;
+                        seen_new += 1;
+                    }
+                    _ => panic!("unexpected patch line {:?}", lines[i]),
+                }
+                body_lines.push(lines[i].to_owned());
+                i += 1;
+            }
+            assert_eq!(
+                (seen_old, seen_new),
+                (parsed.1, parsed.3),
+                "hunk count mismatch"
+            );
+            out.push((parsed.0, parsed.1, parsed.2, parsed.3, body_lines));
+        }
+        out
+    }
+
+    #[test]
+    fn single_add_del_and_replace_keep_context() {
+        let add = compose_diff_to_patch(
+            &diff(vec![
+                line("context", Some(1), Some(1), "a"),
+                line("context", Some(2), Some(2), "b"),
+                line("add", None, Some(3), "new"),
+                line("context", Some(3), Some(4), "c"),
+            ]),
+            "docker-compose.yml",
+        )
+        .unwrap();
+        assert_eq!((add.added, add.removed, add.hunks), (1, 0, 1));
+        assert_eq!(
+            hunks_of(&add.patch, "docker-compose.yml"),
+            vec![(
+                1,
+                3,
+                1,
+                4,
+                vec![" a".into(), " b".into(), "+new".into(), " c".into()]
+            )]
+        );
+
+        let del = compose_diff_to_patch(
+            &diff(vec![
+                line("context", Some(1), Some(1), "a"),
+                line("del", Some(2), None, "b"),
+                line("context", Some(3), Some(2), "c"),
+            ]),
+            "docker-compose.yml",
+        )
+        .unwrap();
+        assert_eq!((del.added, del.removed, del.hunks), (0, 1, 1));
+        assert_eq!(
+            hunks_of(&del.patch, "docker-compose.yml"),
+            vec![(1, 3, 1, 2, vec![" a".into(), "-b".into(), " c".into()])]
+        );
+
+        let replace = compose_diff_to_patch(
+            &diff(vec![
+                line("context", Some(1), Some(1), "a"),
+                line("del", Some(2), None, "old"),
+                line("add", None, Some(2), "new"),
+                line("context", Some(3), Some(3), "c"),
+            ]),
+            "docker-compose.yml",
+        )
+        .unwrap();
+        assert_eq!((replace.added, replace.removed, replace.hunks), (1, 1, 1));
+        assert_eq!(
+            hunks_of(&replace.patch, "docker-compose.yml"),
+            vec![(
+                1,
+                3,
+                1,
+                3,
+                vec![" a".into(), "-old".into(), "+new".into(), " c".into()]
+            )]
+        );
+    }
+
+    #[test]
+    fn non_adjacent_changes_become_separate_hunks() {
+        let patch = compose_diff_to_patch(
+            &diff(vec![
+                line("context", Some(1), Some(1), "a"),
+                line("del", Some(2), None, "b"),
+                line("context", Some(3), Some(2), "c"),
+                // 跳过 4 行未变内容：old 4..7、new 3..6
+                line("context", Some(8), Some(7), "h"),
+                line("add", None, Some(8), "NEW"),
+                line("context", Some(9), Some(9), "i"),
+            ]),
+            "compose/app.yml",
+        )
+        .unwrap();
+        assert_eq!((patch.added, patch.removed, patch.hunks), (1, 1, 2));
+        assert_eq!(
+            hunks_of(&patch.patch, "compose/app.yml"),
+            vec![
+                (1, 3, 1, 2, vec![" a".into(), "-b".into(), " c".into()]),
+                (8, 2, 7, 3, vec![" h".into(), "+NEW".into(), " i".into()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn zero_side_lengths_follow_patch_convention() {
+        let new_file = compose_diff_to_patch(
+            &diff(vec![
+                line("add", None, Some(1), "x"),
+                line("add", None, Some(2), "y"),
+            ]),
+            "a.yml",
+        )
+        .unwrap();
+        assert_eq!(
+            hunks_of(&new_file.patch, "a.yml"),
+            vec![(0, 0, 1, 2, vec!["+x".into(), "+y".into()])]
+        );
+
+        let deleted = compose_diff_to_patch(
+            &diff(vec![
+                line("del", Some(1), None, "x"),
+                line("del", Some(2), None, "y"),
+            ]),
+            "a.yml",
+        )
+        .unwrap();
+        assert_eq!(
+            hunks_of(&deleted.patch, "a.yml"),
+            vec![(1, 2, 0, 0, vec!["-x".into(), "-y".into()])]
+        );
+
+        let appended = compose_diff_to_patch(
+            &diff(vec![
+                line("context", Some(1), Some(1), "a"),
+                line("add", None, Some(2), "b"),
+            ]),
+            "a.yml",
+        )
+        .unwrap();
+        assert_eq!(
+            hunks_of(&appended.patch, "a.yml"),
+            vec![(1, 1, 1, 2, vec![" a".into(), "+b".into()])]
+        );
+    }
+
+    #[test]
+    fn empty_diff_is_not_a_patch() {
+        let empty = compose_diff_to_patch(&ComposeDiffData::default(), "a.yml").unwrap();
+        assert_eq!(
+            empty,
+            ComposeDiffPatch {
+                patch: String::new(),
+                added: 0,
+                removed: 0,
+                hunks: 0
+            }
+        );
+    }
+
+    #[test]
+    fn blank_long_utf8_and_crlf_lines_are_preserved() {
+        let long = "x".repeat(300);
+        let patch = compose_diff_to_patch(
+            &diff(vec![
+                line("context", Some(1), Some(1), ""),
+                line("del", Some(2), None, "中文删除\r"),
+                line("add", None, Some(2), "日本語追加\r"),
+                line("context", Some(3), Some(3), &long),
+            ]),
+            "a.yml",
+        )
+        .unwrap();
+        assert_eq!((patch.added, patch.removed, patch.hunks), (1, 1, 1));
+        let body = format!(" \n-中文删除\r\n+日本語追加\r\n {long}\n");
+        assert_eq!(
+            hunks_of(&patch.patch, "a.yml"),
+            vec![(
+                1,
+                3,
+                1,
+                3,
+                body.split('\n')
+                    .filter(|l| !l.is_empty())
+                    .map(|l| l.to_owned())
+                    .collect()
+            )]
+        );
+        assert!(!patch.patch.contains("\\ No newline at end of file"));
+    }
+
+    #[test]
+    fn file_header_sanitizes_path_controls() {
+        let patch = compose_diff_to_patch(
+            &diff(vec![line("add", None, Some(1), "x")]),
+            "bad\nname\r\t\"\\.yml",
+        )
+        .unwrap();
+        assert_eq!(patch.patch.lines().count(), 4);
+        assert_eq!(patch.patch.lines().next(), Some("--- bad_name____.yml"));
+        assert_eq!(patch.patch.lines().nth(1), Some("+++ bad_name____.yml"));
+    }
+
+    fn invalid(lines: Vec<ComposeDiffLine>) -> ComposeDiffData {
+        ComposeDiffData {
+            changed: true,
+            added: 1,
+            removed: 1,
+            lines,
+        }
+    }
+
+    #[test]
+    fn invalid_structured_responses_are_rejected() {
+        let cases = vec![
+            invalid(vec![line("replace", Some(1), Some(1), "x")]),
+            invalid(vec![line("add", None, None, "x")]),
+            invalid(vec![line("del", None, None, "x")]),
+            invalid(vec![line("context", Some(1), None, "x")]),
+            invalid(vec![line("add", Some(1), Some(1), "x")]),
+            invalid(vec![line("del", Some(1), Some(1), "x")]),
+            invalid(vec![
+                line("context", Some(1), Some(1), "a"),
+                line("del", Some(5), None, "b"),
+            ]),
+            invalid(vec![line("context", Some(2), Some(2), "a")]),
+            invalid(vec![line("add", None, Some(1), "a\nb")]),
+            invalid(vec![line("context", Some(1), Some(1), "a")]),
+        ];
+        for (idx, case) in cases.iter().enumerate() {
+            assert!(
+                compose_diff_to_patch(case, "a.yml").is_err(),
+                "case {idx} should be invalid"
+            );
+        }
+    }
 }

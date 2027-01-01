@@ -49,7 +49,7 @@ pub(crate) fn network_rates(sample: Option<&Sample>) -> (String, String) {
     (rx, tx)
 }
 
-fn metrics(sample: Option<&Sample>, compact: bool) -> String {
+pub(crate) fn metrics_label(sample: Option<&Sample>, compact: bool) -> String {
     let (rx, tx) = network_rates(sample);
     t!(
         "desktop_ui.metrics",
@@ -60,8 +60,73 @@ fn metrics(sample: Option<&Sample>, compact: bool) -> String {
     )
 }
 
-pub(crate) fn metrics_label(sample: Option<&Sample>, compact: bool) -> String {
-    metrics(sample, compact)
+pub(crate) fn metrics_badge(
+    monitor: &MonitorState,
+    compact: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    let latest = monitor.latest;
+    let connected = monitor.connected;
+    let error = monitor.error;
+    let status = monitor.status;
+    let waiting = move || !connected.get() || latest.with(Option::is_none);
+    let has_error = move || error.with(Option::is_some);
+    let badge = status_badge(
+        move || {
+            if has_error() {
+                t!("chrome6_desktop_monitor_failed")
+            } else if waiting() {
+                t!("chrome3_desktop_widget_waiting")
+            } else {
+                latest.with(|sample| metrics_label(sample.as_ref(), compact()))
+            }
+        },
+        move || {
+            if has_error() {
+                Tone::Danger
+            } else if waiting() {
+                Tone::Warning
+            } else {
+                latest.with(|sample| metrics_tone(sample.as_ref()))
+            }
+        },
+    )
+    .min_w(px(0.0))
+    .max_w_full();
+    crate::ui_layout::info_hover(
+        badge,
+        dynamic(move || {
+            if let Some(reason) = error.get() {
+                return view().w_full().child(inline_alert(reason, || Tone::Danger));
+            }
+            if waiting() {
+                return view()
+                    .child(text(status.get()).text_color(move || theme().muted_foreground));
+            }
+            let (cpu, memory, rx, tx, uptime) = latest.with(|sample| {
+                let s = sample.as_ref();
+                let (rx, tx) = network_rates(s);
+                (
+                    cpu_label(s),
+                    memory_label(s, false),
+                    rx,
+                    tx,
+                    s.map_or(0, |v| v.uptime_seconds),
+                )
+            });
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(6.0))
+                .child(crate::ui::kv_row(t!("monitor.cpu_title"), cpu))
+                .child(crate::ui::kv_row(t!("monitor.mem_title"), memory))
+                .child(crate::ui::kv_row(t!("network_ui.rx"), rx))
+                .child(crate::ui::kv_row(t!("network_ui.tx"), tx))
+                .child(crate::ui::kv_row(
+                    t!("overview.uptime"),
+                    crate::pages::format_uptime(uptime),
+                ))
+        }),
+    )
 }
 
 fn clock() -> impl IntoElement {
@@ -154,14 +219,7 @@ pub(super) fn topbar(
     on_logout: impl Fn() + 'static,
 ) -> View {
     monitor.ensure_connected();
-    let latest = monitor.latest;
-    let connected = monitor.connected;
-    let error = monitor.error;
-    let status = monitor.status;
     let compact = computed(move || desk.viewport.get().0 < 1000.0);
-    let waiting = move || !connected.get() || latest.with(Option::is_none);
-    let has_error = move || error.with(Option::is_some);
-    let load = move || latest.with(|sample| metrics_label(sample.as_ref(), compact.get()));
     let switch = t!("desktop_ui.mode_switch_classic");
     let logout_open = signal(false);
     let logout = Rc::new(on_logout);
@@ -230,39 +288,7 @@ pub(super) fn topbar(
                 .min_w(px(0.0))
                 .flex_row()
                 .justify_end()
-                .child(
-                    status_badge(
-                        move || {
-                            if has_error() {
-                                t!("chrome6_desktop_monitor_failed")
-                            } else if waiting() {
-                                t!("chrome3_desktop_widget_waiting")
-                            } else {
-                                load()
-                            }
-                        },
-                        move || {
-                            if has_error() {
-                                Tone::Danger
-                            } else if waiting() {
-                                Tone::Warning
-                            } else {
-                                latest.with(|sample| metrics_tone(sample.as_ref()))
-                            }
-                        },
-                    )
-                    .min_w(px(0.0))
-                    .max_w_full()
-                    .tooltip(text_tooltip(move || {
-                        error.get().unwrap_or_else(|| {
-                            if waiting() {
-                                status.get()
-                            } else {
-                                load().into()
-                            }
-                        })
-                    })),
-                ),
+                .child(metrics_badge(monitor, move || compact.get())),
         )
         .child(
             tool(t!("common.toggle_theme"), on_cycle_theme)

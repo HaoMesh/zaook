@@ -1,4 +1,7 @@
 use super::*;
+use nsh_base::{h_resizable, resizable_panel, v_resizable};
+
+const SPLIT_GAP: f32 = 1.0;
 
 #[derive(Clone, Copy)]
 pub(super) enum Direction {
@@ -11,7 +14,7 @@ pub(super) enum SplitNode {
     Split {
         id: Id,
         dir: Direction,
-        ratio: f32,
+        sizes: Option<(f32, f32)>,
         a: Box<Self>,
         b: Box<Self>,
     },
@@ -31,7 +34,7 @@ impl SplitNode {
                 *self = Self::Split {
                     id: new,
                     dir,
-                    ratio: 0.5,
+                    sizes: None,
                     a: Box::new(Self::Leaf(anchor)),
                     b: Box::new(Self::Leaf(new)),
                 };
@@ -55,17 +58,17 @@ impl SplitNode {
         true
     }
 
-    fn cycle(&mut self, split: Id) -> bool {
+    pub(super) fn set_sizes(&mut self, split: Id, first: f32, second: f32) -> bool {
         let Self::Split {
-            id, ratio, a, b, ..
+            id, sizes, a, b, ..
         } = self
         else {
             return false;
         };
         if *id != split {
-            return a.cycle(split) || b.cycle(split);
+            return a.set_sizes(split, first, second) || b.set_sizes(split, first, second);
         }
-        *ratio = if *ratio == 0.75 { 0.25 } else { *ratio + 0.25 };
+        *sizes = Some((first.max(1.0), second.max(1.0)));
         true
     }
 
@@ -76,8 +79,8 @@ impl SplitNode {
                 let (w, h) = a.minimum();
                 let (x, y) = b.minimum();
                 match dir {
-                    Direction::Horizontal => (w + x + 6.0, h.max(y)),
-                    Direction::Vertical => (w.max(x), h + y + 6.0),
+                    Direction::Horizontal => (w + x + SPLIT_GAP, h.max(y)),
+                    Direction::Vertical => (w.max(x), h + y + SPLIT_GAP),
                 }
             }
         }
@@ -91,47 +94,65 @@ struct Layout<'a> {
 }
 
 impl Layout<'_> {
-    fn render(&self, node: &SplitNode, ancestors: &mut Vec<(Id, Direction, f32)>) -> View {
+    fn render(&self, node: &SplitNode) -> AnyElement {
         match node {
-            SplitNode::Leaf(id) => self.leaf(self.tab.panes[id].clone(), ancestors),
+            SplitNode::Leaf(id) => self.leaf(self.tab.panes[id].clone()).into_element(),
             SplitNode::Split {
                 id,
                 dir,
-                ratio,
+                sizes,
                 a,
                 b,
             } => {
                 let group = match dir {
-                    Direction::Horizontal => view().flex_row(),
-                    Direction::Vertical => view().flex_col(),
+                    Direction::Horizontal => h_resizable(),
+                    Direction::Vertical => v_resizable(),
                 };
-                ancestors.push((*id, *dir, *ratio));
-                let child = |node: &SplitNode, grow, path: &mut Vec<_>| {
+                let child = |node: &SplitNode, size: Option<f32>| {
                     let (w, h) = node.minimum();
-                    self.render(node, path)
-                        .flex_1()
-                        .flex_grow(grow)
-                        .min_w(px(w))
-                        .min_h(px(h))
+                    let min = match dir {
+                        Direction::Horizontal => w,
+                        Direction::Vertical => h,
+                    };
+                    let mut panel = resizable_panel().min_size(px(min));
+                    if let Some(size) = size {
+                        panel = panel.size(px(size));
+                    }
+                    panel.child(
+                        view()
+                            .flex_1()
+                            .w_full()
+                            .h_full()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .child(self.render(node)),
+                    )
                 };
-                let group = group
-                    .gap(px(6.0))
-                    .child(child(a, *ratio, ancestors))
-                    .child(child(b, 1.0 - *ratio, ancestors));
-                ancestors.pop();
+                let state = self.state.clone();
+                let tab = self.tab.id;
+                let split = *id;
                 group
+                    .handle_style(move |s| s.bg(move || theme().border))
+                    .on_resize(move |reported: &Vec<Points>| {
+                        if let [first, second] = reported.as_slice() {
+                            state.set_split_sizes(tab, split, first.0, second.0);
+                        }
+                    })
+                    .child(child(a, (*sizes).map(|(first, _)| first)))
+                    .child(child(b, (*sizes).map(|(_, second)| second)))
+                    .into_element()
             }
         }
     }
 
-    fn leaf(&self, pane: Rc<Pane>, ancestors: &[(Id, Direction, f32)]) -> View {
+    fn leaf(&self, pane: Rc<Pane>) -> View {
         let id = pane.id;
         let focused = self.state.focused;
         let keyboard_enabled = self.state.keyboard_enabled;
         let area = element_ref();
         let selected = self.state.clone();
         area.on_focus_in(move || selected.focus(id));
-        let header = self.header(pane.clone(), ancestors);
+        let header = self.header(pane.clone());
         let status = pane.status;
         let reconnect = self.state.clone();
         let old = pane.clone();
@@ -190,6 +211,11 @@ impl Layout<'_> {
         });
         view()
             .flex_col()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
             .overflow_hidden()
             .element_ref(&area)
             .bg(move || theme().card)
@@ -236,7 +262,7 @@ impl Layout<'_> {
             .child(retry)
     }
 
-    fn header(&self, pane: Rc<Pane>, ancestors: &[(Id, Direction, f32)]) -> View {
+    fn header(&self, pane: Rc<Pane>) -> View {
         let Pane {
             id,
             status,
@@ -335,32 +361,6 @@ impl Layout<'_> {
                         .find(|t| t.panes.contains_key(&id))
                     {
                         tab.zoom = zoom.then_some(id);
-                    }
-                    state.changed();
-                },
-            ));
-        }
-        // 从直接父分区往外列出；两侧都继续分屏后仍能调节最外层。
-        for &(split, dir, ratio) in ancestors.iter().rev() {
-            let arrow = match dir {
-                Direction::Horizontal => "⇆",
-                Direction::Vertical => "⇅",
-            };
-            let state = self.state.clone();
-            tools = tools.child(action(
-                t!(
-                    "terminal_ui.ratio",
-                    arrow = arrow,
-                    percent = (ratio * 100.0) as u8
-                ),
-                move || {
-                    if let Some(tab) = state
-                        .tabs
-                        .borrow_mut()
-                        .iter_mut()
-                        .find(|t| t.panes.contains_key(&id))
-                    {
-                        tab.layout.cycle(split);
                     }
                     state.changed();
                 },
@@ -465,10 +465,12 @@ pub(super) fn workspace(state: State, tab: &Tab, files: OpenFiles) -> View {
         .child(
             scroll().horizontal().w_full().h_full().child(
                 scroll().w(move || px(size.get().0)).h_full().child(
-                    layout
-                        .render(root, &mut Vec::new())
+                    view()
                         .w(move || px(size.get().0))
-                        .h(move || px(size.get().1)),
+                        .h(move || px(size.get().1))
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .child(layout.render(root)),
                 ),
             ),
         )
@@ -478,15 +480,34 @@ pub(super) fn workspace(state: State, tab: &Tab, files: OpenFiles) -> View {
 mod tests {
     use super::*;
     #[test]
-    fn nested_split_ratio_and_collapse() {
+    fn nested_split_sizes_minimums_and_collapse() {
         let mut root = SplitNode::Leaf(1);
+        assert_eq!(root.minimum(), (220.0, 180.0));
         root.split(1, 2, Direction::Horizontal);
         root.split(2, 3, Direction::Vertical);
         root.split(1, 4, Direction::Horizontal);
-        for expected in [0.75, 0.25, 0.5] {
-            assert!(root.cycle(2));
-            assert!(matches!(root, SplitNode::Split {ratio,..} if ratio == expected));
-        }
+        assert_eq!(root.minimum(), (662.0, 361.0));
+        assert!(root.set_sizes(3, 150.0, 50.0));
+        assert!(root.set_sizes(4, 240.0, 160.0));
+        let SplitNode::Split {
+            sizes: root_sizes,
+            a,
+            b,
+            ..
+        } = &root
+        else {
+            panic!("outer split");
+        };
+        assert_eq!(*root_sizes, None);
+        let SplitNode::Split { sizes: a_sizes, .. } = &**a else {
+            panic!("left split");
+        };
+        assert_eq!(*a_sizes, Some((240.0, 160.0)));
+        let SplitNode::Split { sizes: b_sizes, .. } = &**b else {
+            panic!("right split");
+        };
+        assert_eq!(*b_sizes, Some((150.0, 50.0)));
+        assert!(!root.set_sizes(99, 1.0, 1.0));
         assert!(root.remove(1));
         assert_eq!(root.first(), 4);
         assert!(root.remove(4));

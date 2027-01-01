@@ -2,6 +2,10 @@
 //! Agent 设置五个子页；房间内提供消息流与 @mention/# 输入、成员座位、文件所有权与共享记忆、
 //! 审批与合并队列、交接预览与新建弹窗。
 
+mod markdown;
+
+pub(crate) use self::markdown::chat_markdown;
+
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
@@ -362,6 +366,15 @@ fn prepend_older_messages(existing: Vec<MessageRow>, older: Vec<MessageRow>) -> 
     merged.extend(existing);
     merged.sort_by_key(|m| m.id);
     merged
+}
+
+fn is_agent_message(role: &str) -> bool {
+    role == "agent"
+}
+
+fn message_markdown(row: &MessageRow) -> Option<SharedString> {
+    is_agent_message(&row.role)
+        .then(|| SharedString::from(truncate_display(&row.content, MAX_RENDER_CHARS)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1681,6 +1694,8 @@ fn message_column(state: AgentsState) -> View {
 }
 
 fn message_bubble(detail: Signal<Option<RoomDetailData>>, msg: ReadSignal<MessageRow>) -> View {
+    let is_agent = computed(move || msg.with(|row| is_agent_message(&row.role)));
+    let markdown = computed(move || msg.with(message_markdown));
     view()
         .w_full()
         .min_w(px(0.0))
@@ -1730,13 +1745,20 @@ fn message_bubble(detail: Signal<Option<RoomDetailData>>, msg: ReadSignal<Messag
                     move || td_muted(nsh_core::t!("agents_ui.silent_tag")),
                 )),
         )
-        .child(
-            text(move || truncate_display(&msg.get().content, MAX_RENDER_CHARS))
-                .w_full()
-                .min_w(px(0.0))
-                .text_size(px(12.5))
-                .text_color(move || theme().foreground),
-        )
+        .child(when(
+            move || is_agent.get(),
+            move || chat_markdown(markdown),
+        ))
+        .child(when(
+            move || !is_agent.get(),
+            move || {
+                text(move || truncate_display(&msg.get().content, MAX_RENDER_CHARS))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_size(px(12.5))
+                    .text_color(move || theme().foreground)
+            },
+        ))
 }
 
 fn room_controls(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> View {
@@ -4029,6 +4051,84 @@ mod tests {
         assert!(
             has_text(&updated, "Alice"),
             "lock form member title must appear once room members load"
+        );
+    }
+
+    #[test]
+    fn message_markdown_only_formats_agents_and_preserves_truncation() {
+        let user = MessageRow {
+            id: 1,
+            role: "user".into(),
+            content: "**保留**".into(),
+            ..Default::default()
+        };
+        assert!(message_markdown(&user).is_none());
+        let long = "中".repeat(MAX_RENDER_CHARS + 20);
+        let agent = MessageRow {
+            id: 2,
+            role: "agent".into(),
+            content: long,
+            ..Default::default()
+        };
+        let markdown = message_markdown(&agent).expect("agent markdown");
+        assert_eq!(markdown.chars().count(), MAX_RENDER_CHARS + 1);
+        assert!(markdown.ends_with('…'));
+        let approval = MessageRow {
+            id: 3,
+            role: "approval".into(),
+            content: "**系统**".into(),
+            ..Default::default()
+        };
+        assert!(message_markdown(&approval).is_none());
+    }
+
+    #[component]
+    fn ChatMessageBubbleSurface() -> impl IntoElement {
+        let detail = signal(None);
+        let user = signal(MessageRow {
+            id: 1,
+            role: "user".into(),
+            content: "保留 **字面量** 与 `代码`".into(),
+            ..Default::default()
+        });
+        let agent = signal(MessageRow {
+            id: 2,
+            role: "agent".into(),
+            content: "**加粗回复** 与 `行内`\n\n```rust\nfn main() {}\n```\n\n![远端图](https://example.invalid/tracker.png)\n\n[链接](https://example.invalid/go)".into(),
+            ..Default::default()
+        });
+        view().w_full().flex_col().children([
+            message_bubble(detail, user.read_only()).into_element(),
+            message_bubble(detail, agent.read_only()).into_element(),
+        ])
+    }
+
+    #[test]
+    fn agent_markdown_renders_content_and_keeps_untrusted_text_passive() {
+        let size = Size::new(Points(900.0), Points(700.0));
+        let mut core = crate::hub_ui::test_locale::core(size);
+        core.mount_root(&Root::new::<ChatMessageBubbleSurface>(|| ()));
+        let items = core.commit().unwrap().items;
+        let all_text = items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(all_text.contains("保留 **字面量** 与 `代码`"));
+        assert!(!all_text.contains("**加粗回复**"));
+        assert!(all_text.contains("加粗回复"));
+        assert!(all_text.contains("行内"));
+        assert!(all_text.contains("fn main"));
+        assert!(all_text.contains("远端图"));
+        assert!(!all_text.contains("example.invalid/tracker.png"));
+        assert!(all_text.contains("链接"));
+        assert!(!all_text.contains("example.invalid/go"));
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, MountItem::Image { .. }))
         );
     }
 }

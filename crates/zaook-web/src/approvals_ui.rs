@@ -4,21 +4,18 @@ mod intercept;
 
 use std::time::Duration;
 
-use nsh_base::theme;
+use nsh_base::{AlertDialogResult, alert_dialog, tab, tabs, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
     api_get_authed, api_post_authed,
-    hub_ui::{
-        approval_status, classification_view, clip, copyable_value, danger_confirmation,
-        run_status, stamp,
-    },
+    hub_ui::{approval_status, classification_view, clip, copyable_value, run_status, stamp},
     icons::Icon,
     ui::{
         Tone, button_danger_outline, button_primary_state, button_secondary_state, card,
-        filter_chip, icon_button, inline_alert, mono_font, status_badge,
+        icon_button, inline_alert, mono_font, status_badge,
     },
     ui_layout::{
         SECTION_GAP, action_group, empty_state, error_state, loading_state, page_shell,
@@ -429,6 +426,30 @@ fn decide_outcome(
     }
 }
 
+/// The one native confirmation on screen, with the approval snapshot it was
+/// issued for (id, expiry and risk content) and its closing handle.
+#[derive(Clone)]
+struct Confirmation {
+    seq: u64,
+    approval: Approval,
+    closer: DialogCloser,
+}
+
+impl PartialEq for Confirmation {
+    fn eq(&self, other: &Self) -> bool {
+        self.seq == other.seq
+    }
+}
+
+impl Confirmation {
+    /// Whether the current approval still is the exact one the dialog asked
+    /// about, and is still active.
+    fn matches(&self, current: &Approval, now: i64) -> bool {
+        self.approval == *current
+            && approval_availability(current, now) == ApprovalAvailability::Active
+    }
+}
+
 #[derive(Clone, Copy)]
 struct State {
     owner: Owner,
@@ -437,7 +458,8 @@ struct State {
     loading: Signal<bool>,
     loaded: Signal<bool>,
     deciding: Signal<Option<i64>>,
-    confirm: Signal<Option<i64>>,
+    confirm: Signal<Option<Confirmation>>,
+    confirm_seq: Signal<u64>,
     expanded: Signal<Vec<i64>>,
     error: Signal<Option<SharedString>>,
     outcome: Signal<Option<Outcome>>,
@@ -447,7 +469,7 @@ struct State {
 
 impl State {
     fn new() -> Self {
-        Self {
+        let st = Self {
             owner: Owner::current(),
             items: signal(Vec::new()),
             pending_count: signal(0),
@@ -455,29 +477,45 @@ impl State {
             loaded: signal(false),
             deciding: signal(None),
             confirm: signal(None),
+            confirm_seq: signal(0),
             expanded: signal(Vec::new()),
             error: signal(None),
             outcome: signal(None),
             request_id: signal(0),
             tick: signal(now_secs()),
+        };
+        // Leaving the approvals page takes its native confirmation with it.
+        st.owner.run(|| {
+            cleanup(move || st.drop_confirm());
+        });
+        st
+    }
+
+    /// Takes down the one active confirmation: cancels the dialog and clears
+    /// the signal so any answer arriving later is ignored.
+    fn drop_confirm(self) {
+        let current = self.confirm.get_untracked();
+        if current.is_some() {
+            self.confirm.set(None);
+            if let Some(confirm) = current {
+                confirm.closer.close();
+            }
         }
     }
 
     fn reconcile_confirm(self) {
         let now = now_secs();
         let current = self.confirm.get_untracked();
-        let next = current.filter(|id| {
+        let valid = current.as_ref().is_some_and(|confirm| {
             self.items.with_untracked(|items| {
                 items
                     .iter()
-                    .find(|item| item.id == *id)
-                    .is_some_and(|item| {
-                        approval_availability(item, now) == ApprovalAvailability::Active
-                    })
+                    .find(|item| item.id == confirm.approval.id)
+                    .is_some_and(|item| confirm.matches(item, now))
             })
         });
-        if next != current {
-            self.confirm.set(next);
+        if !valid {
+            self.drop_confirm();
         }
     }
 
@@ -485,14 +523,65 @@ impl State {
         if self.deciding.get_untracked().is_some() {
             return;
         }
+        self.reconcile_confirm();
+        if self.confirm.get_untracked().is_some() {
+            return;
+        }
         let now = now_secs();
         self.tick.set(now);
-        let active = self.items.with_untracked(|items| {
-            items.iter().find(|item| item.id == id).is_some_and(|item| {
-                approval_availability(item, now) == ApprovalAvailability::Active
-            })
+        let Some(approval) = self.items.with_untracked(|items| {
+            items
+                .iter()
+                .find(|item| item.id == id)
+                .filter(|item| {
+                    item.classification == "sensitive_write"
+                        && approval_availability(item, now) == ApprovalAvailability::Active
+                })
+                .cloned()
+        }) else {
+            return;
+        };
+        let shown = alert_dialog()
+            .title(t!("platform6_approval_sensitive_prompt"))
+            .description(t!(
+                "platform6_approval_sensitive_target",
+                target = approval.destination.as_str()
+            ))
+            .cancel("cancel", t!("common.cancel"))
+            .destructive("approve", t!("platform6_approval_confirm_sensitive"))
+            .close_on_escape(true)
+            .show();
+        let Some(closer) = shown.closer() else {
+            return;
+        };
+        let seq = self.confirm_seq.get_untracked() + 1;
+        self.confirm_seq.set(seq);
+        self.confirm.set(Some(Confirmation {
+            seq,
+            approval,
+            closer,
+        }));
+        crate::spawn_root(self.owner, async move {
+            self.answer_confirm(seq, shown.await);
         });
-        self.confirm.set(active.then_some(id));
+    }
+
+    /// Only an explicit "approve" answer for the still-active dialog may reach
+    /// `decide`, which re-checks the latest approval before any POST.
+    fn answer_confirm(self, seq: u64, reply: Result<AlertDialogResult, String>) {
+        let approved = reply
+            .as_ref()
+            .is_ok_and(|result| result.action.as_deref() == Some("approve"));
+        let current = self.confirm.get_untracked();
+        if !current.as_ref().is_some_and(|confirm| confirm.seq == seq) {
+            return;
+        }
+        if !approved {
+            self.drop_confirm();
+            return;
+        }
+        let id = current.expect("checked above").approval.id;
+        self.decide(id, true);
     }
 
     fn toggle_expanded(self, id: i64) {
@@ -512,7 +601,7 @@ impl State {
         self.request_id.set(request);
         self.tick.set(now_secs());
         self.loading.set(true);
-        self.confirm.set(None);
+        self.drop_confirm();
         crate::spawn_root(self.owner, async move {
             let result = api_get_authed::<ApprovalList>(&format!("{API}?status=all")).await;
             if self.request_id.get_untracked() != request {
@@ -580,12 +669,12 @@ impl State {
             .items
             .with_untracked(|items| items.iter().find(|item| item.id == id).cloned());
         let Some(approval) = target else {
-            self.confirm.set(None);
+            self.drop_confirm();
             return;
         };
         let availability = approval_availability(&approval, now);
         if availability != ApprovalAvailability::Active {
-            self.confirm.set(None);
+            self.drop_confirm();
             self.outcome.set(Some(Outcome {
                 message: SharedString::from(t!(
                     "platform6_approval_decide",
@@ -598,12 +687,18 @@ impl State {
             self.refresh();
             return;
         }
-        if approve
-            && approval.classification == "sensitive_write"
-            && self.confirm.get_untracked() != Some(id)
-        {
-            self.request_confirm(id);
-            return;
+        if approve && approval.classification == "sensitive_write" {
+            let Some(confirm) = self.confirm.get_untracked() else {
+                return;
+            };
+            if !confirm.matches(&approval, now) {
+                self.drop_confirm();
+                return;
+            }
+            // One-shot consumption: the native confirmation is now spent.
+            self.confirm.set(None);
+        } else {
+            self.drop_confirm();
         }
         self.deciding.set(Some(id));
         self.error.set(None);
@@ -615,7 +710,6 @@ impl State {
             let path = format!("{API}/{id}/{action}");
             let result = api_post_authed::<RunAck>(&path, &json!({})).await;
             self.deciding.set(None);
-            self.confirm.set(None);
             match result {
                 Ok(run) => {
                     self.outcome.set(Some(decide_outcome(
@@ -900,7 +994,12 @@ fn pending_card(st: State, approval: Approval, now: i64) -> View {
         if let Some(message) = &blocked_note {
             return Some(inline_alert(message.clone(), || Tone::Danger).into_element());
         }
-        if sensitive && st.confirm.get() == Some(id) {
+        if sensitive
+            && st
+                .confirm
+                .get()
+                .is_some_and(|confirm| confirm.approval.id == id)
+        {
             Some(
                 inline_alert(
                     t!(
@@ -934,53 +1033,25 @@ fn pending_card(st: State, approval: Approval, now: i64) -> View {
                 .into_element();
         }
         if sensitive {
-            if st.confirm.get() == Some(id) {
-                row = row
-                    .child(
-                        text(t!("platform6_approval_sensitive_prompt"))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || theme().destructive),
-                    )
-                    .child(button_secondary_state(
-                        t!("common.cancel"),
-                        disabled,
-                        move || {
-                            if !disabled() {
-                                st.confirm.set(None);
-                            }
-                        },
-                    ))
-                    .child(danger_confirmation(
-                        t!("platform6_approval_confirm_sensitive"),
-                        disabled,
-                        move || {
-                            if !disabled() {
-                                st.decide(id, true);
-                            }
-                        },
-                    ));
-            } else {
-                row = row
-                    .child(button_danger_outline(
-                        t!("platform6_approval_review_sensitive"),
-                        disabled,
-                        move || {
-                            if !disabled() {
-                                st.request_confirm(id);
-                            }
-                        },
-                    ))
-                    .child(button_secondary_state(
-                        t!("intercept.deny"),
-                        disabled,
-                        move || {
-                            if !disabled() {
-                                st.decide(id, false);
-                            }
-                        },
-                    ));
-            }
+            row = row
+                .child(button_danger_outline(
+                    t!("platform6_approval_review_sensitive"),
+                    disabled,
+                    move || {
+                        if !disabled() {
+                            st.request_confirm(id);
+                        }
+                    },
+                ))
+                .child(button_secondary_state(
+                    t!("intercept.deny"),
+                    disabled,
+                    move || {
+                        if !disabled() {
+                            st.decide(id, false);
+                        }
+                    },
+                ));
         } else {
             row = row
                 .child(button_secondary_state(
@@ -1276,6 +1347,50 @@ fn content(st: State, wide: Memo<bool>) -> AnyElement {
     body.into_element()
 }
 
+fn view_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
 fn approval_list(st: State, wide: Memo<bool>) -> View {
     view()
         .w_full()
@@ -1314,9 +1429,15 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             st.poll();
         }
     });
-    let tabs = crate::ui_layout::chip_group()
-        .child(filter_chip(
-            nsh_core::t!("pages.approvals.requests"),
+    let tabs = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_label(t!("pages.approvals.views_label"))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(view_tab(
+            t!("pages.approvals.requests"),
             move || !show_rules.get(),
             move || {
                 if show_rules.get_untracked() {
@@ -1327,12 +1448,12 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                 }
             },
         ))
-        .child(filter_chip(
-            nsh_core::t!("pages.approvals.rules"),
+        .child(view_tab(
+            t!("pages.approvals.rules"),
             move || show_rules.get(),
             move || {
                 if !show_rules.get_untracked() {
-                    st.confirm.set(None);
+                    st.drop_confirm();
                     show_rules.set(true);
                     rules.refresh();
                 }
@@ -1358,7 +1479,8 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
 mod tests {
     use super::*;
     use nsh_core::{
-        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
+        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue,
+        ROOT_ID,
         element::Root,
         geometry::{Points, Size},
     };
@@ -1616,41 +1738,330 @@ mod tests {
         approval
     }
 
+    fn dialog_command(items: &[MountItem]) -> Option<(u32, nsh_core::AlertDialogRequest)> {
+        items.iter().rev().find_map(|item| match item {
+            MountItem::Command {
+                command: Command::Dialog(request),
+                ..
+            } => Some((request.id, (**request).clone())),
+            _ => None,
+        })
+    }
+
+    fn close_dialog_command(items: &[MountItem]) -> Option<u32> {
+        items.iter().rev().find_map(|item| match item {
+            MountItem::Command {
+                command: Command::CloseDialog(id),
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+    }
+
+    fn answer_dialog(
+        core: &mut Core<ApproxTextEngine>,
+        dialog_id: u32,
+        index: i32,
+    ) -> Vec<MountItem> {
+        core.component_event(
+            ROOT_ID,
+            EventKind::Dialog,
+            &EventPayload::Map(vec![
+                ("id", PayloadValue::Number(f64::from(dialog_id))),
+                ("index", PayloadValue::Number(f64::from(index))),
+            ]),
+        );
+        core.commit().map(|batch| batch.items).unwrap_or_default()
+    }
+
+    fn collect_posts(core: &mut Core<ApproxTextEngine>, log: &mut Vec<(u32, String)>) {
+        let mut started = Vec::new();
+        let mut abandoned = Vec::new();
+        core.take_fetches(&mut started, &mut abandoned);
+        for (id, request) in started {
+            if request.method == "POST" {
+                log.push((id, request.url));
+            }
+        }
+    }
+
+    fn finish_fetch(core: &mut Core<ApproxTextEngine>, id: u32) -> Vec<MountItem> {
+        use nsh_core::platform::{FetchEvent, HttpHead};
+        core.fetch_event(
+            id,
+            FetchEvent::Head(HttpHead {
+                status: 200,
+                status_text: "OK".into(),
+                url: String::new(),
+                redirected: false,
+                headers: Vec::new(),
+            }),
+        );
+        core.fetch_event(
+            id,
+            FetchEvent::Data(br#"{"data":{"status":"succeeded","output":"ok"}}"#.to_vec()),
+        );
+        core.fetch_event(id, FetchEvent::End);
+        core.commit().map(|batch| batch.items).unwrap_or_default()
+    }
+
+    /// The current text of every mounted text node in the accumulated commits.
+    fn shown_texts(items: &[MountItem]) -> std::collections::HashMap<NodeId, String> {
+        let mut current = std::collections::HashMap::new();
+        for item in items {
+            match item {
+                MountItem::Text { id, text, .. } => {
+                    current.insert(*id, text.text.to_string());
+                }
+                MountItem::Delete { id } | MountItem::Remove { id } => {
+                    current.remove(id);
+                }
+                _ => {}
+            }
+        }
+        current
+    }
+
+    fn shows(items: &[MountItem], expected: &str) -> bool {
+        shown_texts(items).values().any(|value| value == expected)
+    }
+
+    /// Drives one mounted surface: `history` for finding press targets,
+    /// `last` for the commands of the most recent commit only.
+    struct Harness {
+        core: Core<ApproxTextEngine>,
+        history: Vec<MountItem>,
+        last: Vec<MountItem>,
+        posts: Vec<(u32, String)>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let size = Size::new(Points(360.0), Points(700.0));
+            let mut core = crate::hub_ui::test_locale::core(size);
+            core.mount_root(&Root::new::<SensitiveConfirmSurface>(|| ()));
+            let initial = core_commit(&mut core);
+            let mut harness = Self {
+                core,
+                history: Vec::new(),
+                last: Vec::new(),
+                posts: Vec::new(),
+            };
+            harness.apply(initial);
+            harness
+        }
+
+        fn apply(&mut self, batch: Vec<MountItem>) {
+            let mut items = batch;
+            collect_posts(&mut self.core, &mut self.posts);
+            // NSH 0.12.0 runs spawned component tasks only when the host
+            // pumps them: dialog answers and completed fetches resume here.
+            loop {
+                self.core.run_component_tasks();
+                collect_posts(&mut self.core, &mut self.posts);
+                let Some(next) = self.core.commit() else {
+                    break;
+                };
+                collect_posts(&mut self.core, &mut self.posts);
+                if next.items.is_empty() {
+                    break;
+                }
+                items.extend(next.items);
+            }
+            self.last = items.clone();
+            self.history.extend(items);
+        }
+
+        fn press(&mut self, label: &str) {
+            let batch = press(&mut self.core, &self.history, label);
+            self.apply(batch);
+        }
+
+        fn answer(&mut self, dialog_id: u32, index: i32) {
+            let batch = answer_dialog(&mut self.core, dialog_id, index);
+            self.apply(batch);
+        }
+
+        fn dialog(&self) -> Option<(u32, nsh_core::AlertDialogRequest)> {
+            dialog_command(&self.last)
+        }
+
+        fn closed(&self) -> Option<u32> {
+            close_dialog_command(&self.last)
+        }
+
+        fn shows(&self, expected: &str) -> bool {
+            shows(&self.history, expected)
+        }
+    }
+
+    fn core_commit(core: &mut Core<ApproxTextEngine>) -> Vec<MountItem> {
+        core.commit().map(|batch| batch.items).unwrap_or_default()
+    }
+
+    fn open_confirm(h: &mut Harness) -> u32 {
+        assert!(h.shows("confirm:None"));
+        assert!(h.posts.is_empty(), "no request before confirmation");
+        assert!(h.dialog().is_none(), "no dialog before confirmation");
+        node_for(&h.history, "批准敏感操作");
+        assert!(!h.shows("确认执行敏感写入？"), "no inline confirm text");
+        assert!(!h.shows("确认批准敏感操作"), "no inline final button");
+
+        h.press("批准敏感操作");
+        assert!(h.shows("confirm:Some(7)"));
+        assert!(h.shows("deciding:None"));
+        let (dialog_id, dialog) = h.dialog().expect("native alert dialog");
+        assert_eq!(dialog.title.as_deref(), Some("确认执行敏感写入？"));
+        let description = dialog.message.as_deref().unwrap_or_default();
+        assert!(
+            description.contains("mail:account:3")
+                || description == "zh-CN.platform6_approval_sensitive_target",
+            "description: {description}"
+        );
+        assert_eq!(dialog.buttons.len(), 2);
+        assert_eq!(dialog.buttons[0].text, "取消");
+        assert_eq!(dialog.buttons[1].text, "确认批准敏感操作");
+        assert!(dialog.cancelable, "Escape cancels the alert");
+        assert!(!dialog.sheet);
+        dialog_id
+    }
+
     #[component]
     fn SensitiveConfirmSurface() -> impl IntoElement {
+        use nsh_base::button;
+
         let st = State::new();
-        let approval = live_approval();
-        let now = now_secs();
-        st.items.set(vec![approval.clone()]);
+        let handle = stored(st);
+        st.items.set(vec![live_approval()]);
         st.loaded.set(true);
-        st.tick.set(now);
+        st.tick.set(now_secs());
         view()
-            .child(text(move || format!("confirm:{:?}", st.confirm.get())))
+            .child(text(move || {
+                format!(
+                    "confirm:{:?}",
+                    st.confirm
+                        .with(|confirm| confirm.as_ref().map(|c| c.approval.id))
+                )
+            }))
             .child(text(move || format!("deciding:{:?}", st.deciding.get())))
-            .child(pending_card(st, approval, now))
+            .child(dynamic(move || {
+                let now = st.tick.get();
+                view().children(
+                    st.items
+                        .get()
+                        .into_iter()
+                        .map(|item| pending_card(st, item, now)),
+                )
+            }))
+            .child(button().child(text("CloseDialog")).on_press(move |_: &()| {
+                handle.get().confirm.with(|confirm| {
+                    if let Some(confirm) = confirm.as_ref() {
+                        confirm.closer.close();
+                    }
+                });
+            }))
+            .child(
+                button()
+                    .child(text("ChangeParams"))
+                    .on_press(move |_: &()| {
+                        let state = handle.get();
+                        let mut approval = live_approval();
+                        approval.params = Some(json!({
+                            "account_id": "3",
+                            "to_addrs": "other@example.com",
+                            "body_text": "不同正文",
+                        }));
+                        state.items.set(vec![approval]);
+                        state.reconcile_confirm();
+                    }),
+            )
+            .child(button().child(text("Expire")).on_press(move |_: &()| {
+                let state = handle.get();
+                let mut approval = live_approval();
+                approval.expires_at = now_secs() - 1;
+                state.items.set(vec![approval]);
+                state.reconcile_confirm();
+            }))
     }
 
     #[test]
     fn sensitive_approval_requires_explicit_confirmation_before_request() {
-        let size = Size::new(Points(360.0), Points(700.0));
-        let mut core = crate::hub_ui::test_locale::core(size);
-        core.mount_root(&Root::new::<SensitiveConfirmSurface>(|| ()));
-        let mut items = core.commit().unwrap().items;
-        assert!(items.iter().any(|item| matches!(item,
-            MountItem::Text { text, .. } if text.text == "confirm:None")));
-        node_for(&items, "批准敏感操作");
+        let mut h = Harness::new();
+        let dialog_id = open_confirm(&mut h);
 
-        items.extend(press(&mut core, &items, "批准敏感操作"));
-        assert!(items.iter().any(|item| matches!(item,
-            MountItem::Text { text, .. } if text.text == "confirm:Some(7)")));
-        assert!(items.iter().any(|item| matches!(item,
-            MountItem::Text { text, .. } if text.text == "deciding:None")));
-        node_for(&items, "确认执行敏感写入？");
-        node_for(&items, "确认批准敏感操作");
+        // A repeated entry click cannot open a second dialog or send a POST.
+        h.press("批准敏感操作");
+        assert!(h.dialog().is_none());
+        assert!(h.shows("confirm:Some(7)"));
+        assert!(h.posts.is_empty());
 
-        items.extend(press(&mut core, &items, "取消"));
-        assert!(items.iter().any(|item| matches!(item,
-            MountItem::Text { text, .. } if text.text == "confirm:None")));
-        node_for(&items, "批准敏感操作");
+        // Cancel (index 0) returns to the trigger with no POST.
+        h.answer(dialog_id, 0);
+        assert!(h.shows("confirm:None"));
+        assert!(h.dialog().is_none());
+        node_for(&h.history, "批准敏感操作");
+        assert!(h.posts.is_empty());
+
+        // Escape / dismissal (index -1) behaves like cancel.
+        let dialog_id = open_confirm(&mut h);
+        h.answer(dialog_id, -1);
+        assert!(h.shows("confirm:None"));
+        assert!(h.posts.is_empty());
+
+        // Explicit approval POSTs once and consumes the confirmation.
+        let dialog_id = open_confirm(&mut h);
+        h.answer(dialog_id, 1);
+        assert!(h.shows("confirm:None"));
+        assert!(h.shows("deciding:Some(7)"));
+        assert_eq!(h.posts.len(), 1, "one POST for one approval");
+        assert!(h.posts[0].1.contains("/api/v1/approvals/7/approve"));
+
+        // A late duplicate answer cannot trigger a second POST.
+        h.answer(dialog_id, 1);
+        assert_eq!(h.posts.len(), 1);
+    }
+
+    #[test]
+    fn native_confirm_is_closed_and_late_answers_ignored_on_closer_change_and_expiry() {
+        let mut h = Harness::new();
+
+        // DialogCloser::close() (tab switch, refresh or unmount) cancels the
+        // awaiting answer; a late approval answer does no POST.
+        let dialog_id = open_confirm(&mut h);
+        h.press("CloseDialog");
+        assert_eq!(h.closed(), Some(dialog_id));
+        assert!(h.shows("confirm:None"));
+        h.answer(dialog_id, 1);
+        assert!(h.shows("confirm:None"));
+        assert!(h.posts.is_empty());
+
+        // Polled content with different parameters closes the old dialog.
+        let dialog_id = open_confirm(&mut h);
+        h.press("ChangeParams");
+        assert_eq!(h.closed(), Some(dialog_id));
+        assert!(h.shows("confirm:None"));
+        h.answer(dialog_id, 1);
+        assert!(h.posts.is_empty());
+
+        // Expiry closes the dialog too.
+        let dialog_id = open_confirm(&mut h);
+        h.press("Expire");
+        assert_eq!(h.closed(), Some(dialog_id));
+        assert!(h.shows("confirm:None"));
+        h.answer(dialog_id, 1);
+        assert!(h.posts.is_empty());
+    }
+
+    #[test]
+    fn approved_confirmation_finishes_request_and_clears_deciding() {
+        let mut h = Harness::new();
+        let dialog_id = open_confirm(&mut h);
+        h.answer(dialog_id, 1);
+        assert_eq!(h.posts.len(), 1);
+        let post_id = h.posts[0].0;
+        let batch = finish_fetch(&mut h.core, post_id);
+        h.apply(batch);
+        assert!(h.shows("deciding:None"));
+        assert!(h.shows("confirm:None"));
     }
 }

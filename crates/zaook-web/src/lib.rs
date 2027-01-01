@@ -26,6 +26,7 @@ mod ftp_ui;
 mod health_ui;
 mod hub_ui;
 mod icons;
+mod interaction;
 mod logs_ui;
 mod mail_ui;
 mod modules_ui;
@@ -50,7 +51,7 @@ mod workspace_ui;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use nsh_base::{button, dialog, menu, menu_item, menu_separator, theme};
+use nsh_base::{SheetEvent, button, menu, menu_item, menu_separator, sheet, theme};
 use nsh_core::desktop::WindowAttributes;
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::platform::{Appearance, Locale};
@@ -1203,7 +1204,6 @@ fn topbar(
     on_open_palette: Rc<dyn Fn()>,
 ) -> View {
     monitor.ensure_connected();
-    let latest = monitor.latest;
     let compact = computed(move || {
         let sidebar_w = if desktop.get() {
             if collapsed.get() {
@@ -1223,19 +1223,38 @@ fn topbar(
         .gap(px(6.0))
         .child(when(
             move || !compact.get(),
-            move || {
-                status_badge(
-                    move || latest.with(|s| desktop_ui::topbar::metrics_label(s.as_ref(), true)),
-                    move || latest.with(|s| crate::ui::metrics_tone(s.as_ref())),
-                )
-            },
+            move || desktop_ui::topbar::metrics_badge(&monitor, || true).into_element(),
         ))
         .child(when(
             move || desktop.get() && !compact.get(),
             move || {
-                status_badge(
-                    move || health_label(health.get().as_ref()),
-                    move || health_tone(health.get().as_ref()),
+                ui_layout::info_hover(
+                    status_badge(
+                        move || health.with(|h| health_label(h.as_ref())),
+                        move || health.with(|h| health_tone(h.as_ref())),
+                    ),
+                    dynamic(move || {
+                        let Some(h) = health.get() else {
+                            return view().child(text(nsh_core::t!("app.checking")));
+                        };
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(ui::kv_row(nsh_core::t!("overview.version"), h.version))
+                            .child(ui::kv_row(
+                                nsh_core::t!("overview.uptime"),
+                                pages::format_uptime(h.uptime_seconds),
+                            ))
+                            .child(ui::kv_row(
+                                nsh_core::t!("overview.database"),
+                                if h.database == "ok" {
+                                    nsh_core::t!("overview.db_ok")
+                                } else {
+                                    nsh_core::t!("overview.db_error")
+                                },
+                            ))
+                    }),
                 )
             },
         ))
@@ -1784,6 +1803,7 @@ fn authed_shell(
                 let terminal = terminal_for_shell.clone();
                 let classic_pages = render_page.clone();
                 let mobile_mods = mobile_sidebar_modules.clone();
+                let drawer_ref = element_ref();
                 view()
                     .flex_1()
                     .w_full()
@@ -1806,7 +1826,14 @@ fn authed_shell(
                         when(
                             move || desktop.get(),
                             move || {
-                                sidebar_panel(sidebar, active, mods.clone(), false, select.clone())
+                                sidebar_panel(
+                                    sidebar,
+                                    active,
+                                    mods.clone(),
+                                    false,
+                                    select.clone(),
+                                    None,
+                                )
                             },
                         )
                     })
@@ -1841,6 +1868,13 @@ fn authed_shell(
                                                 .border_1()
                                                 .border_color(move || theme().border)
                                                 .accessibility_label(nsh_core::t!("nav.expand"))
+                                                .accessibility_controls(drawer_ref)
+                                                .accessibility_state(move || AccessibilityState {
+                                                    expanded: Some(
+                                                        mobile_open.get() && !desktop.get(),
+                                                    ),
+                                                    ..Default::default()
+                                                })
                                                 .on_press(move || mobile_open.set(true))
                                                 .child(
                                                     text("≡")
@@ -1907,28 +1941,42 @@ fn authed_shell(
                     )
                     .child({
                         let mobile_select = on_sidebar_select.clone();
-                        when(
-                            move || mobile_open.get() && !desktop.get(),
-                            move || {
-                                dialog().on_cancel(move || mobile_open.set(false)).child(
-                                    view()
-                                        .flex_1()
-                                        .flex_row()
-                                        .bg(move || theme().foreground.opacity(0.45))
-                                        .child({
-                                            let mods = mobile_mods.clone();
-                                            let select = mobile_select.clone();
-                                            sidebar_panel(sidebar, active, mods, true, select)
-                                        })
-                                        .child(
-                                            button()
-                                                .flex_1()
-                                                .h_full()
-                                                .on_press(move || mobile_open.set(false)),
-                                        ),
-                                )
-                            },
-                        )
+                        sheet()
+                            .side(Placement::Left)
+                            .open(move || Some(mobile_open.get() && !desktop.get()))
+                            .auto_focus(true)
+                            .close_on_escape(true)
+                            .close_on_backdrop_press(true)
+                            .accessibility_label(nsh_core::t!("chrome5_sidebar_navigation"))
+                            .popup_style(move |s| {
+                                s.w(move || px(SIDEBAR_WIDTH.min(window().width.0 * 0.86)))
+                                    .h_full()
+                                    .bg(move || theme().sidebar)
+                                    .border_r_1()
+                                    .border_color(move || theme().sidebar_border)
+                            })
+                            .on_open_change(move |event: &SheetEvent| {
+                                if let SheetEvent::OpenChange(false, _) = event {
+                                    mobile_open.set(false);
+                                }
+                            })
+                            .child({
+                                let mods = mobile_mods.clone();
+                                let close = Rc::new(move || mobile_open.set(false));
+                                view()
+                                    .element_ref(&drawer_ref)
+                                    .h_full()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .child(sidebar_panel(
+                                        sidebar,
+                                        active,
+                                        mods,
+                                        true,
+                                        mobile_select,
+                                        Some(close),
+                                    ))
+                            })
                     })
             }),
         )
@@ -1969,6 +2017,8 @@ fn spawn_root(owner: Owner, future: impl Future<Output = ()> + 'static) {
 pub fn App() -> impl IntoElement {
     // First version is Chinese-only; NSH reads `crates/zaook-web/locales/`.
     set_locale(Locale::parse("zh-CN"));
+    interaction::configure_scrollbars();
+    let palette_shortcut = interaction::PaletteShortcut::install();
     let app_owner = Owner::current();
 
     // ---- Auth session (shared with the API client) ----
@@ -2253,7 +2303,7 @@ pub fn App() -> impl IntoElement {
             )));
             return;
         }
-        if totp_needed && totp_code.is_empty() {
+        if totp_needed && !interaction::valid_code(&totp_code) {
             login_error.set(SharedString::from(nsh_core::t!("auth.login.totp_required")));
             return;
         }
@@ -2290,6 +2340,9 @@ pub fn App() -> impl IntoElement {
                             .unwrap_or_default();
                         if code == "totp_required" {
                             login_totp_needed.set(true);
+                        }
+                        if totp_needed {
+                            login_totp_code.set(String::new());
                         }
                         login_busy.set(false);
                         login_error.set(SharedString::from(decode_api_error(status, &text)));
@@ -2434,6 +2487,7 @@ pub fn App() -> impl IntoElement {
         spawn_root(app_owner, async move {
             match api_post_authed::<TotpSetupData>("/api/v1/auth/totp/setup", &json!({})).await {
                 Ok(data) => {
+                    acct_code.set(String::new());
                     acct_setup.set(Some(data));
                     acct_msg.set(SharedString::from(nsh_core::t!("settings.totp_setup_ok")));
                     acct_is_error.set(false);
@@ -2453,7 +2507,7 @@ pub fn App() -> impl IntoElement {
             return;
         }
         let code = acct_code.get_untracked().trim().to_string();
-        if code.is_empty() {
+        if !interaction::valid_code(&code) {
             acct_msg.set(SharedString::from(nsh_core::t!(
                 "settings.totp_code_required"
             )));
@@ -2473,6 +2527,7 @@ pub fn App() -> impl IntoElement {
                     acct_msg.set(SharedString::from(nsh_core::t!("settings.totp_enabled_ok")));
                 }
                 Err(err) => {
+                    acct_code.set(String::new());
                     acct_msg.set(SharedString::from(err));
                     acct_is_error.set(true);
                 }
@@ -3569,25 +3624,26 @@ pub fn App() -> impl IntoElement {
     let terminal_state = terminal_ui::TerminalState::new();
     let modules_state = ModulesState::new();
     let apps_state = AppsState::new(modules_state.clone());
-    // 全局命令面板快捷键：Ctrl/Cmd+K（仅登录态）。
+    // Bind only while signed in. Re-running the effect releases the previous key.
     {
         let palette_key = palette;
         let auth_for_key = auth_state;
         let modules_for_key = modules_state.clone();
         let theme_for_key = theme_mode;
         effect(move || {
+            let key = palette_shortcut.0.get();
+            if key.is_empty() || auth_for_key.get() != AuthState::Authenticated {
+                return;
+            }
             let modules_for_key = modules_for_key.clone();
             on_key_with(
-                "mod+k",
+                &key,
                 KeyOptions {
                     when: nsh_core::keymap::When::Always,
                     over_focused: nsh_core::keymap::OverFocused::Always,
                     ..Default::default()
                 },
                 move |_| {
-                    if auth_for_key.get_untracked() != AuthState::Authenticated {
-                        return;
-                    }
                     let modules = modules_for_key.clone();
                     let label = theme_for_key.get_untracked().next().label();
                     let items =

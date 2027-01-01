@@ -3,15 +3,19 @@
 use std::cell::Cell;
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
+#[cfg(target_arch = "wasm32")]
 use std::time::Duration;
 
-use nsh_base::theme;
-use nsh_core::{prelude::*, t};
+use nsh_base::{SelectItem, select, theme};
+use nsh_core::{LiveRegion, prelude::*, t};
 use serde::Deserialize;
 
 use super::*;
-use crate::ui::{Tone, button_secondary, filter_chip, inline_alert, status_badge};
+use crate::files_ui::copy_text;
+use crate::icons::Icon;
+use crate::ui::{Tone, button_secondary, icon_button, inline_alert, status_badge};
 
 const MAX_LOG_LINES: usize = 2000;
 #[cfg(target_arch = "wasm32")]
@@ -85,8 +89,9 @@ struct LogsInner {
     paused_new_lines: Signal<u64>,
     status: Signal<ConnStatus>,
     error: Signal<Option<SharedString>>,
-    lines: Signal<Vec<LogLine>>,
-    scroll_ref: ElementRef,
+    lines: Signal<VecDeque<LogLine>>,
+    copy_notice: Signal<Option<(Tone, SharedString)>>,
+    list_ref: ElementRef,
     #[cfg(target_arch = "wasm32")]
     socket: RefCell<Option<WsHandle>>,
 }
@@ -114,8 +119,9 @@ impl LogModalState {
                 paused_new_lines: signal(0),
                 status: signal(ConnStatus::Disconnected),
                 error: signal(None),
-                lines: signal(Vec::new()),
-                scroll_ref: element_ref(),
+                lines: signal(VecDeque::new()),
+                copy_notice: signal(None),
+                list_ref: element_ref(),
                 #[cfg(target_arch = "wasm32")]
                 socket: RefCell::new(None),
             }),
@@ -140,7 +146,8 @@ impl LogModalState {
         i.paused.set(false);
         i.paused_new_lines.set(0);
         i.error.set(None);
-        i.lines.set(Vec::new());
+        i.copy_notice.set(None);
+        i.lines.set(VecDeque::new());
         i.status.set(ConnStatus::Connecting);
         i.opened.set(true);
         self.start_stream(next_gen, true);
@@ -180,13 +187,14 @@ impl LogModalState {
         i.stop_retry.set(false);
         i.paused_new_lines.set(0);
         i.error.set(None);
-        i.lines.set(Vec::new());
+        i.copy_notice.set(None);
+        i.lines.set(VecDeque::new());
         i.status.set(ConnStatus::Connecting);
         self.start_stream(next_gen, true);
     }
 
     fn clear_lines(&self) {
-        self.inner.lines.set(Vec::new());
+        self.inner.lines.set(VecDeque::new());
         self.inner.paused_new_lines.set(0);
     }
 
@@ -196,39 +204,33 @@ impl LogModalState {
         i.paused.set(next);
         if !next {
             i.paused_new_lines.set(0);
-            self.scroll_to_bottom();
+            self.scroll_to_end();
         }
     }
 
-    fn scroll_to_bottom(&self) {
-        let sr = self.inner.scroll_ref;
-        self.inner.owner.run(move || {
-            set_timeout(Duration::ZERO, move || {
-                sr.scroll_to_end(false);
-            });
-        });
+    /// One explicit positioning on open snapshot and on resume; streaming
+    /// otherwise relies on the list's `follow_end` and keeps the reader's place.
+    fn scroll_to_end(&self) {
+        self.inner.list_ref.scroll_to_end(false);
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn append_line(&self, text: String, is_stderr: bool) {
         let i = &self.inner;
         let seq = i.line_seq.get().wrapping_add(1);
         i.line_seq.set(seq);
         i.lines.update(|list| {
-            list.push(LogLine {
+            list.push_back(LogLine {
                 seq,
                 text,
                 is_stderr,
             });
-            if list.len() > MAX_LOG_LINES {
-                let overflow = list.len() - MAX_LOG_LINES;
-                list.drain(0..overflow);
+            while list.len() > MAX_LOG_LINES {
+                list.pop_front();
             }
         });
         if i.paused.get_untracked() {
             i.paused_new_lines.update(|n| *n += 1);
-        } else {
-            self.scroll_to_bottom();
         }
     }
 
@@ -248,12 +250,12 @@ impl LogModalState {
                         {
                             return;
                         }
-                        let mut initial: Vec<LogLine> = Vec::new();
+                        let mut initial: VecDeque<LogLine> = VecDeque::new();
                         let start = data.lines.len().saturating_sub(MAX_LOG_LINES);
                         for line in data.lines.into_iter().skip(start) {
                             let seq = logs.inner.line_seq.get().wrapping_add(1);
                             logs.inner.line_seq.set(seq);
-                            initial.push(LogLine {
+                            initial.push_back(LogLine {
                                 seq,
                                 text: line,
                                 is_stderr: false,
@@ -261,7 +263,7 @@ impl LogModalState {
                         }
                         logs.inner.lines.set(initial);
                         if !logs.inner.paused.get_untracked() {
-                            logs.scroll_to_bottom();
+                            logs.scroll_to_end();
                         }
                         // Snapshot already contains the last `tail` lines; stream
                         // only new lines to avoid duplicating history on open.
@@ -503,6 +505,93 @@ fn download_logs(logs: LogModalState) {
     }
 }
 
+/// Single virtualized, recycling surface for the log rows: only the rows
+/// near the viewport exist, keyed by `seq` so an eviction + append keeps
+/// the reader's anchor. Each cell's text and stderr appearance are read
+/// reactively from `at.index()` as the cell is reused.
+fn log_list_view(logs: &LogModalState) -> List {
+    let i = &logs.inner;
+    let lines_sig = i.lines;
+    let paused_sig = i.paused;
+    let list_ref = i.list_ref;
+    let owner = i.owner;
+    let copy_notice = i.copy_notice;
+
+    list(
+        move || lines_sig.with(VecDeque::len),
+        move |at| {
+            let lines_text = lines_sig;
+            let lines_color = lines_sig;
+            let lines_copy = lines_sig;
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_start()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(2.0))
+                .child(
+                    text(move || {
+                        lines_text.with(|v| {
+                            v.get(at.index())
+                                .map(|l| l.text.clone())
+                                .unwrap_or_default()
+                        })
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .font_family(mono_font)
+                    .text_color(move || {
+                        if lines_color.with(|v| v.get(at.index()).is_some_and(|l| l.is_stderr)) {
+                            dark_err()
+                        } else {
+                            dark_fg()
+                        }
+                    }),
+                )
+                .child(
+                    icon_button(
+                        Icon::Copy,
+                        t!("docker_ui.logs_copy_line"),
+                        || false,
+                        || false,
+                        move || {
+                            let line = lines_copy.with(|v| {
+                                v.get(at.index())
+                                    .map(|l| l.text.clone())
+                                    .unwrap_or_default()
+                            });
+                            copy_text(owner, &line, move |tone, msg| {
+                                copy_notice.set(Some((tone, SharedString::from(msg))));
+                            });
+                        },
+                    )
+                    .w(px(22.0))
+                    .h(px(22.0)),
+                )
+        },
+    )
+    .key_at(move |index| lines_sig.with(|v| v.get(index).map(|l| l.seq).unwrap_or(0)))
+    .estimated_item_size(px(24.0))
+    .follow_end(move || (!paused_sig.get()).then_some(px(36.0)))
+    .follow_end_animated(false)
+    .empty(
+        text(t!("docker_ui.logs_empty"))
+            .text_size(px(12.0))
+            .font_family(mono_font)
+            .text_color(dark_muted),
+    )
+    .label(t!("docker_ui.logs_view_label"))
+    .element_ref(&list_ref)
+    .w_full()
+    .flex_1()
+    .min_w(px(0.0))
+    .min_h(px(0.0))
+}
+
 pub(super) fn overlay(state: DockerState) -> AnyElement {
     let logs = state.logs.clone();
     let opened = logs.inner.opened;
@@ -518,8 +607,7 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
             let paused_new = i.paused_new_lines;
             let status_sig = i.status;
             let error_sig = i.error;
-            let lines_sig = i.lines;
-            let sr = i.scroll_ref;
+            let copy_notice = i.copy_notice;
 
             let logs_pause = logs.clone();
             let logs_clear = logs.clone();
@@ -527,16 +615,43 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
             let logs_close_btn = logs.clone();
             let logs_close_esc = logs.clone();
             let logs_dl = logs.clone();
+            let logs_tail = logs.clone();
 
-            let mut tail_chips = view().flex_row().items_center().flex_wrap().gap(px(6.0));
-            for n in [100u32, 200, 500, 1000] {
-                let l_chip = logs.clone();
-                tail_chips = tail_chips.child(filter_chip(
-                    t!("docker_ui.logs_tail", n = n),
-                    move || tail_sig.get() == n,
-                    move || l_chip.change_tail(n),
-                ));
-            }
+            let tail_items: Vec<SelectItem> = [100u32, 200, 500, 1000]
+                .into_iter()
+                .map(|n| SelectItem::new(n.to_string(), t!("docker_ui.logs_tail", n = n)))
+                .collect();
+            let tail_select = select()
+                .accessibility_label(t!("docker_ui.logs_tail_label"))
+                .items(tail_items)
+                .value(move || SharedString::from(tail_sig.get().to_string()))
+                .on_change(move |value: &Option<SharedString>| {
+                    if let Some(n) = value.as_deref().and_then(|v| v.parse::<u32>().ok()) {
+                        logs_tail.change_tail(n);
+                    }
+                })
+                .trigger(
+                    view()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().background)
+                        .child(
+                            text(move || t!("docker_ui.logs_tail", n = tail_sig.get()))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            text("▾")
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                );
 
             let body = view()
                 .w_full()
@@ -552,30 +667,39 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .child(status_badge(
-                            move || match status_sig.get() {
-                                ConnStatus::Connecting => t!("docker_ui.logs_connecting"),
-                                #[cfg(target_arch = "wasm32")]
-                                ConnStatus::Connected => t!("docker_ui.logs_connected"),
-                                ConnStatus::Disconnected => t!("docker_ui.logs_disconnected"),
-                                #[cfg(target_arch = "wasm32")]
-                                ConnStatus::Reconnecting(n) => {
-                                    t!("docker_ui.logs_reconnecting", n = n)
-                                }
-                                #[cfg(target_arch = "wasm32")]
-                                ConnStatus::Exhausted => t!("docker_ui.logs_retry_exhausted"),
-                            },
-                            move || match status_sig.get() {
-                                #[cfg(target_arch = "wasm32")]
-                                ConnStatus::Connected => Tone::Success,
-                                ConnStatus::Connecting => Tone::Warning,
-                                #[cfg(target_arch = "wasm32")]
-                                ConnStatus::Reconnecting(_) => Tone::Warning,
-                                ConnStatus::Disconnected => Tone::Danger,
-                                #[cfg(target_arch = "wasm32")]
-                                ConnStatus::Exhausted => Tone::Danger,
-                            },
-                        ))
+                        .child(
+                            view()
+                                .role(AccessibilityRole::Status)
+                                .accessibility_live_region(move || LiveRegion::Polite)
+                                .child(status_badge(
+                                    move || match status_sig.get() {
+                                        ConnStatus::Connecting => t!("docker_ui.logs_connecting"),
+                                        #[cfg(target_arch = "wasm32")]
+                                        ConnStatus::Connected => t!("docker_ui.logs_connected"),
+                                        ConnStatus::Disconnected => {
+                                            t!("docker_ui.logs_disconnected")
+                                        }
+                                        #[cfg(target_arch = "wasm32")]
+                                        ConnStatus::Reconnecting(n) => {
+                                            t!("docker_ui.logs_reconnecting", n = n)
+                                        }
+                                        #[cfg(target_arch = "wasm32")]
+                                        ConnStatus::Exhausted => {
+                                            t!("docker_ui.logs_retry_exhausted")
+                                        }
+                                    },
+                                    move || match status_sig.get() {
+                                        #[cfg(target_arch = "wasm32")]
+                                        ConnStatus::Connected => Tone::Success,
+                                        ConnStatus::Connecting => Tone::Warning,
+                                        #[cfg(target_arch = "wasm32")]
+                                        ConnStatus::Reconnecting(_) => Tone::Warning,
+                                        ConnStatus::Disconnected => Tone::Danger,
+                                        #[cfg(target_arch = "wasm32")]
+                                        ConnStatus::Exhausted => Tone::Danger,
+                                    },
+                                )),
+                        )
                         .child(
                             text(move || short_sig.get())
                                 .text_size(px(12.0))
@@ -591,7 +715,7 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
                         .justify_between()
                         .flex_wrap()
                         .gap(px(8.0))
-                        .child(tail_chips)
+                        .child(tail_select)
                         .child(
                             view()
                                 .flex_row()
@@ -659,6 +783,22 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
                         )
                     },
                 ))
+                .child(when(
+                    move || copy_notice.with(Option::is_some),
+                    move || {
+                        inline_alert(
+                            move || {
+                                copy_notice
+                                    .with(|n| n.as_ref().map(|(_, msg)| msg.clone()))
+                                    .unwrap_or_default()
+                            },
+                            move || {
+                                copy_notice
+                                    .with(|n| n.as_ref().map_or(Tone::Muted, |(tone, _)| *tone))
+                            },
+                        )
+                    },
+                ))
                 .child(
                     view()
                         .w_full()
@@ -669,51 +809,7 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
                         .border_color(move || theme().border)
                         .bg(dark_bg)
                         .overflow_hidden()
-                        .child(
-                            scroll()
-                                .w_full()
-                                .h_full()
-                                .min_w(px(0.0))
-                                .element_ref(&sr)
-                                .child(
-                                    scroll().horizontal().w_full().child(
-                                        view()
-                                            .w_full()
-                                            .flex_col()
-                                            .p(px(10.0))
-                                            .gap(px(2.0))
-                                            .child(when(
-                                                move || lines_sig.with(Vec::is_empty),
-                                                || {
-                                                    text(t!("docker_ui.logs_empty"))
-                                                        .text_size(px(12.0))
-                                                        .font_family(mono_font)
-                                                        .text_color(dark_muted)
-                                                },
-                                            ))
-                                            .child(each(
-                                                move || lines_sig.get(),
-                                                |line: &LogLine| line.seq,
-                                                move |line: ReadSignal<LogLine>, _| {
-                                                    let is_err =
-                                                        line.with_untracked(|l| l.is_stderr);
-                                                    text(move || line.get().text)
-                                                        .w_full()
-                                                        .text_size(px(12.0))
-                                                        .line_height(px(18.0))
-                                                        .font_family(mono_font)
-                                                        .text_color(move || {
-                                                            if is_err {
-                                                                dark_err()
-                                                            } else {
-                                                                dark_fg()
-                                                            }
-                                                        })
-                                                },
-                                            )),
-                                    ),
-                                ),
-                        ),
+                        .child(log_list_view(&logs)),
                 );
             let title = t!("docker_ui.logs_title", name = name_sig.get_untracked());
             let subtitle = short_sig.get_untracked();
@@ -737,4 +833,268 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
         },
     )
     .into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use nsh_core::{
+        ApproxTextEngine, Color, Command, Core, EventKind, EventPayload, MountItem, NodeId,
+        element::Root,
+        geometry::{Points, Size},
+    };
+
+    use super::*;
+
+    thread_local! {
+        static ACTIVE_LOGS: RefCell<Option<LogModalState>> = const { RefCell::new(None) };
+        static NEXT_STEP: Cell<Option<fn(&LogModalState)>> = const { Cell::new(None) };
+        static TEST_GEN: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    #[component]
+    fn LogListSurface() -> impl IntoElement {
+        let logs = LogModalState::new(Owner::current());
+        ACTIVE_LOGS.with(|slot| *slot.borrow_mut() = Some(logs.clone()));
+        view()
+            .flex_1()
+            .child(log_list_view(&logs))
+            .child(text("step").on_press(move || {
+                if let Some(step) = NEXT_STEP.with(|slot| slot.take()) {
+                    step(&logs);
+                }
+            }))
+    }
+
+    struct Fixture {
+        core: Core<ApproxTextEngine>,
+        trigger: NodeId,
+    }
+
+    fn fixture() -> Fixture {
+        ACTIVE_LOGS.with(|slot| *slot.borrow_mut() = None);
+        NEXT_STEP.with(|slot| slot.set(None));
+        let size = Size::new(Points(900.0), Points(600.0));
+        let mut core = crate::hub_ui::test_locale::core(size);
+        core.mount_root(&Root::new::<LogListSurface>(|| ()));
+        let items = drain(&mut core);
+        let mut trigger = items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == "step" => Some(*id),
+                _ => None,
+            })
+            .expect("test trigger");
+        while !core.listens(trigger, EventKind::Press) {
+            trigger = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == trigger => Some(*parent),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing press target: step"));
+        }
+        Fixture { core, trigger }
+    }
+
+    impl Fixture {
+        /// Runs `step` inside this core's reactive runtime and drains the
+        /// resulting mount items.
+        fn step(&mut self, step: fn(&LogModalState)) -> Vec<MountItem> {
+            NEXT_STEP.with(|slot| slot.set(Some(step)));
+            self.core
+                .component_event(self.trigger, EventKind::Press, &EventPayload::None);
+            drain(&mut self.core)
+        }
+    }
+
+    fn drain(core: &mut Core<ApproxTextEngine>) -> Vec<MountItem> {
+        let mut items = Vec::new();
+        while let Some(batch) = core.commit() {
+            items.extend(batch.items);
+        }
+        items
+    }
+
+    fn visible_lines(items: &[MountItem]) -> Vec<(String, Option<Color>)> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. }
+                    if text.text.starts_with("line-") || text.text.starts_with("err-") =>
+                {
+                    Some((text.text.clone(), text.spans.first().map(|s| s.style.color)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn line_number(text: &str) -> u32 {
+        text.rsplit('-').next().unwrap().parse().unwrap()
+    }
+
+    fn color_of(lines: &[(String, Option<Color>)], prefix: &str) -> Color {
+        lines
+            .iter()
+            .find(|(text, color)| text.starts_with(prefix) && color.is_some())
+            .and_then(|(_, color)| *color)
+            .expect("visible row of each stream")
+    }
+
+    #[test]
+    fn ring_buffer_keeps_last_2000_lines_and_monotonic_seq() {
+        crate::with_page_owner(|| {
+            let logs = LogModalState::new(Owner::current());
+            for n in 0..2100u32 {
+                logs.append_line(format!("line-{n}"), n % 5 == 0);
+            }
+            logs.inner.lines.with(|v| {
+                assert_eq!(v.len(), MAX_LOG_LINES);
+                assert_eq!(v.front().unwrap().seq, 101);
+                assert_eq!(v.back().unwrap().seq, 2100);
+                assert_eq!(v.front().unwrap().text, "line-100");
+                assert_eq!(v.back().unwrap().text, "line-2099");
+                assert!(v.iter().map(|l| l.seq).eq(101..=2100));
+                assert_eq!(v[95].text, "line-195");
+                assert!(v[95].is_stderr);
+                assert!(!v[96].is_stderr);
+            });
+            assert_eq!(logs.inner.paused_new_lines.get_untracked(), 0);
+        });
+    }
+
+    #[test]
+    fn virtual_list_mounts_bounded_rows_and_recycles_on_equal_length_rotation() {
+        let mut f = fixture();
+        let initial = f.step(|logs| {
+            for n in 0..2100u32 {
+                let is_err = n % 5 == 0;
+                let prefix = if is_err { "err-" } else { "line-" };
+                logs.append_line(format!("{prefix}{n}"), is_err);
+            }
+        });
+        let visible = visible_lines(&initial);
+        assert!(!visible.is_empty());
+        assert!(visible.len() < 120, "mounted {} log rows", visible.len());
+        assert!(
+            visible
+                .iter()
+                .all(|(text, _)| (100..=2099).contains(&line_number(text)))
+        );
+        let err_color = color_of(&visible, "err-");
+        let out_color = color_of(&visible, "line-");
+        assert_ne!(
+            err_color, out_color,
+            "stderr must look different from stdout"
+        );
+
+        // Rotation keeps the count at 2000 while shifting every seq by 100.
+        let rotated = f.step(|logs| {
+            for n in 2100..2200u32 {
+                let is_err = n % 5 == 0;
+                let prefix = if is_err { "err-" } else { "line-" };
+                logs.append_line(format!("{prefix}{n}"), is_err);
+            }
+        });
+        let after = visible_lines(&rotated);
+        assert!(!after.is_empty());
+        assert!(after.len() < 120, "mounted {} log rows", after.len());
+        assert!(
+            after
+                .iter()
+                .all(|(text, _)| (200..=2199).contains(&line_number(text)))
+        );
+        for (text, color) in &after {
+            assert_eq!(
+                *color == Some(err_color),
+                line_number(text) % 5 == 0,
+                "stderr appearance must be read reactively at the recycled index: {text}"
+            );
+        }
+        let deleted = rotated
+            .iter()
+            .filter(|item| matches!(item, MountItem::Delete { .. }))
+            .count();
+        assert!(deleted < 120, "rotation deleted {deleted} view nodes");
+    }
+
+    #[test]
+    fn pause_counts_stream_and_resume_only_seeks_end_explicitly() {
+        let mut f = fixture();
+        let paused = f.step(|logs| {
+            logs.toggle_pause();
+            assert!(logs.inner.paused.get_untracked());
+            for n in 0..7u32 {
+                logs.append_line(format!("line-{n}"), false);
+            }
+            assert_eq!(logs.inner.paused_new_lines.get_untracked(), 7);
+        });
+        assert!(!paused.iter().any(|item| matches!(
+            item,
+            MountItem::Command {
+                command: Command::ScrollToEnd { .. },
+                ..
+            }
+        )));
+
+        let resumed = f.step(|logs| {
+            logs.toggle_pause();
+            assert!(!logs.inner.paused.get_untracked());
+            assert_eq!(logs.inner.paused_new_lines.get_untracked(), 0);
+        });
+        assert!(resumed.iter().any(|item| matches!(
+            item,
+            MountItem::Command {
+                command: Command::ScrollToEnd { animated: false }
+                    | Command::ScrollTo {
+                        animated: false,
+                        ..
+                    },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn close_reopen_and_clear_invalidate_old_generation() {
+        let mut f = fixture();
+        f.step(|logs| {
+            let initial_gen = logs.inner.generation.get();
+            TEST_GEN.with(|slot| slot.set((initial_gen, initial_gen)));
+            logs.append_line("line-0".into(), false);
+            logs.close();
+            assert!(!logs.is_open());
+            assert_eq!(logs.inner.generation.get(), initial_gen.wrapping_add(1));
+            assert!(logs.inner.stop_retry.get());
+            logs.clear_lines();
+            assert!(logs.inner.lines.with(VecDeque::is_empty));
+            assert_eq!(logs.inner.paused_new_lines.get_untracked(), 0);
+        });
+
+        f.step(|logs| {
+            let (initial_gen, _) = TEST_GEN.with(|slot| slot.get());
+            logs.open("cid".into(), "cid".into(), "app".into());
+            assert!(logs.is_open());
+            assert_eq!(logs.inner.generation.get(), initial_gen.wrapping_add(2));
+            assert_eq!(logs.inner.tail.get_untracked(), 200);
+            assert!(!logs.inner.paused.get_untracked());
+            assert!(logs.inner.lines.with(VecDeque::is_empty));
+            let reopened_gen = logs.inner.generation.get();
+            TEST_GEN.with(|slot| slot.set((initial_gen, reopened_gen)));
+        });
+
+        // A second close/open pair keeps advancing the generation so a late
+        // stream from an earlier open can never pass the guard.
+        f.step(|logs| {
+            let (initial_gen, reopened_gen) = TEST_GEN.with(|slot| slot.get());
+            logs.close();
+            logs.open("cid".into(), "cid".into(), "app".into());
+            assert_eq!(logs.inner.generation.get(), reopened_gen.wrapping_add(2));
+            assert_ne!(logs.inner.generation.get(), initial_gen);
+        });
+    }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use nsh_base::{menu, menu_item, menu_separator};
 use panes::Entry;
 
 #[derive(PartialEq)]
@@ -58,48 +59,141 @@ fn move_across(st: &Files, e: Rc<Entry>) {
     transfer_to(st, vec![e.path.clone()], dest, true, e.kind != "file");
 }
 
-fn selection_icon(
-    state: &Files,
-    p: Pane,
-    icon: Icon,
-    label: String,
-    danger: bool,
-    kind: u8,
-    press: fn(&Files, Rc<Entry>),
-) -> impl IntoElement {
-    let state = state.clone();
+fn selection_press(state: &Files, p: Pane, press: fn(&Files, Rc<Entry>)) -> impl Fn() + 'static {
     let st = state.clone();
-    let dual = state.dual;
-    let busy = state.busy;
-    let visible = move || {
-        if kind == 3 && !dual.get() {
-            return false;
+    move || {
+        p.focus_pane();
+        if let Some(e) = st.current().selected.get_untracked() {
+            press(&st, e);
         }
-        let cur = st.current();
-        cur.selected.with(|sel| match sel {
-            None => false,
-            Some(e) => match kind {
-                1 => e.kind == "file",
-                2 => e.kind == "file" && is_archive_path(&e.path),
-                _ => true,
-            },
-        })
-    };
-    when(visible, move || {
-        let st_press = state.clone();
-        let label = label.clone();
-        let on_press = move || {
-            p.focus_pane();
-            if let Some(e) = st_press.current().selected.get_untracked() {
-                press(&st_press, e);
-            }
-        };
-        if danger {
-            icon_button_danger(icon, label, move || busy.get(), on_press)
+    }
+}
+
+fn selection_menu_item(label: String, danger: bool, press: impl Fn() + 'static) -> AnyElement {
+    menu_item()
+        .destructive(danger)
+        .app_class(if danger {
+            panes::MENU_ITEM_DANGER_CLASS
         } else {
-            icon_button(icon, label, || false, move || busy.get(), on_press)
-        }
-    })
+            panes::MENU_ITEM_CLASS
+        })
+        .on_select(press)
+        .child(text(label).text_size(px(12.0)).text_color(move || {
+            if danger {
+                theme().destructive
+            } else {
+                theme().popover_foreground
+            }
+        }))
+        .into_element()
+}
+
+// 选中项相关操作收拢到一个原生菜单，工具栏宽度不再随选中状态变化。
+fn selection_menu(state: &Files, p: Pane) -> impl IntoElement {
+    let st_items = state.clone();
+    let busy = state.busy;
+    let focus = state.focus;
+    let selected = state.panes.map(|pane| pane.selected);
+    // `icon_button` requires a Copy predicate: only Copy signals are captured.
+    let disabled = move || busy.get() || selected[focus.get()].with(Option::is_none);
+    menu()
+        .popup_class(panes::MENU_POPUP_CLASS)
+        .backdrop_class("bg-foreground/30")
+        .margin(px(8.0))
+        .trigger(
+            icon_button(
+                Icon::Sliders,
+                nsh_core::t!("files_ui.more_actions"),
+                || false,
+                disabled,
+                || {},
+            )
+            .disabled(disabled),
+        )
+        .child(dynamic(move || {
+            let st = st_items.clone();
+            let Some(entry) = st.current().selected.get() else {
+                return view().flex_col().w_full().into_element();
+            };
+            let is_file = entry.kind == "file";
+            let is_archive = is_file && is_archive_path(&entry.path);
+            let dual = st.dual.get();
+            let act = |press: fn(&Files, Rc<Entry>)| selection_press(&st, p, press);
+            let mut items: Vec<AnyElement> = Vec::new();
+            items.push(selection_menu_item(
+                nsh_core::t!("files_ui.rename"),
+                false,
+                act(|st, e| {
+                    st.action.set(Some(Rc::new(Action::Rename(e.path.clone()))));
+                }),
+            ));
+            items.push(selection_menu_item(
+                nsh_core::t!("files_ui.chmod"),
+                false,
+                act(|st, e| {
+                    st.action
+                        .set(Some(Rc::new(Action::Chmod(e.path.clone(), e.mode.clone()))));
+                }),
+            ));
+            items.push(selection_menu_item(
+                nsh_core::t!("files_ui.stage"),
+                false,
+                act(|st, e| {
+                    shelf::add(st, e);
+                }),
+            ));
+            items.push(selection_menu_item(
+                nsh_core::t!("files_ui.preview"),
+                false,
+                act(|st, e| {
+                    panes::open_quicklook(st, e);
+                }),
+            ));
+            if is_file {
+                items.push(selection_menu_item(
+                    nsh_core::t!("files_ui.download"),
+                    false,
+                    act(|st, e| {
+                        shelf::download(st.clone(), Some(e));
+                    }),
+                ));
+            }
+            if is_archive {
+                items.push(selection_menu_item(
+                    nsh_core::t!("files_ui.extract"),
+                    false,
+                    act(|st, e| {
+                        st.action
+                            .set(Some(Rc::new(Action::Extract(e.path.clone()))));
+                    }),
+                ));
+            }
+            if dual {
+                items.push(selection_menu_item(
+                    nsh_core::t!("files_ui.copy_across"),
+                    false,
+                    act(copy_across),
+                ));
+                items.push(selection_menu_item(
+                    nsh_core::t!("files_ui.move_across"),
+                    false,
+                    act(move_across),
+                ));
+            }
+            items.push(
+                menu_separator()
+                    .app_class(panes::MENU_SEPARATOR_CLASS)
+                    .into_element(),
+            );
+            items.push(selection_menu_item(
+                nsh_core::t!("files_ui.delete"),
+                true,
+                act(|st, e| {
+                    plan(st.clone(), vec![e.path.clone()]);
+                }),
+            ));
+            view().flex_col().w_full().children(items).into_element()
+        }))
 }
 
 fn view_group(state: Files) -> impl IntoElement {
@@ -271,11 +365,11 @@ pub(super) fn pane_actions(state: Files, p: Pane) -> View {
     let st_view = state.clone();
     let st_prev_toggle = state.clone();
     row()
+        .flex_row()
         .flex_none()
         .min_w(px(0.0))
         .items_center()
         .gap(px(2.0))
-        .flex_wrap()
         .child(label_button(
             Icon::FolderPlus,
             nsh_core::t!("files_ui.mkdir"),
@@ -309,103 +403,7 @@ pub(super) fn pane_actions(state: Files, p: Pane) -> View {
                 start_upload(st_upload.clone());
             },
         ))
-        .child(selection_icon(
-            &state,
-            p,
-            Icon::Pencil,
-            nsh_core::t!("files_ui.rename"),
-            false,
-            0,
-            |st, e| {
-                st.action.set(Some(Rc::new(Action::Rename(e.path.clone()))));
-            },
-        ))
-        .child(selection_icon(
-            &state,
-            p,
-            Icon::Shield,
-            nsh_core::t!("files_ui.chmod"),
-            false,
-            0,
-            |st, e| {
-                st.action
-                    .set(Some(Rc::new(Action::Chmod(e.path.clone(), e.mode.clone()))));
-            },
-        ))
-        .child(selection_icon(
-            &state,
-            p,
-            Icon::BookmarkPlus,
-            nsh_core::t!("files_ui.stage"),
-            false,
-            0,
-            |st, e| {
-                shelf::add(st, e);
-            },
-        ))
-        .child(selection_icon(
-            &state,
-            p,
-            Icon::Eye,
-            nsh_core::t!("files_ui.preview"),
-            false,
-            0,
-            |st, e| {
-                panes::open_quicklook(st, e);
-            },
-        ))
-        .child(selection_icon(
-            &state,
-            p,
-            Icon::Download,
-            nsh_core::t!("files_ui.download"),
-            false,
-            1,
-            |st, e| {
-                shelf::download(st.clone(), Some(e));
-            },
-        ))
-        .child(selection_icon(
-            &state,
-            p,
-            Icon::PackageOpen,
-            nsh_core::t!("files_ui.extract"),
-            false,
-            2,
-            |st, e| {
-                st.action
-                    .set(Some(Rc::new(Action::Extract(e.path.clone()))));
-            },
-        ))
-        .child(selection_icon(
-            &state,
-            p,
-            Icon::Copy,
-            nsh_core::t!("files_ui.copy_across"),
-            false,
-            3,
-            copy_across,
-        ))
-        .child(selection_icon(
-            &state,
-            p,
-            Icon::ArrowRight,
-            nsh_core::t!("files_ui.move_across"),
-            false,
-            3,
-            move_across,
-        ))
-        .child(selection_icon(
-            &state,
-            p,
-            Icon::Trash2,
-            nsh_core::t!("files_ui.delete"),
-            true,
-            0,
-            |st, e| {
-                plan(st.clone(), vec![e.path.clone()]);
-            },
-        ))
+        .child(selection_menu(&state, p))
         .child(sep())
         .child(
             icon_button(

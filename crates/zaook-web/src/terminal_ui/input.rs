@@ -2,7 +2,7 @@ use super::*;
 use crate::process_ui::danger_confirm_button;
 use crate::ui::{ModalFrame, modal_frame};
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(super) enum Confirm {
     Close {
         tab: Id,

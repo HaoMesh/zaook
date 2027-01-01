@@ -1,5 +1,7 @@
 //! 应用市场：基于同一份目录做本地筛选，卡片和列表共用状态与入口。
 use super::*;
+use nsh_base::{radio, radio_group};
+
 use crate::ui::icon_button;
 use crate::ui_layout::{action_group, empty_state, text_tooltip, toolbar};
 
@@ -118,11 +120,39 @@ pub(super) fn filtered_items<'a>(
     list
 }
 
-fn source_tabs(inner: &AppsInner) -> View {
+/// 单一过滤快照：列数与视图切换只重排切片，不再重复筛选。
+fn filtered_snapshot(inner: &AppsInner) -> Memo<Vec<Rc<AppSummary>>> {
+    let items = inner.items;
+    let search = inner.search;
+    let category = inner.category;
+    let driver = inner.driver;
+    let status = inner.status;
+    let sort = inner.sort;
+    computed(move || {
+        let query = search.get();
+        let cat = category.get();
+        let src = driver.get();
+        let st = status.get();
+        let order = sort.get();
+        items
+            .with(|list| {
+                filtered_items(list, &query, cat, src, &st, order)
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .into_iter()
+            .map(Rc::new)
+            .collect()
+    })
+}
+
+fn source_tabs(inner: &AppsInner) -> impl IntoElement {
     let items = inner.items;
     let driver = inner.driver;
     let page = inner.page;
-    view()
+    radio_group()
+        .accessibility_label(t!("apps_ui.source_filter_label"))
         .flex_row()
         .flex_wrap()
         .max_w_full()
@@ -130,7 +160,14 @@ fn source_tabs(inner: &AppsInner) -> View {
         .gap(px(4.0))
         .children(SOURCES.iter().map(|&(key, label)| {
             let selected = move || driver.get() == key;
-            button()
+            radio()
+                .checked(selected)
+                .on_change(move |checked: &bool| {
+                    if *checked {
+                        driver.set(key);
+                        page.set(1);
+                    }
+                })
                 .h(px(32.0))
                 .px(px(10.0))
                 .flex_row()
@@ -145,10 +182,6 @@ fn source_tabs(inner: &AppsInner) -> View {
                     }
                 })
                 .hover(|s| s.bg(move || theme().accent))
-                .on_press(move || {
-                    driver.set(key);
-                    page.set(1);
-                })
                 .child(
                     text(t!(label))
                         .text_size(px(13.0))
@@ -457,6 +490,8 @@ pub(super) fn body(state: AppsState) -> View {
     let show_caps = signal(false);
     let refresh = state.clone();
     let columns = signal(1usize);
+    let pager = PageState::new(filtered_snapshot(inner), inner.page, inner.page_size);
+    let cards = state.clone();
     view()
         .w_full()
         .min_w(px(0.0))
@@ -514,73 +549,61 @@ pub(super) fn body(state: AppsState) -> View {
             move || inline_alert(move || notice.get().unwrap_or_default(), || Tone::Success),
         ))
         .child(dynamic(move || {
-            let i = &state.inner;
-            let page = i.page;
-            let page_size = i.page_size;
-            let size = page_size.get().max(1);
-            let requested = page.get();
+            let i = &cards.inner;
             let count = columns.get();
-            let compact = i.compact.get();
-            i.items.with(|items| {
-                if items.is_empty() {
-                    if loading.get() {
-                        return loading_state(t!("platform3_apps_loading"));
-                    }
-                    if error.with(Option::is_some) {
-                        return view();
-                    }
-                    let reload = state.clone();
-                    return empty_state(
-                        t!("apps_ui.no_catalog"),
-                        Some(t!("platform3_apps_no_catalog_desc")),
-                        Some(
-                            button_secondary_state(
-                                t!("common.refresh"),
-                                move || loading.get(),
-                                move || reload.load(),
-                            )
-                            .into_element(),
-                        ),
-                    );
+            let compact_view = i.compact.get();
+            if i.items.with(Vec::is_empty) {
+                if loading.get() {
+                    return loading_state(t!("platform3_apps_loading"));
                 }
-                let list = filtered_items(
-                    items,
-                    &i.search.get(),
-                    i.category.get(),
-                    i.driver.get(),
-                    &i.status.get(),
-                    i.sort.get(),
+                if error.with(Option::is_some) {
+                    return view();
+                }
+                let reload = cards.clone();
+                return empty_state(
+                    t!("apps_ui.no_catalog"),
+                    Some(t!("platform3_apps_no_catalog_desc")),
+                    Some(
+                        button_secondary_state(
+                            t!("common.refresh"),
+                            move || loading.get(),
+                            move || reload.load(),
+                        )
+                        .into_element(),
+                    ),
                 );
-                let total = list.len();
-                let (current, pages) = page_bounds(total, size, requested);
-                if current != requested {
-                    page.set(current);
-                }
-                if total == 0 {
-                    let reset = i.clone();
-                    return empty_state(
-                        t!("apps_ui.empty"),
-                        Some(t!("apps_ui.empty_hint")),
-                        Some(
-                            button_secondary(t!("apps_ui.reset"), move || reset.clear_filters())
-                                .into_element(),
-                        ),
-                    );
-                }
-                let start = (current - 1) * size;
-                let slice = &list[start..(start + size).min(total)];
-                view()
-                    .w_full()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(if compact {
-                        app_list(&state, slice, count == 1)
-                    } else {
-                        gallery(&state, slice, count)
-                    })
-                    .child(pagination_bar(page, page_size, total, current, pages))
-            })
+            }
+            let snapshot = pager.filter.get();
+            let total = snapshot.len();
+            if total == 0 {
+                let reset = i.clone();
+                return empty_state(
+                    t!("apps_ui.empty"),
+                    Some(t!("apps_ui.empty_hint")),
+                    Some(
+                        button_secondary(t!("apps_ui.reset"), move || reset.clear_filters())
+                            .into_element(),
+                    ),
+                );
+            }
+            let size = i.page_size.get().max(1);
+            let current = pager.current.get();
+            let start = (current - 1) * size;
+            let slice = snapshot[start..(start + size).min(total)]
+                .iter()
+                .map(|app| app.as_ref())
+                .collect::<Vec<_>>();
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(12.0))
+                .child(if compact_view {
+                    app_list(&cards, &slice, count == 1)
+                } else {
+                    gallery(&cards, &slice, count)
+                })
         }))
+        .child(pagination_bar(pager))
 }
 
 fn gallery(state: &AppsState, list: &[&AppSummary], columns: usize) -> View {

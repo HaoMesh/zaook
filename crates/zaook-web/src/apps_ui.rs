@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use market::category_label;
 
-use nsh_base::{SelectItem, button, select, theme};
+use nsh_base::{SelectItem, button, pagination, select, theme};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 use serde::Deserialize;
@@ -698,6 +698,47 @@ fn page_bounds(total: usize, size: usize, requested: usize) -> (usize, usize) {
     (requested.clamp(1, pages), pages)
 }
 
+/// 同一份过滤快照与受控页码：视图只读有效页，夹取在受控状态流里完成。
+#[derive(Clone, Copy)]
+struct PageState {
+    filter: Memo<Vec<Rc<AppSummary>>>,
+    page: Signal<usize>,
+    page_size: Signal<usize>,
+    total: Memo<usize>,
+    current: Memo<usize>,
+    pages: Memo<usize>,
+}
+
+impl PageState {
+    fn new(
+        filter: Memo<Vec<Rc<AppSummary>>>,
+        page: Signal<usize>,
+        page_size: Signal<usize>,
+    ) -> Self {
+        let total = computed(move || filter.get().len());
+        let pages = computed(move || page_bounds(total.get(), page_size.get().max(1), 1).1);
+        let current =
+            computed(move || page_bounds(total.get(), page_size.get().max(1), page.get()).0);
+        let clamp = page;
+        effect(move || {
+            let total = filter.get().len();
+            let size = page_size.get().max(1);
+            let (valid, _) = page_bounds(total, size, clamp.get_untracked());
+            if valid != clamp.get_untracked() {
+                clamp.set(valid);
+            }
+        });
+        Self {
+            filter,
+            page,
+            page_size,
+            total,
+            current,
+            pages,
+        }
+    }
+}
+
 fn sort_label(sort: &str) -> String {
     match sort {
         "name" => t!("apps_ui.sort_name"),
@@ -1281,26 +1322,34 @@ fn version_gt(a: &str, b: &str) -> bool {
     pa.len() > pb.len()
 }
 
-fn pagination_bar(
-    page: Signal<usize>,
-    page_size: Signal<usize>,
-    total: usize,
-    current: usize,
-    pages: usize,
-) -> View {
-    let mut size_chips = view().flex_row().items_center().gap(px(4.0));
-    for size in [10usize, 20, 50] {
-        size_chips = size_chips.child(filter_chip(
-            format!("{size}"),
-            move || page_size.get() == size,
-            move || {
-                page_size.set(size);
-                page.set(1);
-            },
-        ));
-    }
-    let prev_ok = current > 1;
-    let next_ok = current < pages;
+fn pagination_bar(state: PageState) -> View {
+    let page = state.page;
+    let page_size = state.page_size;
+    let total = state.total;
+    let current = state.current;
+    let pages = state.pages;
+    let compact = signal(false);
+    let entries = [10usize, 20, 50]
+        .into_iter()
+        .map(|size| SelectItem::new(size.to_string(), size.to_string()))
+        .collect::<Vec<_>>();
+    let trigger = view()
+        .h(px(28.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || theme().input)
+        .bg(move || theme().card)
+        .child(
+            text(move || page_size.get().to_string())
+                .text_size(px(12.0))
+                .text_color(move || theme().foreground),
+        )
+        .child(ui_icon(Icon::ChevronDown, 13.0).text_color(move || theme().muted_foreground));
     view()
         .w_full()
         .flex_row()
@@ -1308,16 +1357,16 @@ fn pagination_bar(
         .justify_between()
         .flex_wrap()
         .gap(px(8.0))
+        .on_layout(move |bounds: &Bounds<Points>| compact.set(bounds.size.width.0 < 460.0))
         .child(
-            text(SharedString::from(
+            text(move || {
                 t!(
                     "apps_ui.pagination_total",
-                    total = total,
-                    page = current,
-                    pages = pages
+                    total = total.get(),
+                    page = current.get(),
+                    pages = pages.get()
                 )
-                .to_string(),
-            ))
+            })
             .text_size(px(11.5))
             .text_color(move || theme().muted_foreground),
         )
@@ -1327,33 +1376,56 @@ fn pagination_bar(
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
                     text(t!("apps_ui.pagination_size"))
                         .text_size(px(11.5))
                         .text_color(move || theme().muted_foreground),
                 )
-                .child(size_chips)
-                .child(button_secondary_state(
-                    t!("apps_ui.pagination_prev"),
-                    move || !prev_ok,
-                    move || {
-                        let cur = page.get_untracked();
-                        if cur > 1 {
-                            page.set(cur - 1);
-                        }
-                    },
-                ))
-                .child(button_secondary_state(
-                    t!("apps_ui.pagination_next"),
-                    move || !next_ok,
-                    move || {
-                        let cur = page.get_untracked();
-                        if cur < pages {
-                            page.set(cur + 1);
-                        }
-                    },
-                )),
+                .child(
+                    view().w(px(72.0)).child(
+                        select()
+                            .w_full()
+                            .items(entries)
+                            .accessibility_label(t!("apps_ui.pagination_size"))
+                            .trigger(trigger)
+                            .popup_class("rounded-md border border-border bg-card p-1")
+                            .item_class(
+                                "rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent selected:bg-muted",
+                            )
+                            .value(move || page_size.get().to_string())
+                            .on_change(move |option: &Option<SharedString>| {
+                                if let Some(next) = option
+                                    && let Ok(size) = next.parse::<usize>()
+                                {
+                                    page_size.set(size);
+                                    page.set(1);
+                                }
+                            }),
+                    ),
+                )
+                .child(
+                    pagination()
+                        .compact(compact)
+                        .visible_pages(5)
+                        .page(move || current.get() as u32)
+                        .total_pages(move || pages.get() as u32)
+                        .accessibility_label(t!("apps_ui.pagination_label"))
+                        .previous_accessibility_label(t!("apps_ui.pagination_prev"))
+                        .next_accessibility_label(t!("apps_ui.pagination_next"))
+                        .item_class(
+                            "flex items-center justify-center h-6 min-w-6 rounded-md px-1.5 text-xs text-foreground hover:bg-accent focus:bg-accent selected:bg-muted disabled:opacity-40",
+                        )
+                        .on_change(move |p: &u32| page.set(*p as usize))
+                        .flex_wrap()
+                        .max_w_full()
+                        .child(
+                            text(move || format!("{} / {}", current.get(), pages.get()))
+                                .text_size(px(11.5))
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .flex_none(),
+                ),
         )
 }
 
@@ -2583,7 +2655,10 @@ mod tests {
     use market::filtered_items;
 
     use nsh_core::{
-        ApproxTextEngine, Core, MountItem, NodeId, ViewKind, element::Root, platform::Os,
+        AccessibilityCurrent, AccessibilityRole, ApproxTextEngine, Core, MountItem, NodeId,
+        ViewKind, ViewProps,
+        element::{JsEvent, Root},
+        platform::Os,
     };
 
     fn dual_app() -> AppSummary {
@@ -2920,9 +2995,14 @@ mod tests {
         });
     }
 
+    thread_local! {
+        static SET_SIZE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
     #[component]
     fn ListSurface() -> impl IntoElement {
         let state = AppsState::new(ModulesState::new());
+        let size_state = state.clone();
         let items = state.inner.items;
         state.inner.loaded.set(true);
         items.set(
@@ -2930,6 +3010,18 @@ mod tests {
                 .map(|i| AppSummary {
                     name: format!("sample-{i:02}"),
                     category: if i % 2 == 0 { "web" } else { "system" }.into(),
+                    variants: vec![
+                        AppVariant {
+                            id: "apt".into(),
+                            driver: "apt".into(),
+                            ..Default::default()
+                        },
+                        AppVariant {
+                            id: "docker".into(),
+                            driver: "docker".into(),
+                            ..Default::default()
+                        },
+                    ],
                     ..Default::default()
                 })
                 .collect(),
@@ -2938,13 +3030,20 @@ mod tests {
             .flex_1()
             .flex_col()
             .child(apps_page(state))
+            .child(button_secondary("set-size".to_string(), move || {
+                if let Some(size) = SET_SIZE.with(|cell| cell.get()) {
+                    size_state.inner.page_size.set(size);
+                    size_state.inner.page.set(1);
+                }
+            }))
             .child(text("shrink").on_press(move || items.update(|list| list.truncate(12))))
     }
 
     #[test]
     fn changing_size_filters_and_sort_resets_the_visible_page() {
-        let size = Size::new(Points(1280.), Points(4800.));
+        let size = Size::new(Points(1280.), Points(6000.));
         let mut core = Core::new(ApproxTextEngine, size);
+        core.set_content_culling(false);
         core.set_environment(Environment {
             os: Os::Web,
             window: size,
@@ -2961,33 +3060,52 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        for (button, first) in [
-            ("apps_ui.pagination_next", "sample-10"),
-            ("apps_ui.pagination_prev", "sample-00"),
-            ("apps_ui.pagination_next", "sample-10"),
-            ("20", "sample-00"),
-            ("apps_ui.pagination_next", "sample-20"),
-            ("50", "sample-00"),
-            ("apps_ui.pagination_next", "sample-50"),
-            ("10", "sample-00"),
-            ("apps_ui.pagination_next", "sample-10"),
+        for (action, first) in [
+            ("next", "sample-10"),
+            ("prev", "sample-00"),
+            ("next", "sample-10"),
+            ("size:20", "sample-00"),
+            ("next", "sample-20"),
+            ("set_size:50", "sample-00"),
+            ("next", "sample-50"),
+            ("set_size:10", "sample-00"),
+            ("next", "sample-10"),
             ("apps_ui.sort_cycle", "sample-00"),
-            ("apps_ui.pagination_next", "sample-10"),
+            ("next", "sample-10"),
             ("apps_ui.cat_web", "sample-00"),
-            ("apps_ui.pagination_next", "sample-20"),
+            ("next", "sample-20"),
+            ("apps_ui.source_docker", "sample-00"),
+            ("next", "sample-20"),
             ("shrink", "sample-00"),
         ] {
-            let changed = if button.starts_with("apps_ui.cat_") {
-                press_chip(&mut core, &mounted, button)
+            let changed = if let Some(size) = action.strip_prefix("set_size:") {
+                SET_SIZE.with(|cell| cell.set(Some(size.parse().unwrap())));
+                press(&mut core, &mounted, "set-size")
+            } else if let Some(size) = action.strip_prefix("size:") {
+                press_size(&mut core, &mounted, size)
+            } else if matches!(action, "next" | "prev") {
+                let label = if action == "next" {
+                    "apps_ui.pagination_next"
+                } else {
+                    "apps_ui.pagination_prev"
+                };
+                press_view(&mut core, &mounted, AccessibilityRole::Button, label)
+            } else if action.starts_with("apps_ui.cat_") {
+                press_chip(&mut core, &mounted, action)
             } else {
-                press(&mut core, &mounted, button)
+                press(&mut core, &mounted, action)
             };
             node_for(&changed, first);
             mounted.extend(changed);
         }
         let changed = press(&mut core, &mounted, "apps_ui.cat_all");
         mounted.extend(changed);
-        let changed = press(&mut core, &mounted, "apps_ui.pagination_next");
+        let changed = press_view(
+            &mut core,
+            &mounted,
+            AccessibilityRole::Button,
+            "apps_ui.pagination_next",
+        );
         node_for(&changed, "sample-10");
         core.component_event(
             input,
@@ -2998,6 +3116,171 @@ mod tests {
             },
         );
         node_for(&core.commit().unwrap().items, "sample-00");
+    }
+
+    #[test]
+    fn native_pagination_keyboard_pages_and_single_page() {
+        let size = Size::new(Points(1280.), Points(4800.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<ListSurface>(|| ()));
+        let mut mounted = core.commit().unwrap().items;
+        assert!(mounted.iter().any(|item| matches!(item,
+            MountItem::ViewProps { props, .. }
+                if props.accessibility.role == AccessibilityRole::Navigation
+                    && label_matches(props.accessibility.label.as_deref(), "apps_ui.pagination_label")
+        )));
+        assert!(mounted.iter().any(|item| matches!(item,
+            MountItem::ViewProps { props, .. }
+                if props.accessibility.role == AccessibilityRole::Radiogroup
+                    && label_matches(props.accessibility.label.as_deref(), "apps_ui.source_filter_label")
+        )));
+        assert!(view_disabled(
+            &core,
+            &mounted,
+            AccessibilityRole::Button,
+            "apps_ui.pagination_prev"
+        ));
+        assert!(!view_disabled(
+            &core,
+            &mounted,
+            AccessibilityRole::Button,
+            "apps_ui.pagination_next"
+        ));
+
+        // 键盘焦点 + Enter/Space 激活：直接跳到第 4 页，读屏标识落在当前页。
+        let fourth = button_for_text(&core, &mounted, "4");
+        core.component_event(fourth, EventKind::Focus, &EventPayload::None);
+        core.component_event(fourth, EventKind::Press, &EventPayload::None);
+        let changed = core.commit().unwrap().items;
+        node_for(&changed, "sample-30");
+        mounted.extend(changed);
+        assert_eq!(
+            props_of(&mounted, button_for_text(&core, &mounted, "4"))
+                .accessibility
+                .state
+                .current,
+            Some(AccessibilityCurrent::Page)
+        );
+
+        let next = press_view(
+            &mut core,
+            &mounted,
+            AccessibilityRole::Button,
+            "apps_ui.pagination_next",
+        );
+        node_for(&next, "sample-40");
+        mounted.extend(next);
+        let last = press(&mut core, &mounted, "6");
+        node_for(&last, "sample-50");
+        mounted.extend(last);
+        assert!(view_disabled(
+            &core,
+            &mounted,
+            AccessibilityRole::Button,
+            "apps_ui.pagination_next"
+        ));
+        let back = press_view(
+            &mut core,
+            &mounted,
+            AccessibilityRole::Button,
+            "apps_ui.pagination_prev",
+        );
+        node_for(&back, "sample-40");
+        mounted.extend(back);
+
+        // 只有一页：夹到第 1 页且前后按钮均不可用，无短暂空白。
+        let size = press_size(&mut core, &mounted, "50");
+        node_for(&size, "sample-00");
+        mounted.extend(size);
+        let shrunk = press(&mut core, &mounted, "shrink");
+        node_for(&shrunk, "sample-00");
+        mounted.extend(shrunk);
+        assert!(view_disabled(
+            &core,
+            &mounted,
+            AccessibilityRole::Button,
+            "apps_ui.pagination_prev"
+        ));
+        assert!(view_disabled(
+            &core,
+            &mounted,
+            AccessibilityRole::Button,
+            "apps_ui.pagination_next"
+        ));
+        node_for(&mounted, "1 / 1");
+        // 只检查每个视图最新的可访问状态，忽略此前分页累计的历史属性。
+        let mut current_props = std::collections::HashMap::new();
+        for item in &mounted {
+            if let MountItem::ViewProps { id, props } = item {
+                current_props.insert(*id, props.as_ref().clone());
+            }
+        }
+        assert!(!current_props.values().any(|props| {
+            props.accessibility.role == AccessibilityRole::Button
+                && props.accessibility.state.current == Some(AccessibilityCurrent::Page)
+        }));
+    }
+
+    #[test]
+    fn narrow_market_keeps_native_controls_and_the_same_slice() {
+        let size = Size::new(Points(390.), Points(4800.));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<ListSurface>(|| ()));
+        let mut mounted = core.commit().unwrap().items;
+        node_for(&mounted, "sample-00");
+        settle(&mut core, &mut mounted);
+        for (role, label) in [
+            (AccessibilityRole::Radiogroup, "apps_ui.source_filter_label"),
+            (AccessibilityRole::Navigation, "apps_ui.pagination_label"),
+            (AccessibilityRole::Button, "apps_ui.pagination_prev"),
+            (AccessibilityRole::Button, "apps_ui.pagination_next"),
+            (AccessibilityRole::Combobox, "apps_ui.pagination_size"),
+        ] {
+            let id = mounted
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::ViewProps { id, props, .. }
+                        if core.measure(*id).is_some()
+                            && props.accessibility.role == role
+                            && label_matches(props.accessibility.label.as_deref(), label) =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing narrow control: {label}"));
+            let measured = core.measure(id).unwrap();
+            assert!(
+                measured.page.x.0 + measured.frame.size.width.0 <= size.width.0,
+                "{label}"
+            );
+        }
+        // 同一筛选结果：切换紧凑列表只改排版。
+        let list = press_view(
+            &mut core,
+            &mounted,
+            AccessibilityRole::Button,
+            "apps_ui.list_view",
+        );
+        node_for(&list, "sample-00");
+        mounted.extend(list);
+        let next = press_view(
+            &mut core,
+            &mounted,
+            AccessibilityRole::Button,
+            "apps_ui.pagination_next",
+        );
+        node_for(&next, "sample-10");
     }
 
     #[component]
@@ -3056,6 +3339,43 @@ mod tests {
             .child(text("toggle busy").on_press(move || busy.update(|v| *v = !*v)))
     }
 
+    /// Deliver layout callbacks between commits so container-responsive
+    /// controls (Pagination compact mode, Select popups) settle like a browser.
+    fn settle(core: &mut Core<ApproxTextEngine>, mounted: &mut Vec<MountItem>) {
+        let mut events = Vec::new();
+        for _ in 0..8 {
+            core.take_events(&mut events);
+            if events.is_empty() {
+                break;
+            }
+            for event in events.drain(..) {
+                match event {
+                    JsEvent::Event(id, kind, payload) => {
+                        core.component_event(id, kind, &payload);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => core.component_layout(host, id, &listener, frame),
+                    _ => {}
+                }
+            }
+            mounted.extend(core.commit().map(|b| b.items).unwrap_or_default());
+        }
+    }
+
+    /// 独立挂载的 Root 不经过 NSH 打包，`t!` 的文案是 `<locale>.<key>`。
+    fn label_matches(label: Option<&str>, key: &str) -> bool {
+        label.is_some_and(|value| {
+            value == key
+                || value
+                    .split_once('.')
+                    .is_some_and(|(_, suffix)| suffix == key)
+        })
+    }
+
     // 独立挂载的 Root 不经过 NSH 打包，翻译文本为「区域.翻译键」。
     fn node_for(items: &[MountItem], label: &str) -> NodeId {
         items
@@ -3074,6 +3394,118 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing text: {label}"))
+    }
+
+    fn press_view(
+        core: &mut Core<ApproxTextEngine>,
+        items: &[MountItem],
+        role: AccessibilityRole,
+        label: &str,
+    ) -> Vec<MountItem> {
+        let target = items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props, .. }
+                    if core.measure(*id).is_some()
+                        && props.accessibility.role == role
+                        && label_matches(props.accessibility.label.as_deref(), label)
+                        && core.listens(*id, EventKind::Press) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {role:?} press target: {label}"));
+        core.component_event(target, EventKind::Press, &EventPayload::None);
+        core.commit().map(|batch| batch.items).unwrap_or_default()
+    }
+
+    fn press_size(
+        core: &mut Core<ApproxTextEngine>,
+        items: &[MountItem],
+        size: &str,
+    ) -> Vec<MountItem> {
+        let mut mounted = items.to_vec();
+        let has_options = |items: &[MountItem]| {
+            items.iter().any(|item| {
+                matches!(item, MountItem::ViewProps { props, .. }
+                    if props.accessibility.role == AccessibilityRole::Option)
+            })
+        };
+        let opened = press_view(
+            core,
+            &mounted,
+            AccessibilityRole::Combobox,
+            "apps_ui.pagination_size",
+        );
+        let open = has_options(&opened);
+        mounted.extend(opened);
+        if !open {
+            // A previous selection can leave the popup open; the next press toggles it.
+            let reopened = press_view(
+                core,
+                &mounted,
+                AccessibilityRole::Combobox,
+                "apps_ui.pagination_size",
+            );
+            mounted.extend(reopened);
+        }
+        let chosen = press_view(core, &mounted, AccessibilityRole::Option, size);
+        core.run_component_tasks();
+        chosen
+    }
+
+    fn props_of(items: &[MountItem], id: NodeId) -> ViewProps {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::ViewProps {
+                    id: found, props, ..
+                } if *found == id => Some(props.as_ref().clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing view props: {id:?}"))
+    }
+
+    fn view_disabled(
+        core: &Core<ApproxTextEngine>,
+        items: &[MountItem],
+        role: AccessibilityRole,
+        label: &str,
+    ) -> bool {
+        let id = items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props, .. }
+                    if core.measure(*id).is_some()
+                        && props.accessibility.role == role
+                        && label_matches(props.accessibility.label.as_deref(), label) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {role:?} view: {label}"));
+        let props = props_of(items, id);
+        props.disabled || props.accessibility.state.disabled
+    }
+
+    fn button_for_text(core: &Core<ApproxTextEngine>, items: &[MountItem], label: &str) -> NodeId {
+        let mut target = node_for(items, label);
+        while !core.listens(target, EventKind::Press) {
+            target = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == target => Some(*parent),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing press target: {label}"));
+        }
+        target
     }
 
     /// 卡片分类徽章与筛选芯片共用同一文案，按文档顺序定位先出现的芯片。

@@ -20,6 +20,9 @@ use crate::ui::{
 use crate::ui_layout::{self, empty_state, loading_state, page_shell};
 use serde_json::json;
 
+pub(crate) mod charts;
+
+#[cfg(target_arch = "wasm32")]
 const HISTORY_POINTS: usize = 60;
 const MAX_ROWS: usize = 8;
 
@@ -731,30 +734,16 @@ impl MonitorState {
     #[cfg(target_arch = "wasm32")]
     fn apply_snapshot(&self, snap: MetricsSnapshot) {
         self.system.set(Some(snap.system));
-        let cpu_hist: Vec<f64> = snap
+        let mut cpu_hist: Vec<_> = snap
             .samples
             .iter()
+            .rev()
             .filter_map(|s| s.cpu.usage_pct)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
             .take(HISTORY_POINTS)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
             .collect();
-        let mem_hist: Vec<f64> = snap
-            .samples
-            .iter()
-            .map(mem_pct)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .take(HISTORY_POINTS)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        cpu_hist.reverse();
+        let recent = &snap.samples[snap.samples.len().saturating_sub(HISTORY_POINTS)..];
+        let mem_hist = recent.iter().map(mem_pct).collect();
         self.cpu_hist.set(cpu_hist);
         self.mem_hist.set(mem_hist);
         if let Some(last) = snap.samples.last() {
@@ -2160,64 +2149,6 @@ fn usage_tone(pct: f64) -> Tone {
     }
 }
 
-fn thin_bar(
-    pct: impl Fn() -> f64 + Copy + 'static,
-    tone: impl Fn(f64) -> Tone + Copy + 'static,
-) -> View {
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .h(px(8.0))
-        .rounded(px(999.0))
-        .overflow_hidden()
-        .bg(move || theme().muted)
-        .child(
-            view()
-                .h(px(8.0))
-                .rounded(px(999.0))
-                .w(move || relative((pct().clamp(0.0, 100.0) / 100.0) as f32))
-                .bg(move || tone_fg(tone(pct()))),
-        )
-}
-
-fn sparkline(hist: Signal<Vec<f64>>, tone: impl Fn(f64) -> Tone + Copy + 'static) -> View {
-    let mut bars: Vec<View> = Vec::with_capacity(HISTORY_POINTS);
-    for i in 0..HISTORY_POINTS {
-        bars.push(
-            view()
-                .flex_1()
-                .min_w(px(2.0))
-                .rounded(px(2.0))
-                .bg(move || {
-                    let v = hist.get();
-                    let start = HISTORY_POINTS.saturating_sub(v.len());
-                    if i < start {
-                        return tone_fg(Tone::Muted);
-                    }
-                    tone_fg(tone(v.get(i - start).copied().unwrap_or(0.0)))
-                })
-                .h(move || {
-                    let v = hist.get();
-                    let start = HISTORY_POINTS.saturating_sub(v.len());
-                    if i < start {
-                        return px(2.0);
-                    }
-                    let val = v.get(i - start).copied().unwrap_or(0.0).clamp(0.0, 100.0);
-                    px(((val / 100.0) as f32 * 64.0).max(2.0))
-                }),
-        );
-    }
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .h(px(68.0))
-        .flex_row()
-        .items_end()
-        .gap(px(2.0))
-        .overflow_hidden()
-        .children(bars)
-}
-
 fn ws_status_tone(connected: bool, status: &str) -> Tone {
     if connected {
         return Tone::Success;
@@ -2335,9 +2266,10 @@ fn cpu_card(latest: Signal<Option<Sample>>) -> View {
                     .unwrap_or_else(|| tone_fg(Tone::Muted))
             }),
         )
-        .child(thin_bar(
-            move || latest.get().and_then(|s| s.cpu.usage_pct).unwrap_or(0.0),
-            usage_tone,
+        .child(charts::meter(
+            t!("monitor.cpu_title"),
+            move || latest.with(|s| s.as_ref().and_then(|s| s.cpu.usage_pct).unwrap_or_default()),
+            8.0,
         ))
         .child(
             text(move || {
@@ -2371,16 +2303,16 @@ fn cpu_card(latest: Signal<Option<Sample>>) -> View {
                     core_indexes,
                     |idx: &usize| *idx,
                     move |idx: ReadSignal<usize>, _| {
-                        let cell_latest = latest;
-                        let pct = move || {
-                            let i = idx.get();
-                            cell_latest
-                                .get()
-                                .and_then(|s| s.cpu.per_core_pct.get(i).copied().flatten())
-                                .unwrap_or(0.0)
-                                .clamp(0.0, 100.0)
-                        };
-                        let tone = move || usage_tone(pct());
+                        let reading = computed(move || {
+                            latest.with(|s| {
+                                s.as_ref()
+                                    .and_then(|s| {
+                                        s.cpu.per_core_pct.get(idx.get()).copied().flatten()
+                                    })
+                                    .map(|v| v.clamp(0.0, 100.0))
+                            })
+                        });
+                        let tone = move || reading.get().map(usage_tone).unwrap_or(Tone::Muted);
                         view()
                             .w(px(78.0))
                             .flex_col()
@@ -2400,26 +2332,17 @@ fn cpu_card(latest: Signal<Option<Sample>>) -> View {
                                             .text_color(move || theme().muted_foreground),
                                     )
                                     .child(
-                                        text(move || fmt_pct(Some(pct())))
+                                        text(move || fmt_pct(reading.get()))
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(move || tone_fg(tone())),
                                     ),
                             )
-                            .child(
-                                view()
-                                    .w_full()
-                                    .h(px(4.0))
-                                    .rounded(px(999.0))
-                                    .bg(move || theme().muted)
-                                    .child(
-                                        view()
-                                            .h(px(4.0))
-                                            .rounded(px(999.0))
-                                            .w(move || relative((pct() / 100.0) as f32))
-                                            .bg(move || tone_fg(tone())),
-                                    ),
-                            )
+                            .child(charts::meter(
+                                move || format!("CPU {}", idx.get()),
+                                move || reading.get().unwrap_or_default(),
+                                4.0,
+                            ))
                     },
                 ))
                 .child(when(
@@ -2501,9 +2424,10 @@ fn memory_card(latest: Signal<Option<Sample>>) -> View {
                     .unwrap_or_else(|| tone_fg(Tone::Muted))
             }),
         )
-        .child(thin_bar(
-            move || latest.get().map(|s| mem_pct(&s)).unwrap_or(0.0),
-            usage_tone,
+        .child(charts::meter(
+            t!("monitor.mem_title"),
+            move || latest.with(|s| s.as_ref().map(mem_pct).unwrap_or_default()),
+            8.0,
         ))
         .child(
             text(move || match latest.get() {
@@ -2556,13 +2480,19 @@ fn trend_card(
     title_key: &'static str,
     which_cpu: bool,
 ) -> View {
+    let hover = signal(None::<u32>);
     let current_pct = move || {
-        latest.get().and_then(|s| {
-            if which_cpu {
-                s.cpu.usage_pct
-            } else {
-                Some(mem_pct(&s))
-            }
+        if let Some(i) = hover.get() {
+            return hist.with(|v| v.get(i as usize).copied());
+        }
+        latest.with(|s| {
+            s.as_ref().and_then(|s| {
+                if which_cpu {
+                    s.cpu.usage_pct
+                } else {
+                    Some(mem_pct(s))
+                }
+            })
         })
     };
     card()
@@ -2594,22 +2524,28 @@ fn trend_card(
                 .px(px(8.0))
                 .py(px(8.0))
                 .bg(move || theme().muted.opacity(0.3))
-                .child(sparkline(hist, usage_tone)),
+                .child(charts::usage_bars(
+                    t!(title_key),
+                    move || hist.get(),
+                    68.0,
+                    hover,
+                )),
         )
         .child(
             text(move || {
-                let v = hist.get();
-                if v.is_empty() {
-                    return dash();
-                }
-                let max = v.iter().cloned().fold(f64::MIN, f64::max);
-                let min = v.iter().cloned().fold(f64::MAX, f64::min);
-                nsh_core::t!(
-                    "monitor.range_detail",
-                    min = format!("{min:.1}%"),
-                    max = format!("{max:.1}%"),
-                    count = v.len()
-                )
+                hist.with(|v| {
+                    if v.is_empty() {
+                        return dash();
+                    }
+                    let max = v.iter().copied().fold(f64::MIN, f64::max);
+                    let min = v.iter().copied().fold(f64::MAX, f64::min);
+                    t!(
+                        "monitor.range_detail",
+                        min = format!("{min:.1}%"),
+                        max = format!("{max:.1}%"),
+                        count = v.len()
+                    )
+                })
             })
             .text_size(px(11.0))
             .text_color(move || theme().muted_foreground),
@@ -2688,7 +2624,7 @@ fn gpu_meter(label: &'static str, value: String, pct: Option<f64>) -> View {
             ui_layout::td(value),
         ));
     match pct {
-        Some(pct) => row.child(thin_bar(move || pct, usage_tone)),
+        Some(pct) => row.child(charts::meter(t!(label), move || pct, 8.0)),
         None => row,
     }
 }
@@ -3072,14 +3008,16 @@ fn filesystems_card(latest: Signal<Option<Sample>>) -> View {
                                     )),
                             ),
                     )
-                    .child(thin_bar(
+                    .child(charts::meter(
+                        label,
                         move || {
-                            latest
-                                .get()
-                                .and_then(|s| s.filesystems.get(i).map(|f| f.usage_pct))
-                                .unwrap_or(0.0)
+                            latest.with(|s| {
+                                s.as_ref()
+                                    .and_then(|s| s.filesystems.get(i))
+                                    .map_or(0.0, |fs| fs.usage_pct)
+                            })
                         },
-                        usage_tone,
+                        8.0,
                     ))
             },
         )));
@@ -3316,132 +3254,97 @@ fn history_value(p: &HistoryPoint, cpu: bool) -> Option<f64> {
     }
 }
 
-fn history_bucket(hist: Signal<Vec<HistoryPoint>>, i: usize, cpu: bool) -> Option<f64> {
-    let v = hist.get();
-    let n = v.len();
-    if n == 0 {
-        return None;
-    }
-    let start = i * n / HISTORY_BARS;
-    let end = ((i + 1) * n / HISTORY_BARS).max(start + 1).min(n);
-    if start >= n {
-        return None;
-    }
-    let mut sum = 0.0f64;
-    let mut cnt = 0usize;
-    for p in &v[start..end] {
-        if let Some(val) = history_value(p, cpu) {
-            sum += val;
-            cnt += 1;
-        }
-    }
-    if cnt == 0 {
-        None
-    } else {
-        Some(sum / cnt as f64)
-    }
+fn history_buckets(points: &[HistoryPoint], cpu: bool) -> Vec<f64> {
+    let count = points.len().min(HISTORY_BARS);
+    (0..count)
+        .map(|i| {
+            let range = i * points.len() / count..(i + 1) * points.len() / count;
+            let (sum, n) = points[range]
+                .iter()
+                .filter_map(|p| history_value(p, cpu))
+                .fold((0.0, 0usize), |(sum, n), v| (sum + v, n + 1));
+            if n == 0 { f64::NAN } else { sum / n as f64 }
+        })
+        .collect()
 }
 
-fn history_bars(
-    hist: Signal<Vec<HistoryPoint>>,
-    cpu: bool,
-    tone: impl Fn(f64) -> Tone + Copy + 'static,
-) -> impl IntoElement {
-    let mut bars: Vec<View> = Vec::with_capacity(HISTORY_BARS);
-    for i in 0..HISTORY_BARS {
-        bars.push(
-            view()
-                .flex_1()
-                .min_w(px(1.0))
-                .rounded(px(1.0))
-                .bg(move || match history_bucket(hist, i, cpu) {
-                    Some(v) => tone_fg(tone(v)),
-                    None => tone_fg(Tone::Muted),
-                })
-                .h(move || match history_bucket(hist, i, cpu) {
-                    Some(v) => px(((v / 100.0) as f32 * 96.0).max(2.0)),
-                    None => px(2.0),
-                }),
-        );
+fn history_stats(points: &[HistoryPoint], cpu: bool) -> String {
+    let mut min = f64::MAX;
+    let mut max = f64::MIN;
+    let mut count = 0;
+    let mut sum = 0.0;
+    for value in points.iter().filter_map(|p| history_value(p, cpu)) {
+        min = min.min(value);
+        max = max.max(value);
+        sum += value;
+        count += 1;
     }
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .h(px(100.0))
-        .flex_row()
-        .items_end()
-        .gap(px(1.0))
-        .overflow_hidden()
-        .children(bars)
-}
-
-fn history_stats(hist: Signal<Vec<HistoryPoint>>, cpu: bool) -> String {
-    let v = hist.get();
-    let mut values: Vec<f64> = v
-        .iter()
-        .filter_map(|p| history_value(p, cpu))
-        .collect::<Vec<_>>();
-    if values.is_empty() {
+    if count == 0 {
         return dash();
     }
-    let min = values.iter().cloned().fold(f64::MAX, f64::min);
-    let max = values.iter().cloned().fold(f64::MIN, f64::max);
-    let avg = values.iter().sum::<f64>() / values.len() as f64;
-    values.clear();
     t!(
         "monitor.history_stats",
         min = format!("{min:.1}"),
         max = format!("{max:.1}"),
-        avg = format!("{avg:.1}"),
-        count = v.len()
+        avg = format!("{:.1}", sum / count as f64),
+        count = count
     )
-    .to_string()
 }
 
 fn history_card(title_key: &'static str, hist: Signal<Vec<HistoryPoint>>, cpu: bool) -> View {
-    let last_pct = move || {
-        hist.get()
-            .last()
-            .and_then(|p| history_value(p, cpu))
-            .unwrap_or(0.0)
-    };
+    let hover = signal(None::<u32>);
+    let values = computed(move || hist.with(|points| history_buckets(points, cpu)));
+    let reading = computed(move || match hover.get() {
+        Some(i) => values.with(|v| v.get(i as usize).copied().filter(|x| x.is_finite())),
+        None => hist.with(|v| v.last().and_then(|p| history_value(p, cpu))),
+    });
+    let summary = computed(move || hist.with(|v| history_stats(v, cpu)));
     card()
         .w_full()
         .min_w(px(0.0))
         .overflow_hidden()
         .flex_1()
+        .child(ui_layout::toolbar(
+            text(t!(title_key))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+            status_badge(
+                move || fmt_pct(reading.get()),
+                move || reading.get().map(usage_tone).unwrap_or(Tone::Muted),
+            ),
+        ))
+        .child(charts::usage_bars(
+            t!(title_key),
+            move || values.get(),
+            100.0,
+            hover,
+        ))
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    text(t!(title_key))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
-                )
-                .child(status_badge(
-                    move || fmt_pct(Some(last_pct())),
-                    move || {
-                        if hist
-                            .get()
-                            .last()
-                            .is_some_and(|p| history_value(p, cpu).is_some())
-                        {
-                            usage_tone(last_pct())
-                        } else {
-                            Tone::Muted
+            text(move || {
+                if let Some(i) = hover.get()
+                    && let Some(label) = hist.with(|points| {
+                        let count = points.len().min(HISTORY_BARS);
+                        let i = i as usize;
+                        if i >= count {
+                            return None;
                         }
-                    },
-                )),
-        )
-        .child(history_bars(hist, cpu, usage_tone))
-        .child(
-            text(move || history_stats(hist, cpu))
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
+                        let first = i * points.len() / count;
+                        let last = (i + 1) * points.len() / count - 1;
+                        let time = |index: usize| fmt_clock(points[index].ts.max(0) as u64 * 1000);
+                        Some(if first == last {
+                            time(first)
+                        } else {
+                            format!("{} – {}", time(first), time(last))
+                        })
+                    })
+                {
+                    return label;
+                }
+                summary.get()
+            })
+            .text_size(px(11.0))
+            .text_color(move || theme().muted_foreground),
         )
 }
 
@@ -6375,6 +6278,26 @@ fn delete_confirm_modal(state: MonitorState, target: DeleteTarget) -> impl IntoE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_buckets_keep_short_series_and_ignore_missing_memory() {
+        assert!(history_buckets(&[], true).is_empty());
+        let mut points = vec![HistoryPoint {
+            cpu_percent: 97.0,
+            ..Default::default()
+        }];
+        assert_eq!(history_buckets(&points, true), [97.0]);
+        assert!(history_buckets(&points, false)[0].is_nan());
+        points.resize(HISTORY_BARS * 2, HistoryPoint::default());
+        points[0].mem_used_bytes = 4;
+        points[0].mem_total_bytes = 8;
+        points.last_mut().unwrap().cpu_percent = 100.0;
+        let buckets = history_buckets(&points, true);
+        assert_eq!(buckets.len(), HISTORY_BARS);
+        assert_eq!(buckets[0], 48.5);
+        assert_eq!(buckets[HISTORY_BARS - 1], 50.0);
+        assert_eq!(history_buckets(&points, false)[0], 50.0);
+    }
 
     #[test]
     fn gpu_formatting_preserves_missing_and_zero_readings() {

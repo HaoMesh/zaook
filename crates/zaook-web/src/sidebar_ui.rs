@@ -576,6 +576,7 @@ fn brand_header(
     state: SidebarState,
     drawer_mode: bool,
     is_rail: impl Fn() -> bool + Copy + 'static,
+    on_close: Option<Rc<dyn Fn()>>,
 ) -> View {
     view()
         .h(px(56.0))
@@ -601,7 +602,8 @@ fn brand_header(
             move || !is_rail(),
             move || {
                 let content = view()
-                    .w_full()
+                    .flex_1()
+                    .min_w(px(0.0))
                     .h(px(40.0))
                     .px(px(4.0))
                     .flex_row()
@@ -625,7 +627,36 @@ fn brand_header(
                             ),
                     );
                 if drawer_mode {
-                    content.into_element()
+                    let mut items: Vec<AnyElement> = vec![content.into_element()];
+                    if let Some(close) = on_close.as_ref() {
+                        let close = close.clone();
+                        items.push(
+                            button()
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .flex_none()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(8.0))
+                                .hover(move |s| s.bg(move || theme().sidebar_accent))
+                                .accessibility_label(nsh_core::t!("nav.close_drawer"))
+                                .on_press(move || close())
+                                .child(
+                                    text("×")
+                                        .text_size(px(18.0))
+                                        .text_color(move || theme().sidebar_foreground),
+                                )
+                                .into_element(),
+                        );
+                    }
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .children(items)
+                        .into_element()
                 } else {
                     button()
                         .w_full()
@@ -650,6 +681,7 @@ pub(crate) fn sidebar_panel(
     modules: ModulesState,
     drawer_mode: bool,
     on_select: Rc<dyn Fn(Page)>,
+    on_close: Option<Rc<dyn Fn()>>,
 ) -> View {
     let is_rail = move || !drawer_mode && state.collapsed.get();
     let nav_body = dynamic(move || {
@@ -762,13 +794,15 @@ pub(crate) fn sidebar_panel(
         .border_r_1()
         .border_color(move || theme().sidebar_border)
         .w(move || {
-            px(if is_rail() {
+            px(if drawer_mode {
+                SIDEBAR_WIDTH.min(window().width.0 * 0.86)
+            } else if is_rail() {
                 SIDEBAR_COLLAPSED_WIDTH
             } else {
                 SIDEBAR_WIDTH
             })
         })
-        .child(brand_header(state, drawer_mode, is_rail))
+        .child(brand_header(state, drawer_mode, is_rail, on_close))
         .child(scroll().smooth_wheel(true).flex_1().child(nav_body))
         .child(when(
             move || !is_rail(),
@@ -963,6 +997,7 @@ mod tests {
             modules,
             false,
             Rc::new(move |page| active.set(page)),
+            None,
         )
     }
 

@@ -3,7 +3,6 @@
 use std::rc::Rc;
 
 use nsh_base::{button, theme};
-use nsh_core::SvgPaint;
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -322,6 +321,7 @@ fn usage_bar(
     value: impl Fn() -> String + 'static,
     ratio: impl Fn() -> f32 + Copy + 'static,
 ) -> View {
+    let meter = crate::monitor::charts::meter(label.clone(), move || (ratio() * 100.0) as f64, 6.0);
     view()
         .flex_1()
         .min_w(px(168.0))
@@ -349,149 +349,52 @@ fn usage_bar(
                         .text_color(move || ui::tone_fg(overview_usage_tone(ratio()))),
                 ),
         )
-        .child(
-            view()
-                .w_full()
-                .h(px(6.0))
-                .rounded_full()
-                .overflow_hidden()
-                .bg(move || theme().muted)
-                .child(
-                    view()
-                        .w(move || relative(ratio().clamp(0.0, 1.0)))
-                        .h_full()
-                        .rounded_full()
-                        .bg(move || ui::tone_fg(overview_usage_tone(ratio()))),
-                ),
-        )
-}
-
-fn sparkline(hist: nsh_core::prelude::Signal<Vec<f64>>, w: f32, h: f32) -> Painter {
-    let data = hist.get();
-    let mut p = Painter::new()
-        .stroke_style_from_view(SvgPaint::CurrentColor)
-        .line_width(1.0)
-        .global_alpha(0.15);
-    for gy in [h * 0.25_f32, h * 0.5_f32, h * 0.75_f32] {
-        p = p.begin_path().move_to(0.0, gy).line_to(w, gy).stroke();
-    }
-    p = p.global_alpha(1.0).line_width(2.0);
-    let take = data.len().min(60);
-    if take > 1 {
-        let start = data.len() - take;
-        for i in 0..take {
-            let x = i as f32 / (take - 1) as f32 * w;
-            let pct = data[start + i].clamp(0.0, 100.0) as f32;
-            let y = h - (pct / 100.0) * h;
-            p = if i == 0 {
-                p.begin_path().move_to(x, y)
-            } else {
-                p.line_to(x, y)
-            };
-        }
-        p = p.stroke();
-    }
-    p
+        .child(meter)
 }
 
 fn live_history_charts(monitor: MonitorState) -> View {
-    let cpu_hist = monitor.cpu_hist;
-    let mem_hist = monitor.mem_hist;
+    let chart = |label: String, hist: Signal<Vec<f64>>, cpu| {
+        let latest = computed(move || hist.with(|v| v.last().copied()));
+        view()
+            .flex_1()
+            .min_w(px(168.0))
+            .flex_col()
+            .gap(px(6.0))
+            .rounded(px(8.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .bg(move || theme().muted.opacity(0.3))
+            .child(toolbar(
+                text(label.clone())
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().muted_foreground),
+                text(move || {
+                    latest
+                        .get()
+                        .map(|v| format!("{v:.1}%"))
+                        .unwrap_or_else(dash)
+                })
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || {
+                    ui::tone_fg(
+                        latest
+                            .get()
+                            .map(|v| overview_usage_tone(v as f32 / 100.0))
+                            .unwrap_or(Tone::Muted),
+                    )
+                }),
+            ))
+            .child(crate::monitor::charts::sparkline(hist, label, cpu))
+    };
     view()
         .w_full()
         .flex_row()
         .flex_wrap()
         .gap(px(12.0))
-        .child(
-            view()
-                .flex_col()
-                .gap(px(6.0))
-                .rounded(px(8.0))
-                .px(px(12.0))
-                .py(px(10.0))
-                .bg(move || theme().muted.opacity(0.3))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            text(nsh_core::t!("pages.cpu_history"))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child(
-                            text(move || {
-                                cpu_hist
-                                    .get()
-                                    .last()
-                                    .map(|v| format!("{v:.1}%"))
-                                    .unwrap_or_else(dash)
-                            })
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || {
-                                let r =
-                                    cpu_hist.get().last().copied().unwrap_or(0.0) as f32 / 100.0;
-                                ui::tone_fg(overview_usage_tone(r))
-                            }),
-                        ),
-                )
-                .child(
-                    canvas(move || sparkline(cpu_hist, 320.0, 56.0))
-                        .w(px(320.0))
-                        .h(px(56.0))
-                        .text_color(move || theme().primary),
-                ),
-        )
-        .child(
-            view()
-                .flex_col()
-                .gap(px(6.0))
-                .rounded(px(8.0))
-                .px(px(12.0))
-                .py(px(10.0))
-                .bg(move || theme().muted.opacity(0.3))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            text(nsh_core::t!("pages.memory_history"))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().muted_foreground),
-                        )
-                        .child(
-                            text(move || {
-                                mem_hist
-                                    .get()
-                                    .last()
-                                    .map(|v| format!("{v:.1}%"))
-                                    .unwrap_or_else(dash)
-                            })
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || {
-                                let r =
-                                    mem_hist.get().last().copied().unwrap_or(0.0) as f32 / 100.0;
-                                ui::tone_fg(overview_usage_tone(r))
-                            }),
-                        ),
-                )
-                .child(
-                    canvas(move || sparkline(mem_hist, 320.0, 56.0))
-                        .w(px(320.0))
-                        .h(px(56.0))
-                        .text_color(move || {
-                            theme().color("success").unwrap_or_else(|| theme().primary)
-                        }),
-                ),
-        )
+        .child(chart(t!("pages.cpu_history"), monitor.cpu_hist, true))
+        .child(chart(t!("pages.memory_history"), monitor.mem_hist, false))
 }
 
 fn live_monitor_card(monitor: MonitorState) -> View {
@@ -1432,6 +1335,7 @@ fn appearance_card(
                     on_save_theme,
                 ))),
         )
+        .child(crate::interaction::shortcut_settings())
         .child(when(
             move || saving.get(),
             move || status_badge(nsh_core::t!("settings.saving"), || Tone::Info),
@@ -1781,6 +1685,7 @@ fn account_card(state: &AccountCardState) -> View {
                                 move || {
                                     let data = setup.get().unwrap_or_default();
                                     let e = enable_btn.clone();
+                                    let submit = enable_btn.clone();
                                     view()
                                         .w_full()
                                         .flex_col()
@@ -1809,10 +1714,17 @@ fn account_card(state: &AccountCardState) -> View {
                                         )
                                         .child(field_group(
                                             nsh_core::t!("settings.totp_code"),
-                                            text_field(
-                                                nsh_core::t!("settings.totp_code_placeholder"),
+                                            crate::interaction::otp(
+                                                nsh_core::t!("settings.totp_code"),
                                                 code,
-                                                move |value| code.set(value),
+                                                busy,
+                                                move || {
+                                                    if is_error.get_untracked() {
+                                                        is_error.set(false);
+                                                        message.set(SharedString::default());
+                                                    }
+                                                },
+                                                move || submit(),
                                             ),
                                             None,
                                         ))

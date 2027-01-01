@@ -10,7 +10,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use nsh_base::{button, theme};
+use nsh_base::data_table::ColumnFixed;
+use nsh_base::text_view::PartStyle;
+use nsh_base::{
+    DataTableApi, DataTableCell, DataTableColumn, DataTableRows, DataTableStyles, button, checkbox,
+    data_table, radio, radio_group, theme,
+};
+use nsh_core::element::StyleRefinement;
+use nsh_core::geometry::Axis;
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -30,24 +37,31 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// 进程树最多展示 4 层（缩进 0..=3）。
 const MAX_TREE_DEPTH: usize = 4;
 
-const W_PID: f32 = 64.0;
-const W_PPID: f32 = 64.0;
-const W_NAME: f32 = 200.0;
-const W_USER: f32 = 90.0;
-const W_STATE: f32 = 118.0;
-const W_CPU: f32 = 64.0;
-const W_MEM: f32 = 64.0;
-const W_RSS: f32 = 84.0;
-const W_ACTIONS: f32 = 240.0;
-const PROCESS_MIN_WIDTH: f32 = 1240.0;
+/// 两张表共用的视口与行高；DataTable 只创建视口附近的单元格。
+const TABLE_HEIGHT: f32 = 430.0;
+const TABLE_ROW_HEIGHT: f32 = 36.0;
+const TABLE_HEADER_HEIGHT: f32 = 30.0;
+const INDENT_STEP: f32 = 14.0;
 
-const W_PROTO: f32 = 60.0;
-const W_ADDRESS: f32 = 230.0;
-const W_PORT: f32 = 70.0;
-const W_PORT_STATE: f32 = 118.0;
-const W_PORT_PID: f32 = 70.0;
-const W_PROCESS: f32 = 160.0;
-const PORT_MIN_WIDTH: f32 = 780.0;
+const COL_SELECT: f32 = 40.0;
+const COL_PID: f32 = 60.0;
+const COL_PPID: f32 = 60.0;
+const COL_NAME: f32 = 180.0;
+const COL_USER: f32 = 84.0;
+const COL_STATE: f32 = 100.0;
+const COL_CPU: f32 = 62.0;
+const COL_MEM: f32 = 62.0;
+const COL_RSS: f32 = 82.0;
+const COL_CMDLINE: f32 = 260.0;
+const COL_ACTIONS: f32 = 240.0;
+
+const COL_PROTO: f32 = 60.0;
+const COL_ADDRESS: f32 = 220.0;
+const COL_PORT: f32 = 68.0;
+const COL_PORT_STATE: f32 = 118.0;
+const COL_PORT_PID: f32 = 68.0;
+const COL_PROCESS: f32 = 160.0;
+const COL_PORT_ACTIONS: f32 = 88.0;
 
 // ---------------------------------------------------------------------------
 // API 数据类型（对齐 /api/v1/processes 与 /api/v1/ports）
@@ -265,11 +279,73 @@ struct ProcessRow {
     depth: usize,
 }
 
+/// 过滤、排序、树深与表格列数据同源的一次派生；空态、渲染与行动作都读它。
+#[derive(Clone, PartialEq)]
+struct ProcessTableSnapshot {
+    rows: Vec<ProcessRow>,
+    data: DataTableRows,
+}
+
+impl ProcessTableSnapshot {
+    fn from_items(items: &[Rc<ProcessInfo>], query: &str, sort: SortKey) -> Self {
+        let rows = process_rows(items, query, sort);
+        let data = DataTableRows::new(rows.len())
+            .numbers("pid", rows.iter().map(|row| row.info.pid as f64))
+            .numbers("ppid", rows.iter().map(|row| row.info.ppid as f64))
+            .texts("name", rows.iter().map(|row| row.info.name.clone()))
+            .texts("user", rows.iter().map(|row| row.info.user.clone()))
+            .texts("state", rows.iter().map(|row| state_label(&row.info.state)))
+            // 数值列保留原始精度，显示格式只在可见单元格里生成。
+            .numbers("cpu", rows.iter().map(|row| row.info.cpu_pct))
+            .numbers("mem", rows.iter().map(|row| row.info.mem_pct))
+            .numbers("rss", rows.iter().map(|row| row.info.rss_bytes as f64))
+            .texts("cmdline", rows.iter().map(|row| row.info.cmdline.clone()));
+        Self { rows, data }
+    }
+}
+
+/// 端口过滤与表格列数据的单一派生快照。
+#[derive(Clone, PartialEq)]
+struct PortTableSnapshot {
+    rows: Vec<Rc<PortInfo>>,
+    data: DataTableRows,
+}
+
+impl PortTableSnapshot {
+    fn from_items(items: &[Rc<PortInfo>], query: &str) -> Self {
+        let rows = filter_ports(items, query);
+        let data = DataTableRows::new(rows.len())
+            .texts("proto", rows.iter().map(|port| port.proto.clone()))
+            .texts(
+                "address",
+                rows.iter()
+                    .map(|port| format_endpoint(&port.address, port.port)),
+            )
+            .numbers("port", rows.iter().map(|port| port.port as f64))
+            .texts("state", rows.iter().map(|port| port.state.clone()))
+            .texts(
+                "pid",
+                rows.iter().map(|port| {
+                    port.pid
+                        .map_or_else(|| "—".to_string(), |pid| pid.to_string())
+                }),
+            )
+            .texts(
+                "process",
+                rows.iter()
+                    .map(|port| port.process.clone().unwrap_or_else(|| "—".to_string())),
+            );
+        Self { rows, data }
+    }
+}
+
 struct ProcessInner {
     owner: Owner,
     tab: Signal<ProcessTab>,
     // 进程
     procs: Signal<Vec<Rc<ProcessInfo>>>,
+    process_snapshot: Memo<ProcessTableSnapshot>,
+    process_table_ref: ComponentRef<nsh_base::DataTable>,
     proc_total: Signal<usize>,
     procs_loaded: Signal<bool>,
     proc_loading: Signal<bool>,
@@ -278,6 +354,8 @@ struct ProcessInner {
     sort: Signal<SortKey>,
     // 端口
     ports: Signal<Vec<Rc<PortInfo>>>,
+    port_snapshot: Memo<PortTableSnapshot>,
+    port_table_ref: ComponentRef<nsh_base::DataTable>,
     ports_loaded: Signal<bool>,
     port_loading: Signal<bool>,
     port_error: Signal<Option<SharedString>>,
@@ -336,22 +414,39 @@ impl std::ops::Deref for ProcessState {
 
 impl ProcessState {
     fn new() -> Self {
+        let procs = signal(Vec::<Rc<ProcessInfo>>::new());
+        let search = signal(String::new());
+        let sort = signal(SortKey::Cpu);
+        let ports = signal(Vec::<Rc<PortInfo>>::new());
+        let port_filter = signal(String::new());
+        let process_snapshot = computed({
+            let (procs, query, sort) = (procs, search, sort);
+            move || ProcessTableSnapshot::from_items(&procs.get(), &query.get(), sort.get())
+        });
+        let port_snapshot = computed({
+            let (ports, query) = (ports, port_filter);
+            move || PortTableSnapshot::from_items(&ports.get(), &query.get())
+        });
         Self {
             inner: Rc::new(ProcessInner {
                 owner: Owner::current(),
                 tab: signal(ProcessTab::Processes),
-                procs: signal(Vec::<Rc<ProcessInfo>>::new()),
+                procs,
+                process_snapshot,
+                process_table_ref: component_ref::<nsh_base::DataTable>(),
                 proc_total: signal(0usize),
                 procs_loaded: signal(false),
                 proc_loading: signal(false),
                 proc_error: signal(None),
-                search: signal(String::new()),
-                sort: signal(SortKey::Cpu),
-                ports: signal(Vec::<Rc<PortInfo>>::new()),
+                search,
+                sort,
+                ports,
+                port_snapshot,
+                port_table_ref: component_ref::<nsh_base::DataTable>(),
                 ports_loaded: signal(false),
                 port_loading: signal(false),
                 port_error: signal(None),
-                port_filter: signal(String::new()),
+                port_filter,
                 highlight: signal(None),
                 confirm: signal(None),
                 confirm_error: signal(None),
@@ -427,6 +522,7 @@ impl ProcessState {
                     st.proc_error.set(None);
                     st.procs_loaded.set(true);
                     st.proc_loading.set(false);
+                    st.reveal_highlighted_row();
                 }
                 Err(message) => {
                     if st.load_gen.get_untracked() != generation {
@@ -589,13 +685,14 @@ impl ProcessState {
     }
 
     fn select_all_visible(&self) {
-        let candidates: Vec<u32> = self
-            .procs
-            .get_untracked()
-            .iter()
-            .map(|item| item.pid)
-            .filter(|pid| can_signal(*pid))
-            .collect();
+        let candidates: Vec<u32> = self.process_snapshot.with_untracked(|snapshot| {
+            snapshot
+                .rows
+                .iter()
+                .map(|row| row.info.pid)
+                .filter(|pid| can_signal(*pid))
+                .collect()
+        });
         self.selected.set(candidates);
     }
 
@@ -618,6 +715,64 @@ impl ProcessState {
         self.batch_confirm.set(None);
     }
 
+    /// 批量目标始终从当前快照解析，避免刷新或重排后使用旧行的 start_ticks。
+    fn batch_targets(&self) -> Vec<serde_json::Value> {
+        let selected = self.selected.get_untracked();
+        self.process_snapshot.with_untracked(|snapshot| {
+            snapshot
+                .rows
+                .iter()
+                .filter(|row| selected.contains(&row.info.pid) && can_signal(row.info.pid))
+                .map(|row| json!({"pid": row.info.pid, "start_ticks": row.info.start_ticks}))
+                .collect()
+        })
+    }
+
+    /// 端口跳转或刷新后把高亮进程滚入可视区。
+    fn reveal_highlighted_row(&self) {
+        let Some(highlight) = self.highlight.get_untracked() else {
+            return;
+        };
+        let row = self.process_snapshot.with_untracked(|snapshot| {
+            snapshot
+                .rows
+                .iter()
+                .position(|row| row.info.pid == highlight)
+                .map(|index| index as u32)
+        });
+        if let Some(row) = row
+            && let Some(api) = self.process_table_ref.api::<DataTableApi>()
+        {
+            api.scroll_to_row(row, Some(false));
+        }
+    }
+
+    /// Enter 激活进程行：只读当前快照，永远打开该行当前对应的进程详情。
+    fn activate_process_row(&self, row: u32) {
+        let info = self.process_snapshot.with_untracked(|snapshot| {
+            snapshot
+                .rows
+                .get(row as usize)
+                .map(|item| item.info.clone())
+        });
+        if let Some(info) = info {
+            self.open_detail(&info);
+        }
+    }
+
+    /// Enter 激活端口行：有 PID 时跳转进程，否则查看该端口连接。
+    fn activate_port_row(&self, row: u32) {
+        let port = self
+            .port_snapshot
+            .with_untracked(|snapshot| snapshot.rows.get(row as usize).cloned());
+        if let Some(port) = port {
+            match port.pid {
+                Some(pid) => self.jump_to_process(pid),
+                None => self.open_connections(port.port),
+            }
+        }
+    }
+
     fn submit_batch(&self) {
         if self.batch_busy.get_untracked() {
             return;
@@ -625,14 +780,7 @@ impl ProcessState {
         let Some(kind) = self.batch_confirm.get_untracked() else {
             return;
         };
-        let selected = self.selected.get_untracked();
-        let targets: Vec<serde_json::Value> = self
-            .procs
-            .get_untracked()
-            .iter()
-            .filter(|item| selected.contains(&item.pid) && can_signal(item.pid))
-            .map(|item| json!({"pid": item.pid, "start_ticks": item.start_ticks}))
-            .collect();
+        let targets = self.batch_targets();
         if targets.is_empty() {
             self.batch_error.set(Some(SharedString::from(nsh_core::t!(
                 "system6_process_batch_empty"
@@ -1151,43 +1299,121 @@ fn can_signal(pid: u32) -> bool {
     pid > 1 && current_pid() != Some(pid)
 }
 
-fn cell_text(
-    value: impl Fn() -> String + Copy + 'static,
-    width: f32,
-    muted: bool,
-) -> impl IntoElement {
-    text(value)
-        .w(px(width))
-        .text_size(px(12.0))
-        .text_color(move || {
-            if muted {
-                theme().muted_foreground
+fn dt_column(key: &str, title: impl Into<SharedString>, width: f32) -> DataTableColumn {
+    let mut column = DataTableColumn::default();
+    column.key = key.to_string().into();
+    column.title = Some(title.into());
+    column.width = Some(px(width));
+    column.min_width = Some(px(48.0));
+    column
+}
+
+fn table_styles() -> DataTableStyles {
+    let mut styles = DataTableStyles::default();
+    styles.root = Some(PartStyle(
+        StyleRefinement::default()
+            .bg(move || theme().card)
+            .border_1()
+            .border_color(move || theme().border)
+            .rounded(px(8.0))
+            .into(),
+    ));
+    styles.header = Some(PartStyle(
+        StyleRefinement::default()
+            .bg(move || theme().background)
+            .border_b_1()
+            .border_color(move || theme().border)
+            .into(),
+    ));
+    styles.header_cell = Some(PartStyle(
+        StyleRefinement::default()
+            .px(px(8.0))
+            .py(px(6.0))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().muted_foreground)
+            .into(),
+    ));
+    styles.cell = Some(PartStyle(
+        StyleRefinement::default()
+            .px(px(8.0))
+            .border_b_1()
+            .border_color(move || theme().border)
+            .text_size(px(12.0))
+            .text_color(move || theme().foreground)
+            .into(),
+    ));
+    styles.row_hover = Some(PartStyle(
+        StyleRefinement::default().bg(move || theme().accent).into(),
+    ));
+    styles.row_selected = Some(PartStyle(
+        StyleRefinement::default().bg(move || theme().accent).into(),
+    ));
+    styles.fixed_edge = Some(PartStyle(
+        StyleRefinement::default()
+            .border_r_1()
+            .border_color(move || theme().border)
+            .into(),
+    ));
+    styles
+}
+
+/// 批量复选模型与表格键盘导航选中态分开，只保存允许发送信号的 PID。
+fn row_checkbox(state: ProcessState, row: u32) -> impl IntoElement {
+    let snapshot = state.process_snapshot;
+    let pid = snapshot.with_untracked(|snap| snap.rows.get(row as usize).map(|item| item.info.pid));
+    let st_border = state.clone();
+    let st_bg = state.clone();
+    let st_checked = state.clone();
+    let st_mark = state.clone();
+    let st_change = state.clone();
+    checkbox()
+        .w(px(20.0))
+        .h(px(20.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(move || {
+            if pid.is_some_and(|pid| st_border.selected.with(|list| list.contains(&pid))) {
+                theme().primary
             } else {
-                theme().foreground
+                theme().border
             }
         })
-        .overflow_hidden()
-        .truncate()
-        .tooltip(text_tooltip(move || SharedString::from(value())))
-}
-
-fn th(label: impl Into<SharedString>, width: f32) -> impl IntoElement {
-    let label: SharedString = label.into();
-    text(label)
-        .w(px(width))
-        .text_size(px(11.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(move || theme().muted_foreground)
-}
-
-fn th_flex(label: impl Into<SharedString>) -> impl IntoElement {
-    let label: SharedString = label.into();
-    text(label)
-        .flex_1()
-        .min_w(px(180.0))
-        .text_size(px(11.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(move || theme().muted_foreground)
+        .bg(move || {
+            if pid.is_some_and(|pid| st_checked.selected.with(|list| list.contains(&pid))) {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .disabled(move || pid.is_none_or(|pid| !can_signal(pid)))
+        .disabled_style(|s| s.opacity(0.45))
+        .accessibility_label(pid.map_or_else(String::new, |pid| format!("PID {pid}")))
+        .checked(move || pid.is_some_and(|pid| st_bg.selected.with(|list| list.contains(&pid))))
+        .on_change(move |value: &bool| {
+            if let Some(pid) = st_change
+                .process_snapshot
+                .with_untracked(|snap| snap.rows.get(row as usize).map(|item| item.info.pid))
+                && *value != st_change.selected.with(|list| list.contains(&pid))
+                && can_signal(pid)
+            {
+                st_change.toggle_selected(pid);
+            }
+        })
+        .child(
+            text(move || {
+                if pid.is_some_and(|pid| st_mark.selected.with(|list| list.contains(&pid))) {
+                    "✓"
+                } else {
+                    ""
+                }
+            })
+            .text_size(px(11.0))
+            .text_color(move || theme().primary_foreground),
+        )
 }
 
 fn small_button(label: impl Into<SharedString>, on_press: impl Fn() + 'static) -> impl IntoElement {
@@ -1362,14 +1588,21 @@ fn tab_button(
         )
 }
 
-fn sort_chip(
+fn sort_radio(
     key: SortKey,
     label: impl Into<SharedString>,
     sort: Signal<SortKey>,
     state: ProcessState,
 ) -> impl IntoElement {
     let label: SharedString = label.into();
-    button()
+    radio()
+        .checked(move || sort.get() == key)
+        .on_change(move |checked: &bool| {
+            if *checked {
+                state.sort.set(key);
+                state.load_processes(false);
+            }
+        })
         .h(px(26.0))
         .px(px(10.0))
         .flex_row()
@@ -1390,10 +1623,6 @@ fn sort_chip(
                 theme().background
             }
         })
-        .on_press(move || {
-            state.sort.set(key);
-            state.load_processes(false);
-        })
         .child(text(label).text_size(px(11.0)).text_color(move || {
             if sort.get() == key {
                 theme().primary_foreground
@@ -1401,6 +1630,21 @@ fn sort_chip(
                 theme().foreground
             }
         }))
+}
+
+fn sort_group(state: ProcessState) -> impl IntoElement {
+    let sort = state.sort;
+    radio_group()
+        .axis(Axis::Horizontal)
+        .accessibility_label(nsh_core::t!("system6_process_sort"))
+        .child(sort_radio(SortKey::Cpu, "CPU", sort, state.clone()))
+        .child(sort_radio(
+            SortKey::Memory,
+            nsh_core::t!("system6_process_sort_memory"),
+            sort,
+            state.clone(),
+        ))
+        .child(sort_radio(SortKey::Rss, "RSS", sort, state))
 }
 
 // ---------------------------------------------------------------------------
@@ -1439,7 +1683,6 @@ fn processes_toolbar(state: ProcessState) -> impl IntoElement {
     let st_clear = state.clone();
     let st_refresh = state.clone();
     let search = state.search;
-    let sort = state.sort;
     let procs = state.procs;
     let total = state.proc_total;
     let loading = state.proc_loading;
@@ -1488,14 +1731,7 @@ fn processes_toolbar(state: ProcessState) -> impl IntoElement {
                         .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground),
                 )
-                .child(sort_chip(SortKey::Cpu, "CPU", sort, state.clone()))
-                .child(sort_chip(
-                    SortKey::Memory,
-                    nsh_core::t!("system6_process_sort_memory"),
-                    sort,
-                    state.clone(),
-                ))
-                .child(sort_chip(SortKey::Rss, "RSS", sort, state.clone())),
+                .child(sort_group(state.clone())),
         )
         .child(
             text(move || {
@@ -1601,221 +1837,210 @@ fn processes_toolbar(state: ProcessState) -> impl IntoElement {
         ))
 }
 
-fn process_table_header() -> impl IntoElement {
-    view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(4.0))
-        .child(th("", 22.0))
-        .child(th("PID", W_PID))
-        .child(th(nsh_core::t!("system6_process_col_ppid"), W_PPID))
-        .child(th(nsh_core::t!("system6_process_col_name"), W_NAME))
-        .child(th(nsh_core::t!("system6_process_col_user"), W_USER))
-        .child(th(nsh_core::t!("system6_process_col_state"), W_STATE))
-        .child(th("CPU%", W_CPU))
-        .child(th(nsh_core::t!("system6_process_col_mem"), W_MEM))
-        .child(th("RSS", W_RSS))
-        .child(th_flex(nsh_core::t!("system6_process_col_cmdline")))
-        .child(th(nsh_core::t!("system6_process_col_actions"), W_ACTIONS))
-}
+fn process_columns(state: ProcessState) -> Vec<DataTableColumn> {
+    let snapshot = state.process_snapshot;
+    let info = move |row: u32| {
+        snapshot.with_untracked(|snap| snap.rows.get(row as usize).map(|item| item.info.clone()))
+    };
+    let depth = move |row: u32| {
+        snapshot.with_untracked(|snap| {
+            snap.rows
+                .get(row as usize)
+                .map_or(0.0, |item| item.depth as f32 * INDENT_STEP)
+        })
+    };
 
-fn process_row(state: ProcessState, item: ReadSignal<ProcessRow>) -> impl IntoElement {
+    let mut select = dt_column("select", "", COL_SELECT);
+    select.min_width = Some(px(COL_SELECT));
+    select.max_width = Some(px(COL_SELECT));
+    select.resizable = Some(false);
+    select.movable = Some(false);
+    select.selectable = Some(false);
+    select.fixed = ColumnFixed::Left;
+    let st_select = state.clone();
+    select.render_cell = Some(Renderer::new(move |cell: &DataTableCell| {
+        row_checkbox(st_select.clone(), cell.row)
+    }));
+
+    let mut pid = dt_column("pid", "PID", COL_PID);
+    let st_highlight = state.clone();
+    pid.render_cell = Some(Renderer::new(move |cell: &DataTableCell| {
+        let highlighted = info(cell.row).is_some_and(|item| {
+            st_highlight
+                .highlight
+                .with(|value| *value == Some(item.pid))
+        });
+        view()
+            .w_full()
+            .h_full()
+            .flex_row()
+            .items_center()
+            .bg(move || {
+                if highlighted {
+                    theme().accent
+                } else {
+                    theme().card
+                }
+            })
+            .child(
+                text(cell.text.clone())
+                    .text_size(px(12.0))
+                    .text_color(move || theme().foreground),
+            )
+            .into_element()
+    }));
+
+    let mut name = dt_column("name", nsh_core::t!("system6_process_col_name"), COL_NAME);
+    name.render_cell = Some(Renderer::new(move |cell: &DataTableCell| {
+        let label = info(cell.row)
+            .map(|item| item.name.clone())
+            .unwrap_or_default();
+        let tip = label.clone();
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .overflow_hidden()
+            .child(view().w(px(depth(cell.row))).flex_none())
+            .child(
+                text(label)
+                    .min_w(px(0.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().foreground)
+                    .overflow_hidden()
+                    .truncate()
+                    .tooltip(text_tooltip(SharedString::from(tip))),
+            )
+            .into_element()
+    }));
+
+    let mut state_col = dt_column(
+        "state",
+        nsh_core::t!("system6_process_col_state"),
+        COL_STATE,
+    );
+    state_col.render_cell = Some(Renderer::new(move |cell: &DataTableCell| {
+        let (label, tone) = info(cell.row)
+            .map(|item| (state_label(&item.state), state_tone(&item.state)))
+            .unwrap_or_else(|| (String::new(), Tone::Muted));
+        status_badge(label, move || tone).into_element()
+    }));
+
+    let mut cpu = dt_column("cpu", "CPU%", COL_CPU);
+    cpu.render_cell = Some(Renderer::new(move |cell: &DataTableCell| {
+        let label = info(cell.row).map_or_else(String::new, |item| format!("{:.1}%", item.cpu_pct));
+        text(label)
+            .text_size(px(12.0))
+            .text_color(move || theme().muted_foreground)
+            .into_element()
+    }));
+
+    let mut mem = dt_column("mem", nsh_core::t!("system6_process_col_mem"), COL_MEM);
+    mem.render_cell = Some(Renderer::new(move |cell: &DataTableCell| {
+        let label = info(cell.row).map_or_else(String::new, |item| format!("{:.1}%", item.mem_pct));
+        text(label)
+            .text_size(px(12.0))
+            .text_color(move || theme().muted_foreground)
+            .into_element()
+    }));
+
+    let mut rss = dt_column("rss", "RSS", COL_RSS);
+    rss.render_cell = Some(Renderer::new(move |cell: &DataTableCell| {
+        let label = info(cell.row).map_or_else(String::new, |item| fmt_bytes(item.rss_bytes));
+        text(label)
+            .text_size(px(12.0))
+            .text_color(move || theme().muted_foreground)
+            .into_element()
+    }));
+
+    let mut actions = dt_column(
+        "actions",
+        nsh_core::t!("system6_process_col_actions"),
+        COL_ACTIONS,
+    );
+    actions.selectable = Some(false);
+    actions.resizable = Some(false);
+    actions.movable = Some(false);
+    let st_detail = state.clone();
     let st_term = state.clone();
     let st_kill = state.clone();
-    let st_select = state.clone();
-    let st_detail = state.clone();
-    let highlight = state.highlight;
-    let selected = state.selected;
-    let blocked = move || !can_signal(item.get().info.pid);
+    actions.render_cell = Some(Renderer::new(move |cell: &DataTableCell| {
+        let row = cell.row;
+        let st_d = st_detail.clone();
+        let st_t = st_term.clone();
+        let st_k = st_kill.clone();
+        let blocked = move || info(row).is_none_or(|item| !can_signal(item.pid));
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(row_signal_button(
+                nsh_core::t!("system6_process_action_detail"),
+                false,
+                || false,
+                move || {
+                    if let Some(item) = info(row) {
+                        st_d.open_detail(&item);
+                    }
+                },
+            ))
+            .child(row_signal_button(
+                nsh_core::t!("system6_process_action_term"),
+                false,
+                blocked,
+                move || {
+                    if let Some(item) = info(row)
+                        && can_signal(item.pid)
+                    {
+                        st_t.open_confirm(&item, SignalKind::Term);
+                    }
+                },
+            ))
+            .child(row_signal_button(
+                nsh_core::t!("system6_process_action_kill"),
+                true,
+                blocked,
+                move || {
+                    if let Some(item) = info(row)
+                        && can_signal(item.pid)
+                    {
+                        st_k.open_confirm(&item, SignalKind::Kill);
+                    }
+                },
+            ))
+            .into_element()
+    }));
 
-    view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(5.0))
-        .border_b_1()
-        .border_color(move || theme().border)
-        .bg(move || {
-            if highlight.get() == Some(item.get().info.pid) {
-                theme().accent
-            } else {
-                theme().card
-            }
-        })
-        .child(
-            button()
-                .w(px(22.0))
-                .h(px(22.0))
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(move || {
-                    if selected.get().contains(&item.get().info.pid) {
-                        theme().primary
-                    } else {
-                        theme().border
-                    }
-                })
-                .bg(move || {
-                    if selected.get().contains(&item.get().info.pid) {
-                        theme().primary
-                    } else {
-                        theme().background
-                    }
-                })
-                .on_press(move || {
-                    let row = item.get();
-                    if can_signal(row.info.pid) {
-                        st_select.toggle_selected(row.info.pid);
-                    }
-                })
-                .child(
-                    text(move || {
-                        if selected.get().contains(&item.get().info.pid) {
-                            "✓"
-                        } else {
-                            ""
-                        }
-                    })
-                    .text_size(px(11.0))
-                    .text_color(move || theme().primary_foreground),
-                ),
-        )
-        .child(cell_text(
-            move || item.get().info.pid.to_string(),
-            W_PID,
-            false,
-        ))
-        .child(cell_text(
-            move || item.get().info.ppid.to_string(),
-            W_PPID,
-            true,
-        ))
-        .child(
-            view()
-                .w(px(W_NAME))
-                .min_w(px(0.0))
-                .flex_row()
-                .items_center()
-                .overflow_hidden()
-                .child(
-                    view()
-                        .w(move || px(item.get().depth as f32 * 14.0))
-                        .flex_none(),
-                )
-                .child(
-                    text(move || item.get().info.name.clone())
-                        .min_w(px(0.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground)
-                        .overflow_hidden()
-                        .truncate()
-                        .tooltip(text_tooltip(move || {
-                            SharedString::from(item.get().info.name.clone())
-                        })),
-                ),
-        )
-        .child(cell_text(
-            move || item.get().info.user.clone(),
-            W_USER,
-            true,
-        ))
-        .child(
-            view()
-                .w(px(W_STATE))
-                .flex_row()
-                .items_center()
-                .child(status_badge(
-                    move || state_label(&item.get().info.state),
-                    move || state_tone(&item.get().info.state),
-                )),
-        )
-        .child(cell_text(
-            move || format!("{:.1}%", item.get().info.cpu_pct),
-            W_CPU,
-            true,
-        ))
-        .child(cell_text(
-            move || format!("{:.1}%", item.get().info.mem_pct),
-            W_MEM,
-            true,
-        ))
-        .child(cell_text(
-            move || fmt_bytes(item.get().info.rss_bytes),
-            W_RSS,
-            true,
-        ))
-        .child(
-            text(move || item.get().info.cmdline.clone())
-                .flex_1()
-                .min_w(px(180.0))
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground)
-                .overflow_hidden()
-                .truncate()
-                .tooltip(text_tooltip(move || {
-                    SharedString::from(item.get().info.cmdline.clone())
-                })),
-        )
-        .child(
-            view()
-                .w(px(W_ACTIONS))
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(row_signal_button(
-                    nsh_core::t!("system6_process_action_detail"),
-                    false,
-                    || false,
-                    move || {
-                        let row = item.get();
-                        st_detail.open_detail(&row.info);
-                    },
-                ))
-                .child(row_signal_button(
-                    nsh_core::t!("system6_process_action_term"),
-                    false,
-                    blocked,
-                    move || {
-                        let row = item.get();
-                        if can_signal(row.info.pid) {
-                            st_term.open_confirm(&row.info, SignalKind::Term);
-                        }
-                    },
-                ))
-                .child(row_signal_button(
-                    nsh_core::t!("system6_process_action_kill"),
-                    true,
-                    blocked,
-                    move || {
-                        let row = item.get();
-                        if can_signal(row.info.pid) {
-                            st_kill.open_confirm(&row.info, SignalKind::Kill);
-                        }
-                    },
-                )),
-        )
+    vec![
+        select,
+        pid,
+        name,
+        dt_column("ppid", nsh_core::t!("system6_process_col_ppid"), COL_PPID),
+        dt_column("user", nsh_core::t!("system6_process_col_user"), COL_USER),
+        state_col,
+        cpu,
+        mem,
+        rss,
+        dt_column(
+            "cmdline",
+            nsh_core::t!("system6_process_col_cmdline"),
+            COL_CMDLINE,
+        ),
+        actions,
+    ]
 }
 
 fn processes_panel(state: ProcessState) -> impl IntoElement {
-    let st_rows = state.clone();
     let st_refresh = state.clone();
     let st_clear = state.clone();
-    let procs = state.procs;
+    let st_table = state.clone();
+    let st_activate = state.clone();
+    let snapshot = state.process_snapshot;
     let search = state.search;
-    let sort = state.sort;
     let error = state.proc_error;
     let loaded = state.procs_loaded;
+    let columns = process_columns(state.clone());
 
     card()
         .child(processes_toolbar(state))
@@ -1840,70 +2065,62 @@ fn processes_panel(state: ProcessState) -> impl IntoElement {
                 ))
                 .into_element();
             }
-            if loaded.get() && error.with(Option::is_none) {
+            if loaded.get()
+                && error.with(Option::is_none)
+                && snapshot.with(|snap| snap.rows.is_empty())
+            {
                 let query = search.get();
-                let empty = procs.with(|list| process_rows(list, &query, sort.get()).is_empty());
-                if empty {
-                    let filtered = !query.trim().is_empty();
-                    let title = if filtered {
-                        nsh_core::t!("system6_process_empty_filtered_title")
-                    } else {
-                        nsh_core::t!("system6_process_empty_processes_title")
-                    };
-                    let desc = if filtered {
-                        nsh_core::t!("system6_process_empty_filtered_desc", query = query.trim())
-                    } else {
-                        nsh_core::t!("system6_process_empty_processes_desc")
-                    };
-                    let action = if filtered {
-                        let st = st_clear.clone();
-                        button_secondary(nsh_core::t!("system6_process_clear_filter"), move || {
-                            st.search.set(String::new());
-                            st.highlight.set(None);
-                            st.load_processes(false);
-                        })
-                        .into_element()
-                    } else {
-                        let st = st_refresh.clone();
-                        button_secondary(
-                            nsh_core::t!("system6_process_refresh_processes"),
-                            move || {
-                                st.load_processes(false);
-                            },
-                        )
-                        .into_element()
-                    };
-                    return crate::ui_layout::empty_state(
-                        SharedString::from(title),
-                        Some(desc),
-                        Some(action),
+                let filtered = !query.trim().is_empty();
+                let title = if filtered {
+                    nsh_core::t!("system6_process_empty_filtered_title")
+                } else {
+                    nsh_core::t!("system6_process_empty_processes_title")
+                };
+                let desc = if filtered {
+                    nsh_core::t!("system6_process_empty_filtered_desc", query = query.trim())
+                } else {
+                    nsh_core::t!("system6_process_empty_processes_desc")
+                };
+                let action = if filtered {
+                    let st = st_clear.clone();
+                    button_secondary(nsh_core::t!("system6_process_clear_filter"), move || {
+                        st.search.set(String::new());
+                        st.highlight.set(None);
+                        st.load_processes(false);
+                    })
+                    .into_element()
+                } else {
+                    let st = st_refresh.clone();
+                    button_secondary(
+                        nsh_core::t!("system6_process_refresh_processes"),
+                        move || st.load_processes(false),
                     )
-                    .into_element();
-                }
-            }
-            let st_rows = st_rows.clone();
-            scroll()
-                .horizontal()
-                .w_full()
-                .min_w(px(0.0))
-                .child(
-                    view()
-                        .w_full()
-                        .min_w(px(PROCESS_MIN_WIDTH))
-                        .flex_col()
-                        .child(process_table_header())
-                        .child(scroll().w_full().h(px(430.0)).child(
-                            view().w_full().flex_col().child(each(
-                                move || {
-                                    let query = search.get();
-                                    let key = sort.get();
-                                    procs.with(|list| process_rows(list, &query, key))
-                                },
-                                |row: &ProcessRow| row.info.pid,
-                                move |item, _index| process_row(st_rows.clone(), item),
-                            )),
-                        )),
+                    .into_element()
+                };
+                return crate::ui_layout::empty_state(
+                    SharedString::from(title),
+                    Some(desc),
+                    Some(action),
                 )
+                .into_element();
+            }
+            data_table()
+                .w_full()
+                .h(px(TABLE_HEIGHT))
+                .row_height(px(TABLE_ROW_HEIGHT))
+                .header_height(px(TABLE_HEADER_HEIGHT))
+                .columns(columns.clone())
+                .data(move || snapshot.with(|snap| snap.data.clone()))
+                .row_selectable(true)
+                .column_selectable(false)
+                .row_header(false)
+                .styles(table_styles)
+                .accessibility_label(nsh_core::t!("system6_process_table_label"))
+                .component_ref(&st_table.process_table_ref)
+                .on_row_activate({
+                    let st = st_activate.clone();
+                    move |row: &u32| st.activate_process_row(*row)
+                })
                 .into_element()
         }))
 }
@@ -1984,127 +2201,121 @@ fn ports_toolbar(state: ProcessState) -> impl IntoElement {
         ))
 }
 
-fn port_table_header() -> impl IntoElement {
-    view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(4.0))
-        .child(th(nsh_core::t!("system6_process_col_proto"), W_PROTO))
-        .child(th(nsh_core::t!("system6_process_col_address"), W_ADDRESS))
-        .child(th(nsh_core::t!("system6_process_col_port"), W_PORT))
-        .child(th(nsh_core::t!("system6_process_col_state"), W_PORT_STATE))
-        .child(th("PID", W_PORT_PID))
-        .child(th(nsh_core::t!("system6_process_col_process"), W_PROCESS))
-}
+fn port_columns(state: ProcessState) -> Vec<DataTableColumn> {
+    let snapshot = state.port_snapshot;
+    let port_at =
+        move |row: u32| snapshot.with_untracked(|snap| snap.rows.get(row as usize).cloned());
 
-fn port_row(state: ProcessState, item: ReadSignal<Rc<PortInfo>>) -> impl IntoElement {
+    let mut proto = dt_column(
+        "proto",
+        nsh_core::t!("system6_process_col_proto"),
+        COL_PROTO,
+    );
+    proto.render_cell = Some(Renderer::new(move |cell: &DataTableCell| {
+        status_badge(cell.text.clone(), || Tone::Info).into_element()
+    }));
+
+    let mut state_col = dt_column(
+        "state",
+        nsh_core::t!("system6_process_col_state"),
+        COL_PORT_STATE,
+    );
+    state_col.render_cell = Some(Renderer::new(move |cell: &DataTableCell| {
+        let (label, tone) = port_at(cell.row)
+            .map(|port| (port.state.clone(), port_tone(&port.state)))
+            .unwrap_or_else(|| (cell.text.to_string(), Tone::Muted));
+        status_badge(label, move || tone).into_element()
+    }));
+
+    let mut pid = dt_column("pid", "PID", COL_PORT_PID);
     let st_jump = state.clone();
-    let st_conn = state.clone();
-
-    view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(5.0))
-        .border_b_1()
-        .border_color(move || theme().border)
-        .child(
-            view()
-                .w(px(W_PROTO))
-                .flex_row()
-                .items_center()
-                .child(status_badge(
-                    move || item.get().proto.clone(),
-                    || Tone::Info,
-                )),
-        )
-        .child(cell_text(
-            move || item.with(|info| format_endpoint(&info.address, info.port)),
-            W_ADDRESS,
-            false,
-        ))
-        .child(cell_text(
-            move || item.get().port.to_string(),
-            W_PORT,
-            false,
-        ))
-        .child(
-            view()
-                .w(px(W_PORT_STATE))
-                .flex_row()
-                .items_center()
-                .child(status_badge(
-                    move || item.get().state.clone(),
-                    move || port_tone(&item.get().state),
-                )),
-        )
-        .child(
-            view().w(px(W_PORT_PID)).flex_row().items_center().child(
-                button()
-                    .h(px(22.0))
-                    .px(px(6.0))
-                    .rounded(px(5.0))
-                    .flex_row()
-                    .items_center()
-                    .hover(move |s| s.bg(move || theme().accent))
-                    .disabled(move || item.get().pid.is_none())
-                    .disabled_style(|s| s.opacity(0.6))
-                    .on_press(move || {
-                        if let Some(pid) = item.get().pid {
-                            st_jump.jump_to_process(pid);
+    pid.render_cell = Some(Renderer::new(move |cell: &DataTableCell| {
+        let row = cell.row;
+        let st = st_jump.clone();
+        let has_pid = port_at(row).is_some_and(|port| port.pid.is_some());
+        button()
+            .h(px(22.0))
+            .px(px(6.0))
+            .rounded(px(5.0))
+            .flex_row()
+            .items_center()
+            .hover(move |s| s.bg(move || theme().accent))
+            .disabled(move || !has_pid)
+            .disabled_style(|s| s.opacity(0.6))
+            .on_press(move || {
+                if let Some(port_pid) = port_at(row).and_then(|port| port.pid) {
+                    st.jump_to_process(port_pid);
+                }
+            })
+            .child(
+                text(cell.text.clone())
+                    .text_size(px(12.0))
+                    .text_color(move || {
+                        if has_pid {
+                            theme().primary
+                        } else {
+                            theme().muted_foreground
                         }
-                    })
-                    .child(
-                        text(move || {
-                            item.get()
-                                .pid
-                                .map(|pid| pid.to_string())
-                                .unwrap_or_else(|| "—".to_string())
-                        })
-                        .text_size(px(12.0))
-                        .text_color(move || {
-                            if item.get().pid.is_some() {
-                                theme().primary
-                            } else {
-                                theme().muted_foreground
-                            }
-                        }),
-                    ),
-            ),
-        )
-        .child(cell_text(
-            move || {
-                item.get()
-                    .process
-                    .clone()
-                    .unwrap_or_else(|| "—".to_string())
-            },
-            W_PROCESS,
-            true,
-        ))
-        .child(row_signal_button(
+                    }),
+            )
+            .into_element()
+    }));
+
+    let mut actions = dt_column(
+        "actions",
+        nsh_core::t!("system6_process_col_actions"),
+        COL_PORT_ACTIONS,
+    );
+    actions.selectable = Some(false);
+    actions.resizable = Some(false);
+    actions.movable = Some(false);
+    let st_conn = state.clone();
+    actions.render_cell = Some(Renderer::new(move |cell: &DataTableCell| {
+        let row = cell.row;
+        let st = st_conn.clone();
+        row_signal_button(
             nsh_core::t!("system6_process_action_connect"),
             false,
             || false,
             move || {
-                st_conn.open_connections(item.get().port);
+                if let Some(port) = port_at(row) {
+                    st.open_connections(port.port);
+                }
             },
-        ))
+        )
+        .into_element()
+    }));
+
+    vec![
+        proto,
+        dt_column(
+            "address",
+            nsh_core::t!("system6_process_col_address"),
+            COL_ADDRESS,
+        ),
+        dt_column("port", nsh_core::t!("system6_process_col_port"), COL_PORT),
+        state_col,
+        pid,
+        dt_column(
+            "process",
+            nsh_core::t!("system6_process_col_process"),
+            COL_PROCESS,
+        ),
+        actions,
+    ]
 }
 
 fn ports_panel(state: ProcessState) -> impl IntoElement {
-    let st_rows = state.clone();
     let st_refresh = state.clone();
     let st_clear = state.clone();
+    let st_table = state.clone();
+    let st_activate = state.clone();
+    let snapshot = state.port_snapshot;
     let ports = state.ports;
     let filter = state.port_filter;
     let error = state.port_error;
     let loaded = state.ports_loaded;
+    let columns = port_columns(state.clone());
 
     card()
         .child(ports_toolbar(state))
@@ -2137,70 +2348,51 @@ fn ports_panel(state: ProcessState) -> impl IntoElement {
                     Some(
                         button_secondary(
                             nsh_core::t!("system6_process_refresh_ports"),
-                            move || {
-                                st_refresh.load_ports(false);
-                            },
+                            move || st_refresh.load_ports(false),
                         )
                         .into_element(),
                     ),
                 )
                 .into_element();
             }
-            if loaded.get() && error.with(Option::is_none) {
+            if loaded.get()
+                && error.with(Option::is_none)
+                && snapshot.with(|snap| snap.rows.is_empty())
+            {
                 let query = filter.get();
-                let empty = ports.with(|list| filter_ports(list, &query).is_empty());
-                if empty {
-                    let st_clear = st_clear.clone();
-                    return crate::ui_layout::empty_state(
-                        SharedString::from(nsh_core::t!(
-                            "system6_process_empty_port_filtered_title"
-                        )),
-                        Some(nsh_core::t!(
-                            "system6_process_empty_port_filtered_desc",
-                            query = query.trim()
-                        )),
-                        Some(
-                            button_secondary(
-                                nsh_core::t!("system6_process_clear_filter"),
-                                move || {
-                                    st_clear.port_filter.set(String::new());
-                                },
-                            )
-                            .into_element(),
-                        ),
-                    )
-                    .into_element();
-                }
-            }
-            let st_rows = st_rows.clone();
-            scroll()
-                .horizontal()
-                .w_full()
-                .min_w(px(0.0))
-                .child(
-                    view()
-                        .w_full()
-                        .min_w(px(PORT_MIN_WIDTH))
-                        .flex_col()
-                        .child(port_table_header())
-                        .child(scroll().w_full().h(px(430.0)).child(
-                            view().w_full().flex_col().child(each(
-                                move || {
-                                    let query = filter.get();
-                                    ports.with(|list| filter_ports(list, &query))
-                                },
-                                |port: &Rc<PortInfo>| {
-                                    (
-                                        port.proto.clone(),
-                                        port.address.clone(),
-                                        port.port,
-                                        port.inode,
-                                    )
-                                },
-                                move |item, _index| port_row(st_rows.clone(), item),
-                            )),
-                        )),
+                return crate::ui_layout::empty_state(
+                    SharedString::from(nsh_core::t!("system6_process_empty_port_filtered_title")),
+                    Some(nsh_core::t!(
+                        "system6_process_empty_port_filtered_desc",
+                        query = query.trim()
+                    )),
+                    Some(
+                        button_secondary(nsh_core::t!("system6_process_clear_filter"), {
+                            let st = st_clear.clone();
+                            move || st.port_filter.set(String::new())
+                        })
+                        .into_element(),
+                    ),
                 )
+                .into_element();
+            }
+            data_table()
+                .w_full()
+                .h(px(TABLE_HEIGHT))
+                .row_height(px(TABLE_ROW_HEIGHT))
+                .header_height(px(TABLE_HEADER_HEIGHT))
+                .columns(columns.clone())
+                .data(move || snapshot.with(|snap| snap.data.clone()))
+                .row_selectable(true)
+                .column_selectable(false)
+                .row_header(false)
+                .styles(table_styles)
+                .accessibility_label(nsh_core::t!("system6_process_ports_table_label"))
+                .component_ref(&st_table.port_table_ref)
+                .on_row_activate({
+                    let st = st_activate.clone();
+                    move |row: &u32| st.activate_port_row(*row)
+                })
                 .into_element()
         }))
 }
@@ -3393,6 +3585,10 @@ pub fn process_page() -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem,
+        element::{JsEvent, Root},
+    };
 
     fn sample(
         pid: u32,
@@ -3554,5 +3750,240 @@ mod tests {
         assert_eq!(matched("NGINX"), vec![80], "进程名匹配不区分大小写");
         assert_eq!(matched("456"), vec![53], "PID 精确匹配");
         assert!(matched("9999").is_empty());
+    }
+
+    fn sample_metrics(pid: u32, cpu_pct: f64, mem_pct: f64, rss_bytes: u64) -> Rc<ProcessInfo> {
+        let mut info = Rc::try_unwrap(sample(
+            pid,
+            1,
+            &format!("proc-{pid}"),
+            "root",
+            "",
+            cpu_pct,
+            rss_bytes,
+        ))
+        .ok()
+        .unwrap();
+        info.mem_pct = mem_pct;
+        Rc::new(info)
+    }
+
+    fn with_identity(mut info: Rc<ProcessInfo>, start_ticks: u64, nice: i32) -> Rc<ProcessInfo> {
+        let value = Rc::make_mut(&mut info);
+        value.start_ticks = start_ticks;
+        value.nice = nice;
+        info
+    }
+
+    #[test]
+    fn process_snapshot_sorts_with_full_precision_and_shares_empty_state() {
+        crate::hub_ui::test_locale::run(|| {
+            let items = vec![
+                sample_metrics(10, 12.345, 3.5, 4096),
+                sample_metrics(20, 12.346, 2.0, 8192),
+                sample_metrics(30, 1.0, 9.0, 2048),
+            ];
+            let pids = |snapshot: &ProcessTableSnapshot| {
+                snapshot
+                    .rows
+                    .iter()
+                    .map(|row| row.info.pid)
+                    .collect::<Vec<_>>()
+            };
+            let cpu = ProcessTableSnapshot::from_items(&items, "", SortKey::Cpu);
+            assert_eq!(pids(&cpu), vec![20, 10, 30]);
+            assert_eq!(cpu.rows[0].info.cpu_pct, 12.346, "数值保持原精度");
+            assert_eq!(cpu.data.len(), 3);
+            assert_eq!(
+                pids(&ProcessTableSnapshot::from_items(
+                    &items,
+                    "",
+                    SortKey::Memory
+                )),
+                vec![30, 10, 20]
+            );
+            assert_eq!(
+                pids(&ProcessTableSnapshot::from_items(&items, "", SortKey::Rss)),
+                vec![20, 10, 30]
+            );
+            let filtered = ProcessTableSnapshot::from_items(&items, "proc-20", SortKey::Cpu);
+            assert_eq!(pids(&filtered), vec![20]);
+            assert_eq!(filtered.data.len(), 1);
+            let empty = ProcessTableSnapshot::from_items(&items, "missing", SortKey::Cpu);
+            assert!(empty.rows.is_empty());
+            assert_eq!(empty.data.len(), 0);
+        });
+    }
+
+    #[test]
+    fn sort_refresh_and_batch_follow_the_current_snapshot_identity() {
+        crate::hub_ui::test_locale::run(|| {
+            let state = ProcessState::new();
+            let old = with_identity(sample_metrics(10, 9.0, 1.0, 1024), 100, 0);
+            let other = with_identity(sample_metrics(20, 1.0, 9.0, 2048), 200, 0);
+            state.procs.set(vec![old.clone(), other.clone()]);
+            state.selected.set(vec![10]);
+            assert_eq!(
+                state.batch_targets(),
+                vec![json!({"pid": 10, "start_ticks": 100})]
+            );
+
+            // 模拟刷新与排序：PID 10 被新进程复用，start_ticks 与 nice 改变。
+            let reused = with_identity(sample_metrics(10, 20.0, 1.0, 1024), 999, 7);
+            state
+                .procs
+                .set(vec![other, reused, sample_metrics(30, 30.0, 0.5, 512)]);
+            state.sort.set(SortKey::Cpu);
+            assert_eq!(
+                state
+                    .process_snapshot
+                    .with_untracked(|snap| snap.rows[0].info.pid),
+                30
+            );
+            assert_eq!(
+                state.batch_targets(),
+                vec![json!({"pid": 10, "start_ticks": 999})],
+                "批量操作读取刷新后的 start_ticks，而非旧行缓存"
+            );
+
+            // 快速激活排序后第 1 行应解析到当前 PID，而非刷新前的旧身份。
+            state.activate_process_row(0);
+            assert_eq!(state.detail_pid.get_untracked(), Some(30));
+            state.activate_process_row(1);
+            assert_eq!(state.detail_pid.get_untracked(), Some(10));
+            assert_eq!(state.nice_input.get_untracked(), "7");
+        });
+    }
+
+    thread_local! {
+        /// 滚动前后 DataTable 自报的可见行范围。
+        static VISIBLE_ROWS: std::cell::RefCell<Option<[(u32, u32); 2]>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[component]
+    fn VirtualProcessTable() -> impl IntoElement {
+        let state = ProcessState::new();
+        let items = (0..500)
+            .map(|i| {
+                with_identity(
+                    sample_metrics(1000 + i, i as f64 / 10.0, 0.5, 1024 + i as u64 * 64),
+                    100 + i as u64,
+                    0,
+                )
+            })
+            .collect();
+        state.procs.set(items);
+        state.procs_loaded.set(true);
+        let probe_state = state.clone();
+        view()
+            .child(button_secondary("probe".to_string(), move || {
+                let api = probe_state
+                    .process_table_ref
+                    .api::<DataTableApi>()
+                    .expect("DataTable 应已挂载");
+                let before = api.visible_rows();
+                api.scroll_to_row(400, Some(false));
+                let after = api.visible_rows();
+                VISIBLE_ROWS.with(|slot| {
+                    *slot.borrow_mut() =
+                        Some([(before.start, before.end), (after.start, after.end)]);
+                });
+            }))
+            .child(processes_panel(state))
+    }
+
+    fn drain(core: &mut Core<ApproxTextEngine>) -> Vec<MountItem> {
+        let mut items = Vec::new();
+        let mut events = Vec::new();
+        // DataTable learns its viewport from layout events; deliver them
+        // between commits so its recycled row slots mount what is in view.
+        for _ in 0..12 {
+            if let Some(batch) = core.commit() {
+                items.extend(batch.items);
+            }
+            core.take_events(&mut events);
+            if events.is_empty() {
+                break;
+            }
+            for event in events.drain(..) {
+                match event {
+                    JsEvent::Event(id, kind, payload) => {
+                        core.component_event(id, kind, &payload);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => core.component_layout(host, id, &listener, frame),
+                    _ => {}
+                }
+            }
+        }
+        items
+    }
+
+    fn row_labels(items: &[MountItem]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } if text.text.starts_with("proc-") => {
+                    Some(text.text.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn process_table_mounts_only_nearby_rows_in_430pt_viewport() {
+        let size = Size::new(px(390.0), px(430.0));
+        let mut core = crate::hub_ui::test_locale::core(size);
+        core.set_content_culling(false);
+        core.mount_root(&Root::new::<VirtualProcessTable>(|| ()));
+        let mounted = drain(&mut core);
+        let initial = row_labels(&mounted);
+        assert!(!initial.is_empty(), "视口内应呈现进程行");
+        assert!(
+            initial.len() < 500 / 4,
+            "430pt 视口只应创建附近单元格，实际 {} 行",
+            initial.len()
+        );
+
+        let probe = mounted.iter().rev().find_map(|item| {
+            let MountItem::Text { id, text, .. } = item else {
+                return None;
+            };
+            if text.text != "probe" {
+                return None;
+            }
+            let mut node = *id;
+            while !core.listens(node, EventKind::Press) {
+                node = mounted.iter().rev().find_map(|m| match m {
+                    MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                    _ => None,
+                })?;
+            }
+            Some(node)
+        });
+        core.component_event(
+            probe.expect("DataTable API probe"),
+            EventKind::Press,
+            &EventPayload::None,
+        );
+        let [(before_start, before_end), (after_start, after_end)] =
+            VISIBLE_ROWS.with(|slot| slot.borrow().unwrap());
+        assert!(
+            before_end.saturating_sub(before_start) < 125,
+            "活跃行范围应远小于 500：{before_start}..{before_end}"
+        );
+        // The headless core has no engine to run the scroll action, so the
+        // jump itself is verified in the browser; here the request must be
+        // accepted and the mounted window must stay bounded.
+        assert!(
+            after_start <= 400 && before_end.saturating_sub(before_start) < 125,
+            "跳转请求不应扩大挂载窗口：{after_start}..{after_end}"
+        );
     }
 }

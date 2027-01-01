@@ -23,8 +23,8 @@ use crate::icons::Icon;
 use crate::monitor::fmt_bytes;
 use crate::ui::{
     ModalFrame, Tone, button_danger, button_danger_outline, button_primary_state, button_secondary,
-    button_secondary_state, card, filter_chip, icon_button, icon_button_danger, inline_alert,
-    label_button, modal, modal_frame, status_badge, text_field,
+    button_secondary_state, card, filter_chip, icon_button, inline_alert, label_button, modal,
+    modal_frame, status_badge, text_field,
 };
 use crate::ui_layout::text_tooltip;
 
@@ -115,20 +115,15 @@ pub(super) struct FilesState {
     pub(super) col_drag: Signal<u8>,
     pub(super) col_drag_x: Signal<f32>,
     pub(super) col_skip_sort: Signal<bool>,
-    pub(super) ctx_sub: Signal<bool>,
-    pub(super) tab_backs: Signal<Vec<Vec<String>>>,
-    pub(super) tab_forwards: Signal<Vec<Vec<String>>>,
     pub(super) folders: Signal<std::collections::HashMap<String, FolderPrefs>>,
     pub(super) resize_col: Signal<u8>,
     pub(super) resize_x: Signal<f32>,
     pub(super) resize_w: Signal<f32>,
-    pub(super) width: Signal<f32>,
     pub(super) preview_text: Signal<Option<String>>,
     pub(super) preview_path: Signal<String>,
     pub(super) preview_error: Signal<Option<String>>,
     pending_path: std::cell::RefCell<Option<String>>,
     panes: [Pane; 2],
-    split: Signal<usize>,
     pub(super) dual: Signal<bool>,
     pub(super) preview_pane: Signal<bool>,
     pub(super) sort_open: Signal<bool>,
@@ -138,13 +133,12 @@ pub(super) struct FilesState {
     pub(super) drop_target: Signal<Option<String>>,
     pub(super) hover_seq: Signal<u32>,
     pub(super) last_hover_seq: Signal<u32>,
-    pub(super) tabs: Signal<Vec<String>>,
+    tabs: Signal<Vec<panes::DirectoryTab>>,
     pub(super) tab: Signal<usize>,
     pub(super) quicklook: Signal<bool>,
     ql_path: Signal<String>,
     pub(super) ql_text: Signal<Option<String>>,
     pub(super) ql_error: Signal<Option<String>>,
-    pub(super) ctx: Signal<Option<Rc<panes::CtxMenu>>>,
     bookmarks: Signal<Vec<String>>,
     shelf: Signal<Vec<String>>,
     busy: Signal<bool>,
@@ -232,20 +226,15 @@ impl FilesState {
             col_drag: signal(0_u8),
             col_drag_x: signal(0.0_f32),
             col_skip_sort: signal(false),
-            ctx_sub: signal(false),
-            tab_backs: signal(vec![Vec::new()]),
-            tab_forwards: signal(vec![Vec::new()]),
             folders: folder_signal,
             resize_col: signal(0_u8),
             resize_x: signal(0.0_f32),
             resize_w: signal(0.0_f32),
-            width: signal(0.0_f32),
             preview_text: signal(None),
             preview_path: signal(String::new()),
             preview_error: signal(None),
             pending_path: Default::default(),
             panes,
-            split: signal(0),
             dual: signal(prefs.dual),
             preview_pane: signal(prefs.preview_pane),
             sort_open: signal(false),
@@ -255,13 +244,12 @@ impl FilesState {
             drop_target: signal(None),
             hover_seq: signal(0_u32),
             last_hover_seq: signal(0_u32),
-            tabs: signal(vec!["/".to_string()]),
+            tabs: signal(vec![panes::DirectoryTab::default()]),
             tab: signal(0),
             quicklook: signal(false),
             ql_path: signal(String::new()),
             ql_text: signal(None),
             ql_error: signal(None),
-            ctx: signal(None),
             bookmarks: signal(bookmarks),
             shelf: signal(Vec::new()),
             busy: signal(false),
@@ -311,8 +299,9 @@ impl FilesState {
     }
 
     fn refresh(&self) {
-        for p in self.panes {
-            p.load();
+        self.panes[0].load();
+        if self.dual.get_untracked() {
+            self.panes[1].load();
         }
     }
 
@@ -487,7 +476,9 @@ pub(super) fn files_page(
         state.analysis.set(false);
         let focus = state.focus.get_untracked();
         state.panes[focus].go(path);
-        state.panes[1 - focus].load();
+        if state.dual.get_untracked() {
+            state.panes[1 - focus].load();
+        }
     } else {
         state.refresh();
     }
@@ -504,7 +495,11 @@ pub(super) fn files_page(
     let ghost_show = ghost.clone();
     let kb = state.clone();
     let open_terminal: Rc<dyn Fn(String)> = Rc::new(open_terminal);
-    let open_for_manager = open_terminal.clone();
+    let menu_open = signal(false);
+    provide_context(panes::FileMenu {
+        open_terminal: open_terminal.clone(),
+        menu_open,
+    });
     let shortcuts = |key: &'static str, kb: Files, action: fn(&Files)| {
         on_key_with(
             key,
@@ -514,7 +509,7 @@ pub(super) fn files_page(
             },
             move |_| {
                 if kb.quicklook.get_untracked()
-                    || kb.ctx.with(Option::is_some)
+                    || menu_open.get_untracked()
                     || kb.analysis.get_untracked()
                     || kb.action.with_untracked(Option::is_some)
                     || kb.batch_rename.with_untracked(Option::is_some)
@@ -594,7 +589,7 @@ pub(super) fn files_page(
             move || busy.get() && action.with(Option::is_none),
             || crate::ui_layout::loading_state(nsh_core::t!("infra4_processing")),
         ))
-        .child(panes::manager(panes.clone(), open_for_manager.clone()))
+        .child(panes::manager(panes, open_terminal))
         .on_mouse_move(move |e: &MouseEvent| {
             let dragged = resize_move.col_drag.get_untracked();
             if dragged != 0 {
@@ -722,7 +717,6 @@ pub(super) fn files_page(
             },
         ))
         .child(panes::quicklook(state.clone()))
-        .child(panes::context_menu(state.clone(), open_terminal.clone()))
         .child(actions::dialogs(state.clone()))
         .child(batch::dialog(state.clone()))
         .child(search::overlay(state.clone()))

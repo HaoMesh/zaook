@@ -3,8 +3,12 @@
 
 use std::{rc::Rc, time::Duration};
 
-use nsh_base::{CommandEntry, CommandItem, ToastTransitionStatus, button, command, theme, toast};
+use nsh_base::{
+    Anchor, CommandEntry, CommandItem, ToastManager, ToastMotion, ToastOptions, ToastStackState,
+    ToastTransitionStatus, button, command, theme, toast, toast_stack,
+};
 use nsh_core::prelude::*;
+use nsh_core::time::{Instant, now};
 
 use crate::ui::{ModalFrame, Tone, button_secondary, modal_frame, status_badge, tone_fg};
 #[cfg(target_arch = "wasm32")]
@@ -46,20 +50,58 @@ pub(super) enum AuthSuccess {
     Logout,
 }
 
+const MAX_TOASTS: usize = 4;
+const TOAST_TIMEOUT_MS: u64 = 3200;
+const TOAST_TICK_MS: u64 = 50;
+
+#[derive(Clone)]
+struct ToastContent {
+    message: SharedString,
+    tone: Tone,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ShownToast {
+    id: u64,
+    message: SharedString,
+    tone: Tone,
+    status: ToastTransitionStatus,
+}
+
+fn toast_motion() -> ToastMotion {
+    ToastMotion {
+        collapsed_visible: MAX_TOASTS,
+        ..ToastMotion::sonner()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ToastState {
-    entries: Signal<Vec<(u64, SharedString, Tone)>>,
-    seq: Signal<u64>,
+    manager: Stored<ToastManager<u64, ToastContent>>,
+    shown: Signal<Vec<ShownToast>>,
+    next_id: Stored<u64>,
+    paused: Signal<bool>,
     pending_auth: Signal<Option<AuthSuccess>>,
 }
 
 impl ToastState {
     pub(super) fn new() -> Self {
         let state = Self {
-            entries: signal(Vec::new()),
-            seq: signal(0),
+            manager: stored(ToastManager::<u64, ToastContent>::new(toast_motion())),
+            shown: signal(Vec::new()),
+            next_id: stored(0_u64),
+            paused: signal(false),
             pending_auth: signal(None),
         };
+        // One interval owned by the App root: `set_interval` captures
+        // `Owner::current()` and its task is cancelled when that owner goes,
+        // so 0->1->0->1 transitions never create a second clock and unmount
+        // leaves none behind. The root `ToastManager` keeps toasts alive
+        // across `ToastStack` unmounts (auth changes), and `advance` is a
+        // no-op with an empty manager.
+        set_interval(Duration::from_millis(TOAST_TICK_MS), move || {
+            state.tick(now());
+        });
         provide_context(state);
         state
     }
@@ -78,24 +120,116 @@ impl ToastState {
     }
 
     pub(super) fn push(self, message: impl Into<SharedString>, tone: Tone) {
-        let id = self.seq.get_untracked().wrapping_add(1);
-        self.seq.set(id);
-        self.entries.update(|list| {
-            list.push((id, message.into(), tone));
-            while list.len() > 4 {
-                list.remove(0);
-            }
+        let id = self.next_id.with(|next| {
+            *next = (*next).wrapping_add(1);
+            *next
         });
-        set_timeout(Duration::from_millis(3200), move || {
-            self.entries
-                .update(|list| list.retain(|(item, _, _)| *item != id));
-        });
+        let content = ToastContent {
+            message: message.into(),
+            tone,
+        };
+        let at = now();
+        self.manager
+            .with(|manager| push_toast(manager, id, content, at));
+        self.sync();
+    }
+
+    /// Advances the root lifecycle clock to `at`, pausing present timeouts
+    /// while the hovered/expanded stack is active.
+    fn tick(self, at: Instant) -> bool {
+        let paused = self.paused.get_untracked();
+        let changed = self
+            .manager
+            .with(|manager| manager.advance(at, paused).changed);
+        if changed {
+            self.sync();
+        }
+        changed
+    }
+
+    /// Empties the root manager when the stack unmounts, so toasts from a
+    /// previous session neither expire invisibly nor reappear on re-auth.
+    fn reset(self) {
+        self.manager.replace(ToastManager::new(toast_motion()));
+        self.shown.try_set(Vec::new());
     }
 
     fn dismiss(self, id: u64) {
-        self.entries
-            .update(|list| list.retain(|(item, _, _)| *item != id));
+        if self.manager.with(|manager| manager.dismiss(&id, now())) {
+            self.sync();
+        }
     }
+
+    fn dismiss_newest(self) {
+        let newest = self.manager.with(|manager| {
+            manager
+                .iter()
+                .rev()
+                .find(|(_, _, status)| *status != ToastTransitionStatus::Ending)
+                .map(|(id, _, _)| *id)
+        });
+        if let Some(id) = newest {
+            self.dismiss(id);
+        }
+    }
+
+    fn sync(self) {
+        let shown = self
+            .manager
+            .with(|manager| visible_toasts(manager, MAX_TOASTS));
+        self.shown.set(shown);
+    }
+}
+
+/// Begins the exit transition of non-ending toasts that the next push would
+/// push out of the rendered window (`MAX_TOASTS - 1` newer existing toasts
+/// plus the incoming one), so overflow plays its exit motion.
+fn dismiss_overflow(manager: &mut ToastManager<u64, ToastContent>, at: Instant) {
+    let overflow = manager.len().saturating_sub(MAX_TOASTS - 1);
+    let ids = manager
+        .iter()
+        .enumerate()
+        .filter(|(index, (_, _, status))| {
+            *index < overflow && *status != ToastTransitionStatus::Ending
+        })
+        .map(|(_, (id, _, _))| *id)
+        .collect::<Vec<_>>();
+    for id in ids {
+        manager.dismiss(&id, at);
+    }
+}
+
+fn push_toast(
+    manager: &mut ToastManager<u64, ToastContent>,
+    id: u64,
+    content: ToastContent,
+    at: Instant,
+) {
+    dismiss_overflow(manager, at);
+    manager.push(
+        id,
+        content,
+        ToastOptions::timeout(Some(Duration::from_millis(TOAST_TIMEOUT_MS))),
+        at,
+    );
+}
+
+/// The newest `limit` mounted toasts, oldest first. Exiting toasts count
+/// toward the cap, so their exit transition stays rendered.
+fn visible_toasts(manager: &ToastManager<u64, ToastContent>, limit: usize) -> Vec<ShownToast> {
+    let mut shown = manager
+        .iter()
+        .rev()
+        .take(limit)
+        .map(|(id, content, status)| ShownToast {
+            id: *id,
+            message: content.message.clone(),
+            tone: content.tone,
+            status,
+        })
+        .collect::<Vec<_>>();
+    shown.reverse();
+    shown
 }
 
 /// 构建命令列表：所有已启用页面 + 常用全局动作。
@@ -124,7 +258,6 @@ pub(super) fn build_items(enabled: impl Fn(&str) -> bool, theme_label: String) -
                 nsh_core::t!("chrome6_command_keyword_appearance").into(),
                 nsh_core::t!("chrome6_command_keyword_theme").into(),
             ])
-            .shortcut("mod+shift+t")
             .group(nsh_core::t!("command_palette.group_actions")),
     );
     items.push(
@@ -339,79 +472,86 @@ pub(super) fn stack(state: ToastState) -> impl IntoElement {
     } else if state.take_auth(AuthSuccess::Onboarding) {
         state.push(nsh_core::t!("chrome5_onboarding_done"), Tone::Success);
     }
-
-    when(
-        move || !state.entries.with(|list| list.is_empty()),
-        move || {
-            nsh_core::prelude::overlay()
-                .anchor_point(move || point(window().width, window().height))
-                .placement(Placement::Top)
-                .align(Align::End)
-                .margin(px(20.0))
-                .child(
-                    view()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .w(move || px(320.0_f32.min((window().width.0 - 40.0).max(0.0))))
-                        .child(each(
-                            move || state.entries.get(),
-                            |(id, _, _)| *id,
-                            move |entry, _| {
-                                let (id, message, tone) = entry.get_untracked();
-                                toast()
-                                    .role(Some(if tone == Tone::Danger {
-                                        AccessibilityRole::Alert
-                                    } else {
-                                        AccessibilityRole::Status
-                                    }))
-                                    .accessibility_label(message.clone())
-                                    .transition_status(ToastTransitionStatus::Present)
-                                    .on_dismiss_request(move || state.dismiss(id))
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .px(px(12.0))
-                                            .py(px(10.0))
-                                            .rounded(px(10.0))
-                                            .bg(move || theme().card)
-                                            .border_1()
-                                            .border_color(move || theme().border)
-                                            .shadow_md()
-                                            .child(
-                                                text(message)
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || tone_fg(tone)),
-                                            )
-                                            .child(
-                                                button()
-                                                    .flex_none()
-                                                    .w(px(24.0))
-                                                    .h(px(24.0))
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .rounded(px(6.0))
-                                                    .hover(|s| s.bg(move || theme().accent))
-                                                    .accessibility_label(nsh_core::t!(
-                                                        "common.close"
-                                                    ))
-                                                    .tooltip(text_tooltip(nsh_core::t!(
-                                                        "common.close"
-                                                    )))
-                                                    .on_press(move || state.dismiss(id))
-                                                    .child(text("×").text_color(move || {
-                                                        theme().muted_foreground
-                                                    })),
-                                            ),
-                                    )
-                            },
-                        )),
-                )
-        },
-    )
+    let stack_state = ToastStackState::new();
+    // Mirror the stack's expansion into `paused`; the root clock reads it on
+    // each tick. On unmount, `clean_owner` disposes this effect before running
+    // cleanups, so the reset below cannot be overwritten by a stale read.
+    effect(move || {
+        state.paused.set(stack_state.is_expanded());
+    });
+    cleanup(move || {
+        state.paused.try_set(false);
+        state.reset();
+    });
+    nsh_core::prelude::overlay()
+        .anchor_point(move || point(window().width, window().height))
+        .placement(Placement::Top)
+        .align(Align::End)
+        .margin(px(20.0))
+        .child(
+            toast_stack()
+                .motion(toast_motion())
+                .placement(Anchor::BottomRight)
+                .state(stack_state)
+                .w(move || px(320.0_f32.min((window().width.0 - 40.0).max(0.0))))
+                .on_cancel(move || state.dismiss_newest())
+                .child(each(
+                    move || state.shown.get(),
+                    |entry| entry.id,
+                    move |item, _| {
+                        let entry = item.get_untracked();
+                        let id = entry.id;
+                        let tone = entry.tone;
+                        let message = entry.message;
+                        let label = message.clone();
+                        toast()
+                            .role(Some(if tone == Tone::Danger {
+                                AccessibilityRole::Alert
+                            } else {
+                                AccessibilityRole::Status
+                            }))
+                            .accessibility_label(move || Some(label.clone()))
+                            .transition_status(move || item.get().status)
+                            .on_dismiss_request(move || state.dismiss(id))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(move || theme().card)
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .shadow_md()
+                            .transition_all()
+                            .duration(200.0)
+                            .starting_class("opacity-0 translate-y-4")
+                            .ending_class("opacity-0 scale-95")
+                            .swiping_class("transition-none")
+                            .child(
+                                text(message)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(12.0))
+                                    .text_color(move || tone_fg(tone)),
+                            )
+                            .child(
+                                button()
+                                    .flex_none()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(move || theme().accent))
+                                    .accessibility_label(nsh_core::t!("common.close"))
+                                    .tooltip(text_tooltip(nsh_core::t!("common.close")))
+                                    .on_press(move || state.dismiss(id))
+                                    .child(text("×").text_color(move || theme().muted_foreground)),
+                            )
+                    },
+                )),
+        )
 }
 
 #[cfg(test)]
@@ -446,6 +586,145 @@ mod tests {
             let logs = build_items(|slug| slug == "logs", "Theme".to_string());
             assert!(logs.iter().any(|item| item.id.as_ref() == "page:logs"));
         });
+    }
+
+    fn toast_content(text: impl Into<SharedString>) -> ToastContent {
+        ToastContent {
+            message: text.into(),
+            tone: Tone::Info,
+        }
+    }
+
+    #[test]
+    fn toast_cap_includes_exiting_toasts_and_dismisses_overflow() {
+        let motion = toast_motion();
+        let start = Instant::now();
+        let mut manager = ToastManager::<u64, ToastContent>::new(motion);
+        for id in 1..=6 {
+            push_toast(
+                &mut manager,
+                id,
+                toast_content(id.to_string()),
+                start + Duration::from_millis(id * 10),
+            );
+            let shown = visible_toasts(&manager, MAX_TOASTS);
+            assert!(shown.len() <= MAX_TOASTS);
+        }
+        let ids = visible_toasts(&manager, MAX_TOASTS)
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![3, 4, 5, 6]);
+        // 1 and 2 were overflowed by pushes 5 and 6 and must be exiting.
+        assert_eq!(
+            manager
+                .iter()
+                .filter(|(id, _, status)| **id <= 2 && *status == ToastTransitionStatus::Ending)
+                .count(),
+            2
+        );
+
+        // An exiting toast inside the rendered window still counts toward 4.
+        let at = start + Duration::from_millis(70);
+        assert!(manager.dismiss(&5, at));
+        push_toast(
+            &mut manager,
+            7,
+            toast_content("7"),
+            at + Duration::from_millis(10),
+        );
+        let shown = visible_toasts(&manager, MAX_TOASTS);
+        assert_eq!(shown.len(), MAX_TOASTS);
+        assert_eq!(
+            shown.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![4, 5, 6, 7]
+        );
+        assert_eq!(shown[1].status, ToastTransitionStatus::Ending);
+        assert_eq!(
+            shown
+                .iter()
+                .filter(|t| t.status == ToastTransitionStatus::Ending)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn toast_advance_with_deterministic_instants_pauses_timeout() {
+        let motion = toast_motion();
+        let start = Instant::now();
+        let mut manager = ToastManager::<u64, ToastContent>::new(motion);
+        push_toast(&mut manager, 1, toast_content("one"), start);
+        assert_eq!(
+            visible_toasts(&manager, MAX_TOASTS)[0].status,
+            ToastTransitionStatus::Starting
+        );
+
+        let present_at = start + motion.duration;
+        assert!(manager.advance(present_at, false).changed);
+        assert_eq!(
+            visible_toasts(&manager, MAX_TOASTS)[0].status,
+            ToastTransitionStatus::Present
+        );
+
+        // Pausing freezes the present timeout even across a long tick.
+        let paused_at = present_at + Duration::from_secs(60);
+        assert!(!manager.advance(paused_at, true).changed);
+        assert_eq!(
+            visible_toasts(&manager, MAX_TOASTS)[0].status,
+            ToastTransitionStatus::Present
+        );
+
+        // Only unpaused time counts toward the timeout.
+        let ending_at = paused_at + Duration::from_millis(TOAST_TIMEOUT_MS);
+        let ending = manager.advance(ending_at, false);
+        assert_eq!(ending.ending, vec![1]);
+        assert_eq!(
+            visible_toasts(&manager, MAX_TOASTS)[0].status,
+            ToastTransitionStatus::Ending
+        );
+
+        let removed = manager.advance(ending_at + motion.exit_duration, false);
+        assert_eq!(removed.removed.len(), 1);
+        assert!(visible_toasts(&manager, MAX_TOASTS).is_empty());
+    }
+
+    fn toast_state_tick_syncs_and_honors_pause_body() {
+        let state = ToastState::new();
+        let motion = toast_motion();
+        let start = Instant::now();
+        state.manager.with(|manager| {
+            push_toast(manager, 1, toast_content("one"), start);
+        });
+        state.sync();
+        assert_eq!(state.shown.get_untracked().len(), 1);
+
+        let present_at = start + motion.duration;
+        assert!(state.tick(present_at));
+        assert_eq!(
+            state.shown.get_untracked()[0].status,
+            ToastTransitionStatus::Present
+        );
+
+        let paused_at = present_at + Duration::from_millis(TOAST_TIMEOUT_MS) * 2;
+        state.paused.set(true);
+        assert!(!state.tick(paused_at));
+        assert_eq!(
+            state.shown.get_untracked()[0].status,
+            ToastTransitionStatus::Present
+        );
+
+        state.paused.set(false);
+        assert!(state.tick(paused_at + Duration::from_millis(TOAST_TIMEOUT_MS)));
+        assert_eq!(
+            state.shown.get_untracked()[0].status,
+            ToastTransitionStatus::Ending
+        );
+    }
+
+    #[test]
+    fn toast_state_tick_syncs_and_honors_pause() {
+        crate::with_page_owner(toast_state_tick_syncs_and_honors_pause_body);
     }
 
     #[test]

@@ -5,19 +5,9 @@ use super::{CHROME_Z, Desktop, TOPBAR_HEIGHT, topbar};
 use crate::{
     icons::Icon,
     monitor::MonitorState,
-    ui::{Tone, icon_button, status_badge, tone_fg},
+    ui::{Tone, icon_button, status_badge},
     ui_layout::{action_group, error_state, loading_state, text_tooltip},
 };
-
-fn ratio_tone(ratio: f32) -> Tone {
-    if ratio >= 0.90 {
-        Tone::Danger
-    } else if ratio >= 0.75 {
-        Tone::Warning
-    } else {
-        Tone::Success
-    }
-}
 
 fn row(label: String, value: impl Fn() -> String + Copy + 'static) -> View {
     view()
@@ -52,21 +42,12 @@ fn usage(
         .w_full()
         .flex_col()
         .gap(px(5.0))
-        .child(row(label, value))
-        .child(
-            view()
-                .w_full()
-                .h(px(4.0))
-                .rounded_full()
-                .bg(move || theme().muted)
-                .child(
-                    view()
-                        .w(move || relative(ratio().clamp(0.0, 1.0)))
-                        .h_full()
-                        .rounded_full()
-                        .bg(move || tone_fg(ratio_tone(ratio()))),
-                ),
-        )
+        .child(row(label.clone(), value))
+        .child(crate::monitor::charts::meter(
+            label,
+            move || (ratio() * 100.0) as f64,
+            4.0,
+        ))
 }
 
 pub(super) fn widget(desk: Desktop, monitor: MonitorState) -> View {

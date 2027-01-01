@@ -11,6 +11,7 @@ use nsh_core::{prelude::*, t};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::agents_ui::chat_markdown;
 use crate::approvals_ui::{
     ApprovalAvailability, availability_message, detail_line, now_secs, parse_approval_params,
     pending_expiry, preview_block, render_approval_params, reviewable_write,
@@ -2538,6 +2539,8 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
         content = content.child(inline_alert(reason, move || tone));
     }
     if !run.output.is_empty() {
+        let output = SharedString::from(run.output.clone());
+        let markdown = computed(move || Some(output.clone()));
         content = content.child(
             view()
                 .w_full()
@@ -2547,7 +2550,7 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
                 .bg(|| theme().background)
                 .border_1()
                 .border_color(|| theme().border)
-                .child(pre_text(run.output.clone())),
+                .child(chat_markdown(markdown)),
         );
     } else if !run.active() {
         content = content.child(td_muted(t!("platform6_bot_run_row_9")));
@@ -4814,5 +4817,45 @@ mod tests {
         done.status = "succeeded".into();
         let targets = poll_targets(&[Rc::new(waiting), Rc::new(running), Rc::new(done)]);
         assert_eq!(targets, vec![3, 4]);
+    }
+
+    #[component]
+    fn BotRunMarkdownSurface() -> impl IntoElement {
+        let st = Console::new();
+        let mut run = sample_run();
+        run.status = "succeeded".into();
+        run.approval_id = None;
+        run.content = "**用户任务**".into();
+        run.output =
+            "**巡检完成**\n\n```sh\necho ok\n```\n\n![远端图](https://example.invalid/p.png)"
+                .into();
+        view().flex_1().child(run_row(st, computed(|| false), &run))
+    }
+
+    #[test]
+    fn bot_run_markdown_keeps_task_literal_and_blocks_remote_content() {
+        use nsh_core::{MountItem, Points, Size, element::Root};
+        let size = Size::new(Points(900.0), Points(700.0));
+        let mut core = crate::hub_ui::test_locale::core(size);
+        core.mount_root(&Root::new::<BotRunMarkdownSurface>(|| ()));
+        let items = core.commit().unwrap().items;
+        let all_text = items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(all_text.contains("**用户任务**"));
+        assert!(!all_text.contains("**巡检完成**"));
+        assert!(all_text.contains("巡检完成"));
+        assert!(all_text.contains("echo"));
+        assert!(all_text.contains("远端图"));
+        assert!(!all_text.contains("example.invalid/p.png"));
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, MountItem::Image { .. }))
+        );
     }
 }

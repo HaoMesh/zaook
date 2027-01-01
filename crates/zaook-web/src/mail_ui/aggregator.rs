@@ -2,7 +2,7 @@
 
 use std::{rc::Rc, time::Duration};
 
-use nsh_base::theme;
+use nsh_base::{ColumnVisibility, SplitColumnWidth, nav_page, nav_stack, split_view, theme};
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1425,22 +1425,11 @@ fn compose_button(state: AggState) -> nsh_base::ButtonElement {
     )
 }
 
-const MAIL_SPLIT_WIDTH: f32 = 760.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MailPanes {
-    Split,
-    List,
-    Reader,
-}
-
-fn mail_panes(width: f32, selected: bool) -> MailPanes {
-    if width >= MAIL_SPLIT_WIDTH {
-        MailPanes::Split
-    } else if selected {
-        MailPanes::Reader
+fn mail_visibility(compact: bool, selected: bool) -> ColumnVisibility {
+    if compact && selected {
+        ColumnVisibility::DetailOnly
     } else {
-        MailPanes::List
+        ColumnVisibility::All
     }
 }
 
@@ -1531,7 +1520,7 @@ fn toolbar_left(state: AggState, scope: AggScope) -> View {
 }
 
 fn mailbox_body(state: AggState, scope: AggScope) -> View {
-    let width = signal(0.0_f32);
+    let compact = computed(|| horizontal_size_class() == SizeClass::Compact);
     view()
         .w_full()
         .min_w(px(0.0))
@@ -1549,44 +1538,51 @@ fn mailbox_body(state: AggState, scope: AggScope) -> View {
                 .w_full()
                 .min_w(px(0.0))
                 .h(move || px((window().height.0 - 230.0).clamp(420.0, 760.0)))
-                .flex_row()
+                .flex_col()
                 .overflow_hidden()
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(move || theme().border)
                 .bg(move || theme().background)
-                .on_layout(move |bounds: &Bounds<Points>| {
-                    let next = bounds.size.width.0;
-                    if (width.get_untracked() >= MAIL_SPLIT_WIDTH) != (next >= MAIL_SPLIT_WIDTH) {
-                        width.set(next);
-                    }
-                })
-                .child(dynamic(move || {
-                    let w = width.get();
-                    let selected = w < MAIL_SPLIT_WIDTH && state.selected.with(Option::is_some);
-                    match mail_panes(w, selected) {
-                        MailPanes::Split => view()
-                            .w_full()
-                            .h_full()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .child(message_list(state, false))
-                            .child(reader(state)),
-                        MailPanes::List => message_list(state, true),
-                        MailPanes::Reader => {
-                            view()
-                                .w_full()
-                                .h_full()
-                                .min_w(px(0.0))
-                                .flex_col()
-                                .child(action_group().child(button_secondary(
-                                    t("mailagg_ui.back_to_list"),
-                                    move || state.selected.set(None),
-                                )))
-                                .child(reader(state))
-                        }
-                    }
-                })),
+                .child(
+                    split_view()
+                        .w_full()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .column_visibility(move || {
+                            Some(mail_visibility(
+                                compact.get(),
+                                state.selected.with(Option::is_some),
+                            ))
+                        })
+                        .on_column_visibility_change(move |next: &ColumnVisibility| {
+                            if compact.get_untracked() && *next != ColumnVisibility::DetailOnly {
+                                state.selected.set(None);
+                            }
+                        })
+                        .sidebar_width(
+                            SplitColumnWidth::new()
+                                .min(px(240.0))
+                                .ideal(px(340.0))
+                                .max(px(420.0)),
+                        )
+                        .sidebar(
+                            nav_stack().child(
+                                nav_page()
+                                    .key("mail-list")
+                                    .child(message_list(state, compact)),
+                            ),
+                        )
+                        .detail(
+                            nav_stack().child(
+                                nav_page()
+                                    .key("mail-reader")
+                                    .on_dismiss(move |_: &()| state.selected.set(None))
+                                    .child(reader(state, compact)),
+                            ),
+                        ),
+                ),
         )
 }
 
@@ -1627,16 +1623,13 @@ fn truncated_line(content: String, size: f32, weight: FontWeight, muted: bool) -
     )
 }
 
-fn message_list(state: AggState, compact: bool) -> View {
-    let pane = if compact {
-        view().w_full()
-    } else {
-        view().w(relative(0.4)).max_w(px(420.0)).border_r_1()
-    };
-    pane.min_w(px(0.0))
-        .flex_none()
+fn message_list(state: AggState, compact: Memo<bool>) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_1()
         .h_full()
-        .border_color(move || theme().border)
+        .min_h(px(0.0))
         .overflow_hidden()
         .flex_col()
         .child(
@@ -1654,6 +1647,7 @@ fn message_list(state: AggState, compact: bool) -> View {
                 .w_full()
                 .min_h(px(0.0))
                 .child(dynamic(move || {
+                    let compact = compact.get();
                     if state.loading.get() {
                         return loading_state(t("mailagg_ui.loading"));
                     }
@@ -1813,10 +1807,12 @@ fn message_list(state: AggState, compact: bool) -> View {
         )
 }
 
-fn reader(state: AggState) -> View {
+fn reader(state: AggState, compact: Memo<bool>) -> View {
     view()
+        .w_full()
         .flex_1()
         .min_w(px(0.0))
+        .min_h(px(0.0))
         .h_full()
         .flex_col()
         .overflow_hidden()
@@ -1900,6 +1896,14 @@ fn reader(state: AggState) -> View {
                             action_group()
                                 .w_full()
                                 .min_w(px(0.0))
+                                .child(when(
+                                    move || compact.get(),
+                                    move || {
+                                        button_secondary(t("mailagg_ui.back_to_list"), move || {
+                                            state.selected.set(None)
+                                        })
+                                    },
+                                ))
                                 .child(button_secondary_state(
                                     if seen {
                                         t("mailagg_ui.mark_unread")
@@ -2833,12 +2837,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn narrow_mailbox_switches_between_list_and_reader() {
-        assert_eq!(mail_panes(320.0, false), MailPanes::List);
-        assert_eq!(mail_panes(320.0, true), MailPanes::Reader);
-        assert_eq!(mail_panes(759.0, true), MailPanes::Reader);
-        assert_eq!(mail_panes(760.0, true), MailPanes::Split);
-        assert_eq!(mail_panes(1024.0, false), MailPanes::Split);
+    fn compact_mailbox_switches_between_list_and_reader() {
+        assert_eq!(mail_visibility(true, false), ColumnVisibility::All);
+        assert_eq!(mail_visibility(true, true), ColumnVisibility::DetailOnly);
+        assert_eq!(mail_visibility(false, false), ColumnVisibility::All);
+        assert_eq!(mail_visibility(false, true), ColumnVisibility::All);
     }
 
     #[test]

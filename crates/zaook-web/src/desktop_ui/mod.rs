@@ -1198,17 +1198,24 @@ mod tests {
     #[test]
     fn dragging_maximizing_and_minimizing_keep_the_same_window() {
         let (mut core, items) = signed_in_desktop();
-        let listener = |kind| {
-            items
-                .iter()
-                .find_map(|item| match item {
-                    MountItem::Create { id, .. } if core.listens(*id, kind) => Some(*id),
-                    _ => None,
-                })
-                .unwrap()
+        let minimize = button_id(&items, "desktop_ui.window_minimize");
+        let ancestor = |mut child, kind| {
+            while !core.listens(child, kind) {
+                child = items
+                    .iter()
+                    .rev()
+                    .find_map(|item| match item {
+                        MountItem::Insert {
+                            parent, child: id, ..
+                        } if *id == child => Some(*parent),
+                        _ => None,
+                    })
+                    .expect("window gesture handler above the minimize button");
+            }
+            child
         };
-        let root = listener(EventKind::MouseMove);
-        let frame = listener(EventKind::Touch);
+        let frame = ancestor(minimize, EventKind::Touch);
+        let root = ancestor(frame, EventKind::MouseMove);
         let title = items
             .iter()
             .find_map(|item| match item {
@@ -1250,7 +1257,6 @@ mod tests {
             core.measure(frame).unwrap().frame.size,
             Size::new(Points(1280.), Points(696.))
         );
-        let minimize = button_id(&items, "desktop_ui.window_minimize");
         core.component_event(minimize, EventKind::Press, &EventPayload::None);
         render(&mut core);
         let dock = items

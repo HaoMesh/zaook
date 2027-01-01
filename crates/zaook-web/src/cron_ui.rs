@@ -3,7 +3,9 @@
 
 use std::rc::Rc;
 
-use nsh_base::{SelectItem, button, editor, select, theme};
+use nsh_base::{
+    NumberInput, NumberInputApi, SelectItem, button, editor, number_input, select, switch, theme,
+};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -258,19 +260,32 @@ fn validation_message(data: &CronValidateData) -> Option<SharedString> {
     }
 }
 
+/// A whole, non-negative number in `u32` range; empty, fractional, negative
+/// and non-finite drafts are rejected rather than folded into zero.
+fn whole_u32(value: Option<f64>) -> Option<u32> {
+    let n = value?;
+    (n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u32::MAX as f64).then_some(n as u32)
+}
+
+fn timeout_value(form: &FormState) -> Option<u32> {
+    whole_u32(form.timeout_secs.get_untracked()).filter(|n| *n <= 1800)
+}
+
+fn backup_keep_value(form: &FormState) -> Option<u32> {
+    whole_u32(form.backup_keep.get_untracked()).filter(|n| *n <= 1000)
+}
+
 fn form_error(form: &FormState) -> Option<String> {
     let name = form.name.get_untracked();
     let schedule = form.schedule.get_untracked();
     let kind = form.kind.get_untracked();
-    let timeout = form.timeout_secs.get_untracked();
     if name.trim().is_empty() {
         return Some(nsh_core::t!("cron.err_name").to_string());
     }
     if schedule.trim().is_empty() {
         return Some(nsh_core::t!("cron.err_schedule").to_string());
     }
-    let timeout = timeout.trim().parse::<u32>().unwrap_or(0);
-    if timeout > 1800 {
+    if timeout_value(form).is_none() {
         return Some(nsh_core::t!("cron.err_timeout").to_string());
     }
     match kind.as_str() {
@@ -287,10 +302,7 @@ fn form_error(form: &FormState) -> Option<String> {
             if bk != "system" && form.backup_target_id.get_untracked().trim().is_empty() {
                 return Some(nsh_core::t!("cron.err_backup_target").to_string());
             }
-            if !matches!(
-                form.backup_keep.get_untracked().trim().parse::<u32>(),
-                Ok(0..=1000)
-            ) {
+            if backup_keep_value(form).is_none() {
                 return Some(nsh_core::t!("cron.err_backup_keep").to_string());
             }
         }
@@ -298,6 +310,38 @@ fn form_error(form: &FormState) -> Option<String> {
         _ => return Some(nsh_core::t!("cron.err_kind").to_string()),
     }
     None
+}
+
+/// Moves the keyboard focus to the first control that rejected the submit.
+fn focus_first_error(form: &FormState) {
+    if form.name.get_untracked().trim().is_empty() {
+        form.name_ref.focus();
+    } else if form.schedule.get_untracked().trim().is_empty() {
+        form.schedule_ref.focus();
+    } else if timeout_value(form).is_none() {
+        if let Some(api) = form.timeout_ref.api::<NumberInputApi>() {
+            api.focus();
+        }
+    } else {
+        match form.kind.get_untracked().as_str() {
+            "shell" => {
+                if form.command.get_untracked().trim().is_empty() {
+                    form.command_ref.focus();
+                }
+            }
+            "backup" => {
+                let bk = form.backup_kind.get_untracked();
+                if bk != "system" && form.backup_target_id.get_untracked().trim().is_empty() {
+                    form.backup_target_ref.focus();
+                } else if backup_keep_value(form).is_none()
+                    && let Some(api) = form.backup_keep_ref.api::<NumberInputApi>()
+                {
+                    api.focus();
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -311,15 +355,21 @@ pub struct FormState {
     pub name: Signal<String>,
     pub schedule: Signal<String>,
     pub enabled: Signal<bool>,
-    pub timeout_secs: Signal<String>,
+    pub timeout_secs: Signal<Option<f64>>,
     pub command: Signal<String>,
     pub workdir: Signal<String>,
     pub backup_kind: Signal<String>,
     pub backup_target_id: Signal<String>,
-    pub backup_keep: Signal<String>,
+    pub backup_keep: Signal<Option<f64>>,
     pub cert_name: Signal<String>,
     pub error: Signal<Option<SharedString>>,
     pub busy: Signal<bool>,
+    pub name_ref: ElementRef,
+    pub schedule_ref: ElementRef,
+    pub command_ref: ElementRef,
+    pub backup_target_ref: ElementRef,
+    pub timeout_ref: ComponentRef<NumberInput>,
+    pub backup_keep_ref: ComponentRef<NumberInput>,
 }
 
 impl FormState {
@@ -337,10 +387,7 @@ impl FormState {
                     .unwrap_or_else(|| "0 2 * * *".into()),
             ),
             enabled: signal(job.map(|j| j.enabled).unwrap_or(true)),
-            timeout_secs: signal(
-                job.map(|j| j.timeout_secs.to_string())
-                    .unwrap_or_else(|| "300".into()),
-            ),
+            timeout_secs: signal(Some(job.map(|j| j.timeout_secs as f64).unwrap_or(300.0))),
             command: signal(params.command),
             workdir: signal(params.workdir),
             backup_kind: signal(if params.backup_kind.is_empty() {
@@ -349,10 +396,16 @@ impl FormState {
                 params.backup_kind
             }),
             backup_target_id: signal(params.backup_target_id),
-            backup_keep: signal(params.backup_keep.to_string()),
+            backup_keep: signal(Some(params.backup_keep as f64)),
             cert_name: signal(params.cert_name),
             error: signal(None),
             busy: signal(false),
+            name_ref: element_ref(),
+            schedule_ref: element_ref(),
+            command_ref: element_ref(),
+            backup_target_ref: element_ref(),
+            timeout_ref: component_ref::<NumberInput>(),
+            backup_keep_ref: component_ref::<NumberInput>(),
         }
     }
 
@@ -363,13 +416,13 @@ impl FormState {
             "kind": kind,
             "schedule": self.schedule.get_untracked().trim(),
             "enabled": self.enabled.get_untracked(),
-            "timeout_secs": self.timeout_secs.get_untracked().trim().parse::<u32>().unwrap_or(0),
+            "timeout_secs": timeout_value(self).unwrap_or(0),
             "params": {
                 "command": if kind == "shell" { self.command.get_untracked().trim().to_string() } else { String::new() },
                 "workdir": if kind == "shell" { self.workdir.get_untracked().trim().to_string() } else { String::new() },
                 "backup_kind": if kind == "backup" { self.backup_kind.get_untracked() } else { String::new() },
                 "backup_target_id": if kind == "backup" { self.backup_target_id.get_untracked().trim().to_string() } else { String::new() },
-                "backup_keep": if kind == "backup" { self.backup_keep.get_untracked().trim().parse::<u32>().unwrap_or(0) } else { 0 },
+                "backup_keep": if kind == "backup" { backup_keep_value(self).unwrap_or(0) } else { 0 },
                 "cert_name": if kind == "ssl_renew" { self.cert_name.get_untracked().trim().to_string() } else { String::new() }
             }
         })
@@ -633,6 +686,7 @@ async fn save_form(st: CronState, form: FormState) {
     }
     if let Some(message) = form_error(&form) {
         form.error.set(Some(SharedString::from(message)));
+        focus_first_error(&form);
         return;
     }
     form.busy.set(true);
@@ -1156,6 +1210,61 @@ fn actions() -> View {
     view().flex_row().flex_wrap().items_center().gap(px(6.0))
 }
 
+fn enabled_switch(
+    enabled: Signal<bool>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    let label = nsh_core::t!("cron.field_enabled").to_string();
+    switch()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .checked(move || enabled.get())
+        .disabled(disabled)
+        .accessibility_label(label.clone())
+        .track_class("w-10 h-6 rounded-full bg-input checked:bg-primary transition-colors")
+        .thumb_class(
+            "w-5 h-5 rounded-full bg-background checked:translate-x-4 transition-transform",
+        )
+        .on_change(move |checked: &bool| enabled.set(*checked))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .text_color(move || theme().foreground),
+        )
+}
+
+/// Native numeric field with a 1-unit step; range limits stay in app
+/// validation so an out-of-range draft is reported instead of clamped.
+fn number_field(
+    label: String,
+    value: Signal<Option<f64>>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    control: ComponentRef<NumberInput>,
+    hint: Option<String>,
+) -> View {
+    field_group(
+        label.clone(),
+        number_input()
+            .w_full()
+            .h(px(32.0))
+            .app_class("flex-row items-center rounded-md border border-input bg-background disabled:opacity-50")
+            .input_class("flex-1 text-center text-foreground text-sm")
+            .input_style(|s| s.h(px(30.0)))
+            .accessibility_label(label)
+            .component_ref(&control)
+            .step(1.0)
+            .decrement_button(td("−"))
+            .increment_button(td("+"))
+            .decrement_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+            .increment_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+            .disabled(disabled)
+            .value(move || value.get())
+            .on_change(move |v: &Option<f64>| value.set(*v)),
+        hint,
+    )
+}
+
 pub fn cron_page(state: CronState) -> impl IntoElement {
     if !state.loaded.get_untracked() && !state.loading.get_untracked() {
         crate::spawn_root(state.owner, load_cron(state.clone()));
@@ -1431,43 +1540,33 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
                         form.name.set(v);
                     },
                 )
+                .element_ref(&form.name_ref)
                 .on_submit(move |_: &str| {
                     crate::spawn_root(st_enter.owner, save_form(st_enter.clone(), form));
                 }),
                 None,
             ))),
         )
-        .child(form_grid().child(form_cell(field_group(
-            nsh_core::t!("cron.field_schedule").to_string(),
-            text_field(
-                nsh_core::t!("cron.field_schedule").to_string(),
-                form.schedule,
-                move |v| form.schedule.set(v),
-            ),
-            Some(nsh_core::t!("cron.hint_schedule").to_string()),
-        ))))
         .child(
-            view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(12.0))
-                .child(filter_chip(
-                    nsh_core::t!("cron.field_enabled").to_string(),
-                    move || form.enabled.get(),
-                    move || {
-                        let cur = form.enabled.get_untracked();
-                        form.enabled.set(!cur);
-                    },
-                ))
-                .child(view().w(px(150.0)).child(field_group(
+            form_grid().child(form_cell(field_group(
+                nsh_core::t!("cron.field_schedule").to_string(),
+                text_field(
+                    nsh_core::t!("cron.field_schedule").to_string(),
+                    form.schedule,
+                    move |v| form.schedule.set(v),
+                )
+                .element_ref(&form.schedule_ref),
+                Some(nsh_core::t!("cron.hint_schedule").to_string()),
+            ))),
+        )
+        .child(
+            form_grid()
+                .child(form_cell(enabled_switch(form.enabled, busy)))
+                .child(form_cell(number_field(
                     nsh_core::t!("cron.field_timeout").to_string(),
-                    text_field(
-                        nsh_core::t!("cron.field_timeout").to_string(),
-                        form.timeout_secs,
-                        move |v| form.timeout_secs.set(v),
-                    ),
+                    form.timeout_secs,
+                    busy,
+                    form.timeout_ref,
                     None,
                 ))),
         )
@@ -1483,7 +1582,8 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
                             nsh_core::t!("cron.field_command").to_string(),
                             form.command,
                             move |v| form.command.set(v),
-                        ),
+                        )
+                        .element_ref(&form.command_ref),
                         Some(nsh_core::t!("cron.hint_command").to_string()),
                     ))
                     .child(field_group(
@@ -1537,7 +1637,8 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
                                         nsh_core::t!("cron.backup_target_placeholder").to_string(),
                                         form.backup_target_id,
                                         move |v| form.backup_target_id.set(v),
-                                    ),
+                                    )
+                                    .element_ref(&form.backup_target_ref),
                                     Some(nsh_core::t!("cron.hint_backup_target").to_string()),
                                 )
                                 .into_element(),
@@ -1554,11 +1655,11 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
                             .into_element(),
                         )
                     }))
-                    .child(field_group(
+                    .child(number_field(
                         nsh_core::t!("cron.field_backup_keep").to_string(),
-                        text_field("0".to_string(), form.backup_keep, move |v| {
-                            form.backup_keep.set(v)
-                        }),
+                        form.backup_keep,
+                        busy,
+                        form.backup_keep_ref,
                         Some(nsh_core::t!("cron.hint_backup_keep").to_string()),
                     ))
                     .into_element(),
@@ -2030,6 +2131,17 @@ mod tests {
         let changes = core.commit().unwrap().items;
         assert!(has(&changes, "cron.dialog_new"));
         assert!(has(&changes, "cron.field_kind"));
+        assert!(has(&changes, "cron.field_enabled"));
+        assert!(has(&changes, "cron.field_timeout"));
+        assert!(changes.iter().any(|item| matches!(
+            item,
+            MountItem::InputValue { text, .. } if text == "300"
+        )));
+        assert!(changes.iter().any(|item| matches!(
+            item,
+            MountItem::ViewProps { props, .. }
+                if props.accessibility.role == nsh_core::AccessibilityRole::Switch
+        )));
     }
 
     #[test]
@@ -2094,19 +2206,280 @@ mod tests {
                 ..Default::default()
             };
             let form = FormState::new(Some(42), Some(&job));
+            assert_eq!(form.backup_keep.get_untracked(), Some(7.0));
             assert_eq!(form.payload()["params"]["backup_keep"], 7);
-            for bad in ["", "-1", "1001", "3.4"] {
-                form.backup_keep.set(bad.into());
-                assert!(form_error(&form).is_some(), "{bad}");
+            let keep_error = nsh_core::t!("cron.err_backup_keep").to_string();
+            for bad in [None, Some(-1.0), Some(1001.0), Some(3.4)] {
+                form.backup_keep.set(bad);
+                assert_eq!(
+                    form_error(&form).as_deref(),
+                    Some(keep_error.as_str()),
+                    "{bad:?}"
+                );
             }
             for keep in [0, 1, 1000] {
-                form.backup_keep.set(keep.to_string());
+                form.backup_keep.set(Some(keep as f64));
                 assert_eq!(form_error(&form), None);
                 assert_eq!(form.payload()["params"]["backup_keep"], keep);
             }
             form.kind.set("shell".into());
             assert_eq!(form.payload()["params"]["backup_keep"], 0);
         });
+    }
+
+    #[test]
+    fn timeout_drafts_validate_integers_and_preserve_explicit_zero() {
+        crate::with_page_owner(|| {
+            let fresh = FormState::new(None, None);
+            assert_eq!(fresh.timeout_secs.get_untracked(), Some(300.0));
+            assert_eq!(fresh.payload()["timeout_secs"], 300);
+            // Required fields come before timeout in form validation.
+            fresh.name.set("daily".into());
+            fresh.schedule.set("0 3 * * *".into());
+            fresh.command.set("echo ok".into());
+            assert_eq!(form_error(&fresh), None);
+
+            let legacy = ManagedJob {
+                kind: "shell".into(),
+                name: "legacy".into(),
+                schedule: "0 3 * * *".into(),
+                params: JobParams {
+                    command: "echo ok".into(),
+                    ..Default::default()
+                },
+                timeout_secs: 0,
+                ..Default::default()
+            };
+            let form = FormState::new(Some(7), Some(&legacy));
+            assert_eq!(form.timeout_secs.get_untracked(), Some(0.0));
+            assert_eq!(form_error(&form), None);
+            assert_eq!(form.payload()["timeout_secs"], 0);
+
+            let timeout_error = nsh_core::t!("cron.err_timeout").to_string();
+            for valid in [0, 1, 300, 1800] {
+                form.timeout_secs.set(Some(valid as f64));
+                assert_eq!(form_error(&form), None, "{valid}");
+                assert_eq!(form.payload()["timeout_secs"], valid);
+            }
+            for bad in [None, Some(-1.0), Some(1800.5), Some(1801.0), Some(f64::NAN)] {
+                form.timeout_secs.set(bad);
+                assert_eq!(
+                    form_error(&form).as_deref(),
+                    Some(timeout_error.as_str()),
+                    "{bad:?}"
+                );
+                assert_eq!(timeout_value(&form), None);
+            }
+            // Backup keep has its own error and its own upper bound.
+            form.kind.set("backup".into());
+            form.timeout_secs.set(Some(300.0));
+            form.backup_keep.set(Some(1001.0));
+            assert_eq!(
+                form_error(&form).as_deref(),
+                Some(nsh_core::t!("cron.err_backup_keep").to_string().as_str())
+            );
+            form.backup_keep.set(Some(0.0));
+            assert_eq!(form_error(&form), None);
+            assert_eq!(form.payload()["params"]["backup_keep"], 0);
+        });
+    }
+
+    #[component]
+    fn CronFormSurface() -> impl IntoElement {
+        let state = CronState::new();
+        let form = FormState::new(None, None);
+        state.dialog.set(Some(CronDialog::Form(form)));
+        view()
+            .child(button_secondary("clear-error".to_string(), move || {
+                form.error.set(None)
+            }))
+            .child(cron_overlays(state))
+            .flex_1()
+            .w_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+    }
+
+    #[test]
+    fn form_dialog_toggles_switch_and_shares_validation_between_enter_and_save() {
+        use nsh_core::{
+            ApproxTextEngine, Core, EventKind, EventPayload, MountItem,
+            element::{Environment, Root},
+            geometry::{Points, Size},
+            platform::Os,
+        };
+        let size = Size::new(Points(390.0), Points(844.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Web,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<CronFormSurface>(|| ()));
+        let init = core.commit().unwrap().items;
+        let has = |items: &[MountItem], key: &str| {
+            items.iter().any(|item| {
+                matches!(
+                    item,
+                    MountItem::Text { text, .. } if text.text.contains(key)
+                )
+            })
+        };
+        let switch_node = init
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.role == nsh_core::AccessibilityRole::Switch =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("native enabled switch");
+        let checked = |items: &[MountItem]| {
+            items.iter().rev().find_map(|item| match item {
+                MountItem::ViewProps { id, props } if *id == switch_node => {
+                    props.accessibility.state.checked
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(checked(&init), Some(nsh_core::Checked::True));
+        // Space fires the switch's press action; the state is readable back.
+        core.component_event(switch_node, EventKind::Press, &EventPayload::None);
+        let toggled = core.commit().unwrap().items;
+        assert_eq!(checked(&toggled), Some(nsh_core::Checked::False));
+        core.component_event(switch_node, EventKind::Press, &EventPayload::None);
+        core.commit();
+
+        let timeout_input = init
+            .iter()
+            .find_map(|item| match item {
+                MountItem::InputValue { id, text, .. } if text == "300" => Some(*id),
+                _ => None,
+            })
+            .expect("timeout number input");
+        let name_input = init
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Events { id, events }
+                    if events.contains(EventKind::SubmitEditing) && *id != timeout_input =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("name input submits the form");
+        let save_button = init.iter().rev().find_map(|item| {
+            let MountItem::Text { id, text, .. } = item else {
+                return None;
+            };
+            if !text.text.ends_with("cron.form_save") {
+                return None;
+            }
+            let mut node = *id;
+            while !core.listens(node, EventKind::Press) {
+                node = init.iter().rev().find_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                    _ => None,
+                })?;
+            }
+            Some(node)
+        });
+        let save_button = save_button.expect("save button");
+        // Find the editable input carrying the field's caption in its accessibility label.
+        let parent_of: std::collections::HashMap<nsh_core::NodeId, nsh_core::NodeId> = init
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Insert { parent, child, .. } => Some((*child, *parent)),
+                _ => None,
+            })
+            .collect();
+        let input_in_group = |items: &[MountItem], label: &str| -> Option<nsh_core::NodeId> {
+            let caption = items.iter().find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text.ends_with(label) => Some(*id),
+                _ => None,
+            })?;
+            let mut group = *parent_of.get(&caption)?;
+            // Walk up two levels to cover label wrapper + field_group.
+            for _ in 0..2 {
+                if let Some(parent) = parent_of.get(&group) {
+                    group = *parent;
+                }
+            }
+            items.iter().find_map(|item| match item {
+                MountItem::Events { id, events } if events.contains(EventKind::ChangeText) => {
+                    let mut node = *id;
+                    for _ in 0..6 {
+                        if node == group {
+                            return Some(*id);
+                        }
+                        node = *parent_of.get(&node)?;
+                    }
+                    None
+                }
+                _ => None,
+            })
+        };
+        let command_input = input_in_group(&init, "cron.field_command").expect("command input");
+        let edit_count = std::cell::Cell::new(0u32);
+        let edit = |core: &mut Core<ApproxTextEngine>, node: nsh_core::NodeId, text: &str| {
+            let count = edit_count.get() + 1;
+            edit_count.set(count);
+            core.component_event(
+                node,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: text.into(),
+                    count,
+                },
+            );
+        };
+        // Fill the required fields so only the timeout draft can fail validation.
+        edit(&mut core, name_input, "nightly");
+        edit(&mut core, command_input, "echo ok");
+        core.commit();
+
+        for bad in ["1801"] {
+            edit(&mut core, timeout_input, bad);
+            core.component_event(
+                name_input,
+                EventKind::SubmitEditing,
+                &EventPayload::Text {
+                    text: String::new(),
+                    count: edit_count.get(),
+                },
+            );
+            core.run_component_tasks();
+            let enter = core.commit().unwrap().items;
+            assert!(has(&enter, "cron.err_timeout"), "Enter rejected {bad:?}");
+            let clear = init.iter().rev().find_map(|item| {
+                let MountItem::Text { id, text, .. } = item else {
+                    return None;
+                };
+                if text.text != "clear-error" {
+                    return None;
+                }
+                let mut node = *id;
+                while !core.listens(node, EventKind::Press) {
+                    node = init.iter().rev().find_map(|m| match m {
+                        MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
+                        _ => None,
+                    })?;
+                }
+                Some(node)
+            });
+            core.component_event(
+                clear.expect("clear error control"),
+                EventKind::Press,
+                &EventPayload::None,
+            );
+            core.commit();
+            core.component_event(save_button, EventKind::Press, &EventPayload::None);
+            core.run_component_tasks();
+            let button = core.commit().unwrap().items;
+            assert!(has(&button, "cron.err_timeout"), "Save rejected {bad:?}");
+        }
     }
 
     #[test]

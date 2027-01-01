@@ -30,6 +30,28 @@ fn take_page_heading() -> Option<(String, String)> {
     PAGE_HEADING.with(|slot| slot.borrow_mut().take())
 }
 
+/// Supplement a visible value without putting essential actions behind a pointer.
+pub(crate) fn info_hover(trigger: impl IntoElement, body: impl IntoElement) -> impl IntoElement {
+    nsh_base::hover_card()
+        .open_delay(0.0)
+        .close_delay(0.0)
+        .margin(px(10.0))
+        .offset(px(4.0))
+        .trigger(trigger)
+        .child(
+            view()
+                .w(move || px((window().width.0 - 24.0).clamp(0.0, 288.0)))
+                .min_w(px(0.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .shadow_lg()
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .child(body),
+        )
+}
+
 /// 长名称 / 长路径的悬停提示气泡：截断文本仍可查看完整标题。
 pub fn text_tooltip(label: impl IntoReactive<SharedString> + 'static) -> TooltipElement {
     tooltip().child(

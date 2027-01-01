@@ -1,5 +1,6 @@
 use super::*;
 use crate::icons::{FileKind, Icon, file_icon, file_kind, ui_icon};
+use nsh_base::{ContextMenuEvents, context_menu, menu_item, menu_separator, pagination, submenu};
 
 const PAGE_SIZE: usize = 80;
 const PREVIEW_MONO: &str = "Consolas, 'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, 'Liberation Mono', 'Courier New', monospace";
@@ -31,11 +32,10 @@ pub(crate) struct DragInfo {
     pub confirm: bool,
 }
 
-#[derive(PartialEq)]
-pub(crate) struct CtxMenu {
-    pub x: f32,
-    pub y: f32,
-    pub entry: Rc<Entry>,
+#[derive(Clone)]
+pub(super) struct FileMenu {
+    pub open_terminal: Rc<dyn Fn(String)>,
+    pub menu_open: Signal<bool>,
 }
 
 #[derive(Deserialize)]
@@ -48,7 +48,7 @@ struct Listing {
 #[derive(Clone, PartialEq)]
 struct Query {
     path: String,
-    page: usize,
+    page: u32,
     sort: &'static str,
     descending: bool,
     q: String,
@@ -79,6 +79,9 @@ pub(super) struct Pane {
     w_mtime: Signal<f32>,
     w_type: Signal<f32>,
     w_size: Signal<f32>,
+    /// Live width of this pane, used to project detail columns responsively
+    /// without touching saved column preferences.
+    width: Signal<f32>,
     id: usize,
     query: Signal<Query>,
     search: Signal<String>,
@@ -118,6 +121,7 @@ impl Pane {
             w_mtime,
             w_type,
             w_size,
+            width: signal(1000.0),
             id,
             query: signal(Query {
                 path: path.into(),
@@ -148,8 +152,8 @@ impl Pane {
         self.query.with(|q| q.path.clone())
     }
 
-    fn pages(self) -> usize {
-        self.total.get().div_ceil(PAGE_SIZE).max(1)
+    fn pages(self) -> u32 {
+        u32::try_from(self.total.get().div_ceil(PAGE_SIZE).max(1)).unwrap_or(u32::MAX)
     }
 
     pub fn load(self) {
@@ -394,15 +398,12 @@ impl Pane {
         }
     }
 
-    fn page(self, forward: bool) {
+    fn go_page(self, page: u32) {
         self.focus.set(self.id);
-        self.query.update(|q| {
-            if forward {
-                q.page += 1;
-            } else {
-                q.page -= 1;
-            }
-        });
+        if page == 0 || page > self.pages() || self.query.with_untracked(|q| q.page == page) {
+            return;
+        }
+        self.query.update(|q| q.page = page);
         self.load();
     }
 
@@ -501,311 +502,7 @@ pub(super) fn local_time(ms: i64) -> String {
     time
 }
 
-fn shortcut_icon(kind: u8, path: &str) -> Icon {
-    match kind {
-        0 => match path {
-            "/" => Icon::HardDrive,
-            "/home" => Icon::Home,
-            _ => Icon::Folder,
-        },
-        1 => Icon::Bookmark,
-        _ => Icon::Clock,
-    }
-}
-
-fn shortcuts(state: Files, items: impl IntoReactive<Vec<String>>, kind: u8) -> AnyElement {
-    each(
-        items,
-        |path: &String| path.clone(),
-        move |item, _| {
-            let press_st = state.clone();
-            let hover_st = state.clone();
-            let hl_state = state.clone();
-            let hovered = move || {
-                let path = item.get();
-                hl_state
-                    .drop_target
-                    .with(|t| t.as_deref() == Some(path.as_str()))
-            };
-            button()
-                .w_full()
-                .h(px(30.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .bg(move || {
-                    if hovered() {
-                        theme().primary.opacity(0.14)
-                    } else {
-                        theme().background.opacity(0.0)
-                    }
-                })
-                .hover(|s| s.bg(move || theme().accent))
-                .on_mouse_move(move |e: &MouseEvent| {
-                    let path = item.get_untracked();
-                    hover_target(
-                        &hover_st,
-                        &path,
-                        true,
-                        e.page_position.x.0,
-                        e.page_position.y.0,
-                    );
-                })
-                .on_press(move || {
-                    press_st.analysis.set(false);
-                    press_st.current().go(item.get_untracked());
-                })
-                .child(
-                    ui_icon(shortcut_icon(kind, &item.get_untracked()), 15.0).text_color(
-                        move || match kind {
-                            0 => theme()
-                                .color("folder")
-                                .unwrap_or_else(|| theme().muted_foreground),
-                            _ => theme().muted_foreground,
-                        },
-                    ),
-                )
-                .child(
-                    text(move || item.get())
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_size(px(12.0))
-                        .truncate()
-                        .text_color(move || theme().foreground),
-                )
-        },
-    )
-}
-
-fn side_header(icon: Icon, key: &'static str) -> impl IntoElement {
-    row()
-        .w_full()
-        .gap(px(6.0))
-        .px(px(8.0))
-        .pt(px(10.0))
-        .pb(px(2.0))
-        .child(ui_icon(icon, 13.0).text_color(move || theme().muted_foreground))
-        .child(
-            text(nsh_core::t!(key))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().muted_foreground),
-        )
-}
-
-fn sidebar_item(
-    icon: Icon,
-    label: impl IntoReactive<SharedString> + 'static,
-    active: impl Fn() -> bool + Copy + 'static,
-    press: impl Fn() + 'static,
-) -> impl IntoElement {
-    button()
-        .w_full()
-        .h(px(30.0))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .bg(move || {
-            if active() {
-                theme().accent
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.bg(move || theme().accent))
-        .on_press(press)
-        .child(ui_icon(icon, 15.0).text_color(move || theme().foreground))
-        .child(
-            text(label)
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .text_size(px(12.0))
-                .text_color(move || theme().foreground),
-        )
-}
-
-fn sidebar(state: Files) -> View {
-    let bookmarks = state.bookmarks;
-    let toggle = state.clone();
-    let label = state.clone();
-    let home_state = state.clone();
-    let home_active = state.clone();
-    let bottom_refresh = state.clone();
-    let bottom_mark = state.clone();
-    let mark_focus = state.focus;
-    let mark_panes = state.panes;
-    let bottom_newtab = state.clone();
-    let recent = state.clone();
-    let places = state.clone();
-    let bookmarks_state = state.clone();
-    let search_state = state.clone();
-    let home_press = move || {
-        home_state.analysis.set(false);
-        home_state.current().go("/".to_string());
-    };
-    let home_focus = home_active.focus;
-    let home_panes = home_active.panes;
-    let is_home = move || home_panes[home_focus.get().min(1)].path() == "/";
-    view()
-        .w(px(186.0))
-        .h_full()
-        .flex_none()
-        .flex_col()
-        .bg(move || theme().background)
-        .border_r_1()
-        .border_color(move || theme().border)
-        .child(
-            scroll().flex_1().min_h(px(0.0)).child(
-                view()
-                    .w_full()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .px(px(6.0))
-                    .py(px(8.0))
-                    .child(
-                        button()
-                            .w_full()
-                            .h(px(30.0))
-                            .mb(px(4.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .bg(move || theme().background)
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .hover(|s| s.bg(move || theme().accent))
-                            .accessibility_label(nsh_core::t!("files_ui.global_search"))
-                            .on_press(move || super::search::open(&search_state))
-                            .child(
-                                ui_icon(Icon::Search, 14.0)
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                            .child(
-                                text(nsh_core::t!("files_ui.global_search"))
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground),
-                            ),
-                    )
-                    .child(sidebar_item(
-                        Icon::Home,
-                        nsh_core::t!("files_ui.home"),
-                        is_home,
-                        home_press,
-                    ))
-                    .child(side_header(Icon::Bookmark, "files_ui.bookmarks"))
-                    .child(shortcuts(bookmarks_state, bookmarks, 1))
-                    .child(
-                        button()
-                            .w_full()
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .hover(|s| s.bg(move || theme().accent))
-                            .on_press(move || {
-                                let path = toggle.current().path();
-                                bookmarks.update(|v| {
-                                    if let Some(index) = v.iter().position(|s| *s == path) {
-                                        v.remove(index);
-                                    } else {
-                                        v.push(path);
-                                    }
-                                });
-                                #[cfg(target_arch = "wasm32")]
-                                bookmarks.with_untracked(|paths| browser::store_bookmarks(paths));
-                            })
-                            .child(
-                                ui_icon(Icon::BookmarkPlus, 15.0)
-                                    .text_color(move || theme().muted_foreground),
-                            )
-                            .child(
-                                text(move || {
-                                    let path = label.current().path();
-                                    if bookmarks.with(|v| v.contains(&path)) {
-                                        nsh_core::t!("files_ui.unmark")
-                                    } else {
-                                        nsh_core::t!("files_ui.bookmark")
-                                    }
-                                })
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(move || theme().muted_foreground),
-                            ),
-                    )
-                    .child(side_header(Icon::HardDrive, "files_ui.places"))
-                    .child(shortcuts(
-                        places,
-                        ["/home", "/tmp", "/var/log", "/etc"]
-                            .map(String::from)
-                            .to_vec(),
-                        0,
-                    ))
-                    .child(side_header(Icon::Clock, "files_ui.recent"))
-                    .child(shortcuts(
-                        recent.clone(),
-                        move || recent.current().history.get(),
-                        2,
-                    )),
-            ),
-        )
-        .child(
-            row()
-                .w_full()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .px(px(8.0))
-                .py(px(6.0))
-                .border_t_1()
-                .border_color(move || theme().border)
-                .child(icon_button(
-                    Icon::Refresh,
-                    nsh_core::t!("files_ui.refresh"),
-                    || false,
-                    || false,
-                    move || bottom_refresh.current().load(),
-                ))
-                .child(icon_button(
-                    Icon::BookmarkPlus,
-                    nsh_core::t!("files_ui.bookmark"),
-                    move || {
-                        let path = mark_panes[mark_focus.get().min(1)].path();
-                        bookmarks.with(|v| v.contains(&path))
-                    },
-                    || false,
-                    move || {
-                        let path = bottom_mark.current().path();
-                        bookmarks.update(|v| {
-                            if let Some(index) = v.iter().position(|s| *s == path) {
-                                v.remove(index);
-                            } else {
-                                v.push(path);
-                            }
-                        });
-                        #[cfg(target_arch = "wasm32")]
-                        bookmarks.with_untracked(|paths| browser::store_bookmarks(paths));
-                    },
-                ))
-                .child(icon_button(
-                    Icon::Plus,
-                    nsh_core::t!("files_ui.tab_new"),
-                    || false,
-                    || false,
-                    move || add_tab(&bottom_newtab),
-                )),
-        )
-}
+mod workspace;
 
 // (显示名称, 绝对路径)；根目录独立，隐藏祖先由省略号打开。
 fn breadcrumbs(path: &str) -> Vec<(String, String)> {
@@ -940,74 +637,103 @@ fn path_bar(state: Files, p: Pane) -> View {
     view()
         .w_full()
         .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(4.0))
-        .px(px(8.0))
-        .pt(px(6.0))
-        .pb(px(2.0))
-        .child(when(
-            move || dual.get(),
-            move || {
-                filter_chip(
-                    if p.id == 0 {
-                        nsh_core::t!("files_ui.left")
-                    } else {
-                        nsh_core::t!("files_ui.right")
-                    },
-                    move || p.focus.get() == p.id,
-                    move || p.focus.set(p.id),
-                )
-            },
-        ))
-        .child(nav_button(
-            Icon::ArrowLeft,
-            nsh_core::t!("files_ui.back"),
-            move || p.loading.get() || !p.can_back(),
-            move || p.back_nav(),
-        ))
-        .child(nav_button(
-            Icon::ArrowRight,
-            nsh_core::t!("files_ui.forward"),
-            move || p.loading.get() || !p.can_forward(),
-            move || p.forward_nav(),
-        ))
-        .child(nav_button(
-            Icon::ArrowUp,
-            nsh_core::t!("files_ui.up"),
-            move || p.loading.get() || p.path() == "/",
-            move || p.up_nav(),
-        ))
+        .flex_col()
+        .flex_none()
         .child(
             view()
-                .flex_1()
-                .min_w(px(160.0))
-                .h(px(30.0))
-                .rounded(px(8.0))
-                .bg(move || theme().muted.opacity(0.35))
-                .overflow_hidden()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(8.0))
+                .pt(px(6.0))
+                .pb(px(2.0))
+                .child(when(
+                    move || dual.get(),
+                    move || {
+                        filter_chip(
+                            if p.id == 0 {
+                                nsh_core::t!("files_ui.left")
+                            } else {
+                                nsh_core::t!("files_ui.right")
+                            },
+                            move || p.focus.get() == p.id,
+                            move || p.focus.set(p.id),
+                        )
+                    },
+                ))
+                .child(nav_button(
+                    Icon::ArrowLeft,
+                    nsh_core::t!("files_ui.back"),
+                    move || p.loading.get() || !p.can_back(),
+                    move || p.back_nav(),
+                ))
+                .child(nav_button(
+                    Icon::ArrowRight,
+                    nsh_core::t!("files_ui.forward"),
+                    move || p.loading.get() || !p.can_forward(),
+                    move || p.forward_nav(),
+                ))
+                .child(nav_button(
+                    Icon::ArrowUp,
+                    nsh_core::t!("files_ui.up"),
+                    move || p.loading.get() || p.path() == "/",
+                    move || p.up_nav(),
+                ))
                 .child(
-                    scroll().horizontal().w_full().h(px(28.0)).child(
-                        view()
-                            .h_full()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(1.0))
-                            .px(px(4.0))
-                            .child(crumb_items),
-                    ),
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(30.0))
+                        .rounded(px(8.0))
+                        .bg(move || theme().muted.opacity(0.35))
+                        .overflow_hidden()
+                        .child(
+                            scroll().horizontal().w_full().h(px(28.0)).child(
+                                view()
+                                    .h_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(1.0))
+                                    .px(px(4.0))
+                                    .child(crumb_items),
+                            ),
+                        ),
+                )
+                .child(copy_button(
+                    nsh_core::t!("files_ui.copy_path"),
+                    move || p.path(),
+                    {
+                        let notice = state.notice;
+                        move |tone, msg| notice.set(Some((tone, msg)))
+                    },
+                )),
+        )
+        // 第二条工具栏固定为单行：横向滚动承载操作按钮，选中项变化不会换行或顶动列表。
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_none()
+                .px(px(8.0))
+                .pb(px(6.0))
+                .child(
+                    scroll()
+                        .horizontal()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .h(px(30.0))
+                        .child(
+                            nsh_base::toolbar()
+                                .accessibility_label(nsh_core::t!("files_ui.files"))
+                                .h_full()
+                                .flex_none()
+                                .child(actions::pane_actions(state, p)),
+                        ),
                 ),
         )
-        .child(copy_button(
-            nsh_core::t!("files_ui.copy_path"),
-            move || p.path(),
-            {
-                let notice = state.notice;
-                move |tone, msg| notice.set(Some((tone, msg)))
-            },
-        ))
-        .child(actions::pane_actions(state, p))
 }
 
 fn filters(p: Pane) -> View {
@@ -1131,6 +857,50 @@ fn column_visible(state: &Files, kind: u8) -> Signal<bool> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ColumnMode {
+    Wide,
+    Medium,
+    Compact,
+}
+
+pub(super) fn column_mode(pane_width: f32) -> ColumnMode {
+    if pane_width < 560.0 {
+        ColumnMode::Compact
+    } else if pane_width < 760.0 {
+        ColumnMode::Medium
+    } else {
+        ColumnMode::Wide
+    }
+}
+
+/// Detail columns projected for the current pane width as `(kind, width cap)`.
+/// `None` keeps the saved, drag-resizable width; `Some(cap)` is a derived cap
+/// that leaves `column_width` signals untouched for persistence.
+/// Called inside `dynamic` so pane layout changes re-project the columns.
+pub(super) fn effective_columns(state: &Files, p: Pane) -> Vec<(u8, Option<f32>)> {
+    let width = p.width.get();
+    match column_mode(width) {
+        ColumnMode::Compact => Vec::new(),
+        ColumnMode::Medium => {
+            if !state.col_size.get() {
+                return Vec::new();
+            }
+            // Filename keeps >45% of the row even with a large saved size width.
+            let cap = (width * 0.35).max(48.0);
+            vec![(3, Some(cap))]
+        }
+        ColumnMode::Wide => state
+            .col_order
+            .get()
+            .iter()
+            .copied()
+            .filter(|kind| column_visible(state, *kind).get())
+            .map(|kind| (kind, None))
+            .collect(),
+    }
+}
+
 fn resize_handle(state: &Files, kind: u8, width: Signal<f32>) -> AnyElement {
     let st = state.clone();
     let st_bg = state.clone();
@@ -1157,9 +927,9 @@ fn resize_handle(state: &Files, kind: u8, width: Signal<f32>) -> AnyElement {
         .into_element()
 }
 
-fn header_cell(state: Files, p: Pane, kind: u8) -> AnyElement {
+fn header_cell(state: Files, p: Pane, kind: u8, cap: Option<f32>) -> AnyElement {
     let width = column_width(&state, kind);
-    let visible = column_visible(&state, kind);
+    let shown_w = move || cap.map_or_else(|| width.get(), |max| width.get().min(max));
     let st_down = state.clone();
     let st_skip = state.clone();
     let sort_key: Option<&'static str> = match kind {
@@ -1172,63 +942,66 @@ fn header_cell(state: Files, p: Pane, kind: u8) -> AnyElement {
         2 => nsh_core::t!("files_ui.type_col"),
         _ => nsh_core::t!("files_ui.size"),
     };
-    when(
-        move || visible.get(),
-        move || {
-            let st_d = st_down.clone();
-            let st_s = st_skip.clone();
-            let label_title = title.clone();
-            let p_q = p;
-            let label = view()
-                .flex_row()
-                .items_center()
-                .h_full()
-                .flex_1()
-                .min_w(px(0.0))
-                .child(
-                    text(move || match sort_key {
-                        Some(key) => p_q.query.with(|q| {
-                            if q.sort != key {
-                                label_title.clone()
-                            } else if q.descending {
-                                nsh_core::t!("files_ui.desc", name = label_title.clone())
-                            } else {
-                                nsh_core::t!("files_ui.asc", name = label_title.clone())
-                            }
-                        }),
-                        None => label_title.clone(),
-                    })
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().muted_foreground),
-                )
-                .on_press_down(move |e: &PressEvent| {
-                    st_d.col_drag.set(kind);
-                    st_d.col_drag_x.set(e.page_position.x.0);
-                    st_d.col_skip_sort.set(false);
-                })
-                .on_press(move || {
-                    if st_s.col_skip_sort.get_untracked() {
-                        st_s.col_skip_sort.set(false);
-                        return;
-                    }
-                    if let Some(key) = sort_key {
-                        p.sort(key);
+    let st_s = st_skip.clone();
+    let label_title = title.clone();
+    let p_q = p;
+    let label = view()
+        .flex_row()
+        .items_center()
+        .h_full()
+        .flex_1()
+        .min_w(px(0.0))
+        .child(
+            text(move || match sort_key {
+                Some(key) => p_q.query.with(|q| {
+                    if q.sort != key {
+                        label_title.clone()
+                    } else if q.descending {
+                        nsh_core::t!("files_ui.desc", name = label_title.clone())
                     } else {
-                        p.focus.set(p.id);
+                        nsh_core::t!("files_ui.asc", name = label_title.clone())
                     }
-                });
-            view()
-                .w(move || px(width.get()))
-                .flex_none()
-                .h_full()
-                .relative()
-                .flex_row()
-                .items_center()
-                .child(label)
-                .child(resize_handle(&state, kind, width))
-        },
-    )
+                }),
+                None => label_title.clone(),
+            })
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().muted_foreground),
+        );
+    let label = if cap.is_none() {
+        let st_d = st_down.clone();
+        label.on_press_down(move |e: &PressEvent| {
+            st_d.col_drag.set(kind);
+            st_d.col_drag_x.set(e.page_position.x.0);
+            st_d.col_skip_sort.set(false);
+        })
+    } else {
+        label
+    };
+    let label = label.on_press(move || {
+        if st_s.col_skip_sort.get_untracked() {
+            st_s.col_skip_sort.set(false);
+            return;
+        }
+        if let Some(key) = sort_key {
+            p.sort(key);
+        } else {
+            p.focus.set(p.id);
+        }
+    });
+    let cell = view()
+        .w(move || px(shown_w()))
+        .flex_none()
+        .h_full()
+        .relative()
+        .flex_row()
+        .items_center()
+        .child(label);
+    if cap.is_none() {
+        cell.child(resize_handle(&state, kind, width))
+    } else {
+        cell
+    }
     .into_element()
 }
 
@@ -1263,9 +1036,7 @@ fn name_header(p: Pane) -> AnyElement {
 }
 
 fn columns(state: Files, p: Pane) -> View {
-    let order = state.col_order;
     let header_state = state.clone();
-    let name_state = state.clone();
     row()
         .w_full()
         .min_w(px(0.0))
@@ -1298,12 +1069,10 @@ fn columns(state: Files, p: Pane) -> View {
                 .child(name_header(p)),
         )
         .child(dynamic(move || {
-            let _ = &name_state;
             let st = header_state.clone();
-            let items: Vec<AnyElement> = order
-                .get()
-                .iter()
-                .map(|kind| header_cell(st.clone(), p, *kind))
+            let items: Vec<AnyElement> = effective_columns(&st, p)
+                .into_iter()
+                .map(|(kind, cap)| header_cell(st.clone(), p, kind, cap))
                 .collect();
             view()
                 .flex_row()
@@ -1315,7 +1084,7 @@ fn columns(state: Files, p: Pane) -> View {
         }))
 }
 
-fn entry_row(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> View {
+fn entry_row(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> impl IntoElement {
     let open = state.clone();
     let selected = move || {
         p.selected.with(|sel| {
@@ -1336,11 +1105,7 @@ fn entry_row(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> View {
     let w_mtime = state.w_mtime;
     let w_type = state.w_type;
     let w_size = state.w_size;
-    let col_mtime = state.col_mtime;
-    let col_type = state.col_type;
-    let col_size = state.col_size;
     let entry = item.get_untracked();
-    let ctx_entry = entry.clone();
     let fk = file_kind(&entry.name, &entry.kind);
     let type_label = fk.label();
     let size_label = if entry.kind == "dir" {
@@ -1348,11 +1113,10 @@ fn entry_row(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> View {
     } else {
         fmt_bytes(entry.size)
     };
-    let order = state.col_order;
     let mtime_text = local_time(entry.mtime_ms);
     let type_text = type_label.clone();
     let size_text = size_label.clone();
-    view()
+    let trigger = view()
         .w_full()
         .min_w(px(0.0))
         .flex_row()
@@ -1372,15 +1136,6 @@ fn entry_row(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> View {
             }
         })
         .hover(|s| s.bg(move || theme().accent))
-        .on_context_menu(move |e: &ContextMenuEvent| {
-            p.select(ctx_entry.clone());
-            ctx_state.ctx_sub.set(false);
-            ctx_state.ctx.set(Some(Rc::new(CtxMenu {
-                x: e.page_position.x.0,
-                y: e.page_position.y.0,
-                entry: ctx_entry.clone(),
-            })));
-        })
         .on_mouse_move(move |ev: &MouseEvent| {
             let e = item.get_untracked();
             hover_dir(&enter_state, &e, ev.page_position.x.0, ev.page_position.y.0);
@@ -1431,25 +1186,19 @@ fn entry_row(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> View {
                 )
                 .child(dynamic(move || {
                     let mut cells: Vec<AnyElement> = Vec::new();
-                    for kind in order.get().iter().copied() {
-                        let visible = match kind {
-                            1 => col_mtime,
-                            2 => col_type,
-                            _ => col_size,
-                        };
-                        if !visible.get() {
-                            continue;
-                        }
+                    for (kind, cap) in effective_columns(&state, p) {
                         let width = match kind {
                             1 => w_mtime,
                             2 => w_type,
                             _ => w_size,
                         };
+                        let shown_w =
+                            move || cap.map_or_else(|| width.get(), |max| width.get().min(max));
                         if kind == 2 {
                             let label = type_text.clone();
                             cells.push(
                                 view()
-                                    .w(move || px(width.get()))
+                                    .w(move || px(shown_w()))
                                     .flex_none()
                                     .flex_row()
                                     .items_center()
@@ -1464,7 +1213,7 @@ fn entry_row(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> View {
                         };
                         cells.push(
                             text(value)
-                                .w(move || px(width.get()))
+                                .w(move || px(shown_w()))
                                 .flex_none()
                                 .truncate()
                                 .text_size(px(11.0))
@@ -1479,7 +1228,8 @@ fn entry_row(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> View {
                         .children(cells)
                         .into_element()
                 })),
-        )
+        );
+    entry_menu(ctx_state, p, item, trigger)
 }
 
 fn entry_marked(p: Pane, item: ReadSignal<Rc<Entry>>) -> bool {
@@ -1493,19 +1243,24 @@ fn entry_selected(p: Pane, item: ReadSignal<Rc<Entry>>) -> bool {
     })
 }
 
-fn entry_card(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> View {
+fn entry_card(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> impl IntoElement {
     entry_card_sized(state, p, item, 0)
 }
 
-fn entry_card_large(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> View {
+fn entry_card_large(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> impl IntoElement {
     entry_card_sized(state, p, item, 1)
 }
 
-fn entry_card_gallery(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> View {
+fn entry_card_gallery(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>) -> impl IntoElement {
     entry_card_sized(state, p, item, 2)
 }
 
-fn entry_card_sized(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>, mode: u8) -> View {
+fn entry_card_sized(
+    state: Files,
+    p: Pane,
+    item: ReadSignal<Rc<Entry>>,
+    mode: u8,
+) -> impl IntoElement {
     let large = mode >= 1;
     let gallery = mode == 2;
     let open = state.clone();
@@ -1518,7 +1273,6 @@ fn entry_card_sized(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>, mode: u8
     let drop_hover =
         move || item.with(|e| drop_target.with(|t| t.as_deref() == Some(e.path.as_str())));
     let entry = item.get_untracked();
-    let ctx_entry = entry.clone();
     let fk = file_kind(&entry.name, &entry.kind);
     let kind_label = fk.label();
     let size_label = if entry.kind == "dir" {
@@ -1623,7 +1377,7 @@ fn entry_card_sized(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>, mode: u8
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         );
-    view()
+    let trigger = view()
         .w(px(if gallery {
             252.0
         } else if large {
@@ -1655,15 +1409,6 @@ fn entry_card_sized(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>, mode: u8
             }
         })
         .hover(|s| s.bg(move || theme().accent))
-        .on_context_menu(move |e: &ContextMenuEvent| {
-            p.select(ctx_entry.clone());
-            ctx_state.ctx_sub.set(false);
-            ctx_state.ctx.set(Some(Rc::new(CtxMenu {
-                x: e.page_position.x.0,
-                y: e.page_position.y.0,
-                entry: ctx_entry.clone(),
-            })));
-        })
         .on_mouse_move(move |ev: &MouseEvent| {
             let e = item.get_untracked();
             hover_dir(&enter_state, &e, ev.page_position.x.0, ev.page_position.y.0);
@@ -1673,7 +1418,8 @@ fn entry_card_sized(state: Files, p: Pane, item: ReadSignal<Rc<Entry>>, mode: u8
             hover_dir(&up_state, &e, ev.page_position.x.0, ev.page_position.y.0);
         })
         .child(top)
-        .child(click_area)
+        .child(click_area);
+    entry_menu(ctx_state, p, item, trigger)
 }
 
 fn begin_drag(state: &Files, p: Pane, entry: &Entry, x: f32, y: f32) {
@@ -1802,13 +1548,15 @@ fn pane(state: Files, p: Pane) -> View {
     let bar_state = state.clone();
     let col_state = state.clone();
     let grouped = state.grouped;
+    let pane_width = p.width;
     view()
         .flex_1()
-        .min_w(px(260.0))
+        .min_w(px(0.0))
         .h_full()
         .min_h(px(0.0))
         .flex_col()
         .overflow_hidden()
+        .on_layout(move |b: &Bounds<Points>| pane_width.set(b.size.width.0))
         .bg(move || theme().card)
         .child(path_bar(bar_state, p))
         .child(when(
@@ -1994,7 +1742,8 @@ fn pane(state: Files, p: Pane) -> View {
 }
 
 fn footer(p: Pane) -> impl IntoElement {
-    row()
+    let compact = signal(false);
+    row().on_layout(move |b: &Bounds<Points>| compact.set(b.size.width.0 < 480.0))
         .w_full()
         .min_w(px(0.0))
         .flex_none()
@@ -2026,30 +1775,33 @@ fn footer(p: Pane) -> impl IntoElement {
                     base
                 }
             })
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
             .text_size(px(11.0))
             .text_color(move || theme().muted_foreground),
         )
         .child(
-            row()
-                .gap(px(4.0))
-                .child(
-                    button_secondary_state(
-                        nsh_core::t!("files_ui.prev"),
-                        move || p.loading.get() || p.query.with(|q| q.page <= 1),
-                        move || p.page(false),
-                    )
-                    .px(px(7.0))
-                    .h(px(24.0)),
+            pagination()
+                .compact(compact)
+                .page(move || p.query.with(|q| q.page))
+                .total_pages(move || p.pages())
+                .disabled(move || p.loading.get())
+                .accessibility_label(move || {
+                    SharedString::from(nsh_core::t!(
+                        "files_ui.pagination",
+                        page = p.query.with(|q| q.page),
+                        pages = p.pages(),
+                        total = p.total.get()
+                    ))
+                })
+                .previous_accessibility_label(nsh_core::t!("files_ui.prev"))
+                .next_accessibility_label(nsh_core::t!("files_ui.next"))
+                .item_class(
+                    "flex items-center justify-center h-6 min-w-6 rounded-md px-1.5 text-xs text-foreground hover:bg-accent focus:bg-accent selected:bg-muted disabled:opacity-40",
                 )
-                .child(
-                    button_secondary_state(
-                        nsh_core::t!("files_ui.next"),
-                        move || p.loading.get() || p.query.with(|q| q.page >= p.pages()),
-                        move || p.page(true),
-                    )
-                    .px(px(7.0))
-                    .h(px(24.0)),
-                ),
+                .on_change(move |page: &u32| p.go_page(*page))
+                .flex_none(),
         )
 }
 
@@ -2133,38 +1885,28 @@ fn preview_panel(state: Files) -> View {
         crate::spawn_root(st_load.owner, async move {
             let endpoint = format!("read?path={}", encode(&path));
             match request::<PreviewRead>("GET", &endpoint, None).await {
-                Ok(file) => {
-                    let text = if file.content.chars().count() > 4000 {
-                        let mut t: String = file.content.chars().take(4000).collect();
-                        t.push('…');
-                        t
-                    } else {
-                        file.content
-                    };
-                    st_async.preview_text.set(Some(text));
+                Ok(file) if st_async.preview_path.with_untracked(|p| p == &path) => {
+                    st_async
+                        .preview_text
+                        .set(Some(preview_excerpt(file.content, 4000)));
                 }
-                Err(e) => st_async.preview_error.set(Some(e)),
+                Err(e) if st_async.preview_path.with_untracked(|p| p == &path) => {
+                    st_async.preview_error.set(Some(e));
+                }
+                _ => {}
             }
         });
     });
 
     view()
-        .w(px(280.0))
+        .w_full()
+        .min_w(px(0.0))
         .h_full()
-        .flex_none()
         .flex_col()
-        .px(px(14.0))
-        .py(px(12.0))
+        .px(px(12.0))
+        .py(px(10.0))
         .gap(px(10.0))
         .bg(move || theme().card)
-        .border_l_1()
-        .border_color(move || theme().border)
-        .child(
-            text(nsh_core::t!("files_ui.preview"))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
-        )
         .child(dynamic(move || {
             let entry = {
                 let f = focus.get().min(1);
@@ -2320,468 +2062,83 @@ fn tab_label(path: &str) -> String {
     }
 }
 
-fn save_tab_stacks(state: &Files, pane: Pane, active: usize) {
-    let back = pane.back.get_untracked();
-    let forward = pane.forward.get_untracked();
-    state.tab_backs.update(|slots| {
-        if slots.len() <= active {
-            slots.resize(active + 1, Vec::new());
-        }
-        slots[active] = back;
-    });
-    state.tab_forwards.update(|slots| {
-        if slots.len() <= active {
-            slots.resize(active + 1, Vec::new());
-        }
-        slots[active] = forward;
-    });
-}
-
-fn restore_tab_stacks(state: &Files, pane: Pane, idx: usize) {
-    let back = state
-        .tab_backs
-        .with(|slots| slots.get(idx).cloned())
-        .unwrap_or_default();
-    let forward = state
-        .tab_forwards
-        .with(|slots| slots.get(idx).cloned())
-        .unwrap_or_default();
-    pane.back.set(back);
-    pane.forward.set(forward);
+// The active directory lives in the primary pane. Park its path and both
+// navigation stacks together when selecting a different tab.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct DirectoryTab {
+    path: String,
+    back: Vec<String>,
+    forward: Vec<String>,
 }
 
 fn pick_tab(state: &Files, idx: usize) {
     let pane = state.panes[0];
-    let was_analysis = state.analysis.get_untracked();
     let active = state.tab.get_untracked();
-    if idx == active && !was_analysis {
-        return;
-    }
     state.analysis.set(false);
-    if idx == active {
-        pane.focus.set(0);
+    pane.focus.set(0);
+    if active == idx {
         return;
     }
-    let cur = pane.path();
-    let target = state
-        .tabs
-        .with(|list| list.get(idx).cloned())
-        .unwrap_or_else(|| cur.clone());
-    state.tabs.update(|list| {
-        if active < list.len() {
-            list[active] = cur;
-        }
+    let mut target = DirectoryTab::default();
+    state.tabs.update(|tabs| {
+        tabs[active] = DirectoryTab {
+            path: pane.path(),
+            back: pane.back.get_untracked(),
+            forward: pane.forward.get_untracked(),
+        };
+        target = std::mem::take(&mut tabs[idx]);
     });
-    save_tab_stacks(state, pane, active);
     state.tab.set(idx);
-    if target != pane.path() {
-        pane.go(target);
-    } else {
-        pane.focus.set(0);
-    }
-    restore_tab_stacks(state, pane, idx);
+    pane.back.set(target.back);
+    pane.forward.set(target.forward);
+    pane.jump(target.path);
 }
 
 fn close_tab(state: &Files, idx: usize) {
-    if state.analysis.get_untracked() {
+    let len = state.tabs.with_untracked(Vec::len);
+    if len <= 1 || idx >= len {
         return;
     }
-    let pane = state.panes[0];
-    let active = state.tab.get_untracked();
-    let len = state.tabs.with(|l| l.len());
-    if len <= 1 {
-        return;
-    }
-    let cur = pane.path();
-    if active < len {
-        save_tab_stacks(state, pane, active);
-    }
-    state.tabs.update(|list| {
-        if active < list.len() {
-            list[active] = cur;
+    batch(|| {
+        let active = state.tab.get_untracked();
+        if active == idx {
+            pick_tab(state, if idx + 1 < len { idx + 1 } else { idx - 1 });
         }
-        if idx < list.len() {
-            list.remove(idx);
+        state.tabs.update(|tabs| {
+            tabs.remove(idx);
+        });
+        if idx < state.tab.get_untracked() {
+            state.tab.update(|active| *active -= 1);
         }
     });
-    state.tab_backs.update(|slots| {
-        if idx < slots.len() {
-            slots.remove(idx);
-        }
-    });
-    state.tab_forwards.update(|slots| {
-        if idx < slots.len() {
-            slots.remove(idx);
-        }
-    });
-    if idx < active {
-        state.tab.set(active - 1);
-    } else if idx == active {
-        let remaining = len - 1;
-        let next = idx.min(remaining - 1);
-        state.tab.set(next);
-        let target = state
-            .tabs
-            .with(|l| l.get(next).cloned())
-            .unwrap_or_else(|| "/".into());
-        if target != pane.path() {
-            pane.go(target);
-        } else {
-            pane.load();
-        }
-        restore_tab_stacks(state, pane, next);
-    }
 }
+
+const TAB_LIMIT: usize = 8;
 
 fn add_tab(state: &Files) {
-    state.analysis.set(false);
-    let pane = state.panes[0];
-    if state.tabs.with(|l| l.len()) >= 8 {
+    let len = state.tabs.with_untracked(Vec::len);
+    if len >= TAB_LIMIT {
         return;
     }
-    let cur = pane.path();
-    let active = state.tab.get_untracked();
-    if active < state.tabs.with(|l| l.len()) {
-        save_tab_stacks(state, pane, active);
+    batch(|| {
+        state.tabs.update(|tabs| {
+            tabs.push(DirectoryTab {
+                path: state.current().path(),
+                ..DirectoryTab::default()
+            })
+        });
+        pick_tab(state, len);
+    });
+}
+
+fn preview_excerpt(mut content: String, limit: usize) -> String {
+    if let Some((end, _)) = content.char_indices().nth(limit) {
+        content.truncate(end);
+        content.push('…');
     }
-    state.tabs.update(|list| {
-        if active < list.len() {
-            list[active] = cur.clone();
-        }
-        list.push(cur);
-    });
-    let last = state.tabs.with(|l| l.len()) - 1;
-    state.tab_backs.update(|slots| {
-        if slots.len() <= last {
-            slots.resize(last + 1, Vec::new());
-        }
-        slots[last] = Vec::new();
-    });
-    state.tab_forwards.update(|slots| {
-        if slots.len() <= last {
-            slots.resize(last + 1, Vec::new());
-        }
-        slots[last] = Vec::new();
-    });
-    state.tab.set(last);
-    pane.back.set(Vec::new());
-    pane.forward.set(Vec::new());
-    pane.load();
+    content
 }
 
-fn tabs_bar(state: Files, open_terminal: Rc<dyn Fn(String)>) -> View {
-    let tabs = state.tabs;
-    let tab = state.tab;
-    let pane = state.panes[0];
-    let summary_focus = state.focus;
-    let summary_panes = state.panes;
-    let summary_total = move || {
-        let f = summary_focus.get().min(1);
-        summary_panes[f].total.get()
-    };
-    let summary_marked = move || {
-        let f = summary_focus.get().min(1);
-        summary_panes[f].marked.with(Vec::len)
-    };
-    let tab_analysis = state.analysis;
-    let analysis_tab_state = state.clone();
-    let actions_analysis = state.analysis;
-    let st_switch = state.clone();
-    let st_close = state.clone();
-    let st_add = state.clone();
-    let layout_ref = element_ref();
-    let layout_state = state.clone();
-    let layout_toggle = state.clone();
-    let layout_open = state.layout_open;
-    let term_state = state.clone();
-    let split_state = state.clone();
-    let split_dual = state.dual;
-    let split_sig = state.split;
-    let items = move || {
-        let active = tab.get();
-        let current = pane.path();
-        tabs.with(|list| {
-            list.iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    (
-                        i,
-                        if i == active {
-                            current.clone()
-                        } else {
-                            p.clone()
-                        },
-                    )
-                })
-                .collect::<Vec<(usize, String)>>()
-        })
-    };
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .px(px(8.0))
-        .pt(px(6.0))
-        .child(
-            scroll().horizontal().flex_1().min_w(px(0.0)).child(
-                row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        button()
-                            .h(px(28.0))
-                            .flex_none()
-                            .rounded(px(7.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .px(px(8.0))
-                            .bg(move || {
-                                if tab_analysis.get() {
-                                    theme().primary.opacity(0.12)
-                                } else {
-                                    theme().background
-                                }
-                            })
-                            .border_1()
-                            .border_color(move || {
-                                if tab_analysis.get() {
-                                    theme().primary.opacity(0.45)
-                                } else {
-                                    theme().border.opacity(0.0)
-                                }
-                            })
-                            .hover(|s| s.bg(move || theme().accent))
-                            .accessibility_label(nsh_core::t!("files_ui.analysis"))
-                            .on_press(move || analysis_tab_state.analysis.set(true))
-                            .child(ui_icon(Icon::PieChart, 13.0).text_color(move || {
-                                if tab_analysis.get() {
-                                    theme().primary
-                                } else {
-                                    theme().muted_foreground
-                                }
-                            }))
-                            .child(
-                                text(nsh_core::t!("files_ui.analysis"))
-                                    .text_size(px(12.0))
-                                    .text_color(move || {
-                                        if tab_analysis.get() {
-                                            theme().primary
-                                        } else {
-                                            theme().muted_foreground
-                                        }
-                                    }),
-                            ),
-                    )
-                    .child(each(
-                        items,
-                        |(i, _): &(usize, String)| *i,
-                        move |item, _| {
-                            let idx = item.get_untracked().0;
-                            let st = st_switch.clone();
-                            let cl = st_close.clone();
-                            let is_active = move || tab.get() == idx && !tab_analysis.get();
-                            view()
-                                .h(px(28.0))
-                                .flex_none()
-                                .rounded(px(7.0))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .pl(px(8.0))
-                                .pr(px(4.0))
-                                .bg(move || {
-                                    if is_active() {
-                                        theme().card
-                                    } else {
-                                        theme().background
-                                    }
-                                })
-                                .border_1()
-                                .border_color(move || {
-                                    if is_active() {
-                                        theme().border
-                                    } else {
-                                        theme().border.opacity(0.0)
-                                    }
-                                })
-                                .hover(|s| s.bg(move || theme().accent))
-                                .on_press(move || pick_tab(&st, idx))
-                                .child(ui_icon(Icon::Folder, 13.0).text_color(move || {
-                                    theme().color("folder").unwrap_or(theme().muted_foreground)
-                                }))
-                                .child(
-                                    text(move || {
-                                        let path = item.with(|it| it.1.clone());
-                                        tab_label(&path)
-                                    })
-                                    .max_w(px(120.0))
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .text_color(move || {
-                                        if is_active() {
-                                            theme().foreground
-                                        } else {
-                                            theme().muted_foreground
-                                        }
-                                    })
-                                    .tooltip(text_tooltip(
-                                        move || {
-                                            let path = item.with(|it| it.1.clone());
-                                            SharedString::from(tab_label(&path))
-                                        },
-                                    )),
-                                )
-                                .child(when(
-                                    move || tabs.with(|l| l.len() > 1) && !tab_analysis.get(),
-                                    move || {
-                                        let cl = cl.clone();
-                                        button()
-                                            .w(px(16.0))
-                                            .h(px(16.0))
-                                            .flex_none()
-                                            .rounded(px(4.0))
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_center()
-                                            .hover(|s| s.bg(move || theme().muted))
-                                            .accessibility_label(nsh_core::t!("files_ui.tab_close"))
-                                            .on_press(move || close_tab(&cl, idx))
-                                            .child(
-                                                text("×")
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().muted_foreground),
-                                            )
-                                    },
-                                ))
-                        },
-                    ))
-                    .child(
-                        button()
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .flex_none()
-                            .rounded(px(6.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(move || theme().accent))
-                            .accessibility_label(nsh_core::t!("files_ui.tab_new"))
-                            .on_press(move || add_tab(&st_add))
-                            .child(
-                                ui_icon(Icon::Plus, 15.0)
-                                    .text_color(move || theme().muted_foreground),
-                            ),
-                    ),
-            ),
-        )
-        .child(when(
-            move || !actions_analysis.get(),
-            move || {
-                let term_state = term_state.clone();
-                let open_terminal = open_terminal.clone();
-                let layout_toggle = layout_toggle.clone();
-                let split_state = split_state.clone();
-                let layout_state = layout_state.clone();
-                row()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(status_badge(
-                        move || nsh_core::t!("files_ui.total_items", total = summary_total()),
-                        move || {
-                            if summary_total() > 0 {
-                                Tone::Info
-                            } else {
-                                Tone::Muted
-                            }
-                        },
-                    ))
-                    .child(when(
-                        move || summary_marked() > 0,
-                        move || {
-                            status_badge(
-                                move || {
-                                    nsh_core::t!(
-                                        "files_ui.selected_count",
-                                        count = summary_marked()
-                                    )
-                                },
-                                || Tone::Warning,
-                            )
-                        },
-                    ))
-                    .child(icon_button(
-                        Icon::Terminal,
-                        nsh_core::t!("terminal_ui.open_terminal"),
-                        || false,
-                        || false,
-                        move || {
-                            let path = term_state.current().path();
-                            open_terminal(path);
-                        },
-                    ))
-                    .child(
-                        icon_button(
-                            Icon::Sliders,
-                            nsh_core::t!("files_ui.layout"),
-                            move || layout_open.get(),
-                            || false,
-                            move || layout_toggle.layout_open.update(|v| *v = !*v),
-                        )
-                        .element_ref(&layout_ref),
-                    )
-                    .child(when(
-                        move || split_dual.get(),
-                        move || {
-                            button()
-                                .h(px(28.0))
-                                .px(px(7.0))
-                                .flex_none()
-                                .rounded(px(7.0))
-                                .flex_row()
-                                .items_center()
-                                .hover(|s| s.bg(move || theme().accent))
-                                .accessibility_label(nsh_core::t!("files_ui.split_equal"))
-                                .on_press(move || split_sig.update(|v| *v = (*v + 1) % 3))
-                                .child(
-                                    text(move || match split_sig.get() {
-                                        1 => nsh_core::t!("files_ui.split_left"),
-                                        2 => nsh_core::t!("files_ui.split_right"),
-                                        _ => nsh_core::t!("files_ui.split_equal"),
-                                    })
-                                    .text_size(px(11.0))
-                                    .text_color(move || theme().muted_foreground),
-                                )
-                        },
-                    ))
-                    .child(icon_button(
-                        Icon::Columns,
-                        nsh_core::t!("files_ui.dual_pane"),
-                        move || split_dual.get(),
-                        || false,
-                        move || {
-                            if split_state.dual.get_untracked() {
-                                split_state.dual.set(false);
-                                split_state.focus.set(0);
-                            } else {
-                                split_state.dual.set(true);
-                                split_state.panes[1].load();
-                            }
-                            split_state.save_layout();
-                        },
-                    ))
-                    .child(when(
-                        move || layout_open.get(),
-                        move || actions::layout_panel(layout_state.clone(), layout_ref),
-                    ))
-            },
-        ))
-}
-
-// ---------------------------------------------------------------------------
 // Quick Look 全屏预览
 
 pub(super) fn open_quicklook(state: &Files, entry: Rc<Entry>) {
@@ -2802,14 +2159,7 @@ pub(super) fn open_quicklook(state: &Files, entry: Rc<Entry>) {
         let endpoint = format!("read?path={}", encode(&path));
         match request::<PreviewRead>("GET", &endpoint, None).await {
             Ok(file) if st.ql_path.with_untracked(|current| current == &path) => {
-                let text = if file.content.chars().count() > 60000 {
-                    let mut t: String = file.content.chars().take(60000).collect();
-                    t.push_str("\n…");
-                    t
-                } else {
-                    file.content
-                };
-                st.ql_text.set(Some(text));
+                st.ql_text.set(Some(preview_excerpt(file.content, 60000)));
             }
             Err(e) if st.ql_path.with_untracked(|current| current == &path) => {
                 st.ql_error.set(Some(e));
@@ -3013,28 +2363,25 @@ pub(super) fn quicklook(state: Files) -> impl IntoElement {
 // ---------------------------------------------------------------------------
 // 右键菜单
 
-fn ctx_item(
+pub(super) const MENU_POPUP_CLASS: &str =
+    "min-w-48 rounded-lg border border-border bg-popover p-1 shadow-lg";
+pub(super) const MENU_ITEM_CLASS: &str = "flex-row items-center gap-2 w-full rounded-md px-2 py-1.5 text-xs text-popover-foreground hover:bg-accent focus:bg-accent";
+pub(super) const MENU_ITEM_DANGER_CLASS: &str = "flex-row items-center gap-2 w-full rounded-md px-2 py-1.5 text-xs text-destructive hover:bg-destructive/10 focus:bg-destructive/10";
+pub(super) const MENU_SEPARATOR_CLASS: &str = "my-1 h-px bg-border";
+
+fn menu_action(
     label: impl IntoReactive<SharedString> + 'static,
     danger: bool,
     press: impl Fn() + 'static,
-) -> impl IntoElement {
-    button()
-        .w_full()
-        .h(px(30.0))
-        .px(px(9.0))
-        .rounded(px(6.0))
-        .flex_row()
-        .items_center()
-        .hover(move |s| {
-            s.bg(move || {
-                if danger {
-                    theme().destructive.opacity(0.1)
-                } else {
-                    theme().accent
-                }
-            })
+) -> AnyElement {
+    menu_item()
+        .destructive(danger)
+        .app_class(if danger {
+            MENU_ITEM_DANGER_CLASS
+        } else {
+            MENU_ITEM_CLASS
         })
-        .on_press(press)
+        .on_select(press)
         .child(text(label).text_size(px(12.0)).text_color(move || {
             if danger {
                 theme().destructive
@@ -3042,25 +2389,21 @@ fn ctx_item(
                 theme().popover_foreground
             }
         }))
+        .into_element()
 }
 
-fn ctx_sep() -> impl IntoElement {
-    view()
-        .w_full()
-        .px(px(6.0))
-        .py(px(4.0))
-        .child(view().w_full().h(px(1.0)).bg(move || theme().border))
-}
-
-fn ctx_menu(state: &Files, menu: Rc<CtxMenu>, open_terminal: &Rc<dyn Fn(String)>) -> AnyElement {
-    let entry = menu.entry.clone();
+fn context_menu_entry_items(
+    state: &Files,
+    entry: Rc<Entry>,
+    open_terminal: &Rc<dyn Fn(String)>,
+) -> Vec<AnyElement> {
+    let st = state.clone();
     let is_file = entry.kind == "file";
     let fk = file_kind(&entry.name, &entry.kind);
     let is_archive = is_file && actions::is_archive_path(&entry.path);
-    let st = state.clone();
-    let mut items = view().w_full().flex_col().gap(px(1.0));
-    // 打开 / 预览 / 暂存架 / 下载
     let text_file = is_file && matches!(fk, FileKind::Text | FileKind::Code);
+    let mut items: Vec<AnyElement> = Vec::new();
+    // 打开 / 预览 / 暂存架 / 下载
     {
         let s = st.clone();
         let e = entry.clone();
@@ -3071,8 +2414,7 @@ fn ctx_menu(state: &Files, menu: Rc<CtxMenu>, open_terminal: &Rc<dyn Fn(String)>
         } else {
             nsh_core::t!("files_ui.open_file")
         };
-        items = items.child(ctx_item(open_label, false, move || {
-            s.ctx.set(None);
+        items.push(menu_action(open_label, false, move || {
             let f = s.focus.get_untracked().min(1);
             s.panes[f].open(&s, e.clone());
         }));
@@ -3081,11 +2423,10 @@ fn ctx_menu(state: &Files, menu: Rc<CtxMenu>, open_terminal: &Rc<dyn Fn(String)>
     if entry.kind == "dir" || text_file {
         let s = st.clone();
         let e = entry.clone();
-        items = items.child(ctx_item(
+        items.push(menu_action(
             nsh_core::t!("files_ui.preview"),
             false,
             move || {
-                s.ctx.set(None);
                 open_quicklook(&s, e.clone());
             },
         ));
@@ -3093,19 +2434,21 @@ fn ctx_menu(state: &Files, menu: Rc<CtxMenu>, open_terminal: &Rc<dyn Fn(String)>
     {
         let s = st.clone();
         let e = entry.clone();
-        items = items.child(ctx_item(nsh_core::t!("files_ui.stage"), false, move || {
-            s.ctx.set(None);
-            shelf::add(&s, e.clone());
-        }));
+        items.push(menu_action(
+            nsh_core::t!("files_ui.stage"),
+            false,
+            move || {
+                shelf::add(&s, e.clone());
+            },
+        ));
     }
     if is_file {
         let s = st.clone();
         let e = entry.clone();
-        items = items.child(ctx_item(
+        items.push(menu_action(
             nsh_core::t!("files_ui.download"),
             false,
             move || {
-                s.ctx.set(None);
                 shelf::download(s.clone(), Some(e.clone()));
             },
         ));
@@ -3113,24 +2456,26 @@ fn ctx_menu(state: &Files, menu: Rc<CtxMenu>, open_terminal: &Rc<dyn Fn(String)>
     if is_archive {
         let s = st.clone();
         let path = entry.path.clone();
-        items = items.child(ctx_item(
+        items.push(menu_action(
             nsh_core::t!("files_ui.extract"),
             false,
             move || {
-                s.ctx.set(None);
                 s.action.set(Some(Rc::new(Action::Extract(path.clone()))));
             },
         ));
     }
-    items = items.child(ctx_sep());
+    items.push(
+        menu_separator()
+            .app_class(MENU_SEPARATOR_CLASS)
+            .into_element(),
+    );
     {
         let s = st.clone();
         let path = entry.path.clone();
-        items = items.child(ctx_item(
+        items.push(menu_action(
             nsh_core::t!("files_ui.rename"),
             false,
             move || {
-                s.ctx.set(None);
                 s.action.set(Some(Rc::new(Action::Rename(path.clone()))));
             },
         ));
@@ -3139,363 +2484,191 @@ fn ctx_menu(state: &Files, menu: Rc<CtxMenu>, open_terminal: &Rc<dyn Fn(String)>
         let s = st.clone();
         let path = entry.path.clone();
         let mode = entry.mode.clone();
-        items = items.child(ctx_item(nsh_core::t!("files_ui.chmod"), false, move || {
-            s.ctx.set(None);
-            s.action
-                .set(Some(Rc::new(Action::Chmod(path.clone(), mode.clone()))));
-        }));
+        items.push(menu_action(
+            nsh_core::t!("files_ui.chmod"),
+            false,
+            move || {
+                s.action
+                    .set(Some(Rc::new(Action::Chmod(path.clone(), mode.clone()))));
+            },
+        ));
     }
-    items = items.child(ctx_sep());
+    items.push(
+        menu_separator()
+            .app_class(MENU_SEPARATOR_CLASS)
+            .into_element(),
+    );
     {
         let s = st.clone();
         let path = entry.path.clone();
-        items = items.child(ctx_item(nsh_core::t!("files_ui.delete"), true, move || {
-            s.ctx.set(None);
-            actions::plan(s.clone(), vec![path.clone()]);
-        }));
+        items.push(menu_action(
+            nsh_core::t!("files_ui.delete"),
+            true,
+            move || {
+                actions::plan(s.clone(), vec![path.clone()]);
+            },
+        ));
     }
-    items = items.child(ctx_sep());
+    items.push(
+        menu_separator()
+            .app_class(MENU_SEPARATOR_CLASS)
+            .into_element(),
+    );
+
+    // 更多操作（子菜单）
+    let terminal_path = if entry.kind == "dir" {
+        entry.path.clone()
+    } else {
+        parent_path(&entry.path)
+    };
+    let mut sub_items: Vec<AnyElement> = Vec::new();
+    {
+        let term = open_terminal.clone();
+        let path = terminal_path;
+        sub_items.push(menu_action(
+            nsh_core::t!("files_ui.sub_terminal"),
+            false,
+            move || {
+                term(path.clone());
+            },
+        ));
+    }
     {
         let s = st.clone();
-        let sub_open = state.ctx_sub;
-        let label = nsh_core::t!("files_ui.more_actions");
-        items = items.child(
-            button()
-                .w_full()
-                .h(px(30.0))
-                .px(px(9.0))
-                .rounded(px(6.0))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .bg(move || {
-                    if sub_open.get() {
-                        theme().accent
-                    } else {
-                        theme().popover
-                    }
-                })
-                .hover(move |s| s.bg(move || theme().accent))
-                .on_press(move || {
-                    s.ctx_sub.update(|v| *v = !*v);
-                })
-                .child(
-                    text(label)
-                        .text_size(px(12.0))
-                        .text_color(move || theme().popover_foreground),
-                )
-                .child(
-                    ui_icon(Icon::ChevronRight, 12.0).text_color(move || theme().muted_foreground),
-                ),
-        );
+        let clip_path = entry.path.clone();
+        sub_items.push(menu_action(
+            nsh_core::t!("files_ui.copy_path"),
+            false,
+            move || {
+                let notice = s.notice;
+                copy_text(s.owner, &clip_path, move |tone, msg| {
+                    notice.set(Some((tone, msg)));
+                });
+            },
+        ));
     }
-    let sub_owner = st.clone();
-    let sub_open = state.ctx_sub;
-    let dual_sig = state.dual;
-    let open_cb: Rc<dyn Fn(String)> = open_terminal.clone();
-    let sub = dynamic(move || {
-        if !sub_open.get() {
-            return view().into_element();
-        }
-        let s = sub_owner.clone();
-        let e = entry.clone();
-        let terminal_path = if e.kind == "dir" {
-            e.path.clone()
-        } else {
-            e.path
-                .rsplit_once('/')
-                .map(|(head, _)| {
-                    if head.is_empty() {
-                        "/".to_string()
-                    } else {
-                        head.to_string()
-                    }
-                })
-                .unwrap_or_else(|| "/".to_string())
-        };
-        let s_term = s.clone();
-        let path_term = terminal_path.clone();
-        let term = open_cb.clone();
-        let s_copy_path = s.clone();
-        let clip_path = e.path.clone();
-        let s_all = s.clone();
-        let s_copy = s.clone();
-        let path_copy = e.path.clone();
-        let s_move = s.clone();
-        let path_move = e.path.clone();
-        let dual = dual_sig;
-        let menu = view()
-            .w(px(200.0))
-            .p(px(4.0))
-            .rounded(px(10.0))
-            .flex_col()
-            .gap(px(1.0))
-            .bg(move || theme().popover)
-            .border_1()
-            .border_color(move || theme().border)
-            .child(ctx_item(
-                nsh_core::t!("files_ui.sub_terminal"),
-                false,
-                move || {
-                    s_term.ctx.set(None);
-                    s_term.ctx_sub.set(false);
-                    term(path_term.clone());
-                },
-            ))
-            .child(ctx_item(
-                nsh_core::t!("files_ui.copy_path"),
-                false,
-                move || {
-                    s_copy_path.ctx.set(None);
-                    s_copy_path.ctx_sub.set(false);
-                    let notice = s_copy_path.notice;
-                    copy_text(s_copy_path.owner, &clip_path, move |tone, msg| {
-                        notice.set(Some((tone, msg)));
-                    });
-                },
-            ))
-            .child(ctx_item(
-                nsh_core::t!("files_ui.select_all_page"),
-                false,
-                move || {
-                    s_all.ctx.set(None);
-                    s_all.ctx_sub.set(false);
-                    let f = s_all.focus.get_untracked().min(1);
-                    s_all.panes[f].toggle_mark_all_page();
-                },
-            ))
-            .child(when(
+    {
+        let s = st.clone();
+        sub_items.push(menu_action(
+            nsh_core::t!("files_ui.select_all_page"),
+            false,
+            move || {
+                let f = s.focus.get_untracked().min(1);
+                s.panes[f].toggle_mark_all_page();
+            },
+        ));
+    }
+    {
+        let dual = st.dual;
+        let st_copy = st.clone();
+        let st_move = st.clone();
+        let path_copy = entry.path.clone();
+        let path_move = entry.path.clone();
+        sub_items.push(
+            when(
                 move || dual.get(),
                 move || {
-                    let st_copy = s_copy.clone();
-                    let st_move = s_move.clone();
-                    let p_copy = path_copy.clone();
-                    let p_move = path_move.clone();
+                    let st_copy = st_copy.clone();
+                    let st_move = st_move.clone();
+                    let path_copy = path_copy.clone();
+                    let path_move = path_move.clone();
                     view()
                         .w_full()
                         .flex_col()
                         .gap(px(1.0))
-                        .child(ctx_item(
+                        .child(menu_action(
                             nsh_core::t!("files_ui.copy_across"),
                             false,
                             move || {
-                                st_copy.ctx.set(None);
-                                st_copy.ctx_sub.set(false);
                                 let f = st_copy.focus.get_untracked().min(1);
                                 let dest = st_copy.panes[1 - f].path();
                                 actions::transfer_to(
                                     &st_copy,
-                                    vec![p_copy.clone()],
+                                    vec![path_copy.clone()],
                                     dest,
                                     false,
                                     true,
                                 );
                             },
                         ))
-                        .child(ctx_item(
+                        .child(menu_action(
                             nsh_core::t!("files_ui.move_across"),
                             false,
                             move || {
-                                st_move.ctx.set(None);
-                                st_move.ctx_sub.set(false);
                                 let f = st_move.focus.get_untracked().min(1);
                                 let dest = st_move.panes[1 - f].path();
                                 actions::transfer_to(
                                     &st_move,
-                                    vec![p_move.clone()],
+                                    vec![path_move.clone()],
                                     dest,
                                     true,
                                     true,
                                 );
                             },
                         ))
+                        .into_element()
                 },
-            ));
-        view()
-            .flex_row()
-            .items_start()
-            .gap(px(4.0))
-            .child(menu)
-            .into_element()
-    });
-    view()
-        .flex_row()
-        .items_start()
-        .gap(px(4.0))
-        .child(
-            view()
-                .w(px(208.0))
-                .p(px(4.0))
-                .rounded(px(10.0))
-                .bg(move || theme().popover)
-                .border_1()
-                .border_color(move || theme().border)
-                .child(items),
+            )
+            .into_element(),
+        );
+    }
+    let sub_label = nsh_core::t!("files_ui.more_actions");
+    let sub = submenu()
+        .trigger(
+            menu_item().app_class(MENU_ITEM_CLASS).child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        text(sub_label)
+                            .text_size(px(12.0))
+                            .text_color(move || theme().popover_foreground),
+                    )
+                    .child(
+                        ui_icon(Icon::ChevronRight, 12.0)
+                            .text_color(move || theme().muted_foreground),
+                    ),
+            ),
         )
-        .child(sub)
-        .into_element()
+        .children(sub_items);
+    items.push(sub.into_element());
+    items
 }
 
-pub(super) fn context_menu(state: Files, open_terminal: Rc<dyn Fn(String)>) -> impl IntoElement {
-    let cond_state = state.clone();
-    let anchor_state = state.clone();
-    let outside_state = state.clone();
-    let cancel_state = state.clone();
-    let body_owner = state.clone();
-    let open_owner: Rc<dyn Fn(String)> = open_terminal.clone();
-    when(
-        move || cond_state.ctx.with(Option::is_some),
-        move || {
-            let body_state = body_owner.clone();
-            let anchor_owner = anchor_state.clone();
-            let outside_owner = outside_state.clone();
-            let cancel_owner = cancel_state.clone();
-            let open_inner = open_owner.clone();
-            overlay()
-                .anchor_point(move || {
-                    anchor_owner.ctx.with(|m| {
-                        m.as_ref().map_or(point(Points(0.0), Points(0.0)), |m| {
-                            point(Points(m.x), Points(m.y))
-                        })
-                    })
-                })
-                .placement(Placement::Bottom)
-                .align(Align::Start)
-                .margin(Points(8.0))
-                .pass_secondary_press(true)
-                .on_press_outside(move |_: &Point<Points>| outside_owner.ctx.set(None))
-                .on_cancel(move || cancel_owner.ctx.set(None))
-                .child(dynamic(move || match body_state.ctx.get() {
-                    Some(menu) => ctx_menu(&body_state, menu, &open_inner),
-                    None => view().into_element(),
-                }))
-        },
-    )
+pub(super) fn entry_menu(
+    state: Files,
+    p: Pane,
+    item: ReadSignal<Rc<Entry>>,
+    trigger: View,
+) -> impl IntoElement {
+    let FileMenu {
+        open_terminal,
+        menu_open,
+    } = use_context().expect("file workspace menu context");
+    context_menu()
+        .popup_class(MENU_POPUP_CLASS)
+        .backdrop_class("bg-foreground/30")
+        .margin(px(8.0))
+        .trigger(trigger)
+        .on_open_change(move |event: &ContextMenuEvents| {
+            if let ContextMenuEvents::OpenChange(open, _) = event {
+                menu_open.set(*open);
+                if *open {
+                    p.select(item.get_untracked());
+                }
+            }
+        })
+        .child(dynamic(move || {
+            view()
+                .flex_col()
+                .w_full()
+                .children(context_menu_entry_items(&state, item.get(), &open_terminal))
+        }))
 }
 
 pub(super) fn manager(state: Files, open_terminal: Rc<dyn Fn(String)>) -> View {
-    let width = signal(1000.0_f32);
-    let st_width = state.clone();
-    let [left, right] = state.panes;
-    let dual = state.dual;
-    let st_sidebar = state.clone();
-    let st_left = state.clone();
-    let st_right = state.clone();
-    let st_preview = state.clone();
-    let st_sel = state.clone();
-    let st_preview_flag = state.clone();
-    let batch_state = state.clone();
-    let analysis = state.analysis;
-    let st_scan = state.clone();
-    let tabs_owner = state.clone();
-    let open_bar = open_terminal.clone();
-    let state_for_batch = state.clone();
-    let state_for_sidebar_only = state.clone();
-    let state_for_left = state.clone();
-    let state_for_right = state.clone();
-    let state_for_preview = state.clone();
-    let state_for_shelf = state.clone();
-    let has_selection = move || {
-        let f = st_sel.focus.get().min(1);
-        st_sel.panes[f].selected.with(Option::is_some)
-    };
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_1()
-        .min_h(px(0.0))
-        .overflow_hidden()
-        .flex_col()
-        .child(
-            view()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .bg(move || theme().card)
-                .child(tabs_bar(tabs_owner.clone(), open_bar.clone()))
-                .child(when(
-                    move || !analysis.get(),
-                    move || {
-                        let _ = &batch_state;
-                        actions::batch_bar(state_for_batch.clone())
-                    },
-                ))
-                .child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .h(px(1.0))
-                        .flex_none()
-                        .bg(move || theme().border),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .flex_row()
-                        .overflow_hidden()
-                        .on_layout(move |b: &Bounds<Points>| {
-                            width.set(b.size.width.0);
-                            st_width.width.set(b.size.width.0);
-                        })
-                        .child(sidebar(st_sidebar.clone()))
-                        .child(when(
-                            move || !analysis.get(),
-                            move || {
-                                let _ = &st_left;
-                                pane(state_for_left.clone(), left)
-                            },
-                        ))
-                        .child(when(
-                            move || dual.get() && !analysis.get(),
-                            move || {
-                                view()
-                                    .w(px(1.0))
-                                    .h_full()
-                                    .flex_none()
-                                    .bg(move || theme().border)
-                            },
-                        ))
-                        .child(when(
-                            move || dual.get() && !analysis.get(),
-                            move || {
-                                let _ = &st_right;
-                                pane(state_for_right.clone(), right)
-                            },
-                        ))
-                        .child(when(
-                            move || {
-                                !analysis.get()
-                                    && width.get() >= 1180.0
-                                    && has_selection()
-                                    && st_preview_flag.preview_pane.get()
-                            },
-                            move || {
-                                let _ = &st_preview;
-                                preview_panel(state_for_preview.clone())
-                            },
-                        ))
-                        .child(when(analysis, move || {
-                            let scan_state = st_scan.clone();
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .min_h(px(0.0))
-                                .overflow_hidden()
-                                .child(super::scan::panel(scan_state))
-                        })),
-                )
-                .child(when(
-                    move || !analysis.get(),
-                    move || {
-                        let _ = &state_for_sidebar_only;
-                        shelf::bar(state_for_shelf.clone())
-                    },
-                )),
-        )
+    workspace::workspace(state, open_terminal)
 }

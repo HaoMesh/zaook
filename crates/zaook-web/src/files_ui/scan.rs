@@ -1,15 +1,27 @@
 use super::*;
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, rc::Rc, time::Duration};
+
+use nsh_base::{SliderValue, progress, slider, tab, tabs};
+use nsh_core::{LiveRegion, geometry::Axis};
 
 const SCAN_ROOT_KEY: &str = "zaook.files.scan_root";
 const TREEMAP_NODE_BUDGET: usize = 240;
+const TREEMAP_COMPACT_WIDTH: f32 = 560.0;
 const ZOOM_MIN: f32 = 1.0;
 const ZOOM_MAX: f32 = 3.0;
 const ZOOM_STEP: f32 = 0.25;
 const SELECTED_PREVIEW_LIMIT: usize = 8;
 const TRANSITION_MS: f32 = 160.0;
 
-#[derive(Clone, Copy, PartialEq, Deserialize)]
+fn motion_duration() -> impl IntoReactive<f32> {
+    move || if reduce_motion() { 0.0 } else { TRANSITION_MS }
+}
+
+fn show_treemap_hint(width: f32) -> bool {
+    width >= TREEMAP_COMPACT_WIDTH
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Phase {
     Idle,
@@ -180,7 +192,9 @@ pub(super) struct Scan {
     zoom: Signal<f32>,
     zoom_center: Signal<(f32, f32)>,
     info_tab: Signal<InfoTab>,
-    treemap_active: Signal<bool>,
+    canvas_focused: Signal<bool>,
+    canvas_ref: ElementRef,
+    layout: Memo<Rc<Vec<VisibleNode>>>,
 }
 
 impl Scan {
@@ -188,6 +202,25 @@ impl Scan {
         let saved_root = crate::desktop_ui::load_flag(SCAN_ROOT_KEY)
             .filter(|p| p.starts_with('/'))
             .unwrap_or_else(|| "/".into());
+        let report: Signal<Option<Rc<Report>>> = signal(None);
+        let focus_path = signal(String::new());
+        let metric = signal(Metric::Disk);
+        let depth = signal(3);
+        let (r, f, m, d) = (report, focus_path, metric, depth);
+        // One published treemap layout for both drawing and keyboard navigation.
+        // Selection and zoom never touch these inputs, so they never re-aggregate.
+        let layout = computed(move || {
+            let Some(report) = r.get() else {
+                return Rc::new(Vec::new());
+            };
+            let focus_node = resolve_focus_node(&report, &f.get());
+            Rc::new(visible_layout(
+                focus_node,
+                m.get(),
+                d.get(),
+                TREEMAP_NODE_BUDGET,
+            ))
+        });
         Self {
             owner,
             root: signal(saved_root),
@@ -196,18 +229,20 @@ impl Scan {
             progress: signal(None),
             cancelling: signal(false),
             error: signal(None),
-            report: signal(None),
+            report,
             pending: signal(BTreeMap::new()),
             bin: signal(None),
-            metric: signal(Metric::Disk),
+            metric,
             tab: signal(ScanTab::Overview),
-            focus_path: signal(String::new()),
+            focus_path,
             selected_path: signal(None),
-            depth: signal(3),
+            depth,
             zoom: signal(ZOOM_MIN),
             zoom_center: signal((0.5, 0.5)),
             info_tab: signal(InfoTab::Detail),
-            treemap_active: signal(false),
+            canvas_focused: signal(false),
+            canvas_ref: element_ref(),
+            layout,
         }
     }
 
@@ -218,7 +253,7 @@ impl Scan {
         self.zoom.set(ZOOM_MIN);
         self.zoom_center.set((0.5, 0.5));
         self.info_tab.set(InfoTab::Detail);
-        self.treemap_active.set(false);
+        self.canvas_focused.set(false);
         if self.report.with_untracked(Option::is_some) {
             self.report.set(None);
             self.progress.set(None);
@@ -517,12 +552,19 @@ struct VisibleNode {
     size: u64,
     value: u64,
     is_dir: bool,
+    depth: usize,
+    leaf: bool,
+    /// Fraction of the whole canvas, used for zoom center and navigation.
     rect: Rect,
+    /// Fraction of the parent tile, used for nested drawing.
+    local_rect: Rect,
 }
 
-fn collect_visible_nodes_rec(
+#[allow(clippy::too_many_arguments)]
+fn visible_layout_rec(
     node: &Node,
     abs_rect: Rect,
+    local_rect: Rect,
     cur_depth: usize,
     max_depth: usize,
     metric: Metric,
@@ -530,16 +572,18 @@ fn collect_visible_nodes_rec(
     out: &mut Vec<VisibleNode>,
 ) {
     *remaining -= 1;
-    if cur_depth >= 1 {
-        out.push(VisibleNode {
-            path: node.path.clone(),
-            name: node.name.clone(),
-            size: node.size,
-            value: metric.value(node),
-            is_dir: node.is_dir,
-            rect: abs_rect,
-        });
-    }
+    let index = out.len();
+    out.push(VisibleNode {
+        path: node.path.clone(),
+        name: node.name.clone(),
+        size: node.size,
+        value: metric.value(node),
+        is_dir: node.is_dir,
+        depth: cur_depth,
+        leaf: true,
+        rect: abs_rect,
+        local_rect,
+    });
     if node.is_dir && !node.children.is_empty() && cur_depth < max_depth && *remaining > 0 {
         let sorted = sorted_children(node, metric);
         let total = sorted
@@ -558,24 +602,41 @@ fn collect_visible_nodes_rec(
                 continue;
             }
             let fraction = (w as f64 / total) as f32;
-            let child_abs = if cur_depth % 2 == 0 {
-                Rect {
-                    x: abs_rect.x + offset * abs_rect.w,
-                    y: abs_rect.y,
-                    w: fraction * abs_rect.w,
-                    h: abs_rect.h,
-                }
+            let (child_local, child_abs) = if cur_depth % 2 == 0 {
+                (
+                    Rect {
+                        x: offset,
+                        y: 0.0,
+                        w: fraction,
+                        h: 1.0,
+                    },
+                    Rect {
+                        x: abs_rect.x + offset * abs_rect.w,
+                        y: abs_rect.y,
+                        w: fraction * abs_rect.w,
+                        h: abs_rect.h,
+                    },
+                )
             } else {
-                Rect {
-                    x: abs_rect.x,
-                    y: abs_rect.y + offset * abs_rect.h,
-                    w: abs_rect.w,
-                    h: fraction * abs_rect.h,
-                }
+                (
+                    Rect {
+                        x: 0.0,
+                        y: offset,
+                        w: 1.0,
+                        h: fraction,
+                    },
+                    Rect {
+                        x: abs_rect.x,
+                        y: abs_rect.y + offset * abs_rect.h,
+                        w: abs_rect.w,
+                        h: fraction * abs_rect.h,
+                    },
+                )
             };
-            collect_visible_nodes_rec(
+            visible_layout_rec(
                 child,
                 child_abs,
+                child_local,
                 cur_depth + 1,
                 max_depth,
                 metric,
@@ -584,10 +645,14 @@ fn collect_visible_nodes_rec(
             );
             offset += fraction;
         }
+        if out.len() > index + 1 {
+            out[index].leaf = false;
+        }
     }
 }
 
-fn collect_visible_nodes(
+/// The single pre-order geometry of the focused subtree, root at index 0.
+fn visible_layout(
     focus_node: &Node,
     metric: Metric,
     max_depth: u8,
@@ -596,27 +661,33 @@ fn collect_visible_nodes(
     if budget == 0 {
         return Vec::new();
     }
-    let max_d = max_depth.clamp(1, 3) as usize;
-    let mut remaining = budget;
-    let mut out = Vec::new();
     let unit = Rect {
         x: 0.0,
         y: 0.0,
         w: 1.0,
         h: 1.0,
     };
-    collect_visible_nodes_rec(focus_node, unit, 0, max_d, metric, &mut remaining, &mut out);
-    if out.is_empty() {
-        out.push(VisibleNode {
-            path: focus_node.path.clone(),
-            name: focus_node.name.clone(),
-            size: focus_node.size,
-            value: metric.value(focus_node),
-            is_dir: focus_node.is_dir,
-            rect: unit,
-        });
-    }
+    let mut remaining = budget;
+    let mut out = Vec::new();
+    visible_layout_rec(
+        focus_node,
+        unit,
+        unit,
+        0,
+        max_depth.clamp(1, 3) as usize,
+        metric,
+        &mut remaining,
+        &mut out,
+    );
     out
+}
+
+fn navigable(layout: &[VisibleNode]) -> &[VisibleNode] {
+    if layout.len() > 1 {
+        &layout[1..]
+    } else {
+        layout
+    }
 }
 
 fn step_selection(nodes: &[VisibleNode], current: Option<&str>, delta: isize) -> Option<String> {
@@ -653,24 +724,51 @@ fn controls(s: Scan) -> View {
                 .child(button_primary_state(
                     nsh_core::t!("files_ui.start"),
                     move || s.active(),
-                    move || {
-                        s.treemap_active.set(false);
-                        s.start();
-                    },
+                    move || s.start(),
                 ))
                 .child(button_secondary_state(
                     nsh_core::t!("files_ui.stop"),
                     move || s.phase.get() != Phase::Running || s.cancelling.get(),
-                    move || {
-                        s.treemap_active.set(false);
-                        s.cancel();
-                    },
+                    move || s.cancel(),
                 ))
-                .child(status_badge(
-                    move || s.phase.get().label(),
-                    move || s.phase.get().tone(),
-                )),
+                // Only the phase is a live region: counts change too quickly
+                // to announce, but stay readable right beside the bar.
+                .child(
+                    status_badge(move || s.phase.get().label(), move || s.phase.get().tone())
+                        .role(AccessibilityRole::Status)
+                        .accessibility_live_region(move || LiveRegion::Polite),
+                ),
         )
+        .child(when(
+            move || s.active(),
+            move || {
+                row()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        progress()
+                            .indeterminate(true)
+                            .accessibility_label(nsh_core::t!("files_ui.scan_progress_label"))
+                            .track_class("bg-border")
+                            .indicator_class("bg-primary")
+                            .track_style(|st| {
+                                st.h(px(6.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .rounded_full()
+                                    .overflow_hidden()
+                            })
+                            .indicator_style(move |st| {
+                                st.h_full()
+                                    .w(px(64.0))
+                                    .rounded_full()
+                                    .bg(move || theme().primary)
+                            }),
+                    )
+            },
+        ))
         .child(when(
             move || s.progress.with(Option::is_some),
             move || {
@@ -845,55 +943,6 @@ fn metric_bar(s: Scan) -> View {
         .child(metric_chip(s, Metric::Files))
 }
 
-fn depth_chip(s: Scan, target: u8) -> impl IntoElement {
-    let label = match target {
-        1 => nsh_core::t!("files_ui.treemap_depth_1"),
-        2 => nsh_core::t!("files_ui.treemap_depth_2"),
-        _ => nsh_core::t!("files_ui.treemap_depth_3"),
-    };
-    let active = move || s.depth.get() == target;
-    button()
-        .h(px(26.0))
-        .px(px(9.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(999.0))
-        .bg(move || {
-            if active() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .border_1()
-        .border_color(move || {
-            if active() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .hover(|st| st.opacity(0.9))
-        .accessibility_label(label.clone())
-        .on_press(move || {
-            s.treemap_active.set(true);
-            s.depth.set(target);
-        })
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if active() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-}
-
 fn info_tab_chip(
     s: Scan,
     target: InfoTab,
@@ -923,10 +972,7 @@ fn info_tab_chip(
             }
         })
         .hover(|st| st.opacity(0.9))
-        .on_press(move || {
-            s.treemap_active.set(true);
-            s.info_tab.set(target);
-        })
+        .on_press(move || s.info_tab.set(target))
         .child(
             text(label)
                 .text_size(px(11.5))
@@ -976,9 +1022,9 @@ fn breadcrumb_segment_button(
         })
         .accessibility_label(a11y)
         .on_press(move || {
-            s.treemap_active.set(true);
             if !is_current {
                 s.enter_focus(target.clone());
+                s.canvas_ref.focus();
             }
         })
         .child(
@@ -1036,10 +1082,7 @@ fn breadcrumb_bar(s: Scan, report: &Report) -> View {
                     .hover(|st| st.bg(move || theme().accent))
                     .accessibility_label(more_label)
                     .element_ref(&more_ref)
-                    .on_press(move || {
-                        s.treemap_active.set(true);
-                        more_open.set(!more_open.get_untracked());
-                    })
+                    .on_press(move || more_open.set(!more_open.get_untracked()))
                     .child(
                         text("…")
                             .text_size(px(12.0))
@@ -1078,8 +1121,8 @@ fn breadcrumb_bar(s: Scan, report: &Report) -> View {
                                     .accessibility_label(full_path)
                                     .on_press(move || {
                                         more_open.set(false);
-                                        s.treemap_active.set(true);
                                         s.enter_focus(target.clone());
+                                        s.canvas_ref.focus();
                                     })
                                     .child(
                                         text(label)
@@ -1106,25 +1149,15 @@ fn breadcrumb_bar(s: Scan, report: &Report) -> View {
     bar
 }
 
-fn tile(
-    node: &Node,
-    rect: Rect,
-    abs_rect: Rect,
-    cur_depth: usize,
-    max_depth: usize,
-    remaining: &mut usize,
-    ctx: &TileCtx,
-) -> View {
-    *remaining -= 1;
+fn tile_view(node: &VisibleNode, children: Vec<View>, ctx: &TileCtx) -> View {
     let mut hash: u32 = 2_166_136_261;
     for b in node.name.bytes() {
         hash = (hash ^ b as u32).wrapping_mul(16_777_619);
     }
     let token = TILE_PALETTE[(hash as usize) % TILE_PALETTE.len()];
     let opacity = 0.34 + (hash % 3) as f32 * 0.1;
-    let val = ctx.metric.value(node);
-    let abs_cx = abs_rect.x + abs_rect.w * 0.5;
-    let abs_cy = abs_rect.y + abs_rect.h * 0.5;
+    let abs_cx = node.rect.x + node.rect.w * 0.5;
+    let abs_cy = node.rect.y + node.rect.h * 0.5;
     let path_sel: Rc<str> = Rc::from(node.path.as_str());
     let path_sel_bg = Rc::clone(&path_sel);
     let path_hover = node.path.clone();
@@ -1145,15 +1178,15 @@ fn tile(
     };
     let is_pending = move || scan.pending.with(|m| m.contains_key(&path_mark));
 
-    let mut surface = view()
+    let surface = view()
         .absolute()
-        .left(relative(rect.x))
-        .top(relative(rect.y))
-        .w(relative(rect.w))
-        .h(relative(rect.h))
+        .left(relative(node.local_rect.x))
+        .top(relative(node.local_rect.y))
+        .w(relative(node.local_rect.w))
+        .h(relative(node.local_rect.h))
         .overflow_hidden()
         .transition_colors()
-        .duration(TRANSITION_MS)
+        .duration(motion_duration())
         .ease_out()
         .style_with(move |st| {
             if is_selected() {
@@ -1178,7 +1211,7 @@ fn tile(
             }
         })
         .on_press(move || {
-            scan.treemap_active.set(true);
+            scan.canvas_ref.focus();
             if scan.zoom.get_untracked() <= ZOOM_MIN + 0.001 {
                 scan.zoom_center.set((abs_cx, abs_cy));
             }
@@ -1194,68 +1227,8 @@ fn tile(
             }
         });
 
-    if node.is_dir && !node.children.is_empty() && cur_depth < max_depth && *remaining > 0 {
-        let sorted = sorted_children(node, ctx.metric);
-        let total = sorted
-            .iter()
-            .map(|c| ctx.metric.weight(c) as f64)
-            .sum::<f64>()
-            .max(ctx.metric.weight(node) as f64)
-            .max(1.0);
-        let mut offset = 0.0;
-        for child in sorted {
-            if *remaining == 0 {
-                break;
-            }
-            let w = ctx.metric.weight(child);
-            if w == 0 {
-                continue;
-            }
-            let fraction = (w as f64 / total) as f32;
-            let (region, child_abs) = if cur_depth % 2 == 0 {
-                (
-                    Rect {
-                        x: offset,
-                        y: 0.0,
-                        w: fraction,
-                        h: 1.0,
-                    },
-                    Rect {
-                        x: abs_rect.x + offset * abs_rect.w,
-                        y: abs_rect.y,
-                        w: fraction * abs_rect.w,
-                        h: abs_rect.h,
-                    },
-                )
-            } else {
-                (
-                    Rect {
-                        x: 0.0,
-                        y: offset,
-                        w: 1.0,
-                        h: fraction,
-                    },
-                    Rect {
-                        x: abs_rect.x,
-                        y: abs_rect.y + offset * abs_rect.h,
-                        w: abs_rect.w,
-                        h: fraction * abs_rect.h,
-                    },
-                )
-            };
-            surface = surface.child(tile(
-                child,
-                region,
-                child_abs,
-                cur_depth + 1,
-                max_depth,
-                remaining,
-                ctx,
-            ));
-            offset += fraction;
-        }
-    } else {
-        surface = surface
+    if node.leaf {
+        surface
             .flex_col()
             .items_center()
             .justify_center()
@@ -1277,14 +1250,37 @@ fn tile(
                     .text_color(move || theme().foreground),
             )
             .child(
-                text(ctx.metric.format_value(val))
+                text(ctx.metric.format_value(node.value))
                     .max_w_full()
                     .truncate()
                     .text_size(px(10.0))
                     .text_color(move || theme().muted_foreground),
-            );
+            )
+    } else {
+        surface.children(children)
     }
-    surface
+}
+
+/// Rebuilds the parent nesting from the published pre-order layout, so the
+/// drawn order and stacking match the navigation order exactly.
+fn render_level(
+    layout: &[VisibleNode],
+    cursor: &mut usize,
+    parent_depth: usize,
+    ctx: &TileCtx,
+) -> Vec<View> {
+    let mut views = Vec::new();
+    while *cursor < layout.len() && layout[*cursor].depth == parent_depth + 1 {
+        let node = &layout[*cursor];
+        *cursor += 1;
+        let children = if node.leaf {
+            Vec::new()
+        } else {
+            render_level(layout, cursor, node.depth, ctx)
+        };
+        views.push(tile_view(node, children, ctx));
+    }
+    views
 }
 
 fn treemap_detail_bar(s: Scan, report: Rc<Report>, hover_path: Signal<Option<String>>) -> View {
@@ -1339,9 +1335,9 @@ fn treemap_detail_bar(s: Scan, report: Rc<Report>, hover_path: Signal<Option<Str
             Some(small_button(
                 nsh_core::t!("files_ui.treemap_enter"),
                 move || {
-                    s.treemap_active.set(true);
                     s.enter_focus(target.clone());
                     hover_path.set(None);
+                    s.canvas_ref.focus();
                 },
             ))
         }))
@@ -1404,17 +1400,16 @@ fn treemap_selected_bar(s: Scan) -> View {
 fn treemap(s: Scan, report: Rc<Report>) -> View {
     let hover_path = signal(None::<String>);
     let viewport_size = signal((0.0_f32, 0.0_f32));
+    let header_width = signal(0.0_f32);
     let report_for_crumb = Rc::clone(&report);
-    let report_for_canvas = Rc::clone(&report);
     let report_for_detail = Rc::clone(&report);
 
     card()
         .w_full()
         .min_w(px(0.0))
         .overflow_hidden()
-        .on_press(move || s.treemap_active.set(true))
         .style_with(move |st| {
-            if s.treemap_active.get() {
+            if s.canvas_focused.get() {
                 st.border_color(theme().primary.opacity(0.65))
             } else {
                 st.border_color(theme().border)
@@ -1427,6 +1422,7 @@ fn treemap(s: Scan, report: Rc<Report>) -> View {
                 .flex_wrap()
                 .justify_between()
                 .gap(px(8.0))
+                .on_layout(move |b: &Bounds<Points>| header_width.set(b.size.width.0))
                 .child(heading(nsh_core::t!("files_ui.treemap")))
                 .child(
                     row()
@@ -1434,17 +1430,30 @@ fn treemap(s: Scan, report: Rc<Report>) -> View {
                         .items_center()
                         .gap(px(6.0))
                         .child(hint(nsh_core::t!("files_ui.treemap_depth")))
-                        .child(depth_chip(s, 1))
-                        .child(depth_chip(s, 2))
-                        .child(depth_chip(s, 3))
+                        .child(
+                            slider()
+                                .min(1.0)
+                                .max(3.0)
+                                .step(1.0)
+                                .value(move || SliderValue::Single(s.depth.get() as f64))
+                                .accessibility_label(nsh_core::t!("files_ui.treemap_depth"))
+                                .on_change(move |v: &SliderValue| {
+                                    s.depth.set(v.start().clamp(1.0, 3.0) as u8);
+                                })
+                                .track_style(|st| {
+                                    st.w(px(96.0)).min_w(px(72.0)).h(px(20.0)).justify_center()
+                                })
+                                .indicator_style(|st| st.h(px(4.0)).rounded_full())
+                                .thumb_style(|st| st.size(px(14.0)).rounded_full()),
+                        )
+                        .child(hint(move || {
+                            nsh_core::t!("files_ui.treemap_depth_value", depth = s.depth.get())
+                        }))
                         .child(
                             button_secondary_state(
                                 "−",
                                 move || s.zoom.get() <= ZOOM_MIN + 0.001,
-                                move || {
-                                    s.treemap_active.set(true);
-                                    s.step_zoom(-ZOOM_STEP);
-                                },
+                                move || s.step_zoom(-ZOOM_STEP),
                             )
                             .h(px(26.0))
                             .px(px(8.0))
@@ -1457,10 +1466,7 @@ fn treemap(s: Scan, report: Rc<Report>) -> View {
                             button_secondary_state(
                                 "＋",
                                 move || s.zoom.get() >= ZOOM_MAX - 0.001,
-                                move || {
-                                    s.treemap_active.set(true);
-                                    s.step_zoom(ZOOM_STEP);
-                                },
+                                move || s.step_zoom(ZOOM_STEP),
                             )
                             .h(px(26.0))
                             .px(px(8.0))
@@ -1470,10 +1476,7 @@ fn treemap(s: Scan, report: Rc<Report>) -> View {
                             button_secondary_state(
                                 nsh_core::t!("files_ui.treemap_zoom_reset"),
                                 move || s.zoom.get() <= ZOOM_MIN + 0.001,
-                                move || {
-                                    s.treemap_active.set(true);
-                                    s.reset_zoom();
-                                },
+                                move || s.reset_zoom(),
                             )
                             .h(px(26.0))
                             .px(px(8.0)),
@@ -1505,7 +1508,10 @@ fn treemap(s: Scan, report: Rc<Report>) -> View {
                             )
                         })),
                 )
-                .child(hint(nsh_core::t!("files_ui.treemap_hint"))),
+                .child(when(
+                    move || show_treemap_hint(header_width.get()),
+                    move || hint(nsh_core::t!("files_ui.treemap_hint")),
+                )),
         )
         .child(dynamic(move || match s.info_tab.get() {
             InfoTab::Detail => treemap_detail_bar(s, Rc::clone(&report_for_detail), hover_path),
@@ -1519,10 +1525,16 @@ fn treemap(s: Scan, report: Rc<Report>) -> View {
                 .overflow_hidden()
                 .rounded(move || theme().radius)
                 .bg(move || theme().background)
+                .focusable(true)
+                .element_ref(&s.canvas_ref)
+                .label(nsh_core::t!("files_ui.treemap"))
+                .focus_visible(|st| st.border_2().border_color(move || theme().primary))
+                .on_focus(move |_: &()| s.canvas_focused.set(true))
+                .on_blur(move |_: &()| s.canvas_focused.set(false))
                 .on_layout(move |b: &Bounds<Points>| {
                     viewport_size.set((b.size.width.0, b.size.height.0));
                 })
-                .on_press(move || s.treemap_active.set(true))
+                .on_press(move || s.canvas_ref.focus())
                 .on_pinch(move |e: &PinchEvent| {
                     let (vw, vh) = viewport_size.get_untracked();
                     if vw > 1.0 && vh > 1.0 {
@@ -1533,24 +1545,16 @@ fn treemap(s: Scan, report: Rc<Report>) -> View {
                     let next = s.zoom.get_untracked() * (1.0 + e.delta.0);
                     s.set_zoom(next);
                 })
-                .child(dynamic(move || {
-                    let metric = s.metric.get();
-                    let focus_path = s.focus_path.get();
-                    let max_depth = s.depth.get().clamp(1, 3) as usize;
-                    let focus_node = resolve_focus_node(&report_for_canvas, &focus_path);
-                    let ctx = TileCtx {
-                        scan: s,
-                        hover_path,
-                        focus_root_path: Rc::from(focus_node.path.as_str()),
-                        metric,
-                    };
-                    let unit = Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        w: 1.0,
-                        h: 1.0,
-                    };
-                    let mut remaining = TREEMAP_NODE_BUDGET;
+                .on_key_down(move |e: &KeyEvent| {
+                    let layout = s.layout.get();
+                    canvas_key(
+                        s,
+                        &layout,
+                        e.key.as_str(),
+                        e.modifiers.cmd || e.modifiers.ctrl,
+                    );
+                })
+                .child(
                     view()
                         .absolute()
                         .left(move || {
@@ -1566,165 +1570,100 @@ fn treemap(s: Scan, report: Rc<Report>) -> View {
                             relative(zoomed_canvas_rect(s.zoom.get(), s.zoom_center.get()).h)
                         })
                         .transition_all()
-                        .duration(TRANSITION_MS)
+                        .duration(motion_duration())
                         .ease_out()
-                        .child(tile(
-                            focus_node,
-                            unit,
-                            unit,
-                            0,
-                            max_depth,
-                            &mut remaining,
-                            &ctx,
-                        ))
-                })),
+                        .child(dynamic(move || {
+                            let layout = s.layout.get();
+                            let Some(root) = layout.first() else {
+                                return view();
+                            };
+                            let ctx = TileCtx {
+                                scan: s,
+                                hover_path,
+                                focus_root_path: Rc::from(root.path.as_str()),
+                                metric: s.metric.get(),
+                            };
+                            let mut cursor = 1;
+                            let children = if root.leaf {
+                                Vec::new()
+                            } else {
+                                render_level(&layout, &mut cursor, root.depth, &ctx)
+                            };
+                            tile_view(root, children, &ctx)
+                        })),
+                ),
         )
 }
 
-fn bind_treemap_keys(s: Scan, report: Rc<Report>) {
-    effect(move || {
-        if !s.treemap_active.get()
-            || s.tab.get() != ScanTab::Overview
-            || s.phase.get() != Phase::Done
+fn move_selection(s: Scan, nodes: &[VisibleNode], delta: isize) {
+    let next = s
+        .selected_path
+        .with_untracked(|cur| step_selection(nodes, cur.as_deref(), delta));
+    if let Some(next_path) = next {
+        if let Some(node) = nodes.iter().find(|n| n.path == next_path)
+            && s.zoom.get_untracked() <= ZOOM_MIN + 0.001
         {
-            return;
+            s.zoom_center.set((
+                node.rect.x + node.rect.w * 0.5,
+                node.rect.y + node.rect.h * 0.5,
+            ));
         }
-        let guard =
-            move || s.treemap_active.get_untracked() && s.tab.get_untracked() == ScanTab::Overview;
-        let opts = || KeyOptions {
-            when: nsh_core::keymap::When::NotEditing,
-            ..Default::default()
-        };
+        s.selected_path.set(Some(next_path));
+    }
+}
 
-        let r_prev = Rc::clone(&report);
-        let move_sel = move |delta: isize, r: &Report| {
-            let focus_path = s.focus_path.get_untracked();
-            let focus_node = resolve_focus_node(r, &focus_path);
-            let nodes = collect_visible_nodes(
-                focus_node,
-                s.metric.get_untracked(),
-                s.depth.get_untracked(),
-                TREEMAP_NODE_BUDGET,
-            );
-            let next = s
-                .selected_path
-                .with_untracked(|cur| step_selection(&nodes, cur.as_deref(), delta));
-            if let Some(next_path) = next {
-                if let Some(node) = nodes.iter().find(|n| n.path == next_path)
-                    && s.zoom.get_untracked() <= ZOOM_MIN + 0.001
-                {
-                    s.zoom_center.set((
-                        node.rect.x + node.rect.w * 0.5,
-                        node.rect.y + node.rect.h * 0.5,
-                    ));
-                }
-                s.selected_path.set(Some(next_path));
-            }
-        };
-
-        let r_left = Rc::clone(&r_prev);
-        on_key_with("left", opts(), move |_| {
-            if guard() {
-                move_sel(-1, &r_left);
-            }
-        });
-        let r_up = Rc::clone(&r_prev);
-        on_key_with("up", opts(), move |_| {
-            if guard() {
-                move_sel(-1, &r_up);
-            }
-        });
-        let r_right = Rc::clone(&r_prev);
-        on_key_with("right", opts(), move |_| {
-            if guard() {
-                move_sel(1, &r_right);
-            }
-        });
-        let r_down = Rc::clone(&r_prev);
-        on_key_with("down", opts(), move |_| {
-            if guard() {
-                move_sel(1, &r_down);
-            }
-        });
-        let r_enter = Rc::clone(&r_prev);
-        on_key_with("enter", opts(), move |_| {
-            if !guard() {
-                return;
-            }
-            let focus_path = s.focus_path.get_untracked();
-            let focus_node = resolve_focus_node(&r_enter, &focus_path);
-            let nodes = collect_visible_nodes(
-                focus_node,
-                s.metric.get_untracked(),
-                s.depth.get_untracked(),
-                TREEMAP_NODE_BUDGET,
-            );
-            let target = s.selected_path.with_untracked(|cur| {
-                cur.as_deref()
-                    .and_then(|p| nodes.iter().find(|n| n.path == p))
-                    .filter(|n| n.is_dir && n.path != focus_node.path)
-                    .map(|n| n.path.clone())
-            });
-            if let Some(path) = target {
-                s.enter_focus(path);
-            }
-        });
-        let r_space = Rc::clone(&r_prev);
-        on_key_with("space", opts(), move |_| {
-            if !guard() {
-                return;
-            }
-            let focus_path = s.focus_path.get_untracked();
-            let focus_node = resolve_focus_node(&r_space, &focus_path);
-            let nodes = collect_visible_nodes(
-                focus_node,
-                s.metric.get_untracked(),
-                s.depth.get_untracked(),
-                TREEMAP_NODE_BUDGET,
-            );
-            let target = s.selected_path.with_untracked(|cur| {
-                cur.as_deref()
-                    .and_then(|p| nodes.iter().find(|n| n.path == p))
-                    .filter(|n| n.path != "/")
-                    .map(|n| (n.path.clone(), n.size))
-            });
-            if let Some((path, size)) = target {
-                s.pending.update(|map| match map.entry(path) {
-                    std::collections::btree_map::Entry::Occupied(entry) => {
-                        entry.remove();
-                    }
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(size);
-                    }
-                });
-            }
-        });
-        on_key_with("escape", opts(), move |_| {
-            if guard() {
-                s.treemap_active.set(false);
-            }
-        });
-        on_key_with("mod+plus", opts(), move |_| {
-            if guard() {
-                s.step_zoom(ZOOM_STEP);
-            }
-        });
-        on_key_with("mod+shift+plus", opts(), move |_| {
-            if guard() {
-                s.step_zoom(ZOOM_STEP);
-            }
-        });
-        on_key_with("mod+-", opts(), move |_| {
-            if guard() {
-                s.step_zoom(-ZOOM_STEP);
-            }
-        });
-        on_key_with("mod+0", opts(), move |_| {
-            if guard() {
-                s.reset_zoom();
-            }
-        });
+fn enter_selection(s: Scan, nodes: &[VisibleNode], root_path: &str) {
+    let target = s.selected_path.with_untracked(|cur| {
+        cur.as_deref()
+            .and_then(|p| nodes.iter().find(|n| n.path == p))
+            .filter(|n| n.is_dir && n.path != root_path)
+            .map(|n| n.path.clone())
     });
+    if let Some(path) = target {
+        s.enter_focus(path);
+        s.canvas_ref.focus();
+    }
+}
+
+fn toggle_selection(s: Scan, nodes: &[VisibleNode]) {
+    let target = s.selected_path.with_untracked(|cur| {
+        cur.as_deref()
+            .and_then(|p| nodes.iter().find(|n| n.path == p))
+            .filter(|n| n.path != "/")
+            .map(|n| (n.path.clone(), n.size))
+    });
+    if let Some((path, size)) = target {
+        s.pending.update(|map| match map.entry(path) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                entry.remove();
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(size);
+            }
+        });
+    }
+}
+
+/// Graph keys are handled by the canvas's own `on_key_down`, so they only
+/// apply while the graph has focus; the slider and other controls keep theirs.
+fn canvas_key(s: Scan, layout: &[VisibleNode], key: &str, shortcut: bool) -> bool {
+    if !s.canvas_focused.get_untracked() {
+        return false;
+    }
+    let nodes = navigable(layout);
+    let root_path = layout.first().map(|n| n.path.as_str()).unwrap_or("/");
+    match (key, shortcut) {
+        ("ArrowLeft" | "ArrowUp", false) => move_selection(s, nodes, -1),
+        ("ArrowRight" | "ArrowDown", false) => move_selection(s, nodes, 1),
+        ("Enter", false) => enter_selection(s, nodes, root_path),
+        (" ", false) => toggle_selection(s, nodes),
+        ("Escape", false) => s.canvas_ref.blur(),
+        ("+" | "=", true) => s.step_zoom(ZOOM_STEP),
+        ("-", true) => s.step_zoom(-ZOOM_STEP),
+        ("0", true) => s.reset_zoom(),
+        _ => return false,
+    }
+    true
 }
 
 fn unreadable_paths_card(paths: &[String]) -> View {
@@ -1788,7 +1727,6 @@ fn ranking(s: Scan, title: String, items: &[Rank]) -> View {
                     .checked(checked)
                     .disabled(move || item.with(|entry| entry.path == "/"))
                     .on_change(move |enabled: &bool| {
-                        s.treemap_active.set(false);
                         let entry = item.get_untracked();
                         pending.update(|map| {
                             if *enabled {
@@ -1843,77 +1781,60 @@ fn ranking(s: Scan, title: String, items: &[Rank]) -> View {
     table
 }
 
-fn tab_chip(s: Scan, target: ScanTab, label: String) -> impl IntoElement {
-    let active = move || s.tab.get() == target;
-    button()
-        .h(px(30.0))
-        .px(px(12.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(999.0))
-        .bg(move || {
-            if active() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .border_1()
-        .border_color(move || {
-            if active() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .accessibility_label(label.clone())
-        .on_press(move || {
-            s.treemap_active.set(false);
-            s.tab.set(target);
-        })
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if active() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-}
-
-fn tab_bar(s: Scan, cleanup_count: usize) -> View {
+fn tab_bar(s: Scan, cleanup_count: usize) -> impl IntoElement {
     let cleanup_label = if cleanup_count > 0 {
         nsh_core::t!("files_ui.tab_cleanup_count", count = cleanup_count)
     } else {
         nsh_core::t!("files_ui.tab_cleanup")
     };
-    row()
-        .w_full()
+    let overview_label = nsh_core::t!("files_ui.tab_overview");
+    let tab_view = |target: ScanTab, label: String| {
+        tab()
+            .selected(move || s.tab.get() == target)
+            .accessibility_label(label.clone())
+            .on_press(move |_: &()| s.tab.set(target))
+            .child(
+                text(label)
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(999.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if s.tab.get() == target {
+                            theme().primary_foreground
+                        } else {
+                            theme().foreground
+                        }
+                    }),
+            )
+    };
+    tabs()
+        .orientation(Axis::Horizontal)
+        .accessibility_label(nsh_core::t!("files_ui.scan_views_label"))
+        .flex_row()
         .flex_wrap()
         .items_center()
         .gap(px(6.0))
-        .child(tab_chip(
-            s,
-            ScanTab::Overview,
-            nsh_core::t!("files_ui.tab_overview"),
-        ))
-        .child(tab_chip(s, ScanTab::Cleanup, cleanup_label))
+        .indicator_style(|st| {
+            st.top(px(0.0))
+                .bottom(px(0.0))
+                .rounded_full()
+                .bg(move || theme().primary)
+        })
+        .child(tab_view(ScanTab::Overview, overview_label))
+        .child(tab_view(ScanTab::Cleanup, cleanup_label))
 }
 
 fn overview_view(state: Files, report: Rc<Report>) -> View {
     let s = state.scan;
     let busy = state.busy;
-    bind_treemap_keys(s, Rc::clone(&report));
     let mut root_view = view()
         .flex_col()
         .gap(px(12.0))
-        .on_press(move || s.treemap_active.set(false))
         .child(metric_bar(s))
         .child(statistics(&report))
         .child(treemap(s, Rc::clone(&report)))
@@ -1947,18 +1868,12 @@ fn overview_view(state: Files, report: Rc<Report>) -> View {
             .child(button_secondary_state(
                 nsh_core::t!("files_ui.clear"),
                 move || s.pending.with(BTreeMap::is_empty),
-                move || {
-                    s.treemap_active.set(false);
-                    s.pending.set(BTreeMap::new());
-                },
+                move || s.pending.set(BTreeMap::new()),
             ))
             .child(button_danger_outline(
                 nsh_core::t!("files_ui.review"),
                 move || busy.get() || s.pending.with(BTreeMap::is_empty),
-                move || {
-                    s.treemap_active.set(false);
-                    cleanup::review(state.clone());
-                },
+                move || cleanup::review(state.clone()),
             )),
     )
 }
@@ -1978,7 +1893,6 @@ fn results(state: Files, report: Rc<Report>) -> View {
 
 pub(super) fn panel(state: Files) -> View {
     let s = state.scan;
-    cleanup(move || s.treemap_active.set(false));
     view()
         .w_full()
         .min_w(px(0.0))
@@ -2250,22 +2164,26 @@ mod tests {
             ],
         );
 
-        let d1 = collect_visible_nodes(&tree, Metric::Disk, 1, TREEMAP_NODE_BUDGET);
+        let nav = |depth: u8, budget: usize| {
+            navigable(&visible_layout(&tree, Metric::Disk, depth, budget)).to_vec()
+        };
+
+        let d1 = nav(1, TREEMAP_NODE_BUDGET);
         let d1_paths: Vec<&str> = d1.iter().map(|n| n.path.as_str()).collect();
         assert_eq!(d1_paths, vec!["/big", "/small.bin"]);
 
-        let d2 = collect_visible_nodes(&tree, Metric::Disk, 2, TREEMAP_NODE_BUDGET);
+        let d2 = nav(2, TREEMAP_NODE_BUDGET);
         let d2_paths: Vec<&str> = d2.iter().map(|n| n.path.as_str()).collect();
         assert_eq!(d2_paths, vec!["/big", "/big/mid", "/small.bin"]);
 
-        let d3 = collect_visible_nodes(&tree, Metric::Disk, 3, TREEMAP_NODE_BUDGET);
+        let d3 = nav(3, TREEMAP_NODE_BUDGET);
         let d3_paths: Vec<&str> = d3.iter().map(|n| n.path.as_str()).collect();
         assert_eq!(
             d3_paths,
             vec!["/big", "/big/mid", "/big/mid/deep.log", "/small.bin"]
         );
 
-        let limited = collect_visible_nodes(&tree, Metric::Disk, 3, 2);
+        let limited = nav(3, 2);
         let limited_paths: Vec<&str> = limited.iter().map(|n| n.path.as_str()).collect();
         assert_eq!(limited_paths, vec!["/big"]);
     }
@@ -2367,15 +2285,13 @@ mod tests {
         assert_eq!(resolve_focus_node(&report, "/b").path, "/");
         assert_eq!(resolve_focus_node(&report, "/missing").path, "/");
 
-        let nodes = collect_visible_nodes(&report.tree, Metric::Disk, 3, TREEMAP_NODE_BUDGET);
-        assert_eq!(step_selection(&nodes, None, 1).as_deref(), Some("/a"));
-        assert_eq!(step_selection(&nodes, None, -1).as_deref(), Some("/b"));
-        assert_eq!(step_selection(&nodes, Some("/a"), 1).as_deref(), Some("/b"));
-        assert_eq!(step_selection(&nodes, Some("/b"), 1).as_deref(), Some("/a"));
-        assert_eq!(
-            step_selection(&nodes, Some("/a"), -1).as_deref(),
-            Some("/b")
-        );
+        let layout = visible_layout(&report.tree, Metric::Disk, 3, TREEMAP_NODE_BUDGET);
+        let nodes = navigable(&layout);
+        assert_eq!(step_selection(nodes, None, 1).as_deref(), Some("/a"));
+        assert_eq!(step_selection(nodes, None, -1).as_deref(), Some("/b"));
+        assert_eq!(step_selection(nodes, Some("/a"), 1).as_deref(), Some("/b"));
+        assert_eq!(step_selection(nodes, Some("/b"), 1).as_deref(), Some("/a"));
+        assert_eq!(step_selection(nodes, Some("/a"), -1).as_deref(), Some("/b"));
         assert_eq!(step_selection(&[], None, 1), None);
     }
 
@@ -2390,7 +2306,7 @@ mod tests {
             s.zoom.set(2.25);
             s.zoom_center.set((0.2, 0.8));
             s.info_tab.set(InfoTab::Selected);
-            s.treemap_active.set(true);
+            s.canvas_focused.set(true);
 
             s.invalidate();
 
@@ -2401,7 +2317,180 @@ mod tests {
             assert_eq!(s.zoom.get_untracked(), ZOOM_MIN);
             assert_eq!(s.zoom_center.get_untracked(), (0.5, 0.5));
             assert_eq!(s.info_tab.get_untracked(), InfoTab::Detail);
-            assert!(!s.treemap_active.get_untracked());
+            assert!(!s.canvas_focused.get_untracked());
+        });
+    }
+
+    #[test]
+    fn canvas_focus_events_gate_keys_and_preserve_layout_order() {
+        crate::with_page_owner(|| {
+            let tree = dir_node(
+                "root",
+                "/",
+                100,
+                vec![
+                    dir_node("a", "/a", 60, vec![file_node("a1", "/a/a1", 60)]),
+                    file_node("b", "/b", 40),
+                ],
+            );
+            let s = Scan::new(Owner::current());
+            s.report.set(Some(Rc::new(sample_report(tree))));
+            let layout = s.layout.get();
+            let expected: Vec<&str> = navigable(&layout).iter().map(|n| n.path.as_str()).collect();
+            assert_eq!(expected, vec!["/a", "/a/a1", "/b"]);
+
+            // Unfocused graph leaves arrows and Space to the focused control.
+            assert!(!canvas_key(s, &layout, "ArrowRight", false));
+            assert!(!canvas_key(s, &layout, " ", false));
+            assert_eq!(s.selected_path.get_untracked(), None);
+            assert!(s.pending.with(BTreeMap::is_empty));
+
+            s.canvas_focused.set(true);
+            let mut visited = Vec::new();
+            for _ in 0..expected.len() {
+                assert!(canvas_key(s, &layout, "ArrowRight", false));
+                visited.push(s.selected_path.get_untracked().unwrap_or_default());
+            }
+            assert_eq!(visited, expected);
+            // Navigation wraps from the last visible node back to the first.
+            assert!(canvas_key(s, &layout, "ArrowRight", false));
+            assert_eq!(s.selected_path.get_untracked().as_deref(), Some("/a"));
+
+            // Space toggles a cleanup item without duplicates; root is never selectable.
+            assert!(canvas_key(s, &layout, " ", false));
+            assert_eq!(s.pending.with(|m| m.get("/a").copied()), Some(60));
+            assert!(canvas_key(s, &layout, " ", false));
+            assert!(s.pending.with(BTreeMap::is_empty));
+            s.selected_path.set(Some("/".into()));
+            assert!(canvas_key(s, &layout, " ", false));
+            assert!(s.pending.with(BTreeMap::is_empty));
+
+            // Enter drills into the selected directory and resets the graph state.
+            s.selected_path.set(Some("/a".into()));
+            assert!(canvas_key(s, &layout, "Enter", false));
+            assert_eq!(s.focus_path.get_untracked(), "/a");
+            assert_eq!(s.selected_path.get_untracked(), None);
+            assert_eq!(s.zoom.get_untracked(), ZOOM_MIN);
+
+            // Zoom shortcuts work only with a shortcut modifier, never as plain keys.
+            let drilled = s.layout.get();
+            assert!(!canvas_key(s, &drilled, "+", false));
+            assert_eq!(s.zoom.get_untracked(), ZOOM_MIN);
+            assert!(canvas_key(s, &drilled, "+", true));
+            assert!((s.zoom.get_untracked() - 1.25).abs() < 1e-5);
+            assert!(canvas_key(s, &drilled, "0", true));
+            assert_eq!(s.zoom.get_untracked(), ZOOM_MIN);
+            assert!(canvas_key(s, &drilled, "Escape", false));
+
+            // After leaving the graph, its keys are ignored again.
+            s.canvas_focused.set(false);
+            assert!(!canvas_key(s, &drilled, "ArrowDown", false));
+            assert_eq!(s.selected_path.get_untracked(), None);
+        });
+    }
+
+    #[test]
+    fn layout_memo_is_shared_by_drawing_navigation_and_zoom() {
+        crate::with_page_owner(|| {
+            let dir_children = |prefix: &str, size: u64| {
+                (0..200)
+                    .map(|i| {
+                        file_node(
+                            &format!("f{i}"),
+                            &format!("/{prefix}/f{i}"),
+                            1 + size / 200 + (i % 3) as u64,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let tree = dir_node(
+                "root",
+                "/",
+                1000,
+                vec![
+                    dir_node("a", "/a", 600, dir_children("a", 600)),
+                    dir_node("b", "/b", 300, dir_children("b", 300)),
+                    dir_node("c", "/c", 100, dir_children("c", 100)),
+                ],
+            );
+            let s = Scan::new(Owner::current());
+            s.report.set(Some(Rc::new(sample_report(tree))));
+            s.canvas_focused.set(true);
+
+            let first = s.layout.get();
+            assert_eq!(first.len(), TREEMAP_NODE_BUDGET);
+            assert_eq!(first[0].path, "/");
+            assert_eq!(first[0].depth, 0);
+            assert_eq!(first[1].path, "/a");
+            assert_eq!(first[1].depth, 1);
+
+            for _ in 0..4 {
+                canvas_key(s, &first, "ArrowRight", false);
+                s.step_zoom(ZOOM_STEP);
+            }
+            let again = s.layout.get();
+            assert!(
+                Rc::ptr_eq(&first, &again),
+                "navigation or zoom re-aggregated the visible tree"
+            );
+
+            s.depth.set(1);
+            let shallower = s.layout.get();
+            assert!(!Rc::ptr_eq(&first, &shallower));
+            assert_eq!(
+                shallower
+                    .iter()
+                    .map(|n| n.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["/", "/a", "/b", "/c"]
+            );
+            assert!(shallower.iter().all(|n| n.depth <= 1));
+        });
+    }
+
+    #[test]
+    fn treemap_controls_adapt_to_narrow_widths() {
+        crate::hub_ui::test_locale::run(|| {
+            assert!(show_treemap_hint(900.0));
+            assert!(!show_treemap_hint(320.0));
+            let d1 = nsh_core::t!("files_ui.treemap_depth_value", depth = 1);
+            let d2 = nsh_core::t!("files_ui.treemap_depth_value", depth = 2);
+            assert_ne!(d1, d2);
+            assert!(d2.contains("2"));
+            let value = SliderValue::Single(2.0);
+            assert_eq!(value.start().clamp(1.0, 3.0) as u8, 2);
+            let clamped = SliderValue::Single(9.0).start().clamp(1.0, 3.0) as u8;
+            assert_eq!(clamped, 3);
+        });
+    }
+
+    #[test]
+    fn scan_phases_cover_start_counts_and_terminal_states() {
+        crate::with_page_owner(|| {
+            let s = Scan::new(Owner::current());
+            assert!(!s.active());
+            s.phase.set(Phase::Starting);
+            assert!(s.active());
+            assert!(s.progress.with(Option::is_none));
+
+            s.phase.set(Phase::Running);
+            s.progress.set(Some(Status {
+                scan_id: "s1".into(),
+                state: Phase::Running,
+                scanned_files: 12,
+                scanned_dirs: 3,
+                scanned_bytes: 4096,
+                elapsed_ms: 600,
+                error: None,
+            }));
+            assert!(s.active());
+            assert_eq!(s.progress.with(|p| p.as_ref().unwrap().scanned_files), 12);
+
+            for terminal in [Phase::Cancelled, Phase::Failed, Phase::Done] {
+                s.phase.set(terminal);
+                assert!(!s.active(), "phase {terminal:?} must end activity");
+            }
+            assert_eq!(s.progress.with(|p| p.as_ref().unwrap().scanned_files), 12);
         });
     }
 

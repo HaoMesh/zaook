@@ -235,13 +235,35 @@ fn container_row(state: DockerState, c: ContainerView) -> View {
                                 .truncate()
                                 .text_color(move || theme().foreground),
                         )
-                        .child(
+                        .child(crate::ui_layout::info_hover(
                             text(c.short_id)
-                                .tooltip(text_tooltip(c.id.clone()))
                                 .text_size(px(12.0))
                                 .font_family(mono_font)
                                 .text_color(move || theme().muted_foreground),
-                        )
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    text(t!("docker_ui.container_image", image = c.image))
+                                        .text_size(px(12.0))
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(
+                                    text(c.id.clone())
+                                        .w_full()
+                                        .text_size(px(11.0))
+                                        .font_family(mono_font)
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .when(!c.created_at.is_empty(), |v| {
+                                    v.child(
+                                        text(c.created_at)
+                                            .text_size(px(11.0))
+                                            .text_color(move || theme().muted_foreground),
+                                    )
+                                }),
+                        ))
                         .child(state.copy_resource(t!("system5_copy_id"), c.id)),
                 )
                 .child(meta),

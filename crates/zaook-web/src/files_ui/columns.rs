@@ -1,4 +1,4 @@
-use super::panes::{CtxMenu, Entry};
+use super::panes::{Entry, effective_columns, entry_menu};
 use super::*;
 use crate::icons::file_icon;
 
@@ -208,7 +208,11 @@ fn render_entry(
             .drop_target
             .with(|t| t.as_deref() == Some(path.as_str()))
     };
-    view()
+    let show_size = {
+        let st = state.clone();
+        move || effective_columns(&st, p).iter().any(|(kind, _)| *kind == 3)
+    };
+    let trigger = view()
         .w_full()
         .min_w(px(0.0))
         .flex_row()
@@ -226,16 +230,6 @@ fn render_entry(
             }
         })
         .hover(|s| s.bg(move || theme().accent))
-        .on_context_menu(move |e: &ContextMenuEvent| {
-            let entry = item.get_untracked();
-            p.select(entry.clone());
-            ctx_state.ctx_sub.set(false);
-            ctx_state.ctx.set(Some(Rc::new(CtxMenu {
-                x: e.page_position.x.0,
-                y: e.page_position.y.0,
-                entry,
-            })));
-        })
         .on_press(move |event: &PressEvent| {
             let entry = item.get_untracked();
             if entry.kind == "dir" {
@@ -256,7 +250,7 @@ fn render_entry(
                 .text_color(move || theme().foreground)
                 .tooltip(text_tooltip(move || item.get().name.clone())),
         )
-        .child(
+        .child(when(show_size, move || {
             text(move || {
                 let entry = item.get();
                 if entry.kind == "dir" {
@@ -267,6 +261,7 @@ fn render_entry(
             })
             .flex_none()
             .text_size(px(11.0))
-            .text_color(move || theme().muted_foreground),
-        )
+            .text_color(move || theme().muted_foreground)
+        }));
+    entry_menu(ctx_state, p, item, trigger)
 }

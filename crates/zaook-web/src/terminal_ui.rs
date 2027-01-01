@@ -51,7 +51,7 @@ pub(super) fn terminal_font_family() -> SharedString {
         .unwrap_or_else(|| SharedString::from(TERMINAL_FONT_MONO))
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Drawer {
     History,
     Snippets,
@@ -728,6 +728,17 @@ impl TerminalState {
                 error.set(Some(failures.join("\n")));
             }
         });
+    }
+
+    fn set_split_sizes(&self, tab_id: Id, split: Id, first: f32, second: f32) {
+        if let Some(tab) = self
+            .tabs
+            .borrow_mut()
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+        {
+            tab.layout.set_sizes(split, first, second);
+        }
     }
 
     fn remove_closed_pane(&self, tab_id: Id, id: Id) {

@@ -20,7 +20,7 @@ use crate::{
     },
     ui::{
         ModalFrame, Tone, button_primary_state, button_secondary_state, field_group, filter_chip,
-        icon_button_danger, inline_alert, kv_row, modal_frame, status_badge, text_field, tone_fg,
+        icon_button_danger, inline_alert, kv_row, modal_frame, status_badge, text_field,
     },
     ui_layout::{
         PAGE_GAP, SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell,
@@ -324,9 +324,10 @@ fn trend_points(history: &[InspectionItem], metrics: Vec<MetricPoint>) -> Vec<Me
     recent.iter().rev().map(history_point).collect()
 }
 
-fn trend_height(value: Option<f64>, scale: f64) -> Option<f32> {
-    let v = value.filter(|v| v.is_finite() && *v >= 0.0)?;
-    Some(((v / scale).min(1.0) as f32 * 40.0).max(3.0))
+fn trend_value(value: Option<f64>, percent: bool) -> Option<f64> {
+    value
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| if percent { v.min(100.0) } else { v })
 }
 
 fn collect_groups(servers: &[ServerItem]) -> Vec<String> {
@@ -492,47 +493,73 @@ fn trend_row(
     value: fn(&MetricPoint) -> Option<f64>,
     percent: bool,
 ) -> View {
+    use nsh_base::plot::{BandScale, BarCornerRadii, Scale, bar, plot};
+    use nsh_core::element::{RowAccessor, Rows};
+    let values: Vec<_> = points
+        .iter()
+        .map(|p| trend_value(value(p), percent).unwrap_or(f64::NAN))
+        .collect();
     let scale = if percent {
         100.0
     } else {
-        points.iter().filter_map(value).fold(1.0, f64::max)
+        values.iter().copied().fold(1.0, f64::max)
     };
-    let latest = match points.last().and_then(value) {
-        Some(v) if percent => format!("{v:.1}%"),
-        Some(v) => format!("{v:.2}"),
-        None => "—".into(),
-    };
-    let bars = points.iter().map(|p| {
-        let height = trend_height(value(p), scale);
-        view()
-            .flex_1()
-            .min_w(px(0.0))
-            .max_w(px(24.0))
-            .rounded(px(2.0))
-            .h(px(height.unwrap_or(2.0)))
-            .bg(move || {
-                if height.is_some() {
-                    theme().primary
-                } else {
-                    tone_fg(Tone::Muted)
-                }
-            })
-    });
+    let times: Vec<_> = points.iter().map(|p| p.created_at).collect();
+    let data = Rows::from_columns(values.len(), [("value".into(), values)]);
+    let readings = data.clone();
+    let hover = signal(None::<u32>);
+    let mut band = BandScale::default();
+    band.padding_inner = Percentage(0.2);
+    band.max_band_width = Some(px(24.0));
     view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(4.0))
-        .child(toolbar(td(label), td_mono(latest)))
+        .child(toolbar(
+            td(label.clone()),
+            td_mono(move || {
+                let index = hover
+                    .get()
+                    .map(|v| v as usize)
+                    .unwrap_or_else(|| times.len().saturating_sub(1));
+                let label = match readings
+                    .column("value")
+                    .and_then(|v| v.get(index))
+                    .filter(|v| v.is_finite())
+                {
+                    Some(v) if percent => format!("{v:.1}%"),
+                    Some(v) => format!("{v:.2}"),
+                    None => "—".into(),
+                };
+                if hover.get().is_some()
+                    && let Some(ts) = times.get(index)
+                {
+                    return format!("{} · {label}", stamp(*ts));
+                }
+                label
+            }),
+        ))
         .child(
-            view()
+            plot()
+                .data(data)
+                .y(RowAccessor::key("value"))
+                .x_scale(Scale::Band(band))
+                .y_scale(Scale::Linear {
+                    domain: Some([0.0, scale]),
+                    reverse: false,
+                })
+                .accessibility_label(label)
                 .w_full()
                 .min_w(px(0.0))
                 .h(px(40.0))
-                .flex_row()
-                .items_end()
-                .gap(px(3.0))
-                .children(bars),
+                .on_hover_change(move |index: &Option<u32>| hover.set(*index))
+                .child(
+                    bar()
+                        .corner_radii(BarCornerRadii::all(px(2.0)))
+                        .inactive_opacity(Percentage(0.45))
+                        .fill_color(move || theme().primary),
+                ),
         )
 }
 
@@ -2352,13 +2379,12 @@ mod tests {
         assert_eq!(used_percent(Some(0), Some(0)), None);
         assert_eq!(used_percent(Some(12), None), None);
         assert_eq!(used_percent(Some(12), Some(13)), Some(0.0));
-        assert_eq!(trend_height(None, 100.0), None);
-        assert_eq!(trend_height(Some(0.0), 100.0), Some(3.0));
-        assert_eq!(
-            trend_height(Some(50.0), 100.0),
-            trend_height(Some(4.0), 8.0)
-        );
-        assert_eq!(trend_height(Some(140.0), 100.0), Some(40.0));
+        assert_eq!(trend_value(None, true), None);
+        assert_eq!(trend_value(Some(f64::NAN), true), None);
+        assert_eq!(trend_value(Some(-1.0), false), None);
+        assert_eq!(trend_value(Some(0.0), true), Some(0.0));
+        assert_eq!(trend_value(Some(140.0), true), Some(100.0));
+        assert_eq!(trend_value(Some(140.0), false), Some(140.0));
     }
 
     #[test]

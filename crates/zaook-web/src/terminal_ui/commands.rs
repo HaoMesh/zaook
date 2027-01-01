@@ -3,31 +3,38 @@ use super::text::{
     filter_history, keyword_counts, lines_with_keyword, parse_keyword_rules, push_find_history,
 };
 use super::*;
+use nsh_base::{SheetEvent, sheet};
 
-pub(super) fn drawer(state: State, panel: Drawer) -> View {
+fn drawer_title(panel: Drawer) -> SharedString {
+    match panel {
+        Drawer::History => SharedString::from(t!("terminal_ui.history")),
+        Drawer::Snippets => SharedString::from(t!("terminal_ui.snippets")),
+        Drawer::Recordings => SharedString::from(t!("terminal_ui.recordings")),
+        Drawer::Settings => SharedString::from(t!("terminal_ui.settings")),
+        Drawer::Reader => SharedString::from(t!("terminal_ui.reader")),
+    }
+}
+
+fn drawer_content(state: State, panel: Drawer) -> View {
     let drawer = state.drawer;
-    let (title, body) = match panel {
-        Drawer::History => (t!("terminal_ui.history"), history(state)),
-        Drawer::Snippets => (t!("terminal_ui.snippets"), snippets(state)),
-        Drawer::Recordings => (t!("terminal_ui.recordings"), replay::recordings(state)),
-        Drawer::Settings => (t!("terminal_ui.settings"), settings(state)),
-        Drawer::Reader => (t!("terminal_ui.reader"), reader(state)),
+    let title = drawer_title(panel);
+    let body = match panel {
+        Drawer::History => history(state),
+        Drawer::Snippets => snippets(state),
+        Drawer::Recordings => replay::recordings(state),
+        Drawer::Settings => settings(state),
+        Drawer::Reader => reader(state),
     };
-    card()
+    view()
+        .w_full()
         .h_full()
         .min_w(px(0.0))
-        .overflow_hidden()
-        .flex_none()
-        .w(move || {
-            px(if window().width.0 < 980.0 {
-                240.0_f32.min((window().width.0 - 48.0).max(180.0))
-            } else {
-                296.0
-            })
-        })
+        .min_h(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
         .px(px(10.0))
         .py(px(10.0))
-        .gap(px(8.0))
+        .overflow_hidden()
         .child(
             row()
                 .w_full()
@@ -37,6 +44,46 @@ pub(super) fn drawer(state: State, panel: Drawer) -> View {
                 .child(action(t!("terminal_ui.close"), move || drawer.set(None))),
         )
         .child(body)
+}
+
+pub(super) fn drawer_sheet(state: State) -> impl IntoElement {
+    let drawer = state.drawer;
+    let shown = stored(drawer.get_untracked());
+    let close = state.clone();
+    let content = state.clone();
+    sheet()
+        .open(move || Some(drawer.get().is_some()))
+        .side(Placement::Right)
+        .accessibility_label(move || drawer.get().or_else(|| shown.get()).map(drawer_title))
+        .popup_style(move |s| {
+            s.w(move || {
+                px(if window().width.0 < 980.0 {
+                    240.0_f32.min((window().width.0 - 48.0).max(180.0))
+                } else {
+                    296.0
+                })
+            })
+            .bg(move || theme().card)
+            .border_l_1()
+            .border_color(move || theme().border)
+            .flex_col()
+            .overflow_hidden()
+        })
+        .backdrop_style(move |s| s.bg(move || theme().foreground.opacity(0.40)))
+        .on_open_change(move |event: &SheetEvent| {
+            if let SheetEvent::OpenChange(open, _) = event
+                && !*open
+            {
+                close.drawer.set(None);
+            }
+        })
+        .child(dynamic(move || {
+            let panel = drawer.get().or_else(|| shown.get());
+            if let Some(panel) = panel {
+                shown.replace(Some(panel));
+            }
+            panel.map(|panel| drawer_content(content.clone(), panel))
+        }))
 }
 
 fn settings(state: State) -> View {
