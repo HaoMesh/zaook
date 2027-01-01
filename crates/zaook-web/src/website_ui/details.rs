@@ -1803,6 +1803,7 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                         on_close,
                         body,
                     )
+                    .badge(t!("dlginfra_badge_danger"), Tone::Danger)
                     .footer(footer),
                 )
             },
@@ -1846,6 +1847,7 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                     ));
                 modal_frame(
                     ModalFrame::new(t!("website.logs_clear_title"), 460.0, on_close, body)
+                        .badge(t!("dlginfra_badge_danger"), Tone::Danger)
                         .footer(footer),
                 )
             },

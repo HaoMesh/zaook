@@ -1108,7 +1108,9 @@ fn create_modal(state: BackupState, form: CreateForm) -> impl IntoElement {
             move || submit_state.create(form),
         ));
     modal_frame(
-        ModalFrame::new(nsh_core::t!("backups.create_title"), 580.0, on_close, body).footer(footer),
+        ModalFrame::new(nsh_core::t!("backups.create_title"), 580.0, on_close, body)
+            .badge(nsh_core::t!("dlginfra_badge_create"), Tone::Info)
+            .footer(footer),
     )
 }
 
@@ -1151,7 +1153,11 @@ fn delete_modal(state: BackupState, job: BackupJob) -> impl IntoElement {
             move || state.busy.get() || read_only(),
             move || state.remove(job.clone()),
         ));
-    modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 460.0, on_close, body)
+            .badge(nsh_core::t!("dlginfra_badge_delete"), Tone::Danger)
+            .footer(footer),
+    )
 }
 
 fn inspect_modal(
@@ -1313,6 +1319,7 @@ fn inspect_modal(
     }
     let mut frame = ModalFrame::new(title, 580.0, close.clone(), body);
     if restore {
+        frame = frame.badge(nsh_core::t!("dlginfra_badge_restore"), Tone::Success);
         let restore_disabled =
             move || !can_restore || state.busy.get() || !ack.get() || read_only();
         let restore_label = move || {

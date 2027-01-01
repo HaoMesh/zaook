@@ -682,6 +682,11 @@ pub(super) fn form_modal(state: BackupState, form: TargetForm) -> impl IntoEleme
     } else {
         nsh_core::t!("backups.target_create_title")
     };
+    let (badge_label, badge_tone) = if editing {
+        (nsh_core::t!("dlginfra_badge_edit"), Tone::Info)
+    } else {
+        (nsh_core::t!("dlginfra_badge_create"), Tone::Info)
+    };
     let on_close = close_handler(state);
     let cancel = on_close.clone();
     let busy = move || state.busy.get();
@@ -846,6 +851,7 @@ pub(super) fn form_modal(state: BackupState, form: TargetForm) -> impl IntoEleme
         ));
     modal_frame(
         ModalFrame::new(title, 600.0, on_close, body)
+            .badge(badge_label, badge_tone)
             .subtitle(nsh_core::t!("infra3_target_form_hint"))
             .footer(footer),
     )
@@ -891,7 +897,11 @@ pub(super) fn delete_modal(state: BackupState, target: RemoteTarget) -> impl Int
             move || state.busy.get() || read_only(),
             move || delete_target(state, target.clone()),
         ));
-    modal_frame(ModalFrame::new(title, 460.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 460.0, on_close, body)
+            .badge(nsh_core::t!("dlginfra_badge_delete"), Tone::Danger)
+            .footer(footer),
+    )
 }
 
 pub(super) fn objects_modal(

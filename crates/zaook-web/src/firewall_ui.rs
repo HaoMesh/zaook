@@ -2407,6 +2407,22 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
     });
     let cancel = close.clone();
     let footer_dialog = dialog.clone();
+    let badge: Option<(String, Tone)> = match &dialog {
+        Dialog::Add(_) => Some((t!("dlginfra_badge_create"), Tone::Info)),
+        Dialog::Delete { .. } => Some((t!("dlginfra_badge_delete"), Tone::Danger)),
+        Dialog::Toggle(enabled) => Some(if *enabled {
+            (t!("dlginfra_badge_warning"), Tone::Warning)
+        } else {
+            (t!("dlginfra_badge_danger"), Tone::Danger)
+        }),
+        Dialog::Reload | Dialog::BanConfirm { .. } => {
+            Some((t!("dlginfra_badge_danger"), Tone::Danger))
+        }
+        Dialog::BanDelete { .. } => Some((t!("dlginfra_badge_restore"), Tone::Success)),
+        Dialog::Bulk(_) => Some((t!("dlginfra_badge_batch"), Tone::Warning)),
+        Dialog::BulkConfirm(_) => Some((t!("dlginfra_badge_batch"), Tone::Danger)),
+        _ => None,
+    };
     let mut body = view()
         .w_full()
         .min_w(px(0.0))
@@ -2692,7 +2708,11 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
             }
         }
     };
-    modal_frame(ModalFrame::new(title, width, close, body).footer(footer))
+    let mut frame = ModalFrame::new(title, width, close, body).footer(footer);
+    if let Some((label, tone)) = badge {
+        frame = frame.badge(label, tone);
+    }
+    modal_frame(frame)
 }
 
 fn cs_service_badge(service: &str) -> (String, Tone) {

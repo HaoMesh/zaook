@@ -1353,6 +1353,11 @@ fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
     } else {
         t!("website.editor_create_title", kind = kind).to_string()
     };
+    let (badge_label, badge_tone) = if ed.id.is_some() {
+        (t!("dlginfra_badge_edit"), Tone::Info)
+    } else {
+        (t!("dlginfra_badge_create"), Tone::Info)
+    };
 
     let footer = view()
         .w_full()
@@ -1394,6 +1399,7 @@ fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
             on_close,
             details::tabs(state, ed, state.editor_tab.get_untracked()),
         )
+        .badge(badge_label, badge_tone)
         .subtitle(t!("website.editor_hint"))
         .footer(footer),
     )
@@ -1750,6 +1756,10 @@ fn confirm_modal(state: WebsiteState, action: Rc<ConfirmAction>) -> impl IntoEle
             t!("infra5_website_reload_scope"),
         ),
     };
+    let (badge_label, badge_tone) = match action.as_ref() {
+        ConfirmAction::Delete(_) => (t!("dlginfra_badge_delete"), Tone::Danger),
+        _ => (t!("dlginfra_badge_warning"), Tone::Warning),
+    };
     let busy =
         move || state.busy_id.get() != 0 || state.app_busy.get() != 0 || state.nginx_busy.get();
     let on_close: Rc<dyn Fn()> = Rc::new(move || {
@@ -1790,7 +1800,11 @@ fn confirm_modal(state: WebsiteState, action: Rc<ConfirmAction>) -> impl IntoEle
                 ConfirmAction::Reload => state.nginx_action("reload"),
             },
         ));
-    modal_frame(ModalFrame::new(title, 480.0, on_close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 480.0, on_close, body)
+            .badge(badge_label, badge_tone)
+            .footer(footer),
+    )
 }
 
 #[cfg(test)]

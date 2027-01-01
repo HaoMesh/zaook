@@ -912,6 +912,12 @@ fn key_modal(state: SshState, dialog: Dialog) -> impl IntoElement {
             move || state.busy.get(),
             move || state.close(),
         ));
+    let (badge_label, badge_tone) = match dialog {
+        Dialog::Add => (t!("dlginfra_badge_create"), Tone::Info),
+        Dialog::Remove(_) => (t!("dlginfra_badge_delete"), Tone::Danger),
+        Dialog::Ban => (t!("dlginfra_badge_warning"), Tone::Warning),
+        Dialog::SaveSettings => (t!("dlginfra_badge_config"), Tone::Info),
+    };
     let title = match dialog {
         Dialog::Add => {
             body = body.child(field_group(
@@ -1046,7 +1052,11 @@ fn key_modal(state: SshState, dialog: Dialog) -> impl IntoElement {
         }
     };
     body = body.child(dynamic(move || state.dialog_error.get().map(error_state)));
-    modal_frame(ModalFrame::new(title, 540.0, close, body).footer(footer))
+    modal_frame(
+        ModalFrame::new(title, 540.0, close, body)
+            .badge(badge_label, badge_tone)
+            .footer(footer),
+    )
 }
 
 #[cfg(test)]
