@@ -751,6 +751,7 @@ pub fn modal(width: f32, content: View, cancel: impl Fn() + 'static) -> impl Int
 pub struct ModalFrame {
     pub title: SharedString,
     pub subtitle: Option<SharedString>,
+    pub badge: Option<(SharedString, Tone)>,
     pub width: f32,
     pub height: Option<f32>,
     pub on_close: Rc<dyn Fn()>,
@@ -768,6 +769,7 @@ impl ModalFrame {
         Self {
             title: title.into(),
             subtitle: None,
+            badge: None,
             width,
             height: None,
             on_close,
@@ -787,6 +789,13 @@ impl ModalFrame {
         self
     }
 
+    /// 标题行语义色标签；不传时标题行布局与现状一致。
+    #[allow(dead_code)]
+    pub fn badge(mut self, label: impl Into<SharedString>, tone: Tone) -> Self {
+        self.badge = Some((label.into(), tone));
+        self
+    }
+
     pub fn footer(mut self, footer: View) -> Self {
         self.footer = Some(footer);
         self
@@ -801,6 +810,7 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
     let ModalFrame {
         title,
         subtitle,
+        badge,
         width,
         height,
         on_close,
@@ -812,17 +822,25 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
     let header_close = on_close;
     let close_label = nsh_core::t!("common.close");
 
-    let mut title_col = view()
-        .flex_1()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(2.0))
-        .child(
-            text(title.clone())
-                .text_size(px(16.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
+    let title_text = text(title.clone())
+        .text_size(px(16.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || theme().card_foreground);
+    let mut title_col = view().flex_1().min_w(px(0.0)).flex_col().gap(px(2.0));
+    if let Some((label, tone)) = badge {
+        title_col = title_col.child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.0))
+                .min_w(px(0.0))
+                .child(title_text)
+                .child(status_badge(label, move || tone)),
         );
+    } else {
+        title_col = title_col.child(title_text);
+    }
     if let Some(subtitle) = subtitle
         && !subtitle.is_empty()
     {
@@ -1167,6 +1185,66 @@ mod tests {
             )),
             "fixed 600x420 card"
         );
+    }
+
+    #[test]
+    fn modal_frame_with_badge_renders_title_body_footer_and_close() {
+        CLOSES.with(|c| c.set(0));
+        let mut core = new_core(1280.0, 800.0);
+        #[component]
+        fn Surface() -> impl IntoElement {
+            let on_close: Rc<dyn Fn()> = Rc::new(|| {
+                CLOSES.with(|c| c.set(c.get() + 1));
+            });
+            modal_frame(
+                ModalFrame::new(
+                    "MODAL TITLE",
+                    520.0,
+                    on_close,
+                    view().child(text("MODAL BODY")),
+                )
+                .badge("MODAL BADGE", Tone::Info)
+                .footer(view().child(text("MODAL FOOTER"))),
+            )
+        }
+        core.mount_root(&Root::new::<Surface>(|| ()));
+        let items = core.commit().unwrap().items;
+        for label in ["MODAL TITLE", "MODAL BADGE", "MODAL BODY", "MODAL FOOTER"] {
+            assert!(has_text(&items, label), "missing {label}");
+        }
+        let _close_entry = node_for(&items, "common.close");
+        press(&mut core, &items, "common.close");
+        assert_eq!(close_count(), 1);
+    }
+
+    #[test]
+    fn modal_frame_without_badge_renders_title_body_footer_and_close() {
+        CLOSES.with(|c| c.set(0));
+        let mut core = new_core(1280.0, 800.0);
+        #[component]
+        fn Surface() -> impl IntoElement {
+            let on_close: Rc<dyn Fn()> = Rc::new(|| {
+                CLOSES.with(|c| c.set(c.get() + 1));
+            });
+            modal_frame(
+                ModalFrame::new(
+                    "MODAL TITLE",
+                    520.0,
+                    on_close,
+                    view().child(text("MODAL BODY")),
+                )
+                .footer(view().child(text("MODAL FOOTER"))),
+            )
+        }
+        core.mount_root(&Root::new::<Surface>(|| ()));
+        let items = core.commit().unwrap().items;
+        for label in ["MODAL TITLE", "MODAL BODY", "MODAL FOOTER"] {
+            assert!(has_text(&items, label), "missing {label}");
+        }
+        assert!(!has_text(&items, "MODAL BADGE"));
+        let _close_entry = node_for(&items, "common.close");
+        press(&mut core, &items, "common.close");
+        assert_eq!(close_count(), 1);
     }
 
     #[test]
