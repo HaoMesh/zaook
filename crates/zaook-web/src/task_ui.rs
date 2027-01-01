@@ -3,13 +3,13 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use nsh_base::{button, theme};
+use nsh_base::{alert_dialog, button, progress, theme};
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::icons::{Icon, icon, ui_icon};
-use crate::pages::feedback::{busy_label, copy_button, danger_confirm_button, with_text_tooltip};
+use crate::pages::feedback::{busy_label, copy_button, with_text_tooltip};
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_secondary_state, card, inline_alert,
     modal_frame, status_badge, tone_fg,
@@ -155,7 +155,7 @@ pub struct TaskCenterState {
     pub total_count: Signal<usize>,
     pub error_msg: Signal<Option<String>>,
     notice: Signal<Option<String>>,
-    confirm: Signal<Option<TaskAction>>,
+    confirming: Signal<bool>,
     pub action_busy: Signal<bool>,
     pub alive: Signal<bool>,
     pub loaded: Signal<bool>,
@@ -174,7 +174,7 @@ impl TaskCenterState {
             total_count: signal(0),
             error_msg: signal(None),
             notice: signal(None),
-            confirm: signal(None),
+            confirming: signal(false),
             action_busy: signal(false),
             alive: signal(true),
             loaded: signal(false),
@@ -226,26 +226,49 @@ impl TaskCenterState {
         });
     }
 
+    /// 危险操作由系统弹窗二次确认；确认后才发请求。
     fn request_action(self, action: TaskAction) {
+        if self.action_busy.get_untracked() || self.confirming.get_untracked() {
+            return;
+        }
+        let (title, warning, confirm_label) = match &action {
+            TaskAction::Cancel { target, .. } => (
+                nsh_core::t!("core5_task_cancel"),
+                nsh_core::t!("core5_task_cancel_scope", task = target.as_str()),
+                nsh_core::t!("core5_task_cancel"),
+            ),
+            TaskAction::ClearFinished => (
+                nsh_core::t!("task_ui.clear_finished"),
+                nsh_core::t!("core5_tasks_clear_scope"),
+                nsh_core::t!("task_ui.clear_finished"),
+            ),
+        };
         self.error_msg.set(None);
         self.notice.set(None);
-        self.confirm.set(Some(action));
-    }
-
-    fn close_confirmation(self) {
-        if !self.action_busy.get_untracked() {
-            self.confirm.set(None);
-            self.error_msg.set(None);
+        let shown = alert_dialog()
+            .title(title)
+            .description(warning)
+            .cancel("cancel", nsh_core::t!("common.cancel"))
+            .destructive("confirm", confirm_label)
+            .close_on_escape(true)
+            .show();
+        if shown.closer().is_none() {
+            return;
         }
+        self.confirming.set(true);
+        crate::spawn_root(self.owner, async move {
+            let reply = shown.await;
+            self.confirming.set(false);
+            if reply.is_ok_and(|result| result.action.as_deref() == Some("confirm")) {
+                self.submit_action(action);
+            }
+        });
     }
 
-    fn submit_action(self) {
+    fn submit_action(self, action: TaskAction) {
         if self.action_busy.get_untracked() {
             return;
         }
-        let Some(action) = self.confirm.get_untracked() else {
-            return;
-        };
         self.action_busy.set(true);
         self.error_msg.set(None);
         self.poll_gen
@@ -282,7 +305,6 @@ impl TaskCenterState {
                         self.running_count.set(running);
                         self.total_count.set(running);
                     }
-                    self.confirm.set(None);
                     self.notice.set(Some(notice));
                     self.fetch_tasks(false);
                 }
@@ -390,9 +412,6 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
             move || st_panel.open.get(),
             move || {
                 dynamic(move || {
-                    if let Some(action) = st_panel.confirm.get() {
-                        return task_confirmation(st_panel, action).into_element();
-                    }
                     let close = Rc::new(move || st_panel.open.set(false));
                     let footer = action_group().child(button_danger_outline(
                         nsh_core::t!("task_ui.clear_finished"),
@@ -416,48 +435,6 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
                 })
             },
         ))
-}
-
-fn task_confirmation(st: TaskCenterState, action: TaskAction) -> impl IntoElement {
-    let (title, warning) = match action {
-        TaskAction::Cancel { target, .. } => (
-            nsh_core::t!("core5_task_cancel"),
-            nsh_core::t!("core5_task_cancel_scope", task = target),
-        ),
-        TaskAction::ClearFinished => (
-            nsh_core::t!("task_ui.clear_finished"),
-            nsh_core::t!("core5_tasks_clear_scope"),
-        ),
-    };
-    let busy = move || st.action_busy.get();
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(10.0))
-        .child(inline_alert(warning, || Tone::Warning))
-        .child(dynamic(move || {
-            st.error_msg
-                .get()
-                .map(|error| inline_alert(error, || Tone::Danger))
-        }));
-    let footer = action_group()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            busy,
-            move || st.close_confirmation(),
-        ))
-        .child(danger_confirm_button(
-            title.clone(),
-            nsh_core::t!("infra4_processing"),
-            busy,
-            move || st.submit_action(),
-        ));
-    modal_frame(
-        ModalFrame::new(title, 460.0, Rc::new(move || st.close_confirmation()), body)
-            .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
-            .footer(footer),
-    )
 }
 
 /// 渲染后台任务弹出面板内部主体
@@ -690,28 +667,15 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                             ),
                         )
                         .child(
-                            view()
+                            progress()
                                 .w_full()
                                 .h(px(6.0))
-                                .rounded(px(999.0))
-                                .bg(move || theme().muted)
-                                .overflow_hidden()
-                                .child(
-                                    // 响应式自适应宽度进度条
-                                    view()
-                                        .h(px(6.0))
-                                        .w(move || {
-                                            let pct = prog_sig
-                                                .with(|t| t.progress.unwrap_or(0).min(100))
-                                                as f32
-                                                / 100.0;
-                                            let panel_w =
-                                                460.0_f32.min((window().width.0 - 32.0).max(160.0));
-                                            let track_w = (panel_w - 52.0).max(60.0);
-                                            px(track_w * pct)
-                                        })
-                                        .bg(move || theme().primary),
-                                ),
+                                .value(move || {
+                                    prog_sig.with(|t| t.progress.unwrap_or(0).min(100)) as f32
+                                })
+                                .accessibility_label(nsh_core::t!("task_ui.progress_label"))
+                                .track_class("w-full h-full rounded-full bg-muted overflow-hidden")
+                                .indicator_class("h-full rounded-full bg-primary"),
                         )
                 },
             ))

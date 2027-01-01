@@ -7,15 +7,18 @@
 
 use std::{cell::Cell, ops::Deref, rc::Rc};
 
-use nsh_base::{button, theme};
+use nsh_base::{
+    SelectItem, button, number_input, select, switch, tab, table, table_body, table_cell,
+    table_head, table_header, table_row, tabs, theme, toggle, toggle_group,
+};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 
+use crate::icons::{Icon, ui_icon};
 use crate::pages::feedback::{busy_label, copy_button, danger_confirm_button, with_text_tooltip};
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state, card,
-    field_group, filter_chip, inline_alert, modal_frame, password_field, status_badge, text_field,
-    tone_fg,
+    field_group, inline_alert, modal_frame, password_field, status_badge, text_field, tone_fg,
 };
 use crate::ui_layout::{self, empty_state, loading_state, page_shell};
 use serde_json::json;
@@ -2754,35 +2757,185 @@ fn section_title(key: &'static str) -> impl IntoElement {
         .text_color(move || theme().card_foreground)
 }
 
-fn th(label: String, width: f32) -> impl IntoElement {
-    text(label)
+/// 原生表头单元格：宽度由列定义，文字沿用页面表格样式。
+fn head_cell(width: f32, label: String) -> impl IntoElement {
+    table_head()
         .w(px(width))
         .overflow_hidden()
-        .truncate()
-        .text_size(px(11.0))
-        .text_color(move || theme().muted_foreground)
+        .child(ui_layout::th(label))
 }
 
-fn td_cell(
-    value: impl Fn() -> String + Copy + 'static,
-    width: f32,
-    bold: bool,
+/// 原生数据单元格，内容由调用方给出（`td` / `td_muted`）。
+fn body_cell(width: f32, content: impl IntoElement) -> impl IntoElement {
+    table_cell().w(px(width)).overflow_hidden().child(content)
+}
+
+/// 原生开关 + 文案，用于告警、通知与规则表单里的布尔设置。
+fn switch_row(
+    label: String,
+    value: Signal<bool>,
+    disabled: impl Fn() -> bool + Copy + 'static,
 ) -> impl IntoElement {
-    text(value)
-        .w(px(width))
-        .overflow_hidden()
-        .truncate()
-        .text_size(if bold { px(12.0) } else { px(11.0) })
-        .font_weight(if bold {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
-        .text_color(move || {
-            if bold {
-                theme().foreground
-            } else {
-                theme().muted_foreground
+    let shown = label.clone();
+    switch()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .checked(move || value.get())
+        .disabled(disabled)
+        .accessibility_label(label)
+        .track_class("w-10 h-6 rounded-full bg-input checked:bg-primary transition-colors")
+        .thumb_class(
+            "w-5 h-5 rounded-full bg-background checked:translate-x-4 transition-transform",
+        )
+        .on_change(move |checked: &bool| value.set(*checked))
+        .child(
+            text(shown)
+                .text_size(px(12.0))
+                .text_color(move || theme().foreground),
+        )
+}
+
+/// 原生数字输入；范围校验仍留在应用层，越界草稿报错而不是被钳制。
+fn number_field(
+    label: String,
+    value: Signal<String>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    hint: Option<String>,
+) -> View {
+    let field_label = label.clone();
+    field_group(
+        label,
+        number_input()
+            .w_full()
+            .h(px(32.0))
+            .app_class(
+                "flex-row items-center rounded-md border border-input bg-background disabled:opacity-50",
+            )
+            .input_class("flex-1 text-center text-foreground text-sm")
+            .input_style(|s| s.h(px(30.0)))
+            .accessibility_label(field_label)
+            .step(1.0)
+            .decrement_button(ui_layout::td("−"))
+            .increment_button(ui_layout::td("+"))
+            .decrement_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+            .increment_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+            .disabled(disabled)
+            .value(move || value.get().trim().parse::<f64>().ok())
+            .on_change(move |next: &Option<f64>| {
+                value.set(next.map(trim_number).unwrap_or_default());
+            }),
+        hint,
+    )
+}
+
+const METRIC_OPTIONS: [(&str, &str); 6] = [
+    ("cpu", "monitor.metric_cpu"),
+    ("mem", "monitor.metric_mem"),
+    ("disk", "monitor.metric_disk"),
+    ("net", "monitor.metric_net"),
+    ("load", "monitor.metric_load"),
+    ("process", "monitor.metric_process"),
+];
+
+const OPERATOR_OPTIONS: [(&str, &str); 2] =
+    [("gt", "monitor.operator_gt"), ("lt", "monitor.operator_lt")];
+
+const LEVEL_OPTIONS: [(&str, &str); 3] = [
+    ("info", "monitor.level_info"),
+    ("warning", "monitor.level_warning"),
+    ("critical", "monitor.level_critical"),
+];
+
+const CHANNEL_KIND_OPTIONS: [(&str, &str); 3] = [
+    ("smtp", "monitor.channel_kind_smtp"),
+    ("webhook", "monitor.channel_kind_webhook"),
+    ("dashboard", "monitor.channel_kind_dashboard"),
+];
+
+const EVENT_STATUS_OPTIONS: [(&str, &str); 3] = [
+    ("all", "monitor.events_status_all"),
+    ("open", "monitor.events_status_open"),
+    ("resolved", "monitor.events_status_resolved"),
+];
+
+const EVENT_LEVEL_OPTIONS: [(&str, &str); 4] = [
+    ("all", "monitor.events_level_all"),
+    ("info", "monitor.level_info"),
+    ("warning", "monitor.level_warning"),
+    ("critical", "monitor.level_critical"),
+];
+
+const EVENT_METRIC_OPTIONS: [(&str, &str); 7] = [
+    ("all", "monitor.events_metric_all"),
+    ("cpu", "monitor.metric_cpu"),
+    ("mem", "monitor.metric_mem"),
+    ("disk", "monitor.metric_disk"),
+    ("net", "monitor.metric_net"),
+    ("load", "monitor.metric_load"),
+    ("process", "monitor.metric_process"),
+];
+
+fn key_items(options: &'static [(&'static str, &'static str)]) -> Vec<SelectItem> {
+    options
+        .iter()
+        .map(|(value, key)| SelectItem::new(*value, t!(*key)))
+        .collect()
+}
+
+fn option_value(
+    options: &'static [(&'static str, &'static str)],
+    picked: &str,
+) -> Option<&'static str> {
+    options
+        .iter()
+        .find(|(value, _)| *value == picked)
+        .map(|(value, _)| *value)
+}
+
+/// 原生下拉：选项文案由调用方给出，选中值由 `apply` 写回。
+fn choice_field(
+    label: String,
+    items: Vec<SelectItem>,
+    current: impl Fn() -> SharedString + Copy + 'static,
+    apply: impl Fn(SharedString) + 'static,
+) -> impl IntoElement {
+    let titles = items.clone();
+    let trigger = view()
+        .w_full()
+        .h(px(32.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || theme().input)
+        .bg(move || theme().background)
+        .child(
+            text(move || {
+                let picked = current();
+                titles
+                    .iter()
+                    .find(|item| item.value.as_ref() == picked.as_ref())
+                    .map(|item| item.title.clone())
+                    .unwrap_or(picked)
+            })
+            .text_size(px(13.0))
+            .text_color(move || theme().foreground),
+        )
+        .child(ui_icon(Icon::ChevronDown, 15.0).text_color(move || theme().muted_foreground));
+    select()
+        .w_full()
+        .accessibility_label(label)
+        .items(items)
+        .trigger(trigger)
+        .popup_class("rounded-md border border-border bg-card p-1")
+        .item_class("rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent selected:bg-muted")
+        .value(move || Some(current()))
+        .on_change(move |selected: &Option<SharedString>| {
+            if let Some(selected) = selected {
+                apply(selected.clone());
             }
         })
 }
@@ -2807,55 +2960,54 @@ fn card_placeholder(
 }
 
 fn disks_card(latest: Signal<Option<Sample>>) -> View {
-    let mut rows: Vec<View> = Vec::with_capacity(MAX_ROWS);
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(MAX_ROWS);
     for i in 0..MAX_ROWS {
-        rows.push(view().w_full().flex_col().child(when(
-            move || latest.get().map(|s| s.disks.len() > i).unwrap_or(false),
-            move || {
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .py(px(6.0))
-                    .border_b_1()
-                    .border_color(move || theme().border)
-                    .child(td_cell(
-                        move || {
-                            latest
-                                .get()
-                                .and_then(|s| s.disks.get(i).map(|d| d.device.clone()))
-                                .unwrap_or_else(dash)
-                        },
-                        110.0,
-                        true,
-                    ))
-                    .child(td_cell(
-                        move || {
-                            latest
-                                .get()
-                                .and_then(|s| {
-                                    s.disks.get(i).map(|d| fmt_rate(d.read_bytes_per_sec))
-                                })
-                                .unwrap_or_else(dash)
-                        },
-                        120.0,
-                        false,
-                    ))
-                    .child(td_cell(
-                        move || {
-                            latest
-                                .get()
-                                .and_then(|s| {
-                                    s.disks.get(i).map(|d| fmt_rate(d.write_bytes_per_sec))
-                                })
-                                .unwrap_or_else(dash)
-                        },
-                        120.0,
-                        false,
-                    ))
-            },
-        )));
+        rows.push(
+            when(
+                move || latest.get().map(|s| s.disks.len() > i).unwrap_or(false),
+                move || {
+                    table_row()
+                        .w_full()
+                        .items_center()
+                        .gap(px(12.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(move || theme().border)
+                        .child(body_cell(
+                            110.0,
+                            ui_layout::td(move || {
+                                latest
+                                    .get()
+                                    .and_then(|s| s.disks.get(i).map(|d| d.device.clone()))
+                                    .unwrap_or_else(dash)
+                            }),
+                        ))
+                        .child(body_cell(
+                            120.0,
+                            ui_layout::td_muted(move || {
+                                latest
+                                    .get()
+                                    .and_then(|s| {
+                                        s.disks.get(i).map(|d| fmt_rate(d.read_bytes_per_sec))
+                                    })
+                                    .unwrap_or_else(dash)
+                            }),
+                        ))
+                        .child(body_cell(
+                            120.0,
+                            ui_layout::td_muted(move || {
+                                latest
+                                    .get()
+                                    .and_then(|s| {
+                                        s.disks.get(i).map(|d| fmt_rate(d.write_bytes_per_sec))
+                                    })
+                                    .unwrap_or_else(dash)
+                            }),
+                        ))
+                },
+            )
+            .into_element(),
+        );
     }
     card()
         .w_full()
@@ -2879,20 +3031,22 @@ fn disks_card(latest: Signal<Option<Sample>>) -> View {
         )
         .child(
             scroll().horizontal().w_full().min_w(px(0.0)).child(
-                view()
+                table()
+                    .accessibility_label(t!("monitor.disks_title"))
                     .min_w(px(390.0))
                     .w_full()
                     .flex_col()
                     .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .gap(px(12.0))
-                            .child(th(nsh_core::t!("monitor.th_device"), 110.0))
-                            .child(th(nsh_core::t!("monitor.th_read"), 120.0))
-                            .child(th(nsh_core::t!("monitor.th_write"), 120.0)),
+                        table_header().w_full().child(
+                            table_row()
+                                .w_full()
+                                .gap(px(12.0))
+                                .child(head_cell(110.0, t!("monitor.th_device")))
+                                .child(head_cell(120.0, t!("monitor.th_read")))
+                                .child(head_cell(120.0, t!("monitor.th_write"))),
+                        ),
                     )
-                    .children(rows),
+                    .child(table_body().w_full().flex_col().children(rows)),
             ),
         )
         .child(card_placeholder(
@@ -3074,98 +3228,97 @@ fn net_state_tone(operstate: &str) -> Tone {
 }
 
 fn networks_card(latest: Signal<Option<Sample>>) -> View {
-    let mut rows: Vec<View> = Vec::with_capacity(MAX_ROWS);
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(MAX_ROWS);
     for i in 0..MAX_ROWS {
-        rows.push(view().w_full().flex_col().child(when(
-            move || latest.get().map(|s| s.networks.len() > i).unwrap_or(false),
-            move || {
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .py(px(6.0))
-                    .border_b_1()
-                    .border_color(move || theme().border)
-                    .child(
-                        view()
-                            .w(px(150.0))
-                            .flex_none()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(td_cell(
-                                move || {
+        rows.push(
+            when(
+                move || latest.get().map(|s| s.networks.len() > i).unwrap_or(false),
+                move || {
+                    table_row()
+                        .w_full()
+                        .items_center()
+                        .gap(px(12.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(move || theme().border)
+                        .child(body_cell(
+                            150.0,
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(ui_layout::td(move || {
                                     latest
                                         .get()
                                         .and_then(|s| {
                                             s.networks.get(i).map(|n| n.interface.clone())
                                         })
                                         .unwrap_or_else(dash)
-                                },
-                                84.0,
-                                true,
-                            ))
-                            .child(status_badge(
-                                move || {
-                                    latest
-                                        .get()
-                                        .and_then(|s| {
-                                            s.networks.get(i).map(|n| net_state_label(&n.operstate))
-                                        })
-                                        .unwrap_or_else(|| {
-                                            t!("core4_net_state_unknown").to_string()
-                                        })
-                                },
-                                move || {
-                                    latest
-                                        .get()
-                                        .and_then(|s| {
-                                            s.networks.get(i).map(|n| net_state_tone(&n.operstate))
-                                        })
-                                        .unwrap_or(Tone::Muted)
-                                },
-                            )),
-                    )
-                    .child(td_cell(
-                        move || {
-                            latest
-                                .get()
-                                .and_then(|s| {
-                                    s.networks.get(i).map(|n| fmt_rate(n.rx_bytes_per_sec))
-                                })
-                                .unwrap_or_else(dash)
-                        },
-                        120.0,
-                        false,
-                    ))
-                    .child(td_cell(
-                        move || {
-                            latest
-                                .get()
-                                .and_then(|s| {
-                                    s.networks.get(i).map(|n| fmt_rate(n.tx_bytes_per_sec))
-                                })
-                                .unwrap_or_else(dash)
-                        },
-                        120.0,
-                        false,
-                    ))
-                    .child(td_cell(
-                        move || {
-                            latest
-                                .get()
-                                .and_then(|s| {
-                                    s.networks.get(i).map(|n| fmt_bytes(n.total_rx_bytes))
-                                })
-                                .unwrap_or_else(dash)
-                        },
-                        120.0,
-                        false,
-                    ))
-            },
-        )));
+                                }))
+                                .child(status_badge(
+                                    move || {
+                                        latest
+                                            .get()
+                                            .and_then(|s| {
+                                                s.networks
+                                                    .get(i)
+                                                    .map(|n| net_state_label(&n.operstate))
+                                            })
+                                            .unwrap_or_else(|| {
+                                                t!("core4_net_state_unknown").to_string()
+                                            })
+                                    },
+                                    move || {
+                                        latest
+                                            .get()
+                                            .and_then(|s| {
+                                                s.networks
+                                                    .get(i)
+                                                    .map(|n| net_state_tone(&n.operstate))
+                                            })
+                                            .unwrap_or(Tone::Muted)
+                                    },
+                                )),
+                        ))
+                        .child(body_cell(
+                            120.0,
+                            ui_layout::td_muted(move || {
+                                latest
+                                    .get()
+                                    .and_then(|s| {
+                                        s.networks.get(i).map(|n| fmt_rate(n.rx_bytes_per_sec))
+                                    })
+                                    .unwrap_or_else(dash)
+                            }),
+                        ))
+                        .child(body_cell(
+                            120.0,
+                            ui_layout::td_muted(move || {
+                                latest
+                                    .get()
+                                    .and_then(|s| {
+                                        s.networks.get(i).map(|n| fmt_rate(n.tx_bytes_per_sec))
+                                    })
+                                    .unwrap_or_else(dash)
+                            }),
+                        ))
+                        .child(body_cell(
+                            120.0,
+                            ui_layout::td_muted(move || {
+                                latest
+                                    .get()
+                                    .and_then(|s| {
+                                        s.networks.get(i).map(|n| fmt_bytes(n.total_rx_bytes))
+                                    })
+                                    .unwrap_or_else(dash)
+                            }),
+                        ))
+                },
+            )
+            .into_element(),
+        );
     }
     card()
         .w_full()
@@ -3189,22 +3342,24 @@ fn networks_card(latest: Signal<Option<Sample>>) -> View {
         )
         .child(
             scroll().horizontal().w_full().min_w(px(0.0)).child(
-                view()
+                table()
+                    .accessibility_label(t!("monitor.nets_title"))
                     .min_w(px(550.0))
                     .w_full()
                     .flex_col()
                     .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(12.0))
-                            .child(th(t!("core4_monitor_th_interface"), 150.0))
-                            .child(th(t!("core4_monitor_th_rx"), 120.0))
-                            .child(th(t!("core4_monitor_th_tx"), 120.0))
-                            .child(th(t!("core4_monitor_th_total_rx"), 120.0)),
+                        table_header().w_full().child(
+                            table_row()
+                                .w_full()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(head_cell(150.0, t!("core4_monitor_th_interface")))
+                                .child(head_cell(120.0, t!("core4_monitor_th_rx")))
+                                .child(head_cell(120.0, t!("core4_monitor_th_tx")))
+                                .child(head_cell(120.0, t!("core4_monitor_th_total_rx"))),
+                        ),
                     )
-                    .children(rows),
+                    .child(table_body().w_full().flex_col().children(rows)),
             ),
         )
         .child(card_placeholder(
@@ -3465,13 +3620,29 @@ fn history_section(state: MonitorState) -> View {
     let range = state.history_range;
     let loading = state.history_loading;
     let herror = state.history_error;
-    let st1 = state.clone();
-    let st2 = state.clone();
-    let st3 = state.clone();
-    let st4 = state.clone();
-    let st5 = state.clone();
     let cfg_state = state.clone();
     let st_refresh = state.clone();
+    let mut range_tabs = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_label(t!("monitor.history_range_label"))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0));
+    for (key, label_key) in [
+        ("1h", "monitor.history_range_1h"),
+        ("6h", "monitor.history_range_6h"),
+        ("24h", "monitor.history_range_24h"),
+        ("7d", "monitor.history_range_7d"),
+        ("30d", "monitor.history_range_30d"),
+    ] {
+        let click = state.clone();
+        range_tabs = range_tabs.child(page_tab(
+            t!(label_key),
+            move || range.get().as_ref() == key,
+            move || click.set_history_range(key),
+        ));
+    }
     view()
         .w_full()
         .min_w(px(0.0))
@@ -3493,45 +3664,21 @@ fn history_section(state: MonitorState) -> View {
                         .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
-                        .child(filter_chip(
-                            t!("monitor.history_range_1h").to_string(),
-                            move || range.get().as_ref() == "1h",
-                            move || st1.set_history_range("1h"),
-                        ))
-                        .child(filter_chip(
-                            t!("monitor.history_range_6h").to_string(),
-                            move || range.get().as_ref() == "6h",
-                            move || st2.set_history_range("6h"),
-                        ))
-                        .child(filter_chip(
-                            t!("monitor.history_range_24h").to_string(),
-                            move || range.get().as_ref() == "24h",
-                            move || st3.set_history_range("24h"),
-                        ))
-                        .child(filter_chip(
-                            t!("monitor.history_range_7d").to_string(),
-                            move || range.get().as_ref() == "7d",
-                            move || st4.set_history_range("7d"),
-                        ))
-                        .child(filter_chip(
-                            t!("monitor.history_range_30d").to_string(),
-                            move || range.get().as_ref() == "30d",
-                            move || st5.set_history_range("30d"),
-                        ))
-                        .child(filter_chip(
-                            t!("monitor.history_cfg_button").to_string(),
+                        .child(range_tabs)
+                        .child(button_secondary_state(
+                            t!("monitor.history_cfg_button"),
                             || false,
                             move || cfg_state.open_history_cfg_modal(),
                         ))
-                        .child(filter_chip(
-                            t!("monitor.history_export_csv").to_string(),
+                        .child(button_secondary_state(
+                            t!("monitor.history_export_csv"),
                             || false,
                             move || {
                                 open_url(&history_export_url(range.get().as_ref(), "csv"));
                             },
                         ))
-                        .child(filter_chip(
-                            t!("monitor.history_export_json").to_string(),
+                        .child(button_secondary_state(
+                            t!("monitor.history_export_json"),
                             || false,
                             move || {
                                 open_url(&history_export_url(range.get().as_ref(), "json"));
@@ -3677,10 +3824,10 @@ fn alerts_modal(state: MonitorState) -> impl IntoElement {
                 .flex_wrap()
                 .items_center()
                 .gap(px(10.0))
-                .child(filter_chip(
+                .child(switch_row(
                     t!("monitor.alerts_enabled").to_string(),
-                    move || enabled.get(),
-                    move || enabled.set(!enabled.get()),
+                    enabled,
+                    move || saving.get(),
                 ))
                 .child(status_badge(
                     move || {
@@ -3699,19 +3846,22 @@ fn alerts_modal(state: MonitorState) -> impl IntoElement {
                     },
                 )),
         )
-        .child(field_group(
+        .child(number_field(
             t!("monitor.alerts_cpu").to_string(),
-            text_field("90".to_string(), cpu, move |value| cpu.set(value)),
+            cpu,
+            move || saving.get(),
             None,
         ))
-        .child(field_group(
+        .child(number_field(
             t!("monitor.alerts_memory").to_string(),
-            text_field("90".to_string(), mem, move |value| mem.set(value)),
+            mem,
+            move || saving.get(),
             None,
         ))
-        .child(field_group(
+        .child(number_field(
             t!("monitor.alerts_disk").to_string(),
-            text_field("90".to_string(), disk, move |value| disk.set(value)),
+            disk,
+            move || saving.get(),
             None,
         ))
         .child(
@@ -3797,16 +3947,16 @@ fn history_cfg_modal(state: MonitorState) -> impl IntoElement {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(10.0))
-        .child(field_group(
+        .child(number_field(
             t!("monitor.history_cfg_interval").to_string(),
-            text_field("5".to_string(), interval, move |value| interval.set(value)),
+            interval,
+            move || saving.get(),
             None,
         ))
-        .child(field_group(
+        .child(number_field(
             t!("monitor.history_cfg_retention").to_string(),
-            text_field("1".to_string(), retention, move |value| {
-                retention.set(value)
-            }),
+            retention,
+            move || saving.get(),
             None,
         ))
         .child(
@@ -3899,19 +4049,10 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
 
     let channel_rows_state = state.clone();
 
-    let mut kind_row = view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0));
-    for kind in NOTIFY_KINDS {
-        kind_row = kind_row.child(filter_chip(
-            notify_kind_label(kind),
-            move || form_kind.get() == kind,
-            move || form_kind.set(kind.to_string()),
-        ));
-    }
+    let kind_items: Vec<SelectItem> = NOTIFY_KINDS
+        .into_iter()
+        .map(|kind| SelectItem::new(kind, notify_kind_label(kind)))
+        .collect();
 
     let on_close: Rc<dyn Fn()> = Rc::new(move || open_state.close_notify_modal());
     let body = view()
@@ -3932,10 +4073,10 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                         .flex_wrap()
                         .items_center()
                         .gap(px(10.0))
-                        .child(filter_chip(
+                        .child(switch_row(
                             t!("monitor.notify_recovery").to_string(),
-                            move || recovery.get(),
-                            move || recovery.set(!recovery.get()),
+                            recovery,
+                            || false,
                         ))
                         .child(status_badge(
                             move || {
@@ -3961,16 +4102,16 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                         .flex_wrap()
                         .items_start()
                         .gap(px(10.0))
-                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                        .child(view().flex_1().min_w(px(0.0)).child(number_field(
                             t!("monitor.notify_duration").to_string(),
-                            text_field("60".to_string(), duration, move |value| {
-                                duration.set(value)
-                            }),
+                            duration,
+                            || false,
                             None,
                         )))
-                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                        .child(view().flex_1().min_w(px(0.0)).child(number_field(
                             t!("monitor.notify_repeat").to_string(),
-                            text_field("1800".to_string(), repeat, move |value| repeat.set(value)),
+                            repeat,
+                            || false,
                             None,
                         ))),
                 )
@@ -3981,10 +4122,10 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                         .flex_wrap()
                         .items_center()
                         .gap(px(10.0))
-                        .child(filter_chip(
+                        .child(switch_row(
                             t!("monitor.notify_quiet").to_string(),
-                            move || quiet_enabled.get(),
-                            move || quiet_enabled.set(!quiet_enabled.get()),
+                            quiet_enabled,
+                            || false,
                         ))
                         .child(status_badge(
                             move || {
@@ -4024,11 +4165,10 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                             }),
                             None,
                         )))
-                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                        .child(view().flex_1().min_w(px(0.0)).child(number_field(
                             t!("monitor.notify_daily_limit").to_string(),
-                            text_field("0".to_string(), daily_limit, move |value| {
-                                daily_limit.set(value)
-                            }),
+                            daily_limit,
+                            || false,
                             None,
                         ))),
                 )
@@ -4109,7 +4249,12 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                         ))
                         .child(field_group(
                             t!("monitor.notify_channel_kind").to_string(),
-                            kind_row,
+                            choice_field(
+                                t!("monitor.notify_channel_kind").to_string(),
+                                kind_items,
+                                move || SharedString::from(form_kind.get()),
+                                move |picked: SharedString| form_kind.set(picked.to_string()),
+                            ),
                             None,
                         ))
                         .child(field_group(
@@ -4560,27 +4705,80 @@ fn event_status_label(status: &str) -> String {
     }
 }
 
-fn tab_bar(state: MonitorState, history_enabled: Memo<bool>) -> View {
-    let tab_signal = state.tab;
-    let mut row = view()
+/// 一个原生页签（选中态由 `tabs()` 的语义与 `theme()` 呈现）。
+fn page_tab(
+    label: impl Into<SharedString>,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    let label = label.into();
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+fn tab_bar(state: MonitorState, history_enabled: Memo<bool>) -> impl IntoElement {
+    let current = state.tab;
+    let mut list = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_label(t!("monitor.tabs_label"))
         .w_full()
         .min_w(px(0.0))
         .flex_row()
         .flex_wrap()
         .items_center()
         .gap(px(6.0));
-    for (key, label_key) in MONITOR_TABS {
-        if key != "live" && !history_enabled.get() {
-            continue;
+    let live = state.clone();
+    list = list.child(page_tab(
+        t!("monitor.tab_live"),
+        move || current.get().as_ref() == "live",
+        move || live.set_tab("live"),
+    ));
+    if history_enabled.get() {
+        for (key, label_key) in MONITOR_TABS.into_iter().skip(1) {
+            let click = state.clone();
+            list = list.child(page_tab(
+                t!(label_key),
+                move || current.get().as_ref() == key,
+                move || click.set_tab(key),
+            ));
         }
-        let click_state = state.clone();
-        row = row.child(filter_chip(
-            t!(label_key).to_string(),
-            move || tab_signal.get().as_ref() == key,
-            move || click_state.set_tab(key),
-        ));
     }
-    row
+    list
 }
 
 fn rule_row(state: MonitorState, rule: AlertRuleItem) -> View {
@@ -5210,82 +5408,71 @@ fn events_tab(state: MonitorState, _wide: Memo<bool>) -> View {
     let refresh_state = state.clone();
     let empty_refresh_state = state.clone();
 
-    let mut status_row = view()
+    let status_apply = state.clone();
+    let level_apply = state.clone();
+    let metric_apply = state.clone();
+    let status_row = view()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(
             text(t!("monitor.events_filter_status"))
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
-        );
-    for (value, key) in [
-        ("all", "monitor.events_status_all"),
-        ("open", "monitor.events_status_open"),
-        ("resolved", "monitor.events_status_resolved"),
-    ] {
-        let click_state = state.clone();
-        let current = status;
-        status_row = status_row.child(filter_chip(
-            t!(key).to_string(),
-            move || current.get().as_ref() == value,
-            move || click_state.set_events_status(value),
-        ));
-    }
+        )
+        .child(view().w(px(190.0)).child(choice_field(
+            t!("monitor.events_filter_status").to_string(),
+            key_items(&EVENT_STATUS_OPTIONS),
+            move || status.get(),
+            move |picked: SharedString| {
+                if let Some(value) = option_value(&EVENT_STATUS_OPTIONS, &picked) {
+                    status_apply.set_events_status(value);
+                }
+            },
+        )));
 
-    let mut level_row = view()
+    let level_row = view()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(
             text(t!("monitor.events_filter_level"))
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
-        );
-    for (value, key) in [
-        ("all", "monitor.events_level_all"),
-        ("info", "monitor.level_info"),
-        ("warning", "monitor.level_warning"),
-        ("critical", "monitor.level_critical"),
-    ] {
-        let click_state = state.clone();
-        let current = level;
-        level_row = level_row.child(filter_chip(
-            t!(key).to_string(),
-            move || current.get().as_ref() == value,
-            move || click_state.set_events_level(value),
-        ));
-    }
+        )
+        .child(view().w(px(190.0)).child(choice_field(
+            t!("monitor.events_filter_level").to_string(),
+            key_items(&EVENT_LEVEL_OPTIONS),
+            move || level.get(),
+            move |picked: SharedString| {
+                if let Some(value) = option_value(&EVENT_LEVEL_OPTIONS, &picked) {
+                    level_apply.set_events_level(value);
+                }
+            },
+        )));
 
-    let mut metric_row = view()
+    let metric_row = view()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .child(
             text(t!("monitor.events_filter_metric"))
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
-        );
-    for (value, key) in [
-        ("all", "monitor.events_metric_all"),
-        ("cpu", "monitor.metric_cpu"),
-        ("mem", "monitor.metric_mem"),
-        ("disk", "monitor.metric_disk"),
-        ("net", "monitor.metric_net"),
-        ("load", "monitor.metric_load"),
-        ("process", "monitor.metric_process"),
-    ] {
-        let click_state = state.clone();
-        let current = metric;
-        metric_row = metric_row.child(filter_chip(
-            t!(key).to_string(),
-            move || current.get().as_ref() == value,
-            move || click_state.set_events_metric(value),
-        ));
-    }
+        )
+        .child(view().w(px(190.0)).child(choice_field(
+            t!("monitor.events_filter_metric").to_string(),
+            key_items(&EVENT_METRIC_OPTIONS),
+            move || metric.get(),
+            move |picked: SharedString| {
+                if let Some(value) = option_value(&EVENT_METRIC_OPTIONS, &picked) {
+                    metric_apply.set_events_metric(value);
+                }
+            },
+        )));
 
     view()
         .w_full()
@@ -5536,61 +5723,26 @@ fn rule_modal(state: MonitorState) -> impl IntoElement {
     };
     let channels = state.channels;
 
-    let mut metric_row = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0));
-    for (value, key) in [
-        ("cpu", "monitor.metric_cpu"),
-        ("mem", "monitor.metric_mem"),
-        ("disk", "monitor.metric_disk"),
-        ("net", "monitor.metric_net"),
-        ("load", "monitor.metric_load"),
-        ("process", "monitor.metric_process"),
-    ] {
-        metric_row = metric_row.child(filter_chip(
-            t!(key).to_string(),
-            move || metric.get() == value,
-            move || metric.set(value.to_string()),
-        ));
-    }
+    let metric_row = choice_field(
+        t!("monitor.rules_field_metric").to_string(),
+        key_items(&METRIC_OPTIONS),
+        move || SharedString::from(metric.get()),
+        move |picked: SharedString| metric.set(picked.to_string()),
+    );
 
-    let mut operator_row = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0));
-    for (value, key) in [("gt", "monitor.operator_gt"), ("lt", "monitor.operator_lt")] {
-        operator_row = operator_row.child(filter_chip(
-            t!(key).to_string(),
-            move || operator.get() == value,
-            move || operator.set(value.to_string()),
-        ));
-    }
+    let operator_row = choice_field(
+        t!("monitor.rules_field_operator").to_string(),
+        key_items(&OPERATOR_OPTIONS),
+        move || SharedString::from(operator.get()),
+        move |picked: SharedString| operator.set(picked.to_string()),
+    );
 
-    let mut level_row = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0));
-    for (value, key) in [
-        ("info", "monitor.level_info"),
-        ("warning", "monitor.level_warning"),
-        ("critical", "monitor.level_critical"),
-    ] {
-        level_row = level_row.child(filter_chip(
-            t!(key).to_string(),
-            move || level.get() == value,
-            move || level.set(value.to_string()),
-        ));
-    }
+    let level_row = choice_field(
+        t!("monitor.rules_field_level").to_string(),
+        key_items(&LEVEL_OPTIONS),
+        move || SharedString::from(level.get()),
+        move |picked: SharedString| level.set(picked.to_string()),
+    );
 
     let on_close: Rc<dyn Fn()> = Rc::new(move || open_state.close_rule_modal());
     let body = view()
@@ -5631,18 +5783,16 @@ fn rule_modal(state: MonitorState) -> impl IntoElement {
                         .flex_wrap()
                         .items_start()
                         .gap(px(10.0))
-                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                        .child(view().flex_1().min_w(px(0.0)).child(number_field(
                             t!("monitor.rules_field_threshold").to_string(),
-                            text_field("90".to_string(), threshold, move |value| {
-                                threshold.set(value)
-                            }),
+                            threshold,
+                            move || saving.get(),
                             None,
                         )))
-                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                        .child(view().flex_1().min_w(px(0.0)).child(number_field(
                             t!("monitor.rules_field_duration").to_string(),
-                            text_field("60".to_string(), duration, move |value| {
-                                duration.set(value)
-                            }),
+                            duration,
+                            move || saving.get(),
                             Some(t!("monitor.rules_duration_hint").to_string()),
                         ))),
                 )
@@ -5658,10 +5808,10 @@ fn rule_modal(state: MonitorState) -> impl IntoElement {
                         .flex_wrap()
                         .items_center()
                         .gap(px(10.0))
-                        .child(filter_chip(
+                        .child(switch_row(
                             t!("monitor.rules_enabled").to_string(),
-                            move || enabled.get(),
-                            move || enabled.set(!enabled.get()),
+                            enabled,
+                            move || saving.get(),
                         ))
                         .child(status_badge(
                             move || {
@@ -5684,7 +5834,8 @@ fn rule_modal(state: MonitorState) -> impl IntoElement {
                     t!("monitor.rules_field_channels").to_string(),
                     dynamic(move || {
                         let list = channels.get();
-                        let mut row = view()
+                        let mut row = toggle_group()
+                            .axis(Some(nsh_core::geometry::Axis::Horizontal))
                             .w_full()
                             .min_w(px(0.0))
                             .flex_row()
@@ -5706,11 +5857,41 @@ fn rule_modal(state: MonitorState) -> impl IntoElement {
                                     channel_kind_label(&channel.kind)
                                 );
                                 let st = chip_state.clone();
-                                row = row.child(filter_chip(
-                                    label,
-                                    move || selected.get().contains(&id),
-                                    move || st.rule_toggle_channel(id),
-                                ));
+                                let pressed = selected;
+                                row = row.child(
+                                    toggle()
+                                        .pressed(move || pressed.get().contains(&id))
+                                        .on_change(move |_: &bool| st.rule_toggle_channel(id))
+                                        .h(px(26.0))
+                                        .px(px(9.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(move || {
+                                            if pressed.get().contains(&id) {
+                                                theme().primary
+                                            } else {
+                                                theme().border
+                                            }
+                                        })
+                                        .bg(move || {
+                                            if pressed.get().contains(&id) {
+                                                theme().primary
+                                            } else {
+                                                theme().background
+                                            }
+                                        })
+                                        .child(text(label).text_size(px(11.5)).text_color(
+                                            move || {
+                                                if pressed.get().contains(&id) {
+                                                    theme().primary_foreground
+                                                } else {
+                                                    theme().foreground
+                                                }
+                                            },
+                                        )),
+                                );
                             }
                         }
                         row
@@ -5786,24 +5967,12 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
         t!("monitor.channels_password_placeholder").to_string()
     };
 
-    let mut kind_row = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0));
-    for (value, key) in [
-        ("smtp", "monitor.channel_kind_smtp"),
-        ("webhook", "monitor.channel_kind_webhook"),
-        ("dashboard", "monitor.channel_kind_dashboard"),
-    ] {
-        kind_row = kind_row.child(filter_chip(
-            t!(key).to_string(),
-            move || kind.get() == value,
-            move || kind.set(value.to_string()),
-        ));
-    }
+    let kind_row = choice_field(
+        t!("monitor.channels_field_kind").to_string(),
+        key_items(&CHANNEL_KIND_OPTIONS),
+        move || SharedString::from(kind.get()),
+        move |picked: SharedString| kind.set(picked.to_string()),
+    );
 
     let on_close: Rc<dyn Fn()> = Rc::new(move || open_state.close_channel_modal());
     let body = view()
@@ -5838,10 +6007,10 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
                         .flex_wrap()
                         .items_center()
                         .gap(px(10.0))
-                        .child(filter_chip(
+                        .child(switch_row(
                             t!("monitor.rules_enabled").to_string(),
-                            move || enabled.get(),
-                            move || enabled.set(!enabled.get()),
+                            enabled,
+                            move || saving.get(),
                         ))
                         .child(status_badge(
                             move || {
@@ -5885,11 +6054,10 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
                                         ),
                                         None,
                                     )))
-                                    .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                                    .child(view().flex_1().min_w(px(0.0)).child(number_field(
                                         t!("monitor.channels_field_port").to_string(),
-                                        text_field("25".to_string(), port, move |value| {
-                                            port.set(value)
-                                        }),
+                                        port,
+                                        move || saving.get(),
                                         None,
                                     ))),
                             )

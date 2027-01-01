@@ -6,7 +6,10 @@ mod webhooks;
 use std::rc::Rc;
 use std::time::Duration;
 
-use nsh_base::{SelectItem, checkbox, theme};
+use nsh_base::{
+    AlertDialogResult, SelectItem, alert_dialog, checkbox, number_input, tab, table_row, tabs,
+    theme, toggle, toggle_group,
+};
 use nsh_core::{prelude::*, t};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,13 +27,12 @@ use crate::hub_ui::{
 use crate::icons::{Icon, ui_icon};
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
-    choice_field, field_group, filter_chip, icon_button, icon_button_danger, inline_alert,
-    modal_frame, status_badge, text_field,
+    choice_field, field_group, icon_button, icon_button_danger, inline_alert, modal_frame,
+    status_badge, text_field,
 };
 use crate::ui_layout::{
-    PAGE_GAP, SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell,
-    form_grid, loading_state, page_shell, section, table_panel, table_row, td_muted, text_tooltip,
-    toolbar,
+    PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
+    loading_state, page_shell, section, table_panel, td, td_muted, text_tooltip, toolbar,
 };
 
 const BOTS: &str = "/api/v1/bots";
@@ -63,8 +65,16 @@ fn default_max_tool_calls() -> i64 {
     20
 }
 
-fn parse_max_tool_calls(input: &str) -> Option<i64> {
-    input.trim().parse().ok().filter(|n| (1..=100).contains(n))
+/// A numeric draft that is a whole number inside the inclusive range.
+fn whole_number(value: Option<f64>, min: i64, max: i64) -> Option<i64> {
+    value
+        .filter(|n| n.fract() == 0.0)
+        .map(|n| n as i64)
+        .filter(|n| (min..=max).contains(n))
+}
+
+fn max_tool_calls(value: Option<f64>) -> Option<i64> {
+    whole_number(value, 1, 100)
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -404,16 +414,35 @@ struct TriggerRun {
 #[derive(Clone, PartialEq)]
 enum Dialog {
     BotEditor(Option<Bot>),
-    BotDelete(i64, String),
-    BotDisable(i64, Config),
     SessionCreate(i64),
     SessionRename(Session),
-    SessionDelete(Session),
-    RunCancel(i64),
     MemoryEdit(Memory),
-    MemoryDelete(Memory),
     TriggerEdit(Option<Trigger>),
-    TriggerDelete(Trigger),
+}
+
+/// A pure confirmation: the native alert dialog asks, and only an explicit
+/// approval reaches the action it guards.
+#[derive(Clone, PartialEq)]
+enum ConfirmAction {
+    DeleteBot(i64, String),
+    DisableBot(i64, Config),
+    CancelRun(i64),
+    DeleteSession(Session),
+    DeleteMemory(Memory),
+    DeleteTrigger(Trigger),
+}
+
+#[derive(Clone)]
+struct Confirmation {
+    seq: u64,
+    action: ConfirmAction,
+    closer: DialogCloser,
+}
+
+impl PartialEq for Confirmation {
+    fn eq(&self, other: &Self) -> bool {
+        self.seq == other.seq
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -450,12 +479,14 @@ struct Console {
     polling: Signal<bool>,
     revision: Signal<u64>,
     confirm_approval: Signal<Option<i64>>,
+    confirm: Signal<Option<Confirmation>>,
+    confirm_seq: Signal<u64>,
     tick: Signal<i64>,
 }
 
 impl Console {
     fn new() -> Self {
-        Self {
+        let st = Self {
             owner: Owner::current(),
             catalog: signal(Catalog::default()),
             loaded: signal(false),
@@ -488,8 +519,15 @@ impl Console {
             polling: signal(false),
             revision: signal(0),
             confirm_approval: signal(None),
+            confirm: signal(None),
+            confirm_seq: signal(0),
             tick: signal(now_secs()),
-        }
+        };
+        // Leaving the page takes its native confirmation with it.
+        st.owner.run(|| {
+            cleanup(move || st.drop_confirm());
+        });
+        st
     }
 
     // Keep requests alive when a selector or dialog is replaced, scoped to this page.
@@ -510,6 +548,7 @@ impl Console {
     }
 
     fn refresh(self) {
+        self.drop_confirm();
         self.request(async move {
             let catalog: Catalog = crate::api_get_authed(BOTS).await?;
             let id = self.bot.get_untracked();
@@ -1092,6 +1131,158 @@ impl Console {
         self.confirm_approval.set(active.then_some(approval_id));
     }
 
+    /// Takes down the one native confirmation: closes the dialog and clears
+    /// the signal so any answer arriving later is ignored.
+    fn drop_confirm(self) {
+        let current = self.confirm.get_untracked();
+        if let Some(confirm) = current {
+            self.confirm.set(None);
+            confirm.closer.close();
+        }
+    }
+
+    /// Asks for an explicit approval of a destructive action in the
+    /// platform's own alert dialog before anything is sent.
+    fn request_confirm(self, action: ConfirmAction) {
+        if self.busy.get_untracked() || self.confirm.get_untracked().is_some() {
+            return;
+        }
+        let (title, description, approve) = match &action {
+            ConfirmAction::DeleteBot(_, name) => (
+                t!("platform6_bot_workspace_2"),
+                t!("platform6_bot_bot_delete_dialog_2", name = name.as_str()),
+                t!("platform6_bot_bot_delete_dialog_3"),
+            ),
+            ConfirmAction::DisableBot(_, config) => (
+                t!("platform6_bot_disable_title"),
+                t!("platform6_bot_disable_scope", name = config.name.as_str()),
+                t!("platform6_bot_disable_title"),
+            ),
+            ConfirmAction::CancelRun(id) => (
+                t!("platform6_bot_run_cancel_dialog"),
+                t!("platform5_bot_cancel_run_scope", id = id),
+                t!("platform5_bot_cancel_run"),
+            ),
+            ConfirmAction::DeleteSession(session) => (
+                t!("platform6_bot_session_bar_5"),
+                t!(
+                    "platform6_bot_session_delete_dialog_2",
+                    title = session.title.as_str()
+                ),
+                t!("platform6_bot_session_delete_dialog_3"),
+            ),
+            ConfirmAction::DeleteMemory(_) => (
+                t!("platform6_bot_memory_row_8"),
+                t!("platform6_bot_memory_delete_dialog_2"),
+                t!("intercept.delete_confirm"),
+            ),
+            ConfirmAction::DeleteTrigger(trigger) => (
+                t!("platform6_bot_trigger_row_5"),
+                t!(
+                    "platform6_bot_trigger_delete_dialog_2",
+                    name = trigger.name.as_str()
+                ),
+                t!("intercept.delete_confirm"),
+            ),
+        };
+        let shown = alert_dialog()
+            .title(title)
+            .description(description)
+            .cancel("cancel", t!("common.cancel"))
+            .destructive("confirm", approve)
+            .close_on_escape(true)
+            .show();
+        let Some(closer) = shown.closer() else {
+            return;
+        };
+        let seq = self.confirm_seq.get_untracked() + 1;
+        self.confirm_seq.set(seq);
+        self.confirm.set(Some(Confirmation {
+            seq,
+            action,
+            closer,
+        }));
+        crate::spawn_root(self.owner, async move {
+            self.answer_confirm(seq, shown.await);
+        });
+    }
+
+    /// Only an explicit "confirm" answer for the still-current dialog may
+    /// reach the action, which re-checks the revision before any request.
+    fn answer_confirm(self, seq: u64, reply: Result<AlertDialogResult, String>) {
+        let approved = reply
+            .as_ref()
+            .is_ok_and(|result| result.action.as_deref() == Some("confirm"));
+        let current = self.confirm.get_untracked();
+        if !current.as_ref().is_some_and(|confirm| confirm.seq == seq) {
+            return;
+        }
+        self.confirm.set(None);
+        if !approved {
+            return;
+        }
+        let Some(current) = current else {
+            return;
+        };
+        match current.action {
+            ConfirmAction::DeleteBot(id, _) => self.delete_bot(id),
+            ConfirmAction::DisableBot(id, config) => self.save(Some(id), config),
+            ConfirmAction::CancelRun(id) => self.change_run(id, true),
+            ConfirmAction::DeleteSession(session) => self.delete_session(session),
+            ConfirmAction::DeleteMemory(memory) => self.delete_memory(memory),
+            ConfirmAction::DeleteTrigger(trigger) => self.delete_trigger(trigger),
+        }
+    }
+
+    fn delete_session(self, session: Session) {
+        let id = session.id;
+        self.request(async move {
+            crate::api_delete_ok_authed(&format!("{SESSIONS}/{id}")).await?;
+            self.dialog.set(None);
+            self.notice.set(Some(t!("platform5_bot_session_deleted")));
+            let was_current = self
+                .current
+                .with_untracked(|s| s.as_ref().is_some_and(|s| s.id == id));
+            self.sessions.update(|list| list.retain(|s| s.id != id));
+            if was_current {
+                let next = self
+                    .sessions
+                    .with_untracked(|list| list.first().map(|s| s.id));
+                self.reset_draft();
+                self.session_target.set(None);
+                self.current.set(None);
+                self.runs.set(Vec::new());
+                if let Some(next) = next {
+                    self.load_session(next).await?;
+                }
+            }
+            Ok(())
+        });
+    }
+
+    fn delete_memory(self, memory: Memory) {
+        let id = memory.id;
+        self.request(async move {
+            crate::api_delete_ok_authed(&format!("{MEMORY}/{id}")).await?;
+            self.dialog.set(None);
+            self.memories.update(|list| list.retain(|m| m.id != id));
+            self.notice.set(Some(t!("platform5_bot_memory_deleted")));
+            Ok(())
+        });
+    }
+
+    fn delete_trigger(self, trigger: Trigger) {
+        let id = trigger.id;
+        self.request(async move {
+            crate::api_delete_ok_authed(&format!("{TRIGGERS}/{id}")).await?;
+            self.dialog.set(None);
+            self.trigger_note.set(None);
+            self.triggers.update(|list| list.retain(|t| t.id != id));
+            self.notice.set(Some(t!("platform5_bot_trigger_deleted")));
+            Ok(())
+        });
+    }
+
     fn decide_approval(self, run_id: i64, approval_id: i64, approve: bool) {
         if self.busy.get_untracked() {
             return;
@@ -1550,6 +1741,124 @@ fn health_checks(catalog: &Catalog) -> Vec<(String, String)> {
         .collect()
 }
 
+/// One tab of a native tab list, styled from theme tokens only.
+fn view_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+/// One chip of a native toggle group: pressed state and label from the app,
+/// no look beyond theme tokens.
+fn toggle_chip(
+    label: String,
+    pressed: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    toggle()
+        .pressed(pressed)
+        .h(px(24.0))
+        .px(px(9.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(move || {
+            if pressed() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if pressed() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .on_change(move |_pressed: &bool| on_press())
+        .child(
+            text(label)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if pressed() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+/// Native numeric field with a 1-unit step; range checks stay in app
+/// validation so an out-of-range draft is reported instead of clamped.
+fn number_field(
+    label: String,
+    value: Signal<Option<f64>>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    hint: Option<String>,
+) -> View {
+    field_group(
+        label.clone(),
+        number_input()
+            .w_full()
+            .h(px(32.0))
+            .app_class("flex-row items-center rounded-md border border-input bg-background disabled:opacity-50")
+            .input_class("flex-1 text-center text-foreground text-sm")
+            .input_style(|s| s.h(px(30.0)))
+            .accessibility_label(label)
+            .step(1.0)
+            .decrement_button(td("−"))
+            .increment_button(td("+"))
+            .decrement_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+            .increment_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+            .disabled(disabled)
+            .value(move || value.get())
+            .on_change(move |v: &Option<f64>| value.set(*v)),
+        hint,
+    )
+}
 fn column() -> View {
     view()
         .w_full()
@@ -1769,19 +2078,13 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
     page_shell(body).child(dynamic(move || {
         st.dialog.get().map(|dialog| match dialog {
             Dialog::BotEditor(bot) => bot_editor(st, bot).into_element(),
-            Dialog::BotDelete(id, name) => bot_delete_dialog(st, id, name).into_element(),
-            Dialog::BotDisable(id, config) => bot_disable_dialog(st, id, config).into_element(),
             Dialog::SessionCreate(bot) => session_create_dialog(st, bot).into_element(),
             Dialog::SessionRename(session) => session_rename_dialog(st, session).into_element(),
-            Dialog::SessionDelete(session) => session_delete_dialog(st, session).into_element(),
-            Dialog::RunCancel(id) => run_cancel_dialog(st, id).into_element(),
             Dialog::MemoryEdit(memory) => memory_editor(st, memory).into_element(),
-            Dialog::MemoryDelete(memory) => memory_delete_dialog(st, memory).into_element(),
             Dialog::TriggerEdit(trigger) => {
                 let checks = st.catalog.with_untracked(health_checks);
                 trigger_editor(st, trigger, checks).into_element()
             }
-            Dialog::TriggerDelete(trigger) => trigger_delete_dialog(st, trigger).into_element(),
         })
     }))
 }
@@ -1796,7 +2099,7 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
     toggled.enabled = !enabled;
     let toggle = if enabled {
         button_danger_outline(t!("mail.disabled"), busy, move || {
-            st.show(Dialog::BotDisable(id, toggled.clone()))
+            st.request_confirm(ConfirmAction::DisableBot(id, toggled.clone()))
         })
     } else {
         button_secondary_state(t!("mail.enabled"), busy, move || {
@@ -1814,7 +2117,7 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
         .child(button_danger_outline(
             t!("platform6_bot_workspace_2"),
             busy,
-            move || st.show(Dialog::BotDelete(id, name.clone())),
+            move || st.request_confirm(ConfirmAction::DeleteBot(id, name.clone())),
         ));
     let tone = if enabled { Tone::Success } else { Tone::Danger };
     let mut body = column().gap(px(SECTION_GAP));
@@ -1878,17 +2181,28 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
                 .child(td_muted(t!("platform6_bot_workspace_5"))),
         );
     }
-    let tabs = chip_group().children(
-        [
-            ("work", t!("platform6_bot_workspace_6")),
-            ("memory", t!("platform6_bot_memory_kind_label")),
-            ("triggers", t!("platform6_bot_workspace_7")),
-        ]
-        .into_iter()
-        .map(|(key, label)| {
-            filter_chip(label, move || st.tab.get() == key, move || st.set_tab(key))
-        }),
-    );
+    let tabs = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_label(t!("pages.bots.views_label"))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(view_tab(
+            t!("platform6_bot_workspace_6"),
+            move || st.tab.get() == "work",
+            move || st.set_tab("work"),
+        ))
+        .child(view_tab(
+            t!("platform6_bot_memory_kind_label"),
+            move || st.tab.get() == "memory",
+            move || st.set_tab("memory"),
+        ))
+        .child(view_tab(
+            t!("platform6_bot_workspace_7"),
+            move || st.tab.get() == "triggers",
+            move || st.set_tab("triggers"),
+        ));
     let work_catalog = catalog.clone();
     let work_bot = bot.clone();
     let content = dynamic(move || match st.tab.get() {
@@ -1987,7 +2301,7 @@ fn session_bar(st: Console, bot: &Bot) -> View {
             move || busy() || st.current.with(Option::is_none),
             move || {
                 if let Some(session) = st.current.get_untracked() {
-                    st.show(Dialog::SessionDelete(session));
+                    st.request_confirm(ConfirmAction::DeleteSession(session));
                 }
             },
         ))
@@ -2036,7 +2350,7 @@ fn tool_picker(st: Console, bot_id: i64) -> View {
             return groups;
         };
         for (_, name, tools) in grouped_tools(catalog) {
-            let mut chips = chip_group();
+            let mut chips: Vec<AnyElement> = Vec::new();
             let mut any = false;
             for tool in tools
                 .into_iter()
@@ -2053,14 +2367,27 @@ fn tool_picker(st: Console, bot_id: i64) -> View {
                 } else {
                     tool.title.clone()
                 };
-                chips = chips.child(filter_chip(
-                    label,
-                    move || key.with(|id| st.tools.with(|tools| tools.contains(id))),
-                    move || st.toggle_tool(key.get_untracked()),
-                ));
+                chips.push(
+                    toggle_chip(
+                        label,
+                        move || key.with(|id| st.tools.with(|tools| tools.contains(id))),
+                        move || st.toggle_tool(key.get_untracked()),
+                    )
+                    .into_element(),
+                );
             }
             if any {
-                groups = groups.child(column().gap(px(4.0)).child(td_muted(name)).child(chips));
+                groups = groups.child(
+                    column().gap(px(4.0)).child(td_muted(name)).child(
+                        toggle_group()
+                            .axis(Some(nsh_core::geometry::Axis::Horizontal))
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .children(chips),
+                    ),
+                );
             }
         }
         groups
@@ -2406,7 +2733,7 @@ fn history(st: Console, wide: Memo<bool>) -> View {
         ))
 }
 
-fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
+fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> nsh_base::TableRowElement {
     let id = run.id;
     let (status, tone) = run_display_status(run);
     let time = stamp(run.created_at);
@@ -2435,9 +2762,7 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> View {
         actions = actions.child(button_danger_outline(
             t!("platform6_bot_run_row_2"),
             busy,
-            move || {
-                st.show(Dialog::RunCancel(id));
-            },
+            move || st.request_confirm(ConfirmAction::CancelRun(id)),
         ));
     }
     if run.retryable() {
@@ -3024,7 +3349,7 @@ fn memory_view(st: Console) -> View {
     body
 }
 
-fn memory_row(st: Console, memory: &Memory) -> View {
+fn memory_row(st: Console, memory: &Memory) -> nsh_base::TableRowElement {
     let id = memory.id;
     let pinned = memory.pinned;
     let kind_label = memory_kind_label(&memory.kind);
@@ -3090,7 +3415,7 @@ fn memory_row(st: Console, memory: &Memory) -> View {
                     Icon::Trash2,
                     t!("platform6_bot_memory_row_8"),
                     busy,
-                    move || st.show(Dialog::MemoryDelete(remove.clone())),
+                    move || st.request_confirm(ConfirmAction::DeleteMemory(remove.clone())),
                 )
                 .disabled(busy)
                 .tooltip(text_tooltip(t!("platform6_bot_memory_row_8"))),
@@ -3231,7 +3556,12 @@ fn triggers_view(st: Console, wide: Memo<bool>, catalog: &Catalog) -> View {
     body
 }
 
-fn trigger_row(st: Console, wide: Memo<bool>, trigger: &Trigger, catalog: &Catalog) -> View {
+fn trigger_row(
+    st: Console,
+    wide: Memo<bool>,
+    trigger: &Trigger,
+    catalog: &Catalog,
+) -> nsh_base::TableRowElement {
     let id = trigger.id;
     let enabled = trigger.enabled;
     let kind_label = trigger_kind_label(&trigger.kind);
@@ -3281,7 +3611,7 @@ fn trigger_row(st: Console, wide: Memo<bool>, trigger: &Trigger, catalog: &Catal
                 Icon::Trash2,
                 t!("platform6_bot_trigger_row_5"),
                 busy,
-                move || st.show(Dialog::TriggerDelete(delete_source.clone())),
+                move || st.request_confirm(ConfirmAction::DeleteTrigger(delete_source.clone())),
             )
             .disabled(busy)
             .tooltip(text_tooltip(t!("platform6_bot_trigger_row_5"))),
@@ -3380,65 +3710,6 @@ fn dialog_frame(
         modal = modal.subtitle(subtitle);
     }
     modal_frame(modal)
-}
-
-fn bot_delete_dialog(st: Console, id: i64, name: String) -> impl IntoElement {
-    dialog_frame(
-        st,
-        t!("platform6_bot_workspace_2"),
-        Some(t!("platform6_bot_bot_delete_dialog")),
-        Some((t!("dlginfra_badge_delete"), Tone::Danger)),
-        420.0,
-        column().child(paragraph(t!(
-            "platform6_bot_bot_delete_dialog_2",
-            name = name
-        ))),
-        danger_confirmation(
-            t!("platform6_bot_bot_delete_dialog_3"),
-            move || st.busy.get(),
-            move || st.delete_bot(id),
-        ),
-    )
-}
-
-fn bot_disable_dialog(st: Console, id: i64, config: Config) -> impl IntoElement {
-    let title = t!("platform6_bot_disable_title");
-    let body = column().child(inline_alert(
-        t!("platform6_bot_disable_scope", name = config.name),
-        || Tone::Danger,
-    ));
-    dialog_frame(
-        st,
-        title.clone(),
-        None,
-        Some((t!("dlginfra_badge_warning"), Tone::Warning)),
-        440.0,
-        body,
-        danger_confirmation(
-            title,
-            move || st.busy.get(),
-            move || st.save(Some(id), config.clone()),
-        ),
-    )
-}
-
-fn run_cancel_dialog(st: Console, id: i64) -> impl IntoElement {
-    dialog_frame(
-        st,
-        t!("platform6_bot_run_cancel_dialog"),
-        None,
-        Some((t!("chrome2_command_danger"), Tone::Danger)),
-        440.0,
-        column().child(inline_alert(
-            t!("platform5_bot_cancel_run_scope", id = id),
-            || Tone::Danger,
-        )),
-        danger_confirmation(
-            t!("platform5_bot_cancel_run"),
-            move || st.busy.get(),
-            move || st.change_run(id, true),
-        ),
-    )
 }
 
 fn session_create_dialog(st: Console, bot: i64) -> impl IntoElement {
@@ -3548,50 +3819,6 @@ fn session_rename_dialog(st: Console, session: Session) -> impl IntoElement {
     )
 }
 
-fn session_delete_dialog(st: Console, session: Session) -> impl IntoElement {
-    let id = session.id;
-    let title = session.title;
-    dialog_frame(
-        st,
-        t!("platform6_bot_session_bar_5"),
-        Some(t!("platform6_bot_session_delete_dialog")),
-        Some((t!("dlginfra_badge_delete"), Tone::Danger)),
-        420.0,
-        column().child(paragraph(t!(
-            "platform6_bot_session_delete_dialog_2",
-            title = title
-        ))),
-        danger_confirmation(
-            t!("platform6_bot_session_delete_dialog_3"),
-            move || st.busy.get(),
-            move || {
-                st.request(async move {
-                    crate::api_delete_ok_authed(&format!("{SESSIONS}/{id}")).await?;
-                    st.dialog.set(None);
-                    st.notice.set(Some(t!("platform5_bot_session_deleted")));
-                    let was_current = st
-                        .current
-                        .with_untracked(|s| s.as_ref().is_some_and(|s| s.id == id));
-                    st.sessions.update(|list| list.retain(|s| s.id != id));
-                    if was_current {
-                        let next = st
-                            .sessions
-                            .with_untracked(|list| list.first().map(|s| s.id));
-                        st.reset_draft();
-                        st.session_target.set(None);
-                        st.current.set(None);
-                        st.runs.set(Vec::new());
-                        if let Some(next) = next {
-                            st.load_session(next).await?;
-                        }
-                    }
-                    Ok(())
-                });
-            },
-        ),
-    )
-}
-
 struct MemoryForm {
     id: i64,
     content: Signal<String>,
@@ -3661,34 +3888,6 @@ fn memory_editor(st: Console, memory: Memory) -> impl IntoElement {
     )
 }
 
-fn memory_delete_dialog(st: Console, memory: Memory) -> impl IntoElement {
-    let id = memory.id;
-    let content = memory.content;
-    dialog_frame(
-        st,
-        t!("platform6_bot_memory_row_8"),
-        Some(t!("platform6_bot_memory_delete_dialog")),
-        None,
-        420.0,
-        column()
-            .child(paragraph(t!("platform6_bot_memory_delete_dialog_2")))
-            .child(muted_text(content)),
-        danger_confirmation(
-            t!("intercept.delete_confirm"),
-            move || st.busy.get(),
-            move || {
-                st.request(async move {
-                    crate::api_delete_ok_authed(&format!("{MEMORY}/{id}")).await?;
-                    st.dialog.set(None);
-                    st.memories.update(|list| list.retain(|m| m.id != id));
-                    st.notice.set(Some(t!("platform5_bot_memory_deleted")));
-                    Ok(())
-                });
-            },
-        ),
-    )
-}
-
 #[derive(Clone, Copy)]
 struct Editor {
     id: Option<i64>,
@@ -3702,14 +3901,14 @@ struct Editor {
     tools: Signal<Vec<String>>,
     accounts: Signal<Vec<i64>>,
     memory: Signal<bool>,
-    max_tool_calls: Signal<String>,
+    max_tool_calls: Signal<Option<f64>>,
 }
 
 impl Editor {
     fn submit(self, st: Console) {
         let Some(max_tool_calls) = self
             .max_tool_calls
-            .with_untracked(|s| parse_max_tool_calls(s))
+            .with_untracked(|value| max_tool_calls(*value))
         else {
             st.error
                 .set(Some(nsh_core::t!("pages.bots.budget_invalid")));
@@ -3874,7 +4073,7 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
             tools: signal(config.tools),
             accounts: signal(config.connection_ids),
             memory: signal(config.memory_enabled),
-            max_tool_calls: signal(config.max_tool_calls.to_string()),
+            max_tool_calls: signal(Some(config.max_tool_calls as f64)),
         };
         let mut body = column()
             .gap(px(SECTION_GAP))
@@ -4005,17 +4204,10 @@ fn bot_editor(st: Console, bot: Option<Bot>) -> impl IntoElement {
             ));
         }
         body = body
-            .child(field_group(
+            .child(number_field(
                 nsh_core::t!("pages.bots.max_tool_calls"),
-                text_field(
-                    default_max_tool_calls().to_string(),
-                    ed.max_tool_calls,
-                    move |v| {
-                        ed.max_tool_calls.set(v);
-                        st.error.set(None);
-                    },
-                )
-                .on_submit(move |_: &str| ed.submit(st)),
+                ed.max_tool_calls,
+                busy,
                 Some(nsh_core::t!("pages.bots.budget_hint")),
             ))
             .child(field_group(
@@ -4088,11 +4280,11 @@ struct TriggerForm {
     id: Option<i64>,
     name: Signal<String>,
     kind: Signal<String>,
-    interval: Signal<String>,
+    interval: Signal<Option<f64>>,
     unit: Signal<String>,
     checks: Signal<Vec<String>>,
     condition: Signal<String>,
-    cooldown: Signal<String>,
+    cooldown: Signal<Option<f64>>,
     task: Signal<String>,
     enabled: Signal<bool>,
 }
@@ -4101,14 +4293,16 @@ impl TriggerForm {
     fn new(trigger: Option<&Trigger>) -> Self {
         let (interval, unit) = match trigger.and_then(|t| t.interval_secs) {
             Some(secs) if secs >= 3600 && secs % 3600 == 0 => {
-                ((secs / 3600).to_string(), "3600".to_string())
+                (Some((secs / 3600) as f64), "3600".to_string())
             }
-            Some(secs) => (((secs + 59) / 60).max(1).to_string(), "60".to_string()),
-            None => ("60".to_string(), "60".to_string()),
+            Some(secs) => (Some(((secs + 59) / 60).max(1) as f64), "60".to_string()),
+            None => (Some(60.0), "60".to_string()),
         };
-        let cooldown = trigger
-            .map(|t| ((t.cooldown_secs + 59) / 60).max(1).to_string())
-            .unwrap_or_else(|| "30".to_string());
+        let cooldown = Some(
+            trigger
+                .map(|t| ((t.cooldown_secs + 59) / 60).max(1) as f64)
+                .unwrap_or(30.0),
+        );
         Self {
             id: trigger.map(|t| t.id),
             name: signal(trigger.map(|t| t.name.clone()).unwrap_or_default()),
@@ -4139,9 +4333,9 @@ impl TriggerForm {
         }
         let kind = self.kind.get_untracked();
         let condition = self.condition.get_untracked();
-        let cooldown_min: i64 = match self.cooldown.get_untracked().trim().parse() {
-            Ok(value) if (1..=1440).contains(&value) => value,
-            _ => {
+        let cooldown_min: i64 = match whole_number(self.cooldown.get_untracked(), 1, 1440) {
+            Some(value) => value,
+            None => {
                 st.error.set(Some(t!("platform6_bot_submit_error")));
                 return;
             }
@@ -4153,9 +4347,9 @@ impl TriggerForm {
             return;
         }
         let (interval_secs, check_ids) = if kind == "interval" {
-            let count: i64 = match self.interval.get_untracked().trim().parse() {
-                Ok(value) if value > 0 => value,
-                _ => {
+            let count = match whole_number(self.interval.get_untracked(), 1, i64::MAX) {
+                Some(value) => value,
+                None => {
                     st.error.set(Some(t!("platform6_bot_submit_error_2")));
                     return;
                 }
@@ -4226,13 +4420,10 @@ fn trigger_editor(
         if form.kind.get() == "interval" {
             Some(
                 form_grid()
-                    .child(form_cell(field_group(
+                    .child(form_cell(number_field(
                         t!("platform6_bot_trigger_editor"),
-                        text_field(
-                            t!("platform6_bot_trigger_editor_2"),
-                            form.interval,
-                            move |v| form.interval.set(v),
-                        ),
+                        form.interval,
+                        busy,
                         Some(t!("platform6_bot_trigger_editor_3")),
                     )))
                     .child(form_cell(choice_field(
@@ -4312,13 +4503,10 @@ fn trigger_editor(
                 ))),
         )
         .child(kind_fields)
-        .child(field_group(
+        .child(number_field(
             t!("platform6_bot_trigger_editor_12"),
-            text_field(
-                t!("platform6_bot_trigger_editor_13"),
-                form.cooldown,
-                move |v| form.cooldown.set(v),
-            ),
+            form.cooldown,
+            busy,
             Some(t!("platform6_bot_trigger_editor_14")),
         ))
         .child(field_group(
@@ -4369,56 +4557,24 @@ fn trigger_editor(
     )
 }
 
-fn trigger_delete_dialog(st: Console, trigger: Trigger) -> impl IntoElement {
-    let id = trigger.id;
-    let name = trigger.name;
-    dialog_frame(
-        st,
-        t!("platform6_bot_trigger_row_5"),
-        Some(t!("platform6_bot_trigger_delete_dialog")),
-        Some((t!("dlginfra_badge_delete"), Tone::Danger)),
-        420.0,
-        column().child(paragraph(t!(
-            "platform6_bot_trigger_delete_dialog_2",
-            name = name
-        ))),
-        danger_confirmation(
-            t!("intercept.delete_confirm"),
-            move || st.busy.get(),
-            move || {
-                st.request(async move {
-                    crate::api_delete_ok_authed(&format!("{TRIGGERS}/{id}")).await?;
-                    st.dialog.set(None);
-                    st.trigger_note.set(None);
-                    st.triggers.update(|list| list.retain(|t| t.id != id));
-                    st.notice.set(Some(t!("platform5_bot_trigger_deleted")));
-                    Ok(())
-                });
-            },
-        ),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn tool_budget_requires_an_integer_in_the_inclusive_range() {
-        assert_eq!(parse_max_tool_calls(" 1 "), Some(1));
-        assert_eq!(parse_max_tool_calls("100"), Some(100));
+        assert_eq!(max_tool_calls(Some(1.0)), Some(1));
+        assert_eq!(max_tool_calls(Some(100.0)), Some(100));
         for value in [
-            "",
-            " ",
-            "0",
-            "-1",
-            "101",
-            "1.5",
-            "2e1",
-            "20次",
-            "18446744073709551616",
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(101.0),
+            Some(1.5),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
         ] {
-            assert_eq!(parse_max_tool_calls(value), None, "{value:?}");
+            assert_eq!(max_tool_calls(value), None, "{value:?}");
         }
     }
 

@@ -676,12 +676,12 @@ fn field(label: String, hint: &str, value: Signal<String>) -> View {
 }
 
 fn toggle(label: String, flag: Signal<bool>) -> impl IntoElement {
-    filter_chip(label, move || flag.get(), move || flag.update(|v| *v = !*v))
+    toggle_chip(label, move || flag.get(), move |on: bool| flag.set(on))
 }
 
-fn codes(value: Signal<u16>, options: [u16; 2]) -> View {
+fn codes(value: Signal<u16>, options: [u16; 2]) -> impl IntoElement {
     chip_group().children(options.map(move |code| {
-        filter_chip(
+        pick_chip(
             code.to_string(),
             move || value.get() == code,
             move || value.set(code),
@@ -750,7 +750,53 @@ pub(super) enum Tab {
     Config,
 }
 
-pub(super) fn tabs(state: WebsiteState, ed: WebsiteEditor, initial: Tab) -> View {
+/// 编辑器的单个页签：选中态由 `tab` 持有，切换只影响下方面板内容。
+fn editor_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> TabElement {
+    tab()
+        .selected(selected)
+        .accessibility_label(label.clone())
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+pub(super) fn editor_tabs(state: WebsiteState, ed: WebsiteEditor, initial: Tab) -> View {
     use Tab::*;
     let tab = signal(initial);
     let draft = ed.draft;
@@ -764,8 +810,14 @@ pub(super) fn tabs(state: WebsiteState, ed: WebsiteEditor, initial: Tab) -> View
     ];
     stack()
         .child(
-            chip_group()
-                .child(filter_chip(
+            tabs()
+                .orientation(Some(Axis::Horizontal))
+                .accessibility_label(t!("website.editor_hint"))
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(editor_tab(
                     t!("website.basic"),
                     move || tab.get() == Basic,
                     move || tab.set(Basic),
@@ -773,16 +825,15 @@ pub(super) fn tabs(state: WebsiteState, ed: WebsiteEditor, initial: Tab) -> View
                 .child(when(
                     move || is_runtime_kind(&ed.kind.get()),
                     move || {
-                        filter_chip(
+                        editor_tab(
                             t!("website.app_tab"),
                             move || tab.get() == App,
                             move || tab.set(App),
                         )
-                        .into_element()
                     },
                 ))
                 .children(fixed.into_iter().map(move |(key, label)| {
-                    filter_chip(label, move || tab.get() == key, move || tab.set(key))
+                    editor_tab(label, move || tab.get() == key, move || tab.set(key))
                 })),
         )
         .child(dynamic(move || match tab.get() {
@@ -981,16 +1032,8 @@ fn config_tab(ed: WebsiteEditor) -> View {
         )
         .child(
             chip_group()
-                .child(filter_chip(
-                    t!("website.opt_gzip"),
-                    move || draft.gzip.get(),
-                    move || draft.gzip.update(|v| *v = !*v),
-                ))
-                .child(filter_chip(
-                    t!("website.opt_autoindex"),
-                    move || draft.autoindex.get(),
-                    move || draft.autoindex.update(|v| *v = !*v),
-                )),
+                .child(toggle(t!("website.opt_gzip"), draft.gzip))
+                .child(toggle(t!("website.opt_autoindex"), draft.autoindex)),
         )
         .child(field_group(
             t!("website.opt_cache"),
@@ -1000,7 +1043,7 @@ fn config_tab(ed: WebsiteEditor) -> View {
                 } else {
                     nsh_core::t!("website.cache_days", days = days)
                 };
-                filter_chip(
+                pick_chip(
                     label,
                     move || draft.cache_days.get() == days,
                     move || draft.cache_days.set(days),
@@ -1016,7 +1059,7 @@ fn config_tab(ed: WebsiteEditor) -> View {
                 } else {
                     nsh_core::t!("website.body_mb", mb = mb)
                 };
-                filter_chip(
+                pick_chip(
                     label,
                     move || draft.client_max_body_mb.get() == mb,
                     move || draft.client_max_body_mb.set(mb),
@@ -1095,7 +1138,7 @@ fn config_tab(ed: WebsiteEditor) -> View {
                 } else {
                     nsh_core::t!("website.waf_level_strict").to_string()
                 };
-                filter_chip(
+                pick_chip(
                     label,
                     move || draft.waf_level.get() == level,
                     move || draft.waf_level.set(level.into()),
@@ -1117,7 +1160,7 @@ fn config_tab(ed: WebsiteEditor) -> View {
                         } else {
                             nsh_core::t!("website.waf_query_chars", n = n).to_string()
                         };
-                        filter_chip(
+                        pick_chip(
                             label,
                             move || {
                                 draft.waf_query_len.get().trim().parse::<u16>().unwrap_or(0) == n
@@ -1145,7 +1188,7 @@ fn config_tab(ed: WebsiteEditor) -> View {
                         } else {
                             nsh_core::t!("website.waf_header_kb", kb = kb).to_string()
                         };
-                        filter_chip(
+                        pick_chip(
                             label,
                             move || {
                                 draft.waf_header_kb.get().trim().parse::<u16>().unwrap_or(0) == kb
@@ -1177,7 +1220,7 @@ fn config_tab(ed: WebsiteEditor) -> View {
                 .gap(px(8.0))
                 .child(
                     chip_group().children([5u16, 10, 30, 60].into_iter().map(move |rps| {
-                        filter_chip(
+                        pick_chip(
                             t!("website.rate_limit_rps_chip", rps = rps),
                             move || {
                                 draft
@@ -1442,62 +1485,80 @@ fn blocked_ips_view(
             None,
         );
     }
-    let mut table = table_panel().child(
-        table_head()
-            .child(view().flex_1().child(th(t!("website.blocked_ip_col"))))
-            .child(
-                view()
-                    .flex_none()
-                    .w(px(80.0))
-                    .child(th(t!("website.blocked_hits_col"))),
-            )
-            .child(
-                view()
-                    .flex_none()
-                    .w(px(80.0))
-                    .child(th(t!("website.blocked_status_col"))),
-            )
-            .child(
-                view()
-                    .flex_none()
-                    .w(px(96.0))
-                    .child(th(t!("website.col_actions"))),
-            ),
-    );
+    let mut rows = Vec::new();
     for item in ips {
         let ip = item.ip.clone();
-        table = table.child(
-            table_row()
-                .child(view().flex_1().min_w(px(0.0)).child(copyable(
+        rows.push(
+            data_row()
+                .child(table_cell().flex_1().min_w(px(0.0)).child(copyable(
                     td(item.ip.clone()),
                     t!("website.blocked_ip_col"),
                     item.ip.clone(),
                 )))
                 .child(
-                    view()
+                    table_cell()
                         .flex_none()
                         .w(px(80.0))
                         .child(td(item.hits.to_string())),
                 )
                 .child(
-                    view()
+                    table_cell()
                         .flex_none()
                         .w(px(80.0))
                         .child(status_code_badge(item.last_status)),
                 )
-                .child(view().flex_none().w(px(96.0)).child(button_danger_outline(
-                    t!("website.blocked_ban"),
-                    move || read_only || busy,
-                    {
-                        let ip = ip.clone();
-                        move || on_ban(ip.clone())
-                    },
-                ))),
+                .child(
+                    table_cell()
+                        .flex_none()
+                        .w(px(96.0))
+                        .child(button_danger_outline(
+                            t!("website.blocked_ban"),
+                            move || read_only || busy,
+                            {
+                                let ip = ip.clone();
+                                move || on_ban(ip.clone())
+                            },
+                        )),
+                ),
         );
     }
-    stack()
-        .child(hint(t!("website.blocked_ips_title")))
-        .child(table)
+    stack().child(hint(t!("website.blocked_ips_title"))).child(
+        table_panel().child(
+            table()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .child(
+                    table_header().child(
+                        head_row()
+                            .child(
+                                table_head()
+                                    .flex_1()
+                                    .child(th(t!("website.blocked_ip_col"))),
+                            )
+                            .child(
+                                table_head()
+                                    .flex_none()
+                                    .w(px(80.0))
+                                    .child(th(t!("website.blocked_hits_col"))),
+                            )
+                            .child(
+                                table_head()
+                                    .flex_none()
+                                    .w(px(80.0))
+                                    .child(th(t!("website.blocked_status_col"))),
+                            )
+                            .child(
+                                table_head()
+                                    .flex_none()
+                                    .w(px(96.0))
+                                    .child(th(t!("website.col_actions"))),
+                            ),
+                    ),
+                )
+                .child(table_body().children(rows)),
+        ),
+    )
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -1555,33 +1616,43 @@ fn traffic_table(data: &Logs) -> View {
         );
     }
     let row = |code: View, hits: String, bytes: String| {
-        table_row()
-            .child(view().flex_1().child(code))
-            .child(view().flex_1().child(td(hits)))
-            .child(view().flex_1().child(td(bytes)))
+        data_row()
+            .child(table_cell().flex_1().child(code))
+            .child(table_cell().flex_1().child(td(hits)))
+            .child(table_cell().flex_1().child(td(bytes)))
     };
-    let mut table = table_panel().child(
-        table_head()
-            .child(view().flex_1().child(th(t!("website.status_code"))))
-            .child(view().flex_1().child(th(t!("website.requests"))))
-            .child(view().flex_1().child(th(t!("website.bytes")))),
-    );
+    let mut rows = Vec::new();
     let mut total = 0;
     let mut size = 0_u64;
     for (code, group) in &data.traffic {
         total += group.requests;
         size = size.saturating_add(group.bytes);
-        table = table.child(row(
+        rows.push(row(
             status_code_badge(*code),
             group.requests.to_string(),
             crate::backup_ui::format_size(group.bytes),
         ));
     }
-    table.child(row(
+    rows.push(row(
         view().child(td(t!("website.total"))),
         total.to_string(),
         crate::backup_ui::format_size(size),
-    ))
+    ));
+    table_panel().child(
+        table()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .child(
+                table_header().child(
+                    head_row()
+                        .child(table_head().flex_1().child(th(t!("website.status_code"))))
+                        .child(table_head().flex_1().child(th(t!("website.requests"))))
+                        .child(table_head().flex_1().child(th(t!("website.bytes")))),
+                ),
+            )
+            .child(table_body().children(rows)),
+    )
 }
 
 fn logs_tab(ed: WebsiteEditor) -> View {
@@ -1859,7 +1930,7 @@ fn logs_tab(ed: WebsiteEditor) -> View {
             chip_group()
                 .child(dynamic(move || {
                     let count = logs.with(|data| data.access.len());
-                    filter_chip(
+                    pick_chip(
                         format!("{} ({count})", t!("website.access")),
                         move || !errors.get(),
                         move || errors.set(false),
@@ -1867,7 +1938,7 @@ fn logs_tab(ed: WebsiteEditor) -> View {
                 }))
                 .child(dynamic(move || {
                     let count = logs.with(|data| data.error.len());
-                    filter_chip(
+                    pick_chip(
                         format!("{} ({count})", t!("website.error")),
                         move || errors.get(),
                         move || errors.set(true),

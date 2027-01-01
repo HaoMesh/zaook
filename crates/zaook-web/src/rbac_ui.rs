@@ -2,7 +2,10 @@
 
 use std::rc::Rc;
 
-use nsh_base::{SelectItem, button, theme};
+use nsh_base::{
+    SelectItem, pagination, tab, table, table_body, table_cell, table_head, table_header,
+    table_row, tabs, theme, toggle, toggle_group,
+};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 
@@ -12,12 +15,12 @@ use crate::{
     pages::role_label,
     ui::{
         ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
-        button_secondary_state, card, choice_field, field_group, filter_chip, inline_alert, kv_row,
-        modal_frame, status_badge, text_field,
+        button_secondary_state, card, choice_field, field_group, inline_alert, kv_row, modal_frame,
+        status_badge, text_field,
     },
     ui_layout::{
-        action_group, chip_group, empty_state, error_state, form_cell, form_grid, loading_state,
-        pagination_bar, table_head, table_panel, table_row, td, th, toolbar,
+        action_group, empty_state, error_state, form_cell, form_grid, loading_state, table_panel,
+        td, th, toolbar,
     },
 };
 
@@ -556,38 +559,47 @@ fn permission_editor(
         }
         let mut col = view().w_full().min_w(px(0.0)).flex_col().gap(px(10.0));
         for (group, points) in groups {
-            let mut grid = view()
-                .w_full()
-                .min_w(px(0.0))
+            let mut grid = toggle_group()
+                .axis(Some(nsh_core::geometry::Axis::Horizontal))
                 .flex_row()
                 .flex_wrap()
                 .gap(px(6.0));
             for point in points {
                 let code = point.code.clone();
+                let pressed_code = code.clone();
+                let label_code = code.clone();
                 let is_checked = chosen.iter().any(|p| p == &code);
                 let enabled = !disabled
                     && allowed
                         .as_ref()
                         .is_none_or(|codes| codes.iter().any(|c| c == &code));
-                let code_for_press = code.clone();
                 grid = grid.child(
-                    button()
+                    toggle()
+                        .pressed(move || selected.get().iter().any(|p| p == &pressed_code))
+                        .disabled(!enabled)
+                        .accessibility_label(perm_label(&code))
+                        .on_change(move |next: &bool| {
+                            if !enabled {
+                                return;
+                            }
+                            let code = code.clone();
+                            selected.update(|list| {
+                                if *next {
+                                    if !list.iter().any(|p| p == &code) {
+                                        list.push(code.clone());
+                                        list.sort();
+                                    }
+                                } else if let Some(pos) = list.iter().position(|p| p == &code) {
+                                    list.remove(pos);
+                                }
+                            });
+                        })
                         .h(px(28.0))
                         .px(px(8.0))
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
                         .rounded(px(6.0))
-                        .opacity(if enabled { 1.0 } else { 0.45 })
-                        .disabled(!enabled)
-                        .disabled_style(|s| s.opacity(0.45))
-                        .bg(move || {
-                            if is_checked {
-                                theme().primary.opacity(0.14)
-                            } else {
-                                theme().background
-                            }
-                        })
                         .border_1()
                         .border_color(move || {
                             if is_checked {
@@ -596,56 +608,24 @@ fn permission_editor(
                                 theme().border
                             }
                         })
-                        .hover(move |s| s.bg(move || theme().accent))
-                        .on_press(move || {
-                            if !enabled {
-                                return;
+                        .bg(move || {
+                            if is_checked {
+                                theme().primary.opacity(0.14)
+                            } else {
+                                theme().background
                             }
-                            let code = code_for_press.clone();
-                            selected.update(|list| {
-                                if let Some(pos) = list.iter().position(|p| p == &code) {
-                                    list.remove(pos);
-                                } else {
-                                    list.push(code.clone());
-                                    list.sort();
-                                }
-                            });
                         })
+                        .hover(move |s| s.bg(move || theme().accent))
                         .child(
-                            view()
-                                .w(px(14.0))
-                                .h(px(14.0))
-                                .rounded(px(3.0))
-                                .border_1()
-                                .border_color(move || {
-                                    if is_checked {
-                                        theme().primary
-                                    } else {
-                                        theme().border
-                                    }
-                                })
-                                .bg(move || {
-                                    if is_checked {
-                                        theme().primary
-                                    } else {
-                                        theme().background
-                                    }
-                                })
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .when(is_checked, |v| {
-                                    v.child(
-                                        text("✓")
-                                            .text_size(px(10.0))
-                                            .text_color(move || theme().primary_foreground),
-                                    )
-                                }),
-                        )
-                        .child(
-                            text(SharedString::from(perm_label(&code)))
+                            text(SharedString::from(perm_label(&label_code)))
                                 .text_size(px(12.0))
-                                .text_color(move || theme().foreground),
+                                .text_color(move || {
+                                    if is_checked {
+                                        theme().primary
+                                    } else {
+                                        theme().foreground
+                                    }
+                                }),
                         ),
                 );
             }
@@ -671,7 +651,33 @@ fn permission_editor(
 // Roles
 // ---------------------------------------------------------------------------
 
-fn role_row(state: &RolesCardState, confirm: RoleConfirm, role: RoleItem) -> View {
+fn roles_header() -> impl IntoElement {
+    table_header().child(
+        table_row()
+            .h(px(34.0))
+            .items_center()
+            .gap(px(12.0))
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().background)
+            .child(
+                table_head()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .child(th(nsh_core::t!("rbac.roles_field_name"))),
+            )
+            .child(
+                table_head()
+                    .flex_1()
+                    .min_w(px(160.0))
+                    .child(th(nsh_core::t!("rbac.roles_field_desc"))),
+            )
+            .child(table_head().flex_none()),
+    )
+}
+
+fn role_row(state: &RolesCardState, confirm: RoleConfirm, role: RoleItem) -> impl IntoElement {
     let name = role.name.clone();
     let description = if role.description.trim().is_empty() {
         nsh_core::t!("rbac.roles_no_desc").to_string()
@@ -722,58 +728,53 @@ fn role_row(state: &RolesCardState, confirm: RoleConfirm, role: RoleItem) -> Vie
         ));
     }
 
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(6.0))
+    table_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
         .py(px(10.0))
         .border_b_1()
         .border_color(move || theme().border)
         .child(
-            view()
-                .w_full()
+            table_cell()
+                .flex_1()
+                .min_w(px(180.0))
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .flex_wrap()
                 .gap(px(8.0))
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(
-                            text(SharedString::from(name))
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(when(
-                            move || builtin,
-                            move || status_badge(nsh_core::t!("rbac.roles_builtin"), || Tone::Info),
-                        ))
-                        .child(when(
-                            move || !builtin,
-                            || status_badge(t!("platform3_rbac_custom_role"), || Tone::Info),
-                        ))
-                        .child(status_badge(perm_badge, || Tone::Info))
-                        .child(status_badge(
-                            SharedString::from(
-                                nsh_core::t!("rbac.roles_user_count", count = user_count)
-                                    .to_string(),
-                            ),
-                            || Tone::Muted,
-                        )),
+                    text(SharedString::from(name))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
                 )
-                .child(actions),
+                .child(when(
+                    move || builtin,
+                    move || status_badge(nsh_core::t!("rbac.roles_builtin"), || Tone::Info),
+                ))
+                .child(when(
+                    move || !builtin,
+                    || status_badge(t!("platform3_rbac_custom_role"), || Tone::Info),
+                ))
+                .child(status_badge(perm_badge, || Tone::Info))
+                .child(status_badge(
+                    SharedString::from(
+                        nsh_core::t!("rbac.roles_user_count", count = user_count).to_string(),
+                    ),
+                    || Tone::Muted,
+                )),
         )
         .child(
-            text(SharedString::from(description))
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
+            table_cell().flex_1().min_w(px(160.0)).child(
+                text(SharedString::from(description))
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(move || theme().muted_foreground),
+            ),
         )
+        .child(table_cell().flex_none().child(actions))
 }
 
 fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
@@ -1123,11 +1124,17 @@ pub fn roles_card(state: &RolesCardState) -> View {
                     ),
                 );
             }
-            let mut col = view().w_full().min_w(px(0.0)).flex_col();
+            let mut rows = table_body();
             for role in list {
-                col = col.child(role_row(&rows_state, row_confirm, role));
+                rows = rows.child(role_row(&rows_state, row_confirm, role));
             }
-            col
+            view().w_full().min_w(px(0.0)).child(
+                table()
+                    .w_full()
+                    .accessibility_label(t!("rbac.roles_title"))
+                    .child(roles_header())
+                    .child(rows),
+            )
         }));
 
     view()
@@ -1153,7 +1160,33 @@ pub fn roles_card(state: &RolesCardState) -> View {
 // API keys
 // ---------------------------------------------------------------------------
 
-fn api_key_row(state: &ApiKeysCardState, item: ApiKeyItem) -> View {
+fn api_keys_header() -> impl IntoElement {
+    table_header().child(
+        table_row()
+            .h(px(34.0))
+            .items_center()
+            .gap(px(12.0))
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().background)
+            .child(
+                table_head()
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .child(th(nsh_core::t!("rbac.api_key_field_name"))),
+            )
+            .child(
+                table_head()
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .child(th(nsh_core::t!("rbac.api_key_meta_label"))),
+            )
+            .child(table_head().flex_none()),
+    )
+}
+
+fn api_key_row(state: &ApiKeysCardState, item: ApiKeyItem) -> impl IntoElement {
     let name = item.name.clone();
     let prefix = item.key_prefix.clone();
     let role = role_label(&item.role);
@@ -1195,53 +1228,47 @@ fn api_key_row(state: &ApiKeysCardState, item: ApiKeyItem) -> View {
         ));
     }
 
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(6.0))
+    table_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
         .py(px(10.0))
         .border_b_1()
         .border_color(move || theme().border)
         .child(
-            view()
-                .w_full()
+            table_cell()
+                .flex_1()
+                .min_w(px(200.0))
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .flex_wrap()
                 .gap(px(8.0))
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(
-                            text(SharedString::from(name))
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(copyable_value(prefix, &nsh_core::t!("rbac.api_key_prefix")))
-                        .child(status_badge(SharedString::from(status_label), move || {
-                            status_tone
-                        }))
-                        .child(status_badge(SharedString::from(role), || Tone::Info))
-                        .child(status_badge(scopes, || Tone::Info)),
+                    text(SharedString::from(name))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
                 )
-                .child(actions),
+                .child(copyable_value(prefix, &nsh_core::t!("rbac.api_key_prefix")))
+                .child(status_badge(SharedString::from(status_label), move || {
+                    status_tone
+                }))
+                .child(status_badge(SharedString::from(role), || Tone::Info))
+                .child(status_badge(scopes, || Tone::Info)),
         )
         .child(
-            text(SharedString::from(nsh_core::t!(
-                "rbac.api_key_meta",
-                created = created,
-                expires = expires,
-                last_used = last_used
-            )))
-            .text_size(px(12.0))
-            .text_color(move || theme().muted_foreground),
+            table_cell().flex_1().min_w(px(200.0)).child(
+                text(SharedString::from(nsh_core::t!(
+                    "rbac.api_key_meta",
+                    created = created,
+                    expires = expires,
+                    last_used = last_used
+                )))
+                .text_size(px(12.0))
+                .text_color(move || theme().muted_foreground),
+            ),
         )
+        .child(table_cell().flex_none().child(actions))
 }
 
 fn api_key_create_modal(state: ApiKeysCardState) -> impl IntoElement {
@@ -1632,11 +1659,17 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
                     ),
                 );
             }
-            let mut col = view().w_full().min_w(px(0.0)).flex_col();
+            let mut rows = table_body();
             for item in list {
-                col = col.child(api_key_row(&rows_state, item));
+                rows = rows.child(api_key_row(&rows_state, item));
             }
-            col
+            view().w_full().min_w(px(0.0)).child(
+                table()
+                    .w_full()
+                    .accessibility_label(t!("rbac.api_keys_title"))
+                    .child(api_keys_header())
+                    .child(rows),
+            )
         }));
 
     view()
@@ -1662,7 +1695,52 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
 // Login logs
 // ---------------------------------------------------------------------------
 
-fn login_log_row(item: LoginLogItem) -> View {
+/// 过滤页签：与页面其余原生 `tabs()` 一致，选中态用主题主色。
+fn filter_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+fn login_log_row(item: LoginLogItem) -> impl IntoElement {
     let created = item.created_at.format();
     let result_label = login_result_label(&item.result);
     let result_tone = login_result_tone(&item.result);
@@ -1678,24 +1756,30 @@ fn login_log_row(item: LoginLogItem) -> View {
         item.user_agent
     };
     table_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
         .child(
-            view()
+            table_cell()
                 .w(px(150.0))
                 .flex_none()
                 .child(td(SharedString::from(created))),
         )
         .child(
-            view()
+            table_cell()
                 .w(px(100.0))
                 .flex_none()
                 .child(td(SharedString::from(username))),
         )
-        .child(view().w(px(146.0)).flex_none().child(copyable_value(
+        .child(table_cell().w(px(146.0)).flex_none().child(copyable_value(
             item.ip,
             &nsh_core::t!("platform5_ip_address"),
         )))
         .child(
-            view()
+            table_cell()
                 .w(px(80.0))
                 .flex_none()
                 .child(status_badge(SharedString::from(result_label), move || {
@@ -1703,7 +1787,7 @@ fn login_log_row(item: LoginLogItem) -> View {
                 })),
         )
         .child(
-            view().w(px(140.0)).flex_none().child(
+            table_cell().w(px(140.0)).flex_none().child(
                 text(SharedString::from(reason.clone()))
                     .max_w_full()
                     .truncate()
@@ -1713,7 +1797,7 @@ fn login_log_row(item: LoginLogItem) -> View {
             ),
         )
         .child(
-            view().flex_1().min_w(px(160.0)).child(
+            table_cell().flex_1().min_w(px(160.0)).child(
                 text(SharedString::from(agent.clone()))
                     .max_w_full()
                     .truncate()
@@ -1742,97 +1826,122 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
     let search_loader = on_load.clone();
     let refresh_loader = on_load.clone();
     let empty_loader = on_load.clone();
-    let prev_loader = on_page.clone();
-    let next_loader = on_page.clone();
+    let page_loader = on_page.clone();
 
     let total_pages = move || {
         let size = page_size.get().max(1);
         total.get().div_ceil(size).max(1)
     };
 
-    let result_chips = chip_group().children(
-        [
-            ("", "rbac.login_result_all"),
-            ("success", "rbac.login_result_success"),
-            ("failed", "rbac.login_result_failed"),
-            ("locked", "rbac.login_result_locked"),
-        ]
-        .into_iter()
-        .map(|(value, key)| {
-            let loader = result_loader.clone();
-            filter_chip(
-                nsh_core::t!(key).to_string(),
-                move || result.get() == value,
-                move || {
-                    result.set(value.to_string());
-                    loader();
-                },
-            )
-        }),
-    );
+    let mut result_tabs = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0));
+    for (value, key) in [
+        ("", "rbac.login_result_all"),
+        ("success", "rbac.login_result_success"),
+        ("failed", "rbac.login_result_failed"),
+        ("locked", "rbac.login_result_locked"),
+    ] {
+        let loader = result_loader.clone();
+        result_tabs = result_tabs.child(filter_tab(
+            nsh_core::t!(key).to_string(),
+            move || result.get() == value,
+            move || {
+                result.set(value.to_string());
+                loader();
+            },
+        ));
+    }
 
-    let range_chips = chip_group().children(
-        [
-            ("", "rbac.login_range_all"),
-            ("1h", "rbac.login_range_1h"),
-            ("24h", "rbac.login_range_24h"),
-            ("7d", "rbac.login_range_7d"),
-            ("30d", "rbac.login_range_30d"),
-        ]
-        .into_iter()
-        .map(|(value, key)| {
-            let loader = range_loader.clone();
-            filter_chip(
-                nsh_core::t!(key).to_string(),
-                move || range.get() == value,
-                move || {
-                    range.set(value.to_string());
-                    loader();
-                },
-            )
-        }),
-    );
+    let mut range_tabs = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0));
+    for (value, key) in [
+        ("", "rbac.login_range_all"),
+        ("1h", "rbac.login_range_1h"),
+        ("24h", "rbac.login_range_24h"),
+        ("7d", "rbac.login_range_7d"),
+        ("30d", "rbac.login_range_30d"),
+    ] {
+        let loader = range_loader.clone();
+        range_tabs = range_tabs.child(filter_tab(
+            nsh_core::t!(key).to_string(),
+            move || range.get() == value,
+            move || {
+                range.set(value.to_string());
+                loader();
+            },
+        ));
+    }
 
-    let header = table_head()
-        .child(
-            view()
-                .w(px(150.0))
-                .flex_none()
-                .child(th(nsh_core::t!("rbac.col_time"))),
-        )
-        .child(
-            view()
-                .w(px(100.0))
-                .flex_none()
-                .child(th(nsh_core::t!("rbac.col_username"))),
-        )
-        .child(
-            view()
-                .w(px(146.0))
-                .flex_none()
-                .child(th(nsh_core::t!("rbac.col_ip"))),
-        )
-        .child(
-            view()
-                .w(px(80.0))
-                .flex_none()
-                .child(th(nsh_core::t!("rbac.col_result"))),
-        )
-        .child(
-            view()
-                .w(px(140.0))
-                .flex_none()
-                .child(th(nsh_core::t!("rbac.col_reason"))),
-        )
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(160.0))
-                .child(th(nsh_core::t!("rbac.col_user_agent"))),
-        );
+    let header = table_header().child(
+        table_row()
+            .h(px(34.0))
+            .items_center()
+            .gap(px(12.0))
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().background)
+            .child(
+                table_head()
+                    .w(px(150.0))
+                    .flex_none()
+                    .child(th(nsh_core::t!("rbac.col_time"))),
+            )
+            .child(
+                table_head()
+                    .w(px(100.0))
+                    .flex_none()
+                    .child(th(nsh_core::t!("rbac.col_username"))),
+            )
+            .child(
+                table_head()
+                    .w(px(146.0))
+                    .flex_none()
+                    .child(th(nsh_core::t!("rbac.col_ip"))),
+            )
+            .child(
+                table_head()
+                    .w(px(80.0))
+                    .flex_none()
+                    .child(th(nsh_core::t!("rbac.col_result"))),
+            )
+            .child(
+                table_head()
+                    .w(px(140.0))
+                    .flex_none()
+                    .child(th(nsh_core::t!("rbac.col_reason"))),
+            )
+            .child(
+                table_head()
+                    .flex_1()
+                    .min_w(px(160.0))
+                    .child(th(nsh_core::t!("rbac.col_user_agent"))),
+            ),
+    );
 
     let table_panel_view = table_panel()
-        .child(header)
+        .child(
+            table()
+                .w_full()
+                .accessibility_label(t!("rbac.login_logs_title"))
+                .child(header)
+                .child(dynamic(move || {
+                    let list = items.get();
+                    let mut body = table_body();
+                    for item in list {
+                        body = body.child(login_log_row(item));
+                    }
+                    body
+                })),
+        )
         .child(when(
             move || loading.get() && items.get().is_empty(),
             move || loading_state(nsh_core::t!("rbac.loading")),
@@ -1862,16 +1971,8 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
                     Some(action),
                 )
             },
-        ))
-        .child(dynamic(move || {
-            let list = items.get();
-            let mut col = view().w_full().min_w(px(0.0)).flex_col();
-            for item in list {
-                col = col.child(login_log_row(item));
-            }
-            col
-        }));
-    let table = scroll()
+        ));
+    let table_scroll = scroll()
         .horizontal()
         .w_full()
         .min_w(px(0.0))
@@ -1909,8 +2010,8 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
             view()
                 .flex_col()
                 .gap(px(8.0))
-                .child(result_chips)
-                .child(range_chips)
+                .child(result_tabs)
+                .child(range_tabs)
                 .child(
                     view()
                         .flex_row()
@@ -1942,48 +2043,33 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
             move || error.get().is_some(),
             move || error_state(move || error.get().map(|s| s.to_string()).unwrap_or_default()),
         ))
-        .child(table)
-        .child(pagination_bar(
-            move || nsh_core::t!("rbac.login_logs_total", total = total.get()),
-            view()
+        .child(table_scroll)
+        .child(
+            pagination()
+                .compact(false)
+                .visible_pages(5)
+                .page(move || page.get().max(1) as u32)
+                .total_pages(move || total_pages() as u32)
+                .disabled(move || loading.get())
+                .accessibility_label(t!("rbac.login_logs_title"))
+                .previous_accessibility_label(t!("audit.prev"))
+                .next_accessibility_label(t!("audit.next"))
+                .item_class(
+                    "flex items-center justify-center h-6 min-w-6 rounded-md px-1.5 text-xs text-foreground hover:bg-accent focus:bg-accent selected:bg-muted disabled:opacity-40",
+                )
+                .on_change(move |next: &u32| page_loader(*next as u64))
                 .flex_row()
-                .items_center()
                 .flex_wrap()
+                .items_center()
                 .gap(px(6.0))
-                .child({
-                    let loader = prev_loader.clone();
-                    button_secondary_state(
-                        nsh_core::t!("audit.prev"),
-                        move || page.get() <= 1 || loading.get(),
-                        move || {
-                            let current = page.get_untracked();
-                            if current > 1 {
-                                loader(current - 1);
-                            }
-                        },
-                    )
-                })
                 .child(
                     text(move || {
                         nsh_core::t!("audit.page_info", page = page.get(), pages = total_pages())
                     })
                     .text_size(px(12.0))
                     .text_color(move || theme().muted_foreground),
-                )
-                .child({
-                    let loader = next_loader.clone();
-                    button_secondary_state(
-                        nsh_core::t!("audit.next"),
-                        move || loading.get() || page.get() >= total_pages(),
-                        move || {
-                            let current = page.get_untracked();
-                            if current < total_pages() {
-                                loader(current + 1);
-                            }
-                        },
-                    )
-                }),
-        ))
+                ),
+        )
 }
 
 #[cfg(test)]

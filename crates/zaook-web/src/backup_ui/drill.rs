@@ -232,7 +232,10 @@ pub(super) fn modal(
         for s in &history.schedules {
             let id = s.job_id;
             body = body.child(toolbar(
-                col()
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_col()
                     .child(td(t!(
                         "infra3_backup_drill_plan_line",
                         id = id,
@@ -258,7 +261,7 @@ pub(super) fn modal(
         }
     }
     body = body.child(paragraph(t!("infra3_backup_drill_reports_title")));
-    let mut table = table_panel();
+    let mut rows = table_body().w_full().min_w(px(0.0)).flex_col();
     let mut count = 0;
     for (index, item) in history
         .items
@@ -275,30 +278,64 @@ pub(super) fn modal(
         count += 1;
         let reports = history.clone();
         let title = format!("#{}  {}", item.job_id, item.name);
-        table = table.child(
+        rows = rows.child(
             table_row()
+                .w_full()
+                .min_w(px(0.0))
+                .items_center()
+                .gap(px(12.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(move || theme().border)
+                .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
                 .child(
-                    col().child(with_tip(td(title.clone()), title)).child(
-                        action_group()
-                            .child(td_muted(stamp(item.finished_at)))
-                            .child(status_badge(mode, || Tone::Info))
-                            .child(kind_badge(&item.kind)),
-                    ),
+                    table_cell()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(with_tip(td(title.clone()), title))
+                        .child(
+                            action_group()
+                                .child(td_muted(stamp(item.finished_at)))
+                                .child(status_badge(mode, || Tone::Info))
+                                .child(kind_badge(&item.kind)),
+                        ),
                 )
-                .child(status_badge(label, move || tone))
-                .child(button_secondary_state(
-                    t!("infra3_backup_drill_view_report"),
-                    busy,
-                    move || {
-                        state
-                            .dialog
-                            .set(Some(Dialog::Report(Rc::new(reports.items[index].clone()))))
-                    },
+                .child(
+                    table_cell()
+                        .w(px(96.0))
+                        .flex_none()
+                        .child(status_badge(label, move || tone)),
+                )
+                .child(table_cell().w(px(120.0)).flex_none().justify_end().child(
+                    button_secondary_state(
+                        t!("infra3_backup_drill_view_report"),
+                        busy,
+                        move || {
+                            state
+                                .dialog
+                                .set(Some(Dialog::Report(Rc::new(reports.items[index].clone()))))
+                        },
+                    ),
                 )),
         );
     }
     body = if count > 0 {
-        body.child(table)
+        body.child(
+            table()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .overflow_hidden()
+                .accessibility_label(t!("infra3_backup_drill_reports_title"))
+                .child(rows),
+        )
     } else {
         body.child(empty_state(
             t!("infra3_backup_drill_empty_title"),
@@ -344,7 +381,7 @@ pub(super) fn report_modal(state: BackupState, report: Rc<Report>) -> impl IntoE
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(
-            chip_group()
+            action_group()
                 .child(status_badge(label, move || tone))
                 .child(kind_badge(&report.kind))
                 .child(status_badge(mode.clone(), || Tone::Info)),

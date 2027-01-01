@@ -2,7 +2,10 @@
 
 use std::rc::Rc;
 
-use nsh_base::{SelectItem, theme};
+use nsh_base::{
+    SelectItem, alert_dialog, tab, table, table_body, table_cell, table_head, table_header,
+    table_row, tabs, theme, toggle, toggle_group,
+};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -10,12 +13,12 @@ use serde_json::{Value, json};
 use crate::icons::Icon;
 use crate::ui::choice_field;
 use crate::ui::{
-    ModalFrame, Tone, button_primary_state, button_secondary_state, card, field_group, filter_chip,
-    icon_button, icon_button_danger, inline_alert, modal_frame, status_badge, text_field,
+    ModalFrame, Tone, button_primary_state, button_secondary_state, card, field_group, icon_button,
+    icon_button_danger, inline_alert, modal_frame, status_badge, text_field,
 };
 use crate::ui_layout::{
-    SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
-    loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
+    SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid, loading_state,
+    page_shell, table_panel, td, td_muted, th, toolbar,
 };
 
 use crate::website_ui::feedback::{copyable, danger_confirm, tip, with_tip};
@@ -163,7 +166,6 @@ enum Tab {
 #[derive(Clone, PartialEq)]
 enum Dialog {
     Create(CreateForm),
-    Delete(BackupJob),
     Drills {
         selected: Option<i64>,
         history: Rc<drill::History>,
@@ -175,7 +177,6 @@ enum Dialog {
         restore: bool,
     },
     TargetForm(targets::TargetForm),
-    TargetDelete(targets::RemoteTarget),
     RemoteObjects {
         target: targets::RemoteTarget,
         objects: Rc<Vec<targets::RemoteObject>>,
@@ -206,6 +207,9 @@ struct BackupState {
     dialog: Signal<Option<Dialog>>,
     dialog_error: Message,
     dialog_notice: Message,
+    owner: Owner,
+    confirm: Signal<Option<DialogCloser>>,
+    confirm_seq: Signal<u64>,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -288,7 +292,8 @@ fn status_label(status: &str) -> String {
 
 impl BackupState {
     fn new() -> Self {
-        Self {
+        let state = Self {
+            owner: Owner::current(),
             tab: signal(Tab::Backups),
             items: signal(Vec::new()),
             remote_targets: signal(Vec::new()),
@@ -306,6 +311,19 @@ impl BackupState {
             dialog: signal(None),
             dialog_error: signal(None),
             dialog_notice: signal(None),
+            confirm: signal_with(None, SignalEquals::Never),
+            confirm_seq: signal(0),
+        };
+        // 离开页面时收起原生确认框，之后到达的答复不再生效。
+        state.owner.run(|| cleanup(move || state.drop_confirm()));
+        state
+    }
+
+    fn drop_confirm(self) {
+        if let Some(closer) = self.confirm.get_untracked() {
+            self.confirm.set(None);
+            self.confirm_seq.set(self.confirm_seq.get_untracked() + 1);
+            closer.close();
         }
     }
 
@@ -426,18 +444,17 @@ impl BackupState {
             return;
         }
         self.busy.set(true);
-        self.dialog_error.set(None);
+        self.error.set(None);
         spawn(async move {
             match crate::api_delete_ok_authed(&format!("{API}/{}", job.id)).await {
                 Ok(()) => {
-                    self.dialog.set(None);
                     self.notice.set(Some(SharedString::from(nsh_core::t!(
                         "backups.deleted",
                         name = job.name.clone()
                     ))));
                     self.load();
                 }
-                Err(e) => self.dialog_error.set(Some(e.into())),
+                Err(e) => self.error.set(Some(e.into())),
             }
             self.busy.set(false);
         });
@@ -506,7 +523,6 @@ fn page_view(state: BackupState) -> View {
         .child(dynamic(move || {
             state.dialog.get().map(|dialog| match dialog {
                 Dialog::Create(form) => create_modal(state, form).into_element(),
-                Dialog::Delete(job) => delete_modal(state, job).into_element(),
                 Dialog::Drills { selected, history } => {
                     drill::modal(state, selected, history).into_element()
                 }
@@ -517,7 +533,6 @@ fn page_view(state: BackupState) -> View {
                     restore,
                 } => inspect_modal(state, job, detail, restore).into_element(),
                 Dialog::TargetForm(form) => targets::form_modal(state, form).into_element(),
-                Dialog::TargetDelete(target) => targets::delete_modal(state, target).into_element(),
                 Dialog::RemoteObjects { target, objects } => {
                     targets::objects_modal(state, target, objects).into_element()
                 }
@@ -540,23 +555,66 @@ fn alerts(error: Message, notice: Message) -> impl IntoElement {
     })
 }
 
-fn col() -> View {
-    view().flex_1().min_w(px(0.0)).flex_col()
-}
-
-fn actions() -> View {
-    action_group().w(px(272.0)).flex_none().justify_end()
+/// 原生 tab：选中态、键盘行为与读屏语义都由 `tab()` / `tabs()` 提供。
+fn view_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
 }
 
 fn body_view(state: BackupState) -> View {
     let disabled = move || state.loading.get() || state.busy.get() || read_only();
-    let tab_bar = chip_group()
-        .child(filter_chip(
+    let tab_bar = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_label(nsh_core::t!("backups.tabs_label"))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(view_tab(
             nsh_core::t!("backups.tab_backups").to_string(),
             move || state.tab.get() == Tab::Backups,
             move || state.tab.set(Tab::Backups),
         ))
-        .child(filter_chip(
+        .child(view_tab(
             nsh_core::t!("backups.tab_targets").to_string(),
             move || state.tab.get() == Tab::Targets,
             move || {
@@ -579,16 +637,57 @@ fn body_view(state: BackupState) -> View {
                 items.iter().filter(|job| job.kind == value).count()
             }
         });
-        chip_group().children(chips.into_iter().zip(counts).map(|((value, key), count)| {
-            let target = state;
-            let active_value = value;
-            filter_chip(
-                format!("{} ({count})", nsh_core::t!(key)),
-                move || target.filter.get().as_str() == active_value,
-                move || target.filter.set(active_value.into()),
-            )
-            .into_element()
-        }))
+        toggle_group()
+            .axis(nsh_core::geometry::Axis::Horizontal)
+            .accessibility_label(nsh_core::t!("backups.field_kind"))
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.0))
+            .children(chips.into_iter().zip(counts).map(|((value, key), count)| {
+                let target = state;
+                let active_value = value;
+                let label = format!("{} ({count})", nsh_core::t!(key));
+                let active = move || target.filter.get().as_str() == active_value;
+                toggle()
+                    .pressed(active)
+                    .accessibility_label(label.clone())
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || {
+                        if active() {
+                            theme().primary
+                        } else {
+                            theme().border
+                        }
+                    })
+                    .bg(move || {
+                        if active() {
+                            theme().primary
+                        } else {
+                            theme().background
+                        }
+                    })
+                    .on_change(move |_: &bool| target.filter.set(active_value.into()))
+                    .child(
+                        text(label)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || {
+                                if active() {
+                                    theme().primary_foreground
+                                } else {
+                                    theme().foreground
+                                }
+                            }),
+                    )
+                    .into_element()
+            }))
     });
 
     let table = dynamic(move || {
@@ -631,46 +730,88 @@ fn body_view(state: BackupState) -> View {
                     ),
                 ));
             }
-            let header = table_head()
-                .child(col().child(th(nsh_core::t!("backups.th_name"))))
-                .child(
-                    view()
-                        .w(px(96.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("backups.th_kind"))),
-                )
-                .child(
-                    view()
-                        .w(px(150.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("backups.th_target"))),
-                )
-                .child(
-                    view()
-                        .w(px(88.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("backups.th_size"))),
-                )
-                .child(
-                    view()
-                        .w(px(148.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("backups.th_created"))),
-                )
-                .child(
-                    view()
-                        .w(px(76.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("backups.th_status"))),
-                )
-                .child(col().child(th(nsh_core::t!("backups.th_note"))))
-                .child(actions().child(th(nsh_core::t!("backups.th_actions"))));
+            let header = table_header().w_full().min_w(px(0.0)).flex_col().child(
+                table_row()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .h(px(34.0))
+                    .flex_none()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(12.0))
+                    .border_b_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().background)
+                    .child(
+                        table_head()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(th(nsh_core::t!("backups.th_name"))),
+                    )
+                    .child(
+                        table_head()
+                            .w(px(96.0))
+                            .flex_none()
+                            .child(th(nsh_core::t!("backups.th_kind"))),
+                    )
+                    .child(
+                        table_head()
+                            .w(px(150.0))
+                            .flex_none()
+                            .child(th(nsh_core::t!("backups.th_target"))),
+                    )
+                    .child(
+                        table_head()
+                            .w(px(88.0))
+                            .flex_none()
+                            .child(th(nsh_core::t!("backups.th_size"))),
+                    )
+                    .child(
+                        table_head()
+                            .w(px(148.0))
+                            .flex_none()
+                            .child(th(nsh_core::t!("backups.th_created"))),
+                    )
+                    .child(
+                        table_head()
+                            .w(px(76.0))
+                            .flex_none()
+                            .child(th(nsh_core::t!("backups.th_status"))),
+                    )
+                    .child(
+                        table_head()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(th(nsh_core::t!("backups.th_note"))),
+                    )
+                    .child(
+                        table_head()
+                            .w(px(272.0))
+                            .flex_none()
+                            .justify_end()
+                            .child(th(nsh_core::t!("backups.th_actions"))),
+                    ),
+            );
             view().w_full().min_w(px(0.0)).child(
                 scroll().horizontal().w_full().min_w(px(0.0)).child(
-                    table_panel()
+                    table()
+                        .w_full()
                         .min_w(px(1028.0))
+                        .flex_col()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().card)
+                        .overflow_hidden()
+                        .accessibility_label(nsh_core::t!("backups.table_label"))
                         .child(header)
-                        .children(rows.cloned().map(|job| backup_row(state, job))),
+                        .child(
+                            table_body()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .children(rows.cloned().map(|job| backup_row(state, job))),
+                        ),
                 ),
             )
         })
@@ -811,7 +952,7 @@ fn body_view(state: BackupState) -> View {
         }))
 }
 
-fn backup_row(state: BackupState, job: BackupJob) -> View {
+fn backup_row(state: BackupState, job: BackupJob) -> impl IntoElement {
     let id = job.id;
     let name = job.name.clone();
     let filename = job.filename.clone();
@@ -830,89 +971,114 @@ fn backup_row(state: BackupState, job: BackupJob) -> View {
     let detail_job = job.clone();
     let upload_job = job.clone();
     let restore_job = job.clone();
+    let delete_job = job.clone();
     let busy = move || state.loading.get() || state.busy.get();
     let disabled = move || busy() || read_only();
 
     table_row()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
         .child(
-            col().child(
-                view()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(with_tip(td(name.clone()), name))
-                    .child(copyable(
-                        td_muted(filename.clone()),
-                        nsh_core::t!("infra5_backup_filename"),
-                        filename,
-                    )),
-            ),
+            table_cell()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(2.0))
+                .child(with_tip(td(name.clone()), name))
+                .child(copyable(
+                    td_muted(filename.clone()),
+                    nsh_core::t!("infra5_backup_filename"),
+                    filename,
+                )),
         )
-        .child(view().w(px(96.0)).flex_none().child(kind))
+        .child(table_cell().w(px(96.0)).flex_none().child(kind))
         .child(
-            view()
+            table_cell()
                 .w(px(150.0))
                 .flex_none()
                 .child(with_tip(td_muted(target.clone()), target)),
         )
-        .child(view().w(px(88.0)).flex_none().child(td(size)))
-        .child(view().w(px(148.0)).flex_none().child(td_muted(created)))
-        .child(view().w(px(76.0)).flex_none().child(status))
-        .child(col().child(with_tip(td_muted(note.clone()), note)))
+        .child(table_cell().w(px(88.0)).flex_none().child(td(size)))
         .child(
-            actions()
-                .child(
-                    icon_button(
-                        Icon::List,
-                        nsh_core::t!("backups.details"),
-                        || false,
+            table_cell()
+                .w(px(148.0))
+                .flex_none()
+                .child(td_muted(created)),
+        )
+        .child(table_cell().w(px(76.0)).flex_none().child(status))
+        .child(
+            table_cell()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(with_tip(td_muted(note.clone()), note)),
+        )
+        .child(
+            table_cell().w(px(272.0)).flex_none().child(
+                action_group()
+                    .w_full()
+                    .justify_end()
+                    .child(
+                        icon_button(
+                            Icon::List,
+                            nsh_core::t!("backups.details"),
+                            || false,
+                            busy,
+                            move || state.inspect(detail_job.clone(), false),
+                        )
+                        .disabled(busy)
+                        .tooltip(tip(nsh_core::t!("backups.details"))),
+                    )
+                    .child(
+                        icon_button(
+                            Icon::Download,
+                            nsh_core::t!("backups.download"),
+                            || false,
+                            disabled,
+                            move || download(&download_url, state.error, state.notice),
+                        )
+                        .disabled(disabled)
+                        .tooltip(tip(nsh_core::t!("backups.download"))),
+                    )
+                    .child(
+                        icon_button(
+                            Icon::Upload,
+                            nsh_core::t!("backups.upload_action"),
+                            || false,
+                            disabled,
+                            move || targets::open_upload(state, upload_job.clone()),
+                        )
+                        .disabled(disabled)
+                        .tooltip(tip(nsh_core::t!("backups.upload_action"))),
+                    )
+                    .child(button_secondary_state(
+                        nsh_core::t!("infra3_backup_drill_action"),
                         busy,
-                        move || state.inspect(detail_job.clone(), false),
-                    )
-                    .disabled(busy)
-                    .tooltip(tip(nsh_core::t!("backups.details"))),
-                )
-                .child(
-                    icon_button(
-                        Icon::Download,
-                        nsh_core::t!("backups.download"),
-                        || false,
+                        move || drill::open(state, Some(id)),
+                    ))
+                    .child(button_secondary_state(
+                        nsh_core::t!("backups.restore"),
                         disabled,
-                        move || download(&download_url, state.error, state.notice),
-                    )
-                    .disabled(disabled)
-                    .tooltip(tip(nsh_core::t!("backups.download"))),
-                )
-                .child(
-                    icon_button(
-                        Icon::Upload,
-                        nsh_core::t!("backups.upload_action"),
-                        || false,
-                        disabled,
-                        move || targets::open_upload(state, upload_job.clone()),
-                    )
-                    .disabled(disabled)
-                    .tooltip(tip(nsh_core::t!("backups.upload_action"))),
-                )
-                .child(button_secondary_state(
-                    nsh_core::t!("infra3_backup_drill_action"),
-                    busy,
-                    move || drill::open(state, Some(id)),
-                ))
-                .child(button_secondary_state(
-                    nsh_core::t!("backups.restore"),
-                    disabled,
-                    move || state.inspect(restore_job.clone(), true),
-                ))
-                .child(
-                    icon_button_danger(
-                        Icon::Trash2,
-                        nsh_core::t!("backups.delete"),
-                        disabled,
-                        move || state.open(Dialog::Delete(job.clone())),
-                    )
-                    .disabled(disabled)
-                    .tooltip(tip(nsh_core::t!("backups.delete"))),
-                ),
+                        move || state.inspect(restore_job.clone(), true),
+                    ))
+                    .child(
+                        icon_button_danger(
+                            Icon::Trash2,
+                            nsh_core::t!("backups.delete"),
+                            disabled,
+                            move || confirm_delete(state, delete_job.clone()),
+                        )
+                        .disabled(disabled)
+                        .tooltip(tip(nsh_core::t!("backups.delete"))),
+                    ),
+            ),
         )
 }
 
@@ -1114,50 +1280,35 @@ fn create_modal(state: BackupState, form: CreateForm) -> impl IntoElement {
     )
 }
 
-fn delete_modal(state: BackupState, job: BackupJob) -> impl IntoElement {
-    let title = nsh_core::t!("backups.delete_title");
-    let desc = nsh_core::t!("backups.delete_desc", name = job.name.clone());
-    let on_close = close_handler(state);
-    let cancel = on_close.clone();
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(SECTION_GAP))
-        .child(inline_alert(nsh_core::t!("backups.delete_warning"), || {
-            Tone::Warning
-        }))
-        .child(
-            text(SharedString::from(desc))
-                .text_size(px(13.0))
-                .text_color(move || theme().foreground),
-        )
-        .child(dynamic(move || state.dialog_error.get().map(error_state)));
-    let delete_label = title.clone();
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || state.busy.get(),
-            move || cancel(),
-        ))
-        .child(danger_confirm(
-            move || {
-                if state.busy.get() {
-                    nsh_core::t!("infra4_deleting")
-                } else {
-                    delete_label.clone()
-                }
-            },
-            move || state.busy.get() || read_only(),
-            move || state.remove(job.clone()),
-        ));
-    modal_frame(
-        ModalFrame::new(title, 460.0, on_close, body)
-            .badge(nsh_core::t!("dlginfra_badge_delete"), Tone::Danger)
-            .footer(footer),
-    )
+/// 删除备份：原生 alert_dialog 承接确认，只有明确选择删除才发请求。
+fn confirm_delete(state: BackupState, job: BackupJob) {
+    if state.busy.get_untracked() || read_only() {
+        return;
+    }
+    state.drop_confirm();
+    let shown = alert_dialog()
+        .title(nsh_core::t!("backups.delete_title"))
+        .description(nsh_core::t!("backups.delete_desc", name = job.name.clone()))
+        .cancel("cancel", nsh_core::t!("common.cancel"))
+        .destructive("delete", nsh_core::t!("backups.delete"))
+        .close_on_escape(true)
+        .show();
+    let Some(closer) = shown.closer() else {
+        return;
+    };
+    let seq = state.confirm_seq.get_untracked() + 1;
+    state.confirm_seq.set(seq);
+    state.confirm.set(Some(closer));
+    spawn(async move {
+        let reply = shown.await;
+        if state.confirm_seq.get_untracked() != seq {
+            return;
+        }
+        state.confirm.set(None);
+        if reply.is_ok_and(|answer| answer.action.as_deref() == Some("delete")) {
+            state.remove(job);
+        }
+    });
 }
 
 fn inspect_modal(
@@ -1252,32 +1403,70 @@ fn inspect_modal(
                     nsh_core::t!("infra3_backup_entries_empty_title"),
                     Some(nsh_core::t!("infra3_backup_entries_empty_desc")),
                     None,
-                );
+                )
+                .into_element();
             }
             let start = page.get() * PAGE_SIZE;
-            let mut table = table_panel().child(
-                table_head()
-                    .child(col().child(th(nsh_core::t!("backups.th_name"))))
+            let header = table_header().w_full().min_w(px(0.0)).flex_col().child(
+                table_row()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .h(px(34.0))
+                    .flex_none()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(12.0))
+                    .border_b_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().background)
                     .child(
-                        view()
+                        table_head()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(th(nsh_core::t!("backups.th_name"))),
+                    )
+                    .child(
+                        table_head()
                             .w(px(88.0))
                             .flex_none()
                             .child(th(nsh_core::t!("backups.th_size"))),
                     ),
             );
+            let mut items = table_body().w_full().min_w(px(0.0)).flex_col();
             for entry in rows.entries.iter().skip(start).take(PAGE_SIZE) {
                 let size = format_size(entry.size_bytes);
-                table = table.child(
+                items = items.child(
                     table_row()
-                        .child(col().child(copyable(
+                        .w_full()
+                        .min_w(px(0.0))
+                        .items_center()
+                        .gap(px(12.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(move || theme().border)
+                        .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
+                        .child(table_cell().flex_1().min_w(px(0.0)).child(copyable(
                             td(entry.name.clone()),
                             nsh_core::t!("infra5_path"),
                             entry.name.clone(),
                         )))
-                        .child(view().w(px(88.0)).flex_none().child(td_muted(size))),
+                        .child(table_cell().w(px(88.0)).flex_none().child(td_muted(size))),
                 );
             }
-            table
+            table()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().card)
+                .overflow_hidden()
+                .accessibility_label(nsh_core::t!("backups.entries_table_label"))
+                .child(header)
+                .child(items)
+                .into_element()
         }));
     let close = close_handler(state);
     let can_restore = detail.can_restore();

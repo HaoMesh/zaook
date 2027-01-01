@@ -1,7 +1,7 @@
 //! One personal inbox per authenticated shell. Only fetch a count in the background.
 use std::time::Duration;
 
-use nsh_base::{button, theme};
+use nsh_base::{button, tab, table, table_body, table_cell, table_row, tabs, theme};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -10,10 +10,9 @@ use crate::{
     hub_ui::{muted_text, stamp},
     icons::{Icon, ui_icon},
     pages::feedback::{busy_label, copy_button, labeled_icon_button, with_text_tooltip},
-    ui::{Tone, button_secondary_state, filter_chip, inline_alert, status_badge, tone_fg},
+    ui::{Tone, button_secondary_state, inline_alert, status_badge, tone_fg},
     ui_layout::{
-        action_group, chip_group, empty_state, error_state, loading_state, page_shell, table_panel,
-        table_row, toolbar,
+        action_group, empty_state, error_state, loading_state, page_shell, table_panel, toolbar,
     },
 };
 
@@ -74,6 +73,51 @@ impl Event {
             ("nav.section_system", None)
         }
     }
+}
+
+/// 过滤页签：与页面其余原生 `tabs()` 一致，选中态用主题主色。
+fn filter_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
 }
 
 #[derive(Clone, Copy)]
@@ -262,7 +306,7 @@ impl Inbox {
         )
     }
 
-    fn row(self, item: &Event) -> View {
+    fn row(self, item: &Event) -> impl IntoElement {
         let unread = !item.read;
         let (level, tone) = match item.level.as_str() {
             "error" => ("servers_ui.status_error", Tone::Danger),
@@ -318,7 +362,14 @@ impl Inbox {
                 item.detail.clone(),
             ));
         }
-        table_row().child(body)
+        table_row()
+            .items_start()
+            .gap(px(10.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(move || theme().border)
+            .child(table_cell().flex_1().min_w(px(0.0)).child(body))
     }
 
     pub(crate) fn page(self) -> View {
@@ -327,13 +378,18 @@ impl Inbox {
         }
         self.load(self.only_unread.get_untracked(), false);
         let busy = move || self.pending.get();
-        let tabs = chip_group()
-            .child(filter_chip(
+        let filter_tabs = tabs()
+            .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.0))
+            .child(filter_tab(
                 t!("ops.filter_all"),
                 move || !self.only_unread.get(),
                 move || self.load(false, false),
             ))
-            .child(filter_chip(
+            .child(filter_tab(
                 t!("core6_events_unread_filter"),
                 move || self.only_unread.get(),
                 move || self.load(true, false),
@@ -358,16 +414,19 @@ impl Inbox {
                 .flex_col()
                 .gap(px(12.0))
                 .child(toolbar(
-                    action_group().max_w_full().child(tabs).child(status_badge(
-                        move || t!("core6_events_unread_count", count = self.count.get()),
-                        move || {
-                            if self.count.get() > 0 {
-                                Tone::Warning
-                            } else {
-                                Tone::Muted
-                            }
-                        },
-                    )),
+                    action_group()
+                        .max_w_full()
+                        .child(filter_tabs)
+                        .child(status_badge(
+                            move || t!("core6_events_unread_count", count = self.count.get()),
+                            move || {
+                                if self.count.get() > 0 {
+                                    Tone::Warning
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        )),
                     actions,
                 ))
                 .child(when(
@@ -416,7 +475,14 @@ impl Inbox {
                                 ),
                             );
                         }
-                        table_panel().children(items.iter().map(|item| self.row(item)))
+                        table_panel().child(
+                            table()
+                                .w_full()
+                                .accessibility_label(t!("nav.events"))
+                                .child(
+                                    table_body().children(items.iter().map(|item| self.row(item))),
+                                ),
+                        )
                     })
                 }))
                 .child(when(

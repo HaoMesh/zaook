@@ -6,23 +6,28 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use nsh_base::theme;
-use nsh_core::{prelude::*, t, url_scheme::HistoryBehavior};
+use nsh_base::{
+    TabElement, alert_dialog, tab, table, table_body, table_cell, table_head, table_header, tabs,
+    theme,
+};
+use nsh_core::{geometry::Axis, prelude::*, t, url_scheme::HistoryBehavior};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) mod details;
 pub(crate) mod feedback;
 
-use self::feedback::{copyable, danger_confirm, with_tip};
+use self::feedback::{
+    chip_group, copyable, danger_confirm, data_row, head_row, pick_chip, toggle_chip, with_tip,
+};
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
-    button_secondary_state, field_group, filter_chip, inline_alert, modal_frame, password_field,
-    status_badge, text_field,
+    button_secondary_state, field_group, inline_alert, modal_frame, password_field, status_badge,
+    text_field,
 };
 use crate::ui_layout::{
-    SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
-    loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
+    action_group, empty_state, error_state, form_cell, form_grid, loading_state, page_shell,
+    table_panel, td, td_muted, th, toolbar,
 };
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -316,8 +321,8 @@ pub struct WebsiteState {
     pub notice: Signal<Option<SharedString>>,
     pub loaded: Signal<bool>,
     editor: Signal<Option<Rc<WebsiteItem>>>,
-    confirm: Signal<Option<Rc<ConfirmAction>>>,
-    confirm_error: Signal<Option<SharedString>>,
+    // 打开中的原生确认弹窗；新请求或页面离开时用它关闭旧弹窗。
+    confirm_closer: Signal<Option<DialogCloser>>,
     pub busy_id: Signal<i64>,
     pub apps: Signal<BTreeMap<i64, String>>,
     pub app_busy: Signal<i64>,
@@ -341,8 +346,7 @@ impl WebsiteState {
             notice: signal(None),
             loaded: signal(false),
             editor: signal(None),
-            confirm: signal(None),
-            confirm_error: signal(None),
+            confirm_closer: signal_with(None, SignalEquals::Never),
             busy_id: signal(0),
             apps: signal(BTreeMap::new()),
             app_busy: signal(0),
@@ -368,13 +372,7 @@ impl WebsiteState {
             return;
         }
         self.nginx_busy.set(true);
-        let reloading = action == "reload";
-        let error = if reloading {
-            self.confirm_error
-        } else {
-            self.error
-        };
-        error.set(None);
+        self.error.set(None);
         self.notice.set(None);
         crate::spawn_root(self.owner, async move {
             let path = format!("/api/v1/website/nginx/{action}");
@@ -382,16 +380,13 @@ impl WebsiteState {
             self.nginx_busy.set(false);
             match res {
                 Ok(body) => {
-                    if reloading {
-                        self.confirm.set(None);
-                    }
                     let message = body["message"]
                         .as_str()
                         .map(str::to_string)
                         .unwrap_or_else(|| t!("website.nginx_action_ok").to_string());
                     self.notice.set(Some(SharedString::from(message)));
                 }
-                Err(e) => error.set(Some(e.into())),
+                Err(e) => self.error.set(Some(e.into())),
             }
         });
     }
@@ -421,7 +416,6 @@ impl WebsiteState {
             return;
         }
         self.app_busy.set(id);
-        self.confirm_error.set(None);
         self.notice.set(None);
         self.app_feedback.set(None);
         let confirmed = action != "start";
@@ -440,15 +434,12 @@ impl WebsiteState {
                         "stop" => "website.app_stopped_toast",
                         _ => "website.app_restarted_toast",
                     };
-                    if confirmed {
-                        self.confirm.set(None);
-                    }
                     let message = SharedString::from(t!(key));
                     self.app_feedback
                         .set(Some((message.clone(), Tone::Success)));
                     self.notice.set(Some(message));
                 }
-                Err(e) if confirmed => self.confirm_error.set(Some(e.into())),
+                Err(e) if confirmed => self.error.set(Some(e.into())),
                 Err(e) => self.app_feedback.set(Some((e.into(), Tone::Danger))),
             }
         });
@@ -511,9 +502,46 @@ impl WebsiteState {
         self.editor.set(Some(item));
     }
 
+    /// 危险操作走原生 `AlertDialog`：只有明确的确认回答才会发请求。
     fn ask_confirm(self, action: ConfirmAction) {
-        self.confirm_error.set(None);
-        self.confirm.set(Some(Rc::new(action)));
+        let (title, label, description) = confirm_text(&action);
+        // 覆盖仍在屏幕上的旧确认，避免两个弹窗争同一个动作。
+        if let Some(previous) = self.confirm_closer.get_untracked() {
+            previous.close();
+            self.confirm_closer.set(None);
+        }
+        let destructive = matches!(action, ConfirmAction::Delete(_) | ConfirmAction::Disable(_));
+        let options = alert_dialog()
+            .title(title)
+            .description(description)
+            .cancel("cancel", t!("common.cancel"))
+            .close_on_escape(true);
+        let shown = if destructive {
+            options.destructive("confirm", label)
+        } else {
+            options.action("confirm", label)
+        }
+        .show();
+        let Some(closer) = shown.closer() else {
+            return;
+        };
+        self.confirm_closer.set(Some(closer));
+        crate::spawn_root(self.owner, async move {
+            let confirmed = shown
+                .await
+                .is_ok_and(|answer| answer.action.as_deref() == Some("confirm"));
+            self.confirm_closer.set(None);
+            if !confirmed {
+                return;
+            }
+            match action {
+                ConfirmAction::Delete(target) => self.confirm_delete(target.id),
+                ConfirmAction::Disable(target) => self.toggle(target.id, false),
+                ConfirmAction::Restart(target) => self.app_action(target.id, "restart"),
+                ConfirmAction::Stop(target) => self.app_action(target.id, "stop"),
+                ConfirmAction::Reload => self.nginx_action("reload"),
+            }
+        });
     }
 
     fn toggle(self, id: i64, enable: bool) {
@@ -522,12 +550,7 @@ impl WebsiteState {
         }
         self.busy_id.set(id);
         self.notice.set(None);
-        let error = if enable {
-            self.error
-        } else {
-            self.confirm_error
-        };
-        error.set(None);
+        self.error.set(None);
         crate::spawn_root(self.owner, async move {
             let path = format!(
                 "/api/v1/websites/{id}/{}",
@@ -538,9 +561,6 @@ impl WebsiteState {
             self.busy_id.set(0);
             match res {
                 Ok(_) => {
-                    if !enable {
-                        self.confirm.set(None);
-                    }
                     self.notice.set(Some(SharedString::from(if enable {
                         nsh_core::t!("website.enabled_toast")
                     } else {
@@ -548,7 +568,7 @@ impl WebsiteState {
                     })));
                     self.load();
                 }
-                Err(e) => error.set(Some(e.into())),
+                Err(e) => self.error.set(Some(e.into())),
             }
         });
     }
@@ -558,7 +578,6 @@ impl WebsiteState {
             return;
         }
         self.busy_id.set(id);
-        self.confirm_error.set(None);
         self.notice.set(None);
         crate::spawn_root(self.owner, async move {
             let path = format!("/api/v1/websites/{id}");
@@ -566,13 +585,12 @@ impl WebsiteState {
             self.busy_id.set(0);
             match res {
                 Ok(()) => {
-                    self.confirm.set(None);
                     self.notice.set(Some(SharedString::from(nsh_core::t!(
                         "website.deleted_toast"
                     ))));
                     self.load();
                 }
-                Err(e) => self.confirm_error.set(Some(e.into())),
+                Err(e) => self.error.set(Some(e.into())),
             }
         });
     }
@@ -690,6 +708,54 @@ fn kind_description(kind: &str) -> SharedString {
     SharedString::from(nsh_core::t!(key))
 }
 
+/// 单个站点类型页签：选中态仍由 `kind_filter` 持有，按下走 `select_kind` 的切换副作用。
+fn kind_tab(state: WebsiteState, kind: &'static str, count: usize) -> TabElement {
+    let active = state.kind_filter;
+    let label = if count > 0 {
+        format!("{} ({count})", kind_label(kind))
+    } else {
+        kind_label(kind).to_string()
+    };
+    tab()
+        .selected(move || active.get() == kind)
+        .accessibility_label(label.clone())
+        .on_press(move |_: &()| state.select_kind(kind))
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if active.get() == kind {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if active.get() == kind {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if active.get() == kind {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
 fn kind_tabs(state: WebsiteState) -> View {
     let active = state.kind_filter;
     let items = state.items;
@@ -699,22 +765,22 @@ fn kind_tabs(state: WebsiteState) -> View {
         .flex_col()
         .gap(px(8.0))
         .child(dynamic(move || {
-            let current = active.get();
             let list = items.get();
-            chip_group().children(WEBSITE_KINDS.iter().map(move |kind| {
-                let kind = *kind;
-                let count = list
-                    .iter()
-                    .filter(|item| normalize_kind(&item.kind) == kind)
-                    .count();
-                let label = if count > 0 {
-                    format!("{} ({count})", kind_label(kind))
-                } else {
-                    kind_label(kind).to_string()
-                };
-                let selected = current == kind;
-                filter_chip(label, move || selected, move || state.select_kind(kind))
-            }))
+            tabs()
+                .orientation(Some(Axis::Horizontal))
+                .accessibility_label(t!("website.field_kind"))
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .children(WEBSITE_KINDS.iter().map(move |kind| {
+                    let kind = *kind;
+                    let count = list
+                        .iter()
+                        .filter(|item| normalize_kind(&item.kind) == kind)
+                        .count();
+                    kind_tab(state, kind, count)
+                }))
         }))
         .child(dynamic(move || {
             text(kind_description(&active.get()))
@@ -814,26 +880,6 @@ fn text_input_hint(
     ))
 }
 
-fn option_chip(label: String, value: String, target: Signal<String>) -> impl IntoElement {
-    dynamic(move || {
-        let active = target.get() == value;
-        let next = value.clone();
-        filter_chip(
-            label.clone(),
-            move || active,
-            move || target.set(next.clone()),
-        )
-    })
-}
-
-fn option_chips(options: Vec<RuntimeTool>, target: Signal<String>) -> impl IntoElement {
-    chip_group().children(
-        options
-            .into_iter()
-            .map(move |option| option_chip(option.label, option.value, target)),
-    )
-}
-
 pub fn website_page() -> impl IntoElement {
     let state = WebsiteState::new();
     crate::spawn_root(state.owner, async move {
@@ -860,12 +906,6 @@ fn page_view(state: WebsiteState) -> impl IntoElement {
                 let ed = WebsiteEditor::new((item.id != 0).then_some(item.as_ref()), &item.kind);
                 editor_modal(state, ed)
             })
-        }))
-        .child(dynamic(move || {
-            state
-                .confirm
-                .get()
-                .map(|action| confirm_modal(state, action))
         }))
 }
 
@@ -962,41 +1002,43 @@ fn body_view(state: WebsiteState) -> View {
     let header = when(
         move || !compact.get(),
         move || {
-            table_head()
-                .child(
-                    view()
-                        .w(px(200.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("website.col_name"))),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(160.0))
-                        .child(th(nsh_core::t!("website.col_domains"))),
-                )
-                .child(
-                    view()
-                        .w(px(96.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("website.col_listen"))),
-                )
-                .child(
-                    view()
-                        .w(px(124.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("website.col_status"))),
-                )
-                .child(
-                    view()
-                        .w(px(380.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("website.col_actions"))),
-                )
+            table_header().child(
+                head_row()
+                    .child(
+                        table_head()
+                            .w(px(200.0))
+                            .flex_none()
+                            .child(th(nsh_core::t!("website.col_name"))),
+                    )
+                    .child(
+                        table_head()
+                            .flex_1()
+                            .min_w(px(160.0))
+                            .child(th(nsh_core::t!("website.col_domains"))),
+                    )
+                    .child(
+                        table_head()
+                            .w(px(96.0))
+                            .flex_none()
+                            .child(th(nsh_core::t!("website.col_listen"))),
+                    )
+                    .child(
+                        table_head()
+                            .w(px(124.0))
+                            .flex_none()
+                            .child(th(nsh_core::t!("website.col_status"))),
+                    )
+                    .child(
+                        table_head()
+                            .w(px(380.0))
+                            .flex_none()
+                            .child(th(nsh_core::t!("website.col_actions"))),
+                    ),
+            )
         },
     );
 
-    let table = table_panel().child(header).child(dynamic(move || {
+    let rows = dynamic(move || {
         let kind = state.kind_filter.get();
         let keyword = state.search.get().trim().to_ascii_lowercase();
         let all = items.get();
@@ -1053,15 +1095,25 @@ fn body_view(state: WebsiteState) -> View {
                 ));
         }
         let apps = state.apps.get();
-        view()
+        view().w_full().min_w(px(0.0)).flex_col().child(
+            table_body()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .children(list.into_iter().map(|item| {
+                    let app_state = apps.get(&item.id).cloned();
+                    site_row(state, item, compact.get(), app_state)
+                })),
+        )
+    });
+    let table = table_panel().child(
+        table()
             .w_full()
             .min_w(px(0.0))
             .flex_col()
-            .children(list.into_iter().map(|item| {
-                let app_state = apps.get(&item.id).cloned();
-                site_row(state, item, compact.get(), app_state)
-            }))
-    }));
+            .child(header)
+            .child(rows),
+    );
 
     view()
         .w_full()
@@ -1144,7 +1196,7 @@ fn site_row(
     item: WebsiteItem,
     compact: bool,
     app_state: Option<String>,
-) -> View {
+) -> impl IntoElement {
     let item = Rc::new(item);
     let id = item.id;
     let enabled = item.enabled;
@@ -1279,7 +1331,7 @@ fn site_row(
             badges = badges.child(badge);
         }
         let domains_line = format!("{} · :{}", domains_display, item.listen_port);
-        return table_row()
+        return data_row()
             .flex_col()
             .items_start()
             .gap(px(6.0))
@@ -1296,14 +1348,14 @@ fn site_row(
             .child(location)
             .child(actions);
     }
-    let name_col = view()
+    let name_col = table_cell()
         .w(px(200.0))
         .flex_none()
         .flex_col()
         .gap(px(2.0))
         .child(with_tip(td(item.name.clone()), item.name.clone()))
         .child(location);
-    let mut status_col = view()
+    let mut status_col = table_cell()
         .w(px(124.0))
         .flex_none()
         .flex_col()
@@ -1317,21 +1369,21 @@ fn site_row(
         status_col = status_col.child(badge);
     }
 
-    table_row()
+    data_row()
         .child(name_col)
-        .child(view().flex_1().min_w(px(160.0)).child(copyable(
+        .child(table_cell().flex_1().min_w(px(160.0)).child(copyable(
             td(domains_display.to_string()),
             t!("website.col_domains"),
             domains,
         )))
         .child(
-            view()
+            table_cell()
                 .w(px(96.0))
                 .flex_none()
                 .child(td(format!(":{}", item.listen_port))),
         )
         .child(status_col)
-        .child(view().w(px(380.0)).flex_none().child(actions))
+        .child(table_cell().w(px(380.0)).flex_none().child(actions))
 }
 
 fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
@@ -1397,7 +1449,7 @@ fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
             title,
             820.0,
             on_close,
-            details::tabs(state, ed, state.editor_tab.get_untracked()),
+            details::editor_tabs(state, ed, state.editor_tab.get_untracked()),
         )
         .badge(badge_label, badge_tone)
         .subtitle(t!("website.editor_hint"))
@@ -1474,13 +1526,13 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                 field_group(
                     t!("website.field_kind"),
                     chip_group()
-                        .child(filter_chip(
-                            t!("website.kind_static").to_string(),
+                        .child(pick_chip(
+                            t!("website.kind_static"),
                             move || ed_create.kind.get() == "static",
                             move || ed_create.kind.set("static".into()),
                         ))
-                        .child(filter_chip(
-                            t!("website.kind_php").to_string(),
+                        .child(pick_chip(
+                            t!("website.kind_php"),
                             move || ed_create.kind.get() == "php",
                             move || {
                                 ed_create.kind.set("php".into());
@@ -1522,7 +1574,15 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                 if !options.is_empty() {
                     col = col.child(field_group(
                         t!("website.php_fpm_detected"),
-                        option_chips(options, draft.php_fpm),
+                        chip_group().children(options.into_iter().map(|option| {
+                            let active_value = option.value.clone();
+                            let set_value = option.value;
+                            pick_chip(
+                                option.label,
+                                move || draft.php_fpm.get() == active_value,
+                                move || draft.php_fpm.set(set_value.clone()),
+                            )
+                        })),
                         Some(t!("website.php_version_hint")),
                     ));
                 }
@@ -1536,7 +1596,7 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                     .child(field_group(
                         t!("website.php_version_presets"),
                         chip_group().children(presets.into_iter().map(move |(label, value)| {
-                            filter_chip(
+                            pick_chip(
                                 label.to_string(),
                                 move || draft.php_fpm.get() == value,
                                 move || draft.php_fpm.set(value.into()),
@@ -1580,7 +1640,15 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                 if !tools.is_empty() {
                     col = col.child(field_group(
                         t!("website.runtime_detected"),
-                        option_chips(tools, draft.app_runtime),
+                        chip_group().children(tools.into_iter().map(|tool| {
+                            let active_value = tool.value.clone();
+                            let set_value = tool.value;
+                            pick_chip(
+                                tool.label,
+                                move || draft.app_runtime.get() == active_value,
+                                move || draft.app_runtime.set(set_value.clone()),
+                            )
+                        })),
                         None,
                     ));
                 }
@@ -1613,11 +1681,9 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                         t!("website.app_presets"),
                         chip_group().children(presets.into_iter().map(move |(label, template)| {
                             let command = template.replace("{port}", &port);
-                            filter_chip(
-                                label.to_string(),
-                                || false,
-                                move || draft.app_command.set(command.clone()),
-                            )
+                            button_secondary(label.to_string(), move || {
+                                draft.app_command.set(command.clone())
+                            })
                         })),
                         None,
                     ));
@@ -1631,10 +1697,10 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                     .h(px(84.0)),
                     Some(t!("website.field_app_env_hint")),
                 ))
-                .child(chip_group().child(filter_chip(
+                .child(chip_group().child(toggle_chip(
                     t!("website.field_app_auto_restart"),
                     move || draft.app_auto_restart.get(),
-                    move || draft.app_auto_restart.update(|v| *v = !*v),
+                    move |on: bool| draft.app_auto_restart.set(on),
                 )))
             }
             _ => view(),
@@ -1662,29 +1728,29 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
             move || !ed.ssl_cert.get().trim().is_empty() && !ed.ssl_key.get().trim().is_empty(),
             move || {
                 chip_group()
-                    .child(filter_chip(
+                    .child(toggle_chip(
                         t!("website.opt_http2"),
                         move || draft.http2.get(),
-                        move || draft.http2.update(|v| *v = !*v),
+                        move |on: bool| draft.http2.set(on),
                     ))
-                    .child(filter_chip(
+                    .child(toggle_chip(
                         t!("website.opt_force_https"),
                         move || draft.force_https.get(),
-                        move || draft.force_https.update(|v| *v = !*v),
+                        move |on: bool| draft.force_https.set(on),
                     ))
-                    .child(filter_chip(
+                    .child(toggle_chip(
                         t!("website.opt_hsts"),
                         move || draft.hsts.get(),
-                        move || draft.hsts.update(|v| *v = !*v),
+                        move |on: bool| draft.hsts.set(on),
                     ))
             },
         ))
         .child(field_group(
             t!("website.auth_title"),
-            chip_group().child(filter_chip(
+            chip_group().child(toggle_chip(
                 t!("website.auth_enable"),
                 move || draft.auth_enabled.get(),
-                move || draft.auth_enabled.update(|v| *v = !*v),
+                move |on: bool| draft.auth_enabled.set(on),
             )),
             Some(t!("website.auth_hint")),
         ))
@@ -1713,23 +1779,24 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
         .child(when(
             move || ed.id.is_none() && is_traditional_kind(&ed.kind.get()),
             move || {
-                chip_group().child(filter_chip(
+                chip_group().child(toggle_chip(
                     t!("website.seed_index"),
                     move || state.seed_index.get(),
-                    move || state.seed_index.update(|v| *v = !*v),
+                    move |on: bool| state.seed_index.set(on),
                 ))
             },
         ))
-        .child(chip_group().child(filter_chip(
+        .child(chip_group().child(toggle_chip(
             t!("website.field_enabled"),
             move || ed.enabled.get(),
-            move || ed.enabled.update(|v| *v = !*v),
+            move |on: bool| ed.enabled.set(on),
         )));
     form
 }
 
-fn confirm_modal(state: WebsiteState, action: Rc<ConfirmAction>) -> impl IntoElement {
-    let (title, label, desc) = match action.as_ref() {
+/// 危险操作确认的标题、确认按钮与说明。
+fn confirm_text(action: &ConfirmAction) -> (String, String, String) {
+    match action {
         ConfirmAction::Delete(target) => (
             t!("website.delete_title"),
             t!("website.btn_confirm_delete"),
@@ -1755,56 +1822,7 @@ fn confirm_modal(state: WebsiteState, action: Rc<ConfirmAction>) -> impl IntoEle
             t!("website.nginx_reload_btn"),
             t!("infra5_website_reload_scope"),
         ),
-    };
-    let (badge_label, badge_tone) = match action.as_ref() {
-        ConfirmAction::Delete(_) => (t!("dlginfra_badge_delete"), Tone::Danger),
-        _ => (t!("dlginfra_badge_warning"), Tone::Warning),
-    };
-    let busy =
-        move || state.busy_id.get() != 0 || state.app_busy.get() != 0 || state.nginx_busy.get();
-    let on_close: Rc<dyn Fn()> = Rc::new(move || {
-        if !busy() {
-            state.confirm.set(None);
-        }
-    });
-    let cancel = on_close.clone();
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(SECTION_GAP))
-        .child(inline_alert(desc, || Tone::Warning))
-        .child(dynamic(move || state.confirm_error.get().map(error_state)));
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            t!("common.cancel"),
-            busy,
-            move || cancel(),
-        ))
-        .child(danger_confirm(
-            move || {
-                if busy() {
-                    t!("infra4_processing")
-                } else {
-                    label.clone()
-                }
-            },
-            busy,
-            move || match action.as_ref() {
-                ConfirmAction::Delete(target) => state.confirm_delete(target.id),
-                ConfirmAction::Disable(target) => state.toggle(target.id, false),
-                ConfirmAction::Restart(target) => state.app_action(target.id, "restart"),
-                ConfirmAction::Stop(target) => state.app_action(target.id, "stop"),
-                ConfirmAction::Reload => state.nginx_action("reload"),
-            },
-        ));
-    modal_frame(
-        ModalFrame::new(title, 480.0, on_close, body)
-            .badge(badge_label, badge_tone)
-            .footer(footer),
-    )
+    }
 }
 
 #[cfg(test)]

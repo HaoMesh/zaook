@@ -1,7 +1,9 @@
 //! 证书库存、到期提醒、签发和部署，共用网站模块的站点数据。
 use std::rc::Rc;
 
-use nsh_base::theme;
+use nsh_base::{
+    TableCellElement, table, table_body, table_cell, table_head, table_header, table_row, theme,
+};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -9,16 +11,16 @@ use serde_json::{Value, json};
 use crate::{
     ui::{
         ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
-        button_secondary_state, field_group, filter_chip, inline_alert, kv_row, modal_frame,
-        password_field, status_badge, text_field,
+        button_secondary_state, field_group, inline_alert, kv_row, modal_frame, password_field,
+        status_badge, text_field,
     },
     ui_layout::{
-        action_group, chip_group, empty_state, error_state, form_cell, form_grid, loading_state,
-        page_shell, table_head, table_panel, table_row, td, td_muted, th, toolbar,
+        action_group, empty_state, error_state, form_cell, form_grid, loading_state, page_shell,
+        table_panel, td, td_muted, th, toolbar,
     },
     website_ui::{
         WebsiteItem, WebsiteListData,
-        feedback::{copyable, danger_confirm, with_tip},
+        feedback::{chip_group, copyable, danger_confirm, data_row, head_row, pick_chip, with_tip},
     },
 };
 
@@ -866,7 +868,7 @@ fn page_view(state: State) -> impl IntoElement {
                 )
             })
         }))
-        .child(dynamic(move || table(state)));
+        .child(dynamic(move || inventory_table(state)));
     view()
         .flex_1()
         .w_full()
@@ -880,8 +882,8 @@ fn page_view(state: State) -> impl IntoElement {
         }))
 }
 
-fn column() -> View {
-    view()
+fn column() -> TableCellElement {
+    table_cell()
         .flex_1()
         .min_w(px(0.0))
         .flex_col()
@@ -889,7 +891,7 @@ fn column() -> View {
         .gap(px(4.0))
 }
 
-fn table(state: State) -> View {
+fn inventory_table(state: State) -> View {
     if state.loading.get() {
         return loading_state(t!("certificate.loading"));
     }
@@ -920,10 +922,9 @@ fn table(state: State) -> View {
                 action,
             ));
         }
-        let mut panel = table_panel();
-        if !narrow {
-            panel = panel.child(
-                table_head().children(
+        let header = (!narrow).then(|| {
+            table_header().child(
+                head_row().children(
                     [
                         t!("certificate.col_domains"),
                         t!("certificate.col_issuer"),
@@ -931,18 +932,27 @@ fn table(state: State) -> View {
                         t!("certificate.col_sites"),
                     ]
                     .into_iter()
-                    .map(|title| column().child(th(title))),
+                    .map(|title| table_head().flex_1().min_w(px(0.0)).child(th(title))),
                 ),
-            );
-        }
-        panel.children(items.iter().map(|item| cert_row(state, item, narrow)))
+            )
+        });
+        table_panel().child(
+            table()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .children(header)
+                .child(
+                    table_body().children(items.iter().map(|item| cert_row(state, item, narrow))),
+                ),
+        )
     })
 }
 
-fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
+fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> impl IntoElement {
     let field = |label: String| {
         if narrow {
-            view()
+            table_cell()
                 .w_full()
                 .min_w(px(0.0))
                 .flex_col()
@@ -954,7 +964,7 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
         }
     };
     let site_names = state.site_names(item);
-    let data = view()
+    let data = table_row()
         .w_full()
         .min_w(px(0.0))
         .when(narrow, |v| v.flex_col())
@@ -1029,7 +1039,7 @@ fn cert_row(state: State, item: &Rc<CertItem>, narrow: bool) -> View {
             ));
         }
     }
-    table_row()
+    data_row()
         .flex_col()
         .items_start()
         .child(data)
@@ -1076,7 +1086,7 @@ fn editor(state: State, upload: bool) -> View {
         ["RSA2048", "RSA3072", "RSA4096", "EC256", "EC384"]
             .into_iter()
             .map(|alg| {
-                filter_chip(
+                pick_chip(
                     alg.to_string(),
                     move || state.algorithm.with(|s| s == alg),
                     move || state.algorithm.set(alg.into()),
@@ -1216,7 +1226,7 @@ fn bind_form(state: State, c: &CertItem) -> View {
                 let id = site.id;
                 let domains = site.domains.join(", ");
                 body = body.child(toolbar(
-                    filter_chip(
+                    pick_chip(
                         site.name.clone(),
                         move || state.site_id.get() == Some(id),
                         move || state.site_id.set(Some(id)),
@@ -1282,7 +1292,7 @@ fn acme_editor(state: State) -> View {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(filter_chip(
+                .child(pick_chip(
                     account.name.clone(),
                     move || selected_account.get() == Some(id),
                     move || selected_account.set(Some(id)),
@@ -1324,7 +1334,7 @@ fn acme_editor(state: State) -> View {
                 Tone::Info
             };
             let left = action_group()
-                .child(filter_chip(
+                .child(pick_chip(
                     account.name.clone(),
                     move || selected_dns.get() == Some(id),
                     move || selected_dns.set(Some(id)),
@@ -1385,23 +1395,23 @@ fn acme_editor(state: State) -> View {
     });
 
     let challenge_chips = chip_group()
-        .child(filter_chip(
+        .child(pick_chip(
             "HTTP-01".into(),
             move || challenge.with(|v| v == "http-01"),
             move || challenge.set("http-01".into()),
         ))
-        .child(filter_chip(
+        .child(pick_chip(
             "DNS-01".into(),
             move || challenge.with(|v| v == "dns-01"),
             move || challenge.set("dns-01".into()),
         ));
     let provider_chips = chip_group()
-        .child(filter_chip(
+        .child(pick_chip(
             "cloudflare".into(),
             move || provider_state.dns_provider.with(|v| v == "cloudflare"),
             move || provider_state.dns_provider.set("cloudflare".into()),
         ))
-        .child(filter_chip(
+        .child(pick_chip(
             "webhook".into(),
             move || provider_state.dns_provider.with(|v| v == "webhook"),
             move || provider_state.dns_provider.set("webhook".into()),

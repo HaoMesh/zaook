@@ -1,5 +1,5 @@
 //! 健康中心：只读检查页，按权限展示有界证据与对应模块入口。
-use nsh_base::theme;
+use nsh_base::{table, table_body, table_cell, table_head, table_header, table_row, theme};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 
@@ -8,7 +8,7 @@ use crate::{
     icons::Icon,
     pages::feedback::{busy_label, labeled_icon_button, with_text_tooltip},
     ui::{Tone, button_secondary_state, inline_alert, status_badge},
-    ui_layout::{action_group, empty_state, error_state, loading_state, page_shell, toolbar},
+    ui_layout::{action_group, empty_state, error_state, loading_state, page_shell, th, toolbar},
 };
 
 const API: &str = "/api/v1/health-center";
@@ -127,7 +127,7 @@ fn module_link(id: &str) -> Option<&'static str> {
 }
 
 /// 用户可直接打开的模块页；分组来自检查 ID，不依赖后端返回的路径。
-fn check_row(item: HealthCheck) -> View {
+fn check_row(item: HealthCheck) -> impl IntoElement {
     let status = Status::parse(&item.status);
     let badge = status_badge(status.label(), move || status.tone());
     let jump = if status == Status::Disabled && item.id != "connections.status.read" {
@@ -170,11 +170,7 @@ fn check_row(item: HealthCheck) -> View {
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         );
-    let mut row = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
+    let mut row = table_row()
         .items_start()
         .gap(px(10.0))
         .px(px(12.0))
@@ -182,16 +178,16 @@ fn check_row(item: HealthCheck) -> View {
         .border_b_1()
         .border_color(move || theme().border)
         .child(
-            view()
+            table_cell()
                 .flex_1()
                 .min_w(px(200.0))
                 .flex_col()
                 .gap(px(4.0))
                 .child(body),
         )
-        .child(view().flex_none().child(badge));
+        .child(table_cell().flex_none().child(badge));
     if let Some(target) = jump {
-        row = row.child(labeled_icon_button(
+        row = row.child(table_cell().flex_none().child(labeled_icon_button(
             Icon::ChevronRight,
             t!(if target == "apps" {
                 "core6_health_open_apps"
@@ -201,12 +197,12 @@ fn check_row(item: HealthCheck) -> View {
             || false,
             || false,
             move || crate::navigate(target),
-        ));
+        )));
     }
     row
 }
 
-pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
+pub(crate) fn page(_wide: Memo<bool>) -> impl IntoElement {
     let owner = Owner::current();
     let state = HealthState::new(owner);
     state.load(false);
@@ -289,10 +285,9 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                     format!("{} {disabled}", Status::Disabled.label()),
                     || Tone::Danger,
                 ));
-            let cols = if wide.get() { 2 } else { 1 };
-            let mut groups: Vec<Vec<HealthCheck>> = vec![Vec::new(); cols];
-            for (index, item) in items.into_iter().enumerate() {
-                groups[index % cols].push(item);
+            let mut rows = table_body();
+            for item in items {
+                rows = rows.child(check_row(item));
             }
             view()
                 .w_full()
@@ -304,22 +299,46 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
                     view()
                         .w_full()
                         .min_w(px(0.0))
-                        .flex_row()
-                        .flex_wrap()
-                        .items_start()
-                        .gap(px(12.0))
-                        .children(groups.into_iter().map(|group| {
-                            view()
-                                .flex_1()
-                                .min_w(px(260.0))
-                                .flex_col()
-                                .rounded(px(8.0))
-                                .border_1()
-                                .border_color(move || theme().border)
-                                .bg(move || theme().card)
-                                .overflow_hidden()
-                                .children(group.into_iter().map(check_row))
-                        })),
+                        .flex_col()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().card)
+                        .overflow_hidden()
+                        .child(
+                            table()
+                                .w_full()
+                                .accessibility_label(t!("nav.health_center"))
+                                .child(
+                                    table_header().child(
+                                        table_row()
+                                            .h(px(34.0))
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .px(px(12.0))
+                                            .border_b_1()
+                                            .border_color(move || theme().border)
+                                            .bg(move || theme().background)
+                                            .child(
+                                                table_head()
+                                                    .flex_1()
+                                                    .min_w(px(200.0))
+                                                    .child(th(t!("core6_health_col_check"))),
+                                            )
+                                            .child(
+                                                table_head()
+                                                    .flex_none()
+                                                    .child(th(t!("core6_health_col_status"))),
+                                            )
+                                            .child(
+                                                table_head()
+                                                    .flex_none()
+                                                    .child(th(t!("core6_health_col_action"))),
+                                            ),
+                                    ),
+                                )
+                                .child(rows),
+                        ),
                 )
                 .into_element()
         }))

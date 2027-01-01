@@ -495,39 +495,70 @@ pub(super) fn targets_view(state: BackupState) -> View {
                 ),
             ));
         }
-        let header = table_head()
-            .child(
-                view()
-                    .w(px(160.0))
-                    .flex_none()
-                    .child(th(nsh_core::t!("backups.target_th_name"))),
-            )
-            .child(
-                view()
-                    .w(px(120.0))
-                    .flex_none()
-                    .child(th(nsh_core::t!("backups.target_th_kind"))),
-            )
-            .child(col().child(th(nsh_core::t!("backups.target_th_location"))))
-            .child(
-                view()
-                    .w(px(200.0))
-                    .flex_none()
-                    .child(th(nsh_core::t!("backups.target_th_check"))),
-            )
-            .child(
-                action_group()
-                    .w(px(240.0))
-                    .flex_none()
-                    .justify_end()
-                    .child(th(nsh_core::t!("backups.target_th_actions"))),
-            );
+        let header = table_header().w_full().min_w(px(0.0)).flex_col().child(
+            table_row()
+                .w_full()
+                .min_w(px(0.0))
+                .h(px(34.0))
+                .flex_none()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(12.0))
+                .border_b_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
+                .child(
+                    table_head()
+                        .w(px(160.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("backups.target_th_name"))),
+                )
+                .child(
+                    table_head()
+                        .w(px(120.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("backups.target_th_kind"))),
+                )
+                .child(
+                    table_head()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(th(nsh_core::t!("backups.target_th_location"))),
+                )
+                .child(
+                    table_head()
+                        .w(px(200.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("backups.target_th_check"))),
+                )
+                .child(
+                    table_head()
+                        .w(px(240.0))
+                        .flex_none()
+                        .justify_end()
+                        .child(th(nsh_core::t!("backups.target_th_actions"))),
+                ),
+        );
         view().w_full().min_w(px(0.0)).child(
             scroll().horizontal().w_full().min_w(px(0.0)).child(
-                table_panel()
+                table()
+                    .w_full()
                     .min_w(px(900.0))
+                    .flex_col()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().card)
+                    .overflow_hidden()
+                    .accessibility_label(nsh_core::t!("backups.target_table_label"))
                     .child(header)
-                    .children(rows.into_iter().map(|target| target_row(state, target))),
+                    .child(
+                        table_body()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .children(rows.into_iter().map(|target| target_row(state, target))),
+                    ),
             ),
         )
     });
@@ -568,7 +599,7 @@ pub(super) fn targets_view(state: BackupState) -> View {
         .child(table)
 }
 
-fn target_row(state: BackupState, target: RemoteTarget) -> View {
+fn target_row(state: BackupState, target: RemoteTarget) -> impl IntoElement {
     let name = target.name.clone();
     let enabled = target.enabled;
     let kind = target_kind_label(&target.kind);
@@ -594,8 +625,18 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
     let disabled = move || busy() || read_only();
 
     table_row()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
         .child(
-            view()
+            table_cell()
                 .w(px(160.0))
                 .flex_none()
                 .flex_col()
@@ -611,18 +652,18 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
                 )),
         )
         .child(
-            view()
+            table_cell()
                 .w(px(120.0))
                 .flex_none()
                 .child(status_badge(kind, move || kind_tone)),
         )
-        .child(col().child(copyable(
+        .child(table_cell().flex_1().min_w(px(0.0)).child(copyable(
             td_muted(location.clone()),
             nsh_core::t!("backups.target_th_location"),
             location,
         )))
         .child(
-            view()
+            table_cell()
                 .w(px(200.0))
                 .flex_none()
                 .flex_col()
@@ -631,47 +672,50 @@ fn target_row(state: BackupState, target: RemoteTarget) -> View {
                 .child(with_tip(td_muted(check_sub.clone()), check_sub)),
         )
         .child(
-            action_group()
-                .w(px(240.0))
-                .flex_none()
-                .justify_end()
-                .child(button_secondary_state(
-                    move || {
-                        if state.busy.get() {
-                            nsh_core::t!("infra4_processing")
-                        } else {
-                            nsh_core::t!("backups.target_test")
-                        }
-                    },
-                    disabled,
-                    move || test_target(state, t_test.clone()),
-                ))
-                .child(button_secondary_state(
-                    nsh_core::t!("backups.target_objects"),
-                    busy,
-                    move || open_objects(state, t_obj.clone()),
-                ))
-                .child(
-                    icon_button(
-                        Icon::Pencil,
-                        nsh_core::t!("backups.target_edit"),
-                        || false,
+            table_cell().w(px(240.0)).flex_none().child(
+                action_group()
+                    .w_full()
+                    .justify_end()
+                    .child(button_secondary_state(
+                        move || {
+                            if state.busy.get() {
+                                nsh_core::t!("infra4_processing")
+                            } else {
+                                nsh_core::t!("backups.target_test")
+                            }
+                        },
                         disabled,
-                        move || state.open(Dialog::TargetForm(TargetForm::from_target(&t_edit))),
+                        move || test_target(state, t_test.clone()),
+                    ))
+                    .child(button_secondary_state(
+                        nsh_core::t!("backups.target_objects"),
+                        busy,
+                        move || open_objects(state, t_obj.clone()),
+                    ))
+                    .child(
+                        icon_button(
+                            Icon::Pencil,
+                            nsh_core::t!("backups.target_edit"),
+                            || false,
+                            disabled,
+                            move || {
+                                state.open(Dialog::TargetForm(TargetForm::from_target(&t_edit)))
+                            },
+                        )
+                        .disabled(disabled)
+                        .tooltip(tip(nsh_core::t!("backups.target_edit"))),
                     )
-                    .disabled(disabled)
-                    .tooltip(tip(nsh_core::t!("backups.target_edit"))),
-                )
-                .child(
-                    icon_button_danger(
-                        Icon::Trash2,
-                        nsh_core::t!("backups.delete"),
-                        disabled,
-                        move || state.open(Dialog::TargetDelete(t_del.clone())),
-                    )
-                    .disabled(disabled)
-                    .tooltip(tip(nsh_core::t!("backups.delete"))),
-                ),
+                    .child(
+                        icon_button_danger(
+                            Icon::Trash2,
+                            nsh_core::t!("backups.delete"),
+                            disabled,
+                            move || confirm_delete_target(state, t_del.clone()),
+                        )
+                        .disabled(disabled)
+                        .tooltip(tip(nsh_core::t!("backups.delete"))),
+                    ),
+            ),
         )
 }
 
@@ -817,9 +861,14 @@ pub(super) fn form_modal(state: BackupState, form: TargetForm) -> impl IntoEleme
             }
         }))
         .child(
-            nsh_base::checkbox()
+            nsh_base::switch()
                 .checked(move || form.enabled.get())
-                .on_change(move |checked: &bool| form.enabled.set(*checked))
+                .accessibility_label(nsh_core::t!("backups.target_field_enabled"))
+                .disabled(busy)
+                .track_class("w-10 h-6 rounded-full bg-input checked:bg-primary transition-colors")
+                .thumb_class(
+                    "w-5 h-5 rounded-full bg-background checked:translate-x-4 transition-transform",
+                )
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
@@ -857,51 +906,38 @@ pub(super) fn form_modal(state: BackupState, form: TargetForm) -> impl IntoEleme
     )
 }
 
-pub(super) fn delete_modal(state: BackupState, target: RemoteTarget) -> impl IntoElement {
-    let title = nsh_core::t!("backups.target_delete_title");
-    let desc = nsh_core::t!("backups.target_delete_desc", name = target.name.clone());
-    let on_close = close_handler(state);
-    let cancel = on_close.clone();
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(SECTION_GAP))
-        .child(inline_alert(
-            nsh_core::t!("backups.target_delete_warning"),
-            || Tone::Warning,
+/// 删除远程目标：原生 alert_dialog 承接确认，只有明确选择删除才发请求。
+pub(super) fn confirm_delete_target(state: BackupState, target: RemoteTarget) {
+    if state.busy.get_untracked() || read_only() {
+        return;
+    }
+    state.drop_confirm();
+    let shown = alert_dialog()
+        .title(nsh_core::t!("backups.target_delete_title"))
+        .description(nsh_core::t!(
+            "backups.target_delete_desc",
+            name = target.name.clone()
         ))
-        .child(
-            text(SharedString::from(desc))
-                .text_size(px(13.0))
-                .text_color(move || theme().foreground),
-        )
-        .child(dynamic(move || state.dialog_error.get().map(error_state)));
-    let delete_label = title.clone();
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || state.busy.get(),
-            move || cancel(),
-        ))
-        .child(danger_confirm(
-            move || {
-                if state.busy.get() {
-                    nsh_core::t!("infra4_deleting")
-                } else {
-                    delete_label.clone()
-                }
-            },
-            move || state.busy.get() || read_only(),
-            move || delete_target(state, target.clone()),
-        ));
-    modal_frame(
-        ModalFrame::new(title, 460.0, on_close, body)
-            .badge(nsh_core::t!("dlginfra_badge_delete"), Tone::Danger)
-            .footer(footer),
-    )
+        .cancel("cancel", nsh_core::t!("common.cancel"))
+        .destructive("delete", nsh_core::t!("backups.delete"))
+        .close_on_escape(true)
+        .show();
+    let Some(closer) = shown.closer() else {
+        return;
+    };
+    let seq = state.confirm_seq.get_untracked() + 1;
+    state.confirm_seq.set(seq);
+    state.confirm.set(Some(closer));
+    spawn(async move {
+        let reply = shown.await;
+        if state.confirm_seq.get_untracked() != seq {
+            return;
+        }
+        state.confirm.set(None);
+        if reply.is_ok_and(|answer| answer.action.as_deref() == Some("delete")) {
+            delete_target(state, target);
+        }
+    });
 }
 
 pub(super) fn objects_modal(
@@ -941,7 +977,12 @@ pub(super) fn objects_modal(
     } else {
         let mut table = table_panel().child(
             table_head()
-                .child(col().child(th(nsh_core::t!("infra3_objects_th_key"))))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(th(nsh_core::t!("infra3_objects_th_key"))),
+                )
                 .child(
                     view()
                         .w(px(88.0))
@@ -961,7 +1002,9 @@ pub(super) fn objects_modal(
             table = table.child(
                 table_row()
                     .child(
-                        col()
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .child(copyable(
                                 td(obj.key.clone()),
                                 nsh_core::t!("infra3_objects_th_key"),
