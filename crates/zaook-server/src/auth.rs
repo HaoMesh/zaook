@@ -1377,6 +1377,11 @@ pub async fn authenticate(
     Err(AppError::unauthorized())
 }
 
+/// Revalidates a long-lived WebSocket connection's session or API key.
+pub(crate) async fn session_still_valid(state: &AppState, headers: &HeaderMap) -> bool {
+    authenticate(state, headers, &Method::GET).await.is_ok()
+}
+
 /// Optional authentication helper (used by `/auth/status`).
 pub async fn peek_session(state: &AppState, headers: &HeaderMap) -> Option<SessionAuth> {
     let (token, via_cookie) = extract_token(headers)?;

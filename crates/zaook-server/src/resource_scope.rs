@@ -356,6 +356,7 @@ async fn put_user_scopes(
             Ok(())
         })
         .await?;
+    access.state.bump_session_epoch();
     let _ = write_audit(
         &access.state.db,
         &access.actor,
@@ -402,6 +403,19 @@ pub(crate) async fn is_resource_allowed(
     Ok(typed.iter().any(|s| {
         id_matches(resource_type, &s.resource_id, resource_id) && action_allows(&s.actions, action)
     }))
+}
+
+/// Extracts the container id from WebSocket log paths
+/// (`/ws/docker/containers/{id}/...` or `/ws/docker/logs/{id}`).
+pub(crate) fn ws_docker_container_id(path: &str) -> Option<&str> {
+    for prefix in ["/ws/docker/containers/", "/ws/docker/logs/"] {
+        if let Some(rest) = path.strip_prefix(prefix)
+            && let Some(id) = rest.split('/').next().filter(|s| !s.is_empty())
+        {
+            return Some(id);
+        }
+    }
+    None
 }
 
 /// 在 RBAC 之后对路径中可直接识别的资源做作用域校验。
@@ -483,6 +497,24 @@ pub(crate) async fn guard_request(
     {
         check_resource_access(&state.db, auth.user_id, &auth.role, "docker", id, action).await?;
     }
+    if let Some(id) = ws_docker_container_id(path) {
+        check_resource_access(&state.db, auth.user_id, &auth.role, "docker", id, action).await?;
+    }
+    if let Some(rest) = path.strip_prefix("/ws/services/journal/")
+        && let Some(unit) = rest.split('/').next().filter(|s| !s.is_empty())
+    {
+        check_resource_access(&state.db, auth.user_id, &auth.role, "service", unit, action).await?;
+    }
+    if path == "/ws/terminal" {
+        let scopes = load_scopes(&state.db, auth.user_id).await?;
+        if !scopes.is_empty()
+            && !scopes
+                .iter()
+                .any(|s| s.resource_id == "*" && action_allows(&s.actions, "manage"))
+        {
+            return Err(forbidden());
+        }
+    }
     if let Some(rest) = path.strip_prefix("/docker/compose/")
         && rest.ends_with("/action")
         && let Some(project) = rest.split('/').next().filter(|s| !s.is_empty())
@@ -541,6 +573,8 @@ pub(crate) async fn guard_request(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn input(t: &str, id: &str, a: &[&str]) -> ResourceScopeInput {
@@ -567,6 +601,63 @@ mod tests {
         assert!(id_matches("files", "*", "/etc"));
         assert!(id_matches("website", "a.com", "a.com"));
         assert!(!id_matches("website", "a.com", "b.com"));
+    }
+
+    #[test]
+    fn ws_docker_container_id_extracts_container_from_ws_paths() {
+        assert_eq!(
+            ws_docker_container_id("/ws/docker/containers/abc123/logs"),
+            Some("abc123")
+        );
+        assert_eq!(
+            ws_docker_container_id("/ws/docker/containers/abc123"),
+            Some("abc123")
+        );
+        assert_eq!(
+            ws_docker_container_id("/ws/docker/logs/deadbeef"),
+            Some("deadbeef")
+        );
+        assert_eq!(ws_docker_container_id("/ws/docker/containers/"), None);
+        assert_eq!(ws_docker_container_id("/ws/docker/other/abc123"), None);
+    }
+
+    #[test]
+    fn docker_scope_denies_unauthorized_container() {
+        run(async {
+            let db = Db::open(Path::new(":memory:")).unwrap();
+            db.with_conn(|c| {
+                c.execute_batch(
+                    "INSERT INTO users (id, username, password_hash, role, created_at, updated_at)
+                         VALUES (7, 'scope_docker_op', 'hash', 'operator', 1, 1);
+                      INSERT INTO user_resource_scopes
+                         (user_id, resource_type, resource_id, actions_json, created_at, updated_at)
+                         VALUES (7, 'docker', 'allowed-1', '[\"read\"]', 1, 1);",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(
+                is_resource_allowed(&db, 7, "operator", "docker", "allowed-1", "read")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !is_resource_allowed(&db, 7, "operator", "docker", "other-2", "read")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                check_resource_access(&db, 7, "operator", "docker", "other-2", "read")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                check_resource_access(&db, 7, "admin", "docker", "other-2", "read")
+                    .await
+                    .is_ok()
+            );
+        });
     }
 
     #[test]

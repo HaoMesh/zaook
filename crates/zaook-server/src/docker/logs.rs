@@ -135,11 +135,25 @@ pub(super) async fn websocket(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
-    crate::api::authenticate_ws(&state, &query, headers, "docker.read").await?;
+    let headers = crate::api::ws_auth_headers(&query, headers);
+    let auth = crate::api::authenticate_ws(&state, &query, headers.clone(), "docker.read").await?;
+    if !crate::resource_scope::is_resource_allowed(
+        &state.db,
+        auth.user_id,
+        &auth.role,
+        "docker",
+        &id,
+        "read",
+    )
+    .await?
+    {
+        return Err(crate::resource_scope::forbidden());
+    }
     check_id(&id)?;
     // tail=0 streams only new lines (used when the UI already loaded a snapshot).
     let tail = parse_tail(query.get("tail").map(String::as_str), 100, 0);
-    Ok(ws.on_upgrade(move |socket| handle_logs_socket(socket, id, tail)))
+    let monitor = crate::api::WsSessionMonitor::new(&state, headers);
+    Ok(ws.on_upgrade(move |socket| handle_logs_socket(socket, id, tail, monitor)))
 }
 
 async fn send_json(socket: &mut WebSocket, value: &Value) -> bool {
@@ -203,7 +217,12 @@ async fn read_stream<R: AsyncRead + Unpin>(
     }
 }
 
-async fn handle_logs_socket(mut socket: WebSocket, id: String, tail: u32) {
+async fn handle_logs_socket(
+    mut socket: WebSocket,
+    id: String,
+    tail: u32,
+    mut monitor: crate::api::WsSessionMonitor,
+) {
     if let Err(missing) = probe().await {
         close_with_error(
             &mut socket,
@@ -327,6 +346,11 @@ async fn handle_logs_socket(mut socket: WebSocket, id: String, tail: u32) {
                     Ok(status) => !status.success(),
                     Err(_) => true,
                 });
+            }
+            invalidated = monitor.wait_invalidated() => {
+                if invalidated {
+                    break "session_invalid";
+                }
             }
             msg = socket.recv() => {
                 match msg {

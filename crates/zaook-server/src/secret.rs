@@ -16,8 +16,97 @@ use aes_gcm::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rand::{Rng, rng};
+use rusqlite::Connection;
 
 use crate::error::AppError;
+
+/// Verifies that every `v1:` ciphertext in a database can be decrypted by `store`.
+/// Shared by startup checks and backup maintenance; a pre-initialization DB with
+/// no secrets needs no key.
+pub fn verify_existing_secrets(
+    snapshot: &Path,
+    store: Option<&SecretStore>,
+) -> Result<(), AppError> {
+    if !snapshot.try_exists()? {
+        return Err(AppError::Validation(format!(
+            "数据库不存在：{}，面板可能尚未初始化",
+            snapshot.display()
+        )));
+    }
+    let db = Connection::open_with_flags(snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    for (table, column, sql) in [
+        ("users", "totp_secret", "SELECT totp_secret FROM users"),
+        (
+            "connections",
+            "token_enc",
+            "SELECT token_enc FROM connections WHERE token_enc <> ''",
+        ),
+        (
+            "hub_channels",
+            "config_enc",
+            "SELECT config_enc FROM hub_channels",
+        ),
+        (
+            "database_instances",
+            "password",
+            "SELECT password FROM database_instances",
+        ),
+        (
+            "mail_accounts",
+            "password_enc",
+            "SELECT password_enc FROM mail_accounts",
+        ),
+        (
+            "ssl_acme_accounts",
+            "key_pem",
+            "SELECT key_pem FROM ssl_acme_accounts",
+        ),
+        (
+            "ssl_dns_accounts",
+            "credentials",
+            "SELECT credentials FROM ssl_dns_accounts",
+        ),
+        (
+            "notify_channels",
+            "config_json",
+            "SELECT j.atom FROM notify_channels, json_tree(config_json) j WHERE j.key IN ('pass','url') AND j.type='text'",
+        ),
+        (
+            "settings",
+            "value",
+            "SELECT j.atom FROM settings s, json_tree(s.value) j WHERE s.key IN ('alerts.notify','security.ext_auth') AND j.key IN ('url','token','client_secret_enc','bind_password_enc') AND j.type='text'",
+        ),
+    ] {
+        let present: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            [table, column],
+            |row| row.get(0),
+        )?;
+        if !present {
+            continue;
+        }
+        let mut stmt = db.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let value = row.get_ref(0)?.as_str().map_err(|_| key_mismatch())?;
+            if value.starts_with(CIPHER_PREFIX) {
+                store
+                    .ok_or_else(key_mismatch)?
+                    .decrypt(value)
+                    .map_err(|_| key_mismatch())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn key_mismatch() -> AppError {
+    AppError::api(
+        axum::http::StatusCode::CONFLICT,
+        "backup_master_key",
+        "主密钥缺失、无效或与备份不匹配。请安全地从源机器单独迁移数据目录中的 master.key（0600），或设置相同的 ZAOOK_MASTER_KEY，再重试。",
+    )
+}
 
 const KEY_ENV: &str = "ZAOOK_MASTER_KEY";
 const KEY_FILE: &str = "master.key";
@@ -54,6 +143,38 @@ impl SecretStore {
                     .and_then(|_| file.flush())
                     .map_err(|e| secret_err(e.to_string()))?;
                 bytes
+            }
+        };
+        Ok(Self { key })
+    }
+
+    /// 只加载已有主密钥；缺失或无效时报错，绝不生成新密钥。
+    pub fn open_existing(data_dir: &Path) -> Result<Self, AppError> {
+        let key = if let Some(raw) = std::env::var_os(KEY_ENV) {
+            parse_hex_key(raw.to_string_lossy().as_ref()).map_err(|err| {
+                AppError::Validation(format!("现有主密钥不可用：{err}；拒绝生成新主密钥"))
+            })?
+        } else {
+            let path = data_dir.join(KEY_FILE);
+            match fs::read_to_string(&path) {
+                Ok(hex) => parse_hex_key(hex.trim()).map_err(|err| {
+                    AppError::Validation(format!(
+                        "主密钥文件无效：{}（{err}）；请恢复原 master.key（0600）或设置相同的 ZAOOK_MASTER_KEY，拒绝生成新主密钥",
+                        path.display()
+                    ))
+                })?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(AppError::Validation(format!(
+                        "主密钥文件缺失：{}；若数据库中已有 v1: 密文，请安全迁移原 master.key（0600）或设置相同的 ZAOOK_MASTER_KEY，拒绝生成新主密钥",
+                        path.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(AppError::Validation(format!(
+                        "读取主密钥文件失败：{}（{e}）",
+                        path.display()
+                    )));
+                }
             }
         };
         Ok(Self { key })
@@ -141,7 +262,7 @@ pub fn default_data_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::SecretStore;
+    use super::{KEY_ENV, SecretStore, fs};
 
     fn key() -> String {
         hex::encode([7u8; 32])
@@ -159,6 +280,33 @@ mod tests {
         assert_eq!(store.decrypt(&b).unwrap(), "p@ss:授权码/!中文");
         assert_eq!(store.encrypt("").unwrap(), "");
         assert_eq!(store.decrypt("").unwrap(), "");
+    }
+
+    #[test]
+    fn open_existing_requires_key_and_allows_first_initialization() {
+        let dir = std::env::temp_dir().join(format!("zaook-secret-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let prior = std::env::var_os(KEY_ENV);
+        unsafe { std::env::remove_var(KEY_ENV) };
+
+        let err = SecretStore::open_existing(&dir).unwrap_err();
+        assert!(err.to_string().contains("主密钥文件缺失"), "{err}");
+        assert!(!dir.join("master.key").exists());
+
+        let store = SecretStore::open(&dir).unwrap();
+        let cipher = store.encrypt("secret").unwrap();
+        assert_eq!(
+            SecretStore::open_existing(&dir)
+                .unwrap()
+                .decrypt(&cipher)
+                .unwrap(),
+            "secret"
+        );
+
+        if let Some(value) = prior {
+            unsafe { std::env::set_var(KEY_ENV, value) };
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

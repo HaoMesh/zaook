@@ -105,6 +105,34 @@ def wait_health(base: str, timeout: float = 20.0) -> bool:
     return False
 
 
+def binary_version(binary: str) -> str | None:
+    try:
+        out = subprocess.check_output([binary, "--version"], text=True, timeout=5)
+    except Exception:
+        return None
+    lines = out.splitlines()
+    ver = lines[0].strip() if lines else ""
+    if ver.startswith("zaook-server"):
+        ver = ver[len("zaook-server"):].strip()
+    return ver.lstrip("vV") or None
+
+
+def health_status_ok(c: Client, expected_version: str | None = None) -> bool:
+    code, js, _ = c.call("GET", "/health")
+    data = js.get("data")
+    if not isinstance(data, dict):
+        data = {}
+    verdict = (
+        code == 200
+        and data.get("status") == "ok"
+        and data.get("database") == "ok"
+        and isinstance(data.get("version"), str)
+        and bool(data["version"])
+        and (expected_version is None or data["version"] == expected_version)
+    )
+    return check("api health status/database/version ok", verdict, (code, data))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=os.path.join(ROOT, "target", "release", "zaook-server"))
@@ -135,6 +163,7 @@ def main() -> int:
     try:
         if not check("server starts and /health ok", wait_health(base), open(log_path).read()[-300:]):
             return 1
+        health_status_ok(c, binary_version(binary))
 
         # ---- 安全响应头 ----
         code, _, hdrs = c.call("GET", "/health")

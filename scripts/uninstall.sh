@@ -5,8 +5,12 @@ set -euo pipefail
 
 readonly LOG_PREFIX="[zaook-uninstall]"
 readonly SERVICE_NAME="zaook.service"
-readonly SERVICE_FILE="/etc/systemd/system/zaook.service"
+readonly INSTALL_ENV_FILE="/etc/zaook/install.env"
 readonly KEEP_DIRS=("/etc/zaook" "/var/lib/zaook" "/var/log/zaook")
+
+BIN_PATH="/usr/local/bin/zaook-server"
+UNIT_FILE="/etc/systemd/system/zaook.service"
+CONFIG_FILE="/etc/zaook/config.toml"
 
 PURGE=0
 
@@ -14,6 +18,26 @@ log()  { printf '%s %s\n' "$LOG_PREFIX" "$*"; }
 warn() { printf '%s [警告] %s\n' "$LOG_PREFIX" "$*" >&2; }
 err()  { printf '%s [错误] %s\n' "$LOG_PREFIX" "$*" >&2; }
 die()  { err "$*"; exit 1; }
+
+load_install_env() {
+  local p
+  [[ -r "$INSTALL_ENV_FILE" ]] || return 0
+  # shellcheck disable=SC1090
+  if ! source "$INSTALL_ENV_FILE"; then
+    warn "读取安装信息失败：${INSTALL_ENV_FILE}，回退默认路径"
+    return 0
+  fi
+  for p in "${ZAOOK_BIN_PATH:-}" "${ZAOOK_UNIT_FILE:-}" "${ZAOOK_CONFIG_FILE:-}"; do
+    if [[ -n "$p" && "$p" != /* ]]; then
+      warn "安装信息中的路径不是绝对路径：${p}，忽略并回退默认路径"
+      return 0
+    fi
+  done
+  [[ -n "${ZAOOK_BIN_PATH:-}" ]] && BIN_PATH="$ZAOOK_BIN_PATH"
+  [[ -n "${ZAOOK_UNIT_FILE:-}" ]] && UNIT_FILE="$ZAOOK_UNIT_FILE"
+  [[ -n "${ZAOOK_CONFIG_FILE:-}" ]] && CONFIG_FILE="$ZAOOK_CONFIG_FILE"
+  log "已从 ${INSTALL_ENV_FILE} 读取安装路径：BIN_PATH=${BIN_PATH}、UNIT_FILE=${UNIT_FILE}、CONFIG_FILE=${CONFIG_FILE}"
+}
 
 usage() {
   cat <<'EOF'
@@ -30,6 +54,7 @@ usage() {
     日志目录 /var/log/zaook 会被保留。
   * 本脚本必须以 root 身份运行（例如: sudo scripts/uninstall.sh）。
   * 仅删除明确列出的路径，不会递归扫描或删除其他文件。
+  * 卸载时会删除安装路径记录 /etc/zaook/install.env。
 EOF
 }
 
@@ -74,12 +99,12 @@ stop_and_disable_service() {
 }
 
 remove_service_file() {
-  if [[ -e "$SERVICE_FILE" || -L "$SERVICE_FILE" ]]; then
-    log "将删除 systemd 单元文件: ${SERVICE_FILE}"
-    rm -f -- "${SERVICE_FILE}"
-    log "已删除: ${SERVICE_FILE}"
+  if [[ -e "$UNIT_FILE" || -L "$UNIT_FILE" ]]; then
+    log "将删除 systemd 单元文件: ${UNIT_FILE}"
+    rm -f -- "${UNIT_FILE}"
+    log "已删除: ${UNIT_FILE}"
   else
-    log "systemd 单元文件不存在，无需删除: ${SERVICE_FILE}"
+    log "systemd 单元文件不存在，无需删除: ${UNIT_FILE}"
   fi
 
   if has_systemd; then
@@ -95,13 +120,16 @@ remove_binaries() {
 
   local -a targets=()
   local -a bak_files=()
+  local bin_dir bin_name
 
-  targets+=("/usr/local/bin/zaook-server")
-  targets+=("/usr/local/bin/zaook-server.old")
+  bin_dir="$(dirname "$BIN_PATH")"
+  bin_name="$(basename "$BIN_PATH")"
+  targets+=("$BIN_PATH")
+  targets+=("${BIN_PATH}.old")
 
   # 使用 nullglob 展开备份文件通配符，避免无匹配时保留字面量
   shopt -s nullglob
-  bak_files=(/usr/local/bin/zaook-server.bak-*)
+  bak_files=("$bin_dir"/"$bin_name".bak-*)
   shopt -u nullglob
 
   local f
@@ -184,12 +212,23 @@ purge_data_dirs() {
   log "目录清理完成：已删除 ${removed} 个，跳过不存在的 ${skipped} 个"
 }
 
+remove_install_env() {
+  if [[ -e "$INSTALL_ENV_FILE" || -L "$INSTALL_ENV_FILE" ]]; then
+    log "将删除安装信息文件: ${INSTALL_ENV_FILE}"
+    rm -f -- "${INSTALL_ENV_FILE}"
+  else
+    log "安装信息文件不存在，无需删除: ${INSTALL_ENV_FILE}"
+  fi
+}
+
 # ---------- 主流程 ----------
 main() {
   log "开始卸载 zaook ..."
+  load_install_env
   stop_and_disable_service
   remove_service_file
   remove_binaries
+  remove_install_env
 
   if (( PURGE == 1 )); then
     purge_data_dirs

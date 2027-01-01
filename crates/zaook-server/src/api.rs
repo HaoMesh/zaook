@@ -19,7 +19,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::time::interval;
 
 use crate::{
@@ -71,6 +71,9 @@ pub struct AppState {
     pub tasks: crate::tasks::TaskManager,
     pub supervisor: crate::apps::supervisor::ModuleSupervisor,
     pub apps: crate::apps::service::AppService,
+    /// Incremented when sessions or effective permissions change so live
+    /// WebSocket connections can detect revocation.
+    pub(crate) session_epoch: watch::Sender<u64>,
 }
 
 impl AppState {
@@ -120,6 +123,7 @@ impl AppState {
             tasks: crate::tasks::TaskManager::new(),
             supervisor: crate::apps::supervisor::ModuleSupervisor::new(),
             apps: crate::apps::service::AppService::new(),
+            session_epoch: watch::channel(0).0,
         };
         crate::triggers::spawn_scheduler(state.clone());
         crate::connections::spawn_reminders(state.clone());
@@ -128,6 +132,16 @@ impl AppState {
         crate::resources::spawn_daily(state.clone());
         crate::servers::spawn_inspection_scheduler(state.clone());
         Ok(state)
+    }
+}
+
+pub(crate) fn bump_session_epoch_tx(tx: &watch::Sender<u64>) {
+    tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+}
+
+impl AppState {
+    pub(crate) fn bump_session_epoch(&self) {
+        bump_session_epoch_tx(&self.session_epoch);
     }
 }
 
@@ -936,6 +950,7 @@ pub async fn logout(
         .db
         .delete_session_for_user(auth.session_id.clone(), auth.user_id)
         .await;
+    state.bump_session_epoch();
     let _ = write_audit(
         &state.db,
         &auth.username,
@@ -990,6 +1005,7 @@ pub async fn delete_session(
             rust_i18n::t!("errors.session_not_found").to_string(),
         ));
     }
+    state.bump_session_epoch();
     let _ = write_audit(
         &state.db,
         &auth.username,
@@ -1015,6 +1031,9 @@ pub async fn revoke_other_sessions(
         .db
         .delete_other_sessions(auth.user_id, auth.session_id.clone())
         .await? as u64;
+    if revoked > 0 {
+        state.bump_session_epoch();
+    }
     let _ = write_audit(
         &state.db,
         &auth.username,
@@ -1069,6 +1088,9 @@ pub async fn change_password(
         .db
         .delete_other_sessions(auth.user_id, auth.session_id.clone())
         .await? as u64;
+    if revoked > 0 {
+        state.bump_session_epoch();
+    }
     let _ = write_audit(
         &state.db,
         &auth.username,
@@ -1385,6 +1407,7 @@ pub async fn update_user(
         ));
     }
     state.db.update_user_role(user_id, role.clone()).await?;
+    state.bump_session_epoch();
     let _ = write_audit(
         &state.db,
         &auth.username,
@@ -1418,6 +1441,7 @@ pub async fn reset_user_password(
     let hash = hash_password_async(body.new_password).await?;
     state.db.update_password(user_id, hash).await?;
     let _ = state.db.delete_other_sessions(user_id, String::new()).await;
+    state.bump_session_epoch();
     let _ = write_audit(
         &state.db,
         &auth.username,
@@ -1460,6 +1484,7 @@ pub async fn delete_user(
         ));
     }
     state.db.delete_user(user_id).await?;
+    state.bump_session_epoch();
     let _ = write_audit(
         &state.db,
         &auth.username,
@@ -1787,18 +1812,56 @@ async fn send_ws_json(socket: &mut WebSocket, value: serde_json::Value) -> bool 
     }
 }
 
-pub(crate) async fn authenticate_ws(
-    state: &AppState,
+/// Browser WebSocket upgrades cannot set headers; `?token=` carries the session token.
+pub(crate) fn ws_auth_headers(
     query: &std::collections::HashMap<String, String>,
     mut headers: HeaderMap,
-    permission: &str,
-) -> Result<crate::auth::SessionAuth, AppError> {
-    // 浏览器 WebSocket 不能自定义请求头：开发环境跨端口场景用 ?token= 传入会话令牌。
+) -> HeaderMap {
     if let Some(token) = query.get("token").filter(|t| !t.is_empty())
         && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
     {
         headers.insert(header::AUTHORIZATION, value);
     }
+    headers
+}
+
+/// Watches session epoch bumps and periodically revalidates the session for
+/// long-lived WebSocket connections.
+pub(crate) struct WsSessionMonitor {
+    state: AppState,
+    headers: HeaderMap,
+    epoch: watch::Receiver<u64>,
+}
+
+impl WsSessionMonitor {
+    pub(crate) fn new(state: &AppState, headers: HeaderMap) -> Self {
+        Self {
+            state: state.clone(),
+            headers,
+            epoch: state.session_epoch.subscribe(),
+        }
+    }
+
+    /// Returns `true` when the session (or global epoch) has been invalidated.
+    pub(crate) async fn wait_invalidated(&mut self) -> bool {
+        let epoch = &mut self.epoch;
+        let state = &self.state;
+        let headers = &self.headers;
+        tokio::select! {
+            _ = epoch.changed() => true,
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) =>
+                !crate::auth::session_still_valid(state, headers).await,
+        }
+    }
+}
+
+pub(crate) async fn authenticate_ws(
+    state: &AppState,
+    query: &std::collections::HashMap<String, String>,
+    headers: HeaderMap,
+    permission: &str,
+) -> Result<crate::auth::SessionAuth, AppError> {
+    let headers = ws_auth_headers(query, headers);
     let auth = authenticate(state, &headers, &Method::GET).await?;
     let role_perms = resolve_role_permissions(&state.db, &auth.role)
         .await?
@@ -1845,11 +1908,13 @@ pub async fn ws_metrics_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
-    authenticate_ws(&state, &query, headers, "metrics.read").await?;
+    let headers = ws_auth_headers(&query, headers);
+    authenticate_ws(&state, &query, headers.clone(), "metrics.read").await?;
+    let monitor = WsSessionMonitor::new(&state, headers);
     let snapshot = state.metrics.snapshot();
     let rx = state.metrics.subscribe();
     let hub = state.metrics.clone();
-    Ok(ws.on_upgrade(move |socket| handle_metrics_socket(socket, hub, snapshot, rx)))
+    Ok(ws.on_upgrade(move |socket| handle_metrics_socket(socket, hub, snapshot, rx, monitor)))
 }
 
 async fn handle_metrics_socket(
@@ -1857,6 +1922,7 @@ async fn handle_metrics_socket(
     hub: MetricsHub,
     snapshot: MetricsSnapshot,
     mut rx: broadcast::Receiver<MetricsEvent>,
+    mut monitor: WsSessionMonitor,
 ) {
     if !send_ws_json(&mut socket, json!({ "kind": "snapshot", "data": snapshot })).await {
         return;
@@ -1882,6 +1948,11 @@ async fn handle_metrics_socket(
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            invalidated = monitor.wait_invalidated() => {
+                if invalidated {
+                    break;
                 }
             }
             maybe_msg = socket.recv() => {
@@ -2267,11 +2338,13 @@ pub async fn ws_service_journal_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
-    let auth = authenticate_ws(&state, &query, headers, "ops.read").await?;
+    let headers = ws_auth_headers(&query, headers);
+    let auth = authenticate_ws(&state, &query, headers.clone(), "ops.read").await?;
     let unit = query.remove("unit").unwrap_or_default();
     require_service_scope(&state, &auth, &unit, "read").await?;
     let lines = query.remove("lines");
-    Ok(ws.on_upgrade(move |socket| handle_journal_socket(socket, unit, lines)))
+    let monitor = WsSessionMonitor::new(&state, headers);
+    Ok(ws.on_upgrade(move |socket| handle_journal_socket(socket, unit, lines, monitor)))
 }
 
 fn journal_frame(mut line: String) -> Message {
@@ -2284,7 +2357,12 @@ fn journal_frame(mut line: String) -> Message {
     Message::Text(json!({"line": line}).to_string().into())
 }
 
-async fn handle_journal_socket(mut socket: WebSocket, unit: String, lines: Option<String>) {
+async fn handle_journal_socket(
+    mut socket: WebSocket,
+    unit: String,
+    lines: Option<String>,
+    mut monitor: WsSessionMonitor,
+) {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let Some(mut command) = crate::ops::journal_follow_command(&unit, lines.as_deref()) else {
@@ -2333,6 +2411,9 @@ async fn handle_journal_socket(mut socket: WebSocket, unit: String, lines: Optio
     tokio::select! {
         _ = forward => {}
         _ = disconnected => {}
+        invalidated = monitor.wait_invalidated() => {
+            if invalidated {}
+        }
     }
     let _ = child.start_kill();
     if let Err(error) = child.wait().await {
@@ -3378,7 +3459,9 @@ pub async fn ws_terminal_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, AppError> {
-    authenticate_ws(&state, &query, headers, "terminal.execute").await?;
+    let headers = ws_auth_headers(&query, headers);
+    let auth = authenticate_ws(&state, &query, headers.clone(), "terminal.execute").await?;
+    crate::resource_scope::guard_request(&state, &auth, "/ws/terminal", &Method::GET).await?;
 
     let session_id = query
         .get("id")
@@ -3399,14 +3482,16 @@ pub async fn ws_terminal_handler(
         manager: state.terminal.clone(),
         session_id,
     };
+    let monitor = WsSessionMonitor::new(&state, headers);
 
-    Ok(ws.on_upgrade(move |socket| handle_terminal_socket(socket, session, guard)))
+    Ok(ws.on_upgrade(move |socket| handle_terminal_socket(socket, session, guard, monitor)))
 }
 
 async fn handle_terminal_socket(
     mut socket: WebSocket,
     session: Arc<crate::terminal::TerminalSession>,
     _guard: TerminalWsGuard,
+    mut monitor: WsSessionMonitor,
 ) {
     use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
@@ -3477,6 +3562,11 @@ async fn handle_terminal_socket(
                     break;
                 }
                 if changed.is_err() {
+                    break;
+                }
+            }
+            invalidated = monitor.wait_invalidated() => {
+                if invalidated {
                     break;
                 }
             }
@@ -3636,6 +3726,28 @@ mod maintenance_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_epoch_bump_is_observed() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (tx, mut rx) = watch::channel(0u64);
+            let mut observer = rx.clone();
+            let seen = tokio::spawn(async move {
+                observer.changed().await.unwrap();
+                *observer.borrow_and_update()
+            });
+            assert_eq!(*rx.borrow_and_update(), 0);
+            bump_session_epoch_tx(&tx);
+            assert_eq!(seen.await.unwrap(), 1);
+            assert!(rx.has_changed().unwrap());
+            assert_eq!(*rx.borrow_and_update(), 1);
+            assert!(!rx.has_changed().unwrap());
+        });
+    }
 
     #[test]
     fn journal_frames_strip_cr_and_truncate_on_utf8_boundaries() {

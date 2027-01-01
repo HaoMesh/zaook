@@ -3,11 +3,7 @@ use super::*;
 use crate::secret::SecretStore;
 
 fn key_error() -> AppError {
-    AppError::api(
-        StatusCode::CONFLICT,
-        "backup_master_key",
-        "主密钥缺失、无效或与备份不匹配。请安全地从源机器单独迁移数据目录中的 master.key（0600），或设置相同的 ZAOOK_MASTER_KEY，再重试。",
-    )
+    crate::secret::key_mismatch()
 }
 
 // Match SecretStore::open's precedence and hash the decoded key (not the spelling
@@ -36,79 +32,18 @@ pub(super) fn current(db: &Path) -> Result<Option<(String, SecretStore)>, AppErr
     Ok(Some((hex::encode(Sha256::digest(key)), store)))
 }
 
-// Older snapshots have no fingerprint. Check actual encrypted values, including
-// settings stored as JSON. A pre-initialization DB with no secrets needs no key.
-fn check_secrets(snapshot: &Path, store: Option<&SecretStore>) -> Result<(), AppError> {
-    let db = open_source(snapshot)?;
-    for (table, column, sql) in [
-        ("users", "totp_secret", "SELECT totp_secret FROM users"),
-        (
-            "connections",
-            "token_enc",
-            "SELECT token_enc FROM connections WHERE token_enc <> ''",
-        ),
-        (
-            "hub_channels",
-            "config_enc",
-            "SELECT config_enc FROM hub_channels",
-        ),
-        (
-            "database_instances",
-            "password",
-            "SELECT password FROM database_instances",
-        ),
-        (
-            "mail_accounts",
-            "password_enc",
-            "SELECT password_enc FROM mail_accounts",
-        ),
-        (
-            "ssl_acme_accounts",
-            "key_pem",
-            "SELECT key_pem FROM ssl_acme_accounts",
-        ),
-        (
-            "ssl_dns_accounts",
-            "credentials",
-            "SELECT credentials FROM ssl_dns_accounts",
-        ),
-        (
-            "notify_channels",
-            "config_json",
-            "SELECT j.atom FROM notify_channels, json_tree(config_json) j WHERE j.key IN ('pass','url') AND j.type='text'",
-        ),
-        (
-            "settings",
-            "value",
-            "SELECT j.atom FROM settings s, json_tree(s.value) j WHERE s.key IN ('alerts.notify','security.ext_auth') AND j.key IN ('url','token','client_secret_enc','bind_password_enc') AND j.type='text'",
-        ),
-    ] {
-        let present: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
-            [table, column],
-            |row| row.get(0),
-        )?;
-        if !present {
-            continue;
-        }
-        let mut stmt = db.prepare(sql)?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let value = row.get_ref(0)?.as_str().map_err(|_| key_error())?;
-            if value.starts_with("v1:") {
-                store
-                    .ok_or_else(key_error)?
-                    .decrypt(value)
-                    .map_err(|_| key_error())?;
-            }
-        }
-    }
-    Ok(())
+// Shared verifier lives in `secret` so the binary startup path can reach it
+// without duplicating the ciphertext audit.
+pub(crate) fn verify_existing_secrets(
+    snapshot: &Path,
+    store: Option<&SecretStore>,
+) -> Result<(), AppError> {
+    crate::secret::verify_existing_secrets(snapshot, store)
 }
 
 pub(super) fn fingerprint(source: &Path, snapshot: &Path) -> Result<Option<String>, AppError> {
     let key = current(source)?;
-    check_secrets(snapshot, key.as_ref().map(|(_, store)| store))?;
+    verify_existing_secrets(snapshot, key.as_ref().map(|(_, store)| store))?;
     Ok(key.map(|(digest, _)| digest))
 }
 
@@ -124,5 +59,45 @@ pub(super) fn preflight(
         }
         return Ok(());
     }
-    check_secrets(snapshot, key.as_ref().map(|(_, store)| store))
+    verify_existing_secrets(snapshot, key.as_ref().map(|(_, store)| store))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use rusqlite::Connection;
+
+    use super::verify_existing_secrets;
+    use crate::secret::SecretStore;
+
+    #[test]
+    fn verify_existing_secrets_rejects_missing_or_wrong_key() {
+        let dir = std::env::temp_dir().join(format!("zaook-keys-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let snapshot = dir.join("snapshot.db");
+        let store = SecretStore::from_hex(&"07".repeat(32)).unwrap();
+        let cipher = store.encrypt("private").unwrap();
+        {
+            let conn = Connection::open(&snapshot).unwrap();
+            conn.execute_batch("CREATE TABLE users (totp_secret TEXT NOT NULL)")
+                .unwrap();
+            conn.execute("INSERT INTO users VALUES (?1)", [cipher])
+                .unwrap();
+        }
+        assert_eq!(
+            verify_existing_secrets(&snapshot, None).unwrap_err().code(),
+            "backup_master_key"
+        );
+        let wrong = SecretStore::from_hex(&"09".repeat(32)).unwrap();
+        assert_eq!(
+            verify_existing_secrets(&snapshot, Some(&wrong))
+                .unwrap_err()
+                .code(),
+            "backup_master_key"
+        );
+        verify_existing_secrets(&snapshot, Some(&store)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

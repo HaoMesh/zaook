@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
 };
 
@@ -33,6 +33,7 @@ use zaook_server::{
     db::Db,
     error::AppError,
     metrics,
+    secret::{SecretStore, verify_existing_secrets},
 };
 
 rust_i18n::i18n!("locales", fallback = "zh-CN");
@@ -225,6 +226,20 @@ async fn reset_password_command(db: &Db, username: &str, password: &str) -> Resu
     Ok(())
 }
 
+/// 校验已有数据库密文与当前主密钥的一致性：已有 `v1:` 密文但主密钥缺失或不匹配时
+/// 中止启动，绝不生成新密钥；只有无密文的首次空库允许初始化主密钥。
+fn ensure_startup_secrets(db_path: &Path) -> Result<(), AppError> {
+    let data_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    match SecretStore::open_existing(data_dir) {
+        Ok(store) => verify_existing_secrets(db_path, Some(&store)),
+        Err(err) => {
+            verify_existing_secrets(db_path, None)?;
+            SecretStore::open(data_dir).map_err(|_| err)?;
+            Ok(())
+        }
+    }
+}
+
 async fn run(cli: Cli) -> Result<(), AppError> {
     let mut resolved = match &cli.command {
         Some(Commands::Restore { yes: false, .. }) => {
@@ -343,20 +358,23 @@ async fn run(cli: Cli) -> Result<(), AppError> {
         }
         Some(Commands::Check) => return backup::check(&resolved).await,
         Some(Commands::ResetAccess) => {
-            let db = Db::open_async(cfg.storage.db_path.clone()).await?;
+            let db = Db::open_existing_async(cfg.storage.db_path.clone()).await?;
+            ensure_startup_secrets(&cfg.storage.db_path)?;
             zaook_server::panel_access::reset(&db).await?;
             println!("已清除安全入口和 IP 白名单，请重启面板服务");
             return Ok(());
         }
         Some(Commands::ResetPassword { username, password }) => {
-            let db = Db::open_async(cfg.storage.db_path.clone()).await?;
+            let db = Db::open_existing_async(cfg.storage.db_path.clone()).await?;
+            ensure_startup_secrets(&cfg.storage.db_path)?;
             return reset_password_command(&db, &username, &password).await;
         }
         None => {}
     }
 
     let cfg = resolved.config;
-    let db = Db::open_async(cfg.storage.db_path.clone()).await?;
+    let db = Db::open_existing_async(cfg.storage.db_path.clone()).await?;
+    ensure_startup_secrets(&cfg.storage.db_path)?;
     let _log_guard = init_logging(&cfg.logging)?;
 
     info!(
@@ -596,6 +614,47 @@ fn asset_response(path: &str, body: Vec<u8>, if_none_match: Option<&str>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_secret_check_aborts_on_ciphertext_and_initializes_empty_db() {
+        use std::fs;
+
+        let dir =
+            std::env::temp_dir().join(format!("zaook-startup-secrets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let prior = std::env::var_os("ZAOOK_MASTER_KEY");
+        unsafe { std::env::remove_var("ZAOOK_MASTER_KEY") };
+
+        let db_path = dir.join("zaook.db");
+        let db = Db::open_existing(&db_path).unwrap();
+        let cipher = SecretStore::from_hex(&"07".repeat(32))
+            .unwrap()
+            .encrypt("private")
+            .unwrap();
+        db.set_setting(
+            "security.ext_auth",
+            &json!({ "oidc": { "client_secret_enc": cipher } }).to_string(),
+        )
+        .await
+        .unwrap();
+        drop(db);
+
+        assert!(ensure_startup_secrets(&db_path).is_err());
+        assert!(
+            !dir.join("master.key").exists(),
+            "已有密文不得静默生成主密钥"
+        );
+
+        let fresh = dir.join("fresh/zaook.db");
+        let _ = Db::open_existing(&fresh).unwrap();
+        ensure_startup_secrets(&fresh).unwrap();
+        assert!(fresh.parent().unwrap().join("master.key").exists());
+
+        if let Some(value) = prior {
+            unsafe { std::env::set_var("ZAOOK_MASTER_KEY", value) };
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn html_and_assets_keep_distinct_security_and_cache_policies() {

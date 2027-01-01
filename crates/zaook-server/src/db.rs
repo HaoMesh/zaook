@@ -724,6 +724,21 @@ impl Db {
         Self::open_unchecked(path)
     }
 
+    /// Opens an existing database without ever archiving or rebuilding it.
+    /// An incompatible on-disk schema must be reset explicitly with `db reset --yes`.
+    pub fn open_existing(path: &Path) -> Result<Self, AppError> {
+        if path != Path::new(":memory:") {
+            ensure_dir(parent_dir(path), 0o750)?;
+            if schema_incompatible(path)? {
+                return Err(AppError::Validation(format!(
+                    "数据库结构与当前快照不兼容，原库已保留（未归档或重建）：{}；请先备份并显式执行 `zaook-server db reset --yes` 重置数据库",
+                    path.display()
+                )));
+            }
+        }
+        Self::open_unchecked(path)
+    }
+
     fn open_unchecked(path: &Path) -> Result<Self, AppError> {
         let is_memory = path == Path::new(":memory:");
         let lock = if is_memory {
@@ -786,6 +801,12 @@ impl Db {
 
     pub async fn open_async(path: PathBuf) -> Result<Self, AppError> {
         tokio::task::spawn_blocking(move || Self::open(&path))
+            .await
+            .map_err(|e| AppError::Internal(format!("db open task failed: {e}")))?
+    }
+
+    pub async fn open_existing_async(path: PathBuf) -> Result<Self, AppError> {
+        tokio::task::spawn_blocking(move || Self::open_existing(&path))
             .await
             .map_err(|e| AppError::Internal(format!("db open task failed: {e}")))?
     }
@@ -2935,6 +2956,42 @@ mod tests {
             assert!(report.size > 0);
             let _ = fs::remove_dir_all(path.parent().unwrap());
         });
+    }
+
+    #[test]
+    fn open_existing_rejects_incompatible_schema_without_archiving() {
+        let path = temp_db("open-existing");
+        ensure_dir(parent_dir(&path), 0o750).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE old_only (id INTEGER); PRAGMA user_version = 1;")
+                .unwrap();
+        }
+        let before = fs::read(&path).unwrap();
+        let err = match Db::open_existing(&path) {
+            Ok(_) => panic!("不兼容数据库不应被静默重建"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("原库已保留"), "{text}");
+        assert!(text.contains("zaook-server db reset --yes"), "{text}");
+        assert_eq!(fs::read(&path).unwrap(), before, "原库文件内容不得改变");
+        let entries: Vec<_> = fs::read_dir(parent_dir(&path))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "不得生成归档文件");
+        let _ = fs::remove_dir_all(parent_dir(&path));
+    }
+
+    #[test]
+    fn open_existing_initializes_fresh_database() {
+        let path = temp_db("open-existing-fresh");
+        let db = Db::open_existing(&path).unwrap();
+        assert_eq!(schema_version(&db), SCHEMA_EPOCH);
+        drop(db);
+        let _ = fs::remove_dir_all(parent_dir(&path));
     }
 
     #[test]

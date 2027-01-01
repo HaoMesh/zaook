@@ -6,6 +6,7 @@ UNIT_FILE="/etc/systemd/system/zaook.service"
 CONFIG_FILE="/etc/zaook/config.toml"
 DATA_DIR="/var/lib/zaook"
 BACKUP_BASE="/var/lib/zaook/backups"
+INSTALL_ENV_FILE="/etc/zaook/install.env"
 
 WAS_ACTIVE=0
 UNIT_BACKUP=""
@@ -22,6 +23,61 @@ warn() {
 die() {
   printf '[zaook-upgrade] 错误：%s\n' "$*" >&2
   exit 1
+}
+
+load_install_env() {
+  local p
+  [[ -r "$INSTALL_ENV_FILE" ]] || return 0
+  # shellcheck disable=SC1090
+  if ! source "$INSTALL_ENV_FILE"; then
+    warn "读取安装信息失败：${INSTALL_ENV_FILE}，回退默认路径"
+    return 0
+  fi
+  for p in "${ZAOOK_BIN_PATH:-}" "${ZAOOK_UNIT_FILE:-}" "${ZAOOK_CONFIG_FILE:-}"; do
+    if [[ -n "$p" && "$p" != /* ]]; then
+      warn "安装信息中的路径不是绝对路径：${p}，忽略并回退默认路径"
+      return 0
+    fi
+  done
+  [[ -n "${ZAOOK_BIN_PATH:-}" ]] && BIN_PATH="$ZAOOK_BIN_PATH"
+  [[ -n "${ZAOOK_UNIT_FILE:-}" ]] && UNIT_FILE="$ZAOOK_UNIT_FILE"
+  [[ -n "${ZAOOK_CONFIG_FILE:-}" ]] && CONFIG_FILE="$ZAOOK_CONFIG_FILE"
+  log "已从 ${INSTALL_ENV_FILE} 读取安装路径：BIN_PATH=${BIN_PATH}、UNIT_FILE=${UNIT_FILE}、CONFIG_FILE=${CONFIG_FILE}"
+}
+
+normalize_version() {
+  local ver
+  ver="$(printf '%s\n' "$1" | sed -E 's/^zaook-server[[:space:]]+//; s/[[:space:]]+$//')"
+  ver="${ver#v}"
+  printf '%s\n' "$ver"
+}
+
+health_json_ok() {
+  local json="$1" expected="$2"
+  [[ -n "$json" && -n "$expected" ]] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.argv[1]).get("data")
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+sys.exit(0 if (data.get("status") == "ok" and data.get("database") == "ok"
+               and data.get("version") == sys.argv[2]) else 1)
+' "$json" "$expected" 2>/dev/null
+    return
+  fi
+  if command -v jq >/dev/null 2>&1; then
+    jq -e --arg v "$expected" '.data as $d | ($d.status == "ok") and ($d.database == "ok") and ($d.version == $v)' >/dev/null 2>&1 <<< "$json"
+    return
+  fi
+  local status database version
+  status="$(printf '%s\n' "$json" | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+  database="$(printf '%s\n' "$json" | sed -n 's/.*"database"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+  version="$(printf '%s\n' "$json" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+  [[ "$status" == "ok" && "$database" == "ok" && "$version" == "$expected" ]]
 }
 
 usage() {
@@ -44,7 +100,7 @@ systemd_available() {
 }
 
 get_port() {
-  local cfg="/etc/zaook/config.toml"
+  local cfg="$CONFIG_FILE"
   local port=""
 
   if [[ -n "${ZAOOK_PORT:-}" ]]; then
@@ -188,6 +244,8 @@ fi
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   die "需要 root 权限运行，请使用 sudo 或 root 用户执行"
 fi
+
+load_install_env
 
 if ! systemd_available; then
   die "未检测到可用的 systemd（容器或未启用 systemd 的环境）。请先手动停止 zaook 服务，再手工替换二进制。"
@@ -423,12 +481,22 @@ if ! systemctl start zaook.service; then
 fi
 
 PORT="$(get_port)"
-log "准备轮询健康检查：http://127.0.0.1:${PORT}/api/v1/health（最多 20 秒）"
+EXPECTED_HEALTH_VERSION="$(normalize_version "${NEW_BIN_VERSION:-}")"
+if [[ -z "$EXPECTED_HEALTH_VERSION" ]]; then
+  rollback_and_exit "无法从新二进制版本解析期望版本号：${NEW_BIN_VERSION:-未知}"
+fi
+log "准备轮询健康检查：http://127.0.0.1:${PORT}/api/v1/health（最多 20 秒，要求 status=ok、database=ok、version=${EXPECTED_HEALTH_VERSION}）"
 HEALTH_OK=0
+HEALTH_JSON=""
+HEALTH_VERSION=""
 for ((i=1; i<=20; i++)); do
-  if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/v1/health" >/dev/null 2>&1; then
-    HEALTH_OK=1
-    break
+  if HEALTH_JSON="$(curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/v1/health" 2>/dev/null)"; then
+    if health_json_ok "$HEALTH_JSON" "$EXPECTED_HEALTH_VERSION"; then
+      HEALTH_OK=1
+      HEALTH_VERSION="$EXPECTED_HEALTH_VERSION"
+      break
+    fi
+    log "健康检查响应尚未满足期望（第 ${i}/20 次），继续等待..."
   fi
   if (( i < 20 )); then
     sleep 1
@@ -436,12 +504,10 @@ for ((i=1; i<=20; i++)); do
 done
 
 if [[ $HEALTH_OK -ne 1 ]]; then
-  rollback_and_exit "升级后 20 秒内健康检查未通过"
+  warn "最后一次健康检查响应：${HEALTH_JSON:-无响应}"
+  rollback_and_exit "升级后 20 秒内健康检查未通过（要求 data.status=ok、data.database=ok、data.version=${EXPECTED_HEALTH_VERSION}）"
 fi
 log "健康检查通过"
-
-HEALTH_JSON="$(curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/v1/health" 2>/dev/null || true)"
-HEALTH_VERSION="$(printf '%s\n' "$HEALTH_JSON" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
 
 echo "[zaook-upgrade] 升级完成"
 echo "  旧版本：${OLD_VERSION:-未知}"

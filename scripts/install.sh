@@ -23,6 +23,26 @@ die() {
   exit 1
 }
 
+write_install_env() {
+  local env_file="${CONFIG_DIR}/install.env"
+  local tmp_file
+  tmp_file="$(mktemp "${CONFIG_DIR}/.install.env.XXXXXX")" || die "创建安装信息临时文件失败"
+  if ! {
+    printf 'ZAOOK_PREFIX=%q\n' "$PREFIX"
+    printf 'ZAOOK_BIN_PATH=%q\n' "$BIN_PATH"
+    printf 'ZAOOK_CONFIG_FILE=%q\n' "$CONFIG_FILE"
+    printf 'ZAOOK_UNIT_FILE=%q\n' "$UNIT_FILE"
+  } > "$tmp_file"; then
+    rm -f -- "$tmp_file"
+    die "写入安装信息失败：${env_file}"
+  fi
+  if ! mv -f -- "$tmp_file" "$env_file"; then
+    rm -f -- "$tmp_file"
+    die "保存安装信息失败：${env_file}"
+  fi
+  log "已写入安装信息：$env_file"
+}
+
 usage() {
   cat <<'EOF'
 用法: scripts/install.sh [选项]
@@ -42,7 +62,7 @@ systemd_available() {
 }
 
 get_port() {
-  local cfg="/etc/zaook/config.toml"
+  local cfg="$CONFIG_FILE"
   local port=""
 
   if [[ -n "${ZAOOK_PORT:-}" ]]; then
@@ -427,6 +447,8 @@ if [[ $SYSTEMD_AVAILABLE -eq 1 && $NO_START -eq 0 ]]; then
   HEALTH_JSON="$(curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/v1/health" 2>/dev/null || true)"
   HEALTH_VERSION="$(printf '%s\n' "$HEALTH_JSON" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
 fi
+
+write_install_env
 
 DISPLAY_VERSION="${HEALTH_VERSION:-${BIN_VERSION:-未知}}"
 IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
