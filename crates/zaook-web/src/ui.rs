@@ -117,6 +117,24 @@ pub fn status_badge(
         )
 }
 
+/// Identity avatar: native fallback initials from `name`, toned by `tone`.
+pub fn identity_avatar(name: impl Into<SharedString> + 'static, tone: Tone) -> View {
+    let name: SharedString = name.into();
+    view().flex_none().child(
+        nsh_base::avatar()
+            .name(name)
+            .size(px(26.0))
+            .rounded(px(999.0))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .bg(move || tone_fg(tone).opacity(0.14))
+            .text_color(move || tone_fg(tone))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM),
+    )
+}
+
 /// Primary action button.
 #[allow(dead_code)]
 pub fn button_primary(label: String, on_press: impl Fn() + 'static) -> impl IntoElement {
@@ -546,7 +564,9 @@ pub fn filter_chip(
     active: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    button()
+    nsh_base::toggle()
+        .pressed(active)
+        .on_change(move |_: &bool| on_press())
         .h(px(26.0))
         .px(px(10.0))
         .flex_row()
@@ -569,7 +589,6 @@ pub fn filter_chip(
             }
         })
         .hover(|s| s.opacity(0.9))
-        .on_press(on_press)
         .child(
             text(label)
                 .text_size(px(11.5))
@@ -605,7 +624,8 @@ pub fn icon_button_core(
         .flex_row()
         .items_center()
         .justify_center()
-        .opacity(move || if disabled() { 0.35_f32 } else { 1.0_f32 })
+        .disabled(disabled)
+        .disabled_style(|s| s.opacity(0.35))
         .bg(move || {
             if active() {
                 theme().primary.opacity(0.14)
@@ -665,7 +685,8 @@ pub fn label_button(
         .items_center()
         .gap(px(6.0))
         .px(px(9.0))
-        .opacity(move || if disabled() { 0.35_f32 } else { 1.0_f32 })
+        .disabled(disabled)
+        .disabled_style(|s| s.opacity(0.35))
         .bg(move || theme().background)
         .hover(|s| s.bg(move || theme().accent))
         .accessibility_label(label.clone())

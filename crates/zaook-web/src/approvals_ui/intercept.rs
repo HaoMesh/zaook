@@ -2,7 +2,10 @@
 
 use std::rc::Rc;
 
-use nsh_base::SelectItem;
+use nsh_base::{
+    SelectItem, accordion, accordion_header, accordion_item, accordion_panel, accordion_trigger,
+    theme,
+};
 use nsh_core::{prelude::*, t};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -512,7 +515,7 @@ impl State {
         }));
         let busy = move || self.saving.get();
         let clear = move |_: String| self.error.set(None);
-        let expanded = signal(false);
+        let expanded = signal(Vec::<SharedString>::new());
         let save = move || {
             if self.saving.get_untracked() {
                 return;
@@ -614,10 +617,11 @@ fn column() -> View {
 }
 
 fn prefix_help(
-    expanded: Signal<bool>,
+    expanded: Signal<Vec<SharedString>>,
     prefix: Signal<String>,
     busy: impl Fn() -> bool + Copy + 'static,
 ) -> View {
+    let open = move || expanded.with(|values| values.iter().any(|v| v == "order"));
     column()
         .child(field_group(
             t!("intercept.prefix_label"),
@@ -628,27 +632,44 @@ fn prefix_help(
             .h(px(76.0)),
             Some(t!("intercept.prefix_hint")),
         ))
-        .child(action_group().child(button_secondary_state(
-            move || {
-                if expanded.get() {
-                    t!("intercept.hide_order")
-                } else {
-                    t!("intercept.show_order")
-                }
-            },
-            busy,
-            move || expanded.set(!expanded.get_untracked()),
-        )))
-        .child(when(
-            move || expanded.get(),
-            || {
-                column().children(
-                    WRITE_TOOL_PARAMS
-                        .iter()
-                        .map(|(id, params)| muted_text(format!("{id} · {}", params.join(" → ")))),
-                )
-            },
-        ))
+        .child(
+            accordion()
+                .value(expanded)
+                .disabled(busy)
+                .on_change(move |next: &Vec<SharedString>| expanded.set(next.clone()))
+                .child(
+                    accordion_item()
+                        .value("order")
+                        .child(
+                            accordion_header().child(
+                                accordion_trigger()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(theme().border)
+                                    .bg(theme().background)
+                                    .hover(|s| s.opacity(0.9))
+                                    .child(text(move || {
+                                        if open() {
+                                            t!("intercept.hide_order")
+                                        } else {
+                                            t!("intercept.show_order")
+                                        }
+                                    })),
+                            ),
+                        )
+                        .child(accordion_panel().reveal(true).child(column().children(
+                            WRITE_TOOL_PARAMS.iter().map(|(id, params)| {
+                                muted_text(format!("{id} · {}", params.join(" → ")))
+                            }),
+                        ))),
+                ),
+        )
 }
 
 fn toggle_label(enabled: bool) -> String {
@@ -814,7 +835,7 @@ mod tests {
     #[component]
     fn PrefixHelpSurface() -> impl IntoElement {
         let kind = signal("argv_prefix".to_string());
-        let expanded = signal(false);
+        let expanded = signal(Vec::<SharedString>::new());
         let prefix = signal(String::new());
         view()
             .child(dynamic(move || {
@@ -844,6 +865,7 @@ mod tests {
         core.set_environment(Environment {
             os: Os::Web,
             window: size,
+            reduce_motion: true,
             ..Default::default()
         });
         core.mount_root(&Root::new::<PrefixHelpSurface>(|| ()));

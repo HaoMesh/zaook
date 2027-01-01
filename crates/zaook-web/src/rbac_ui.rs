@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use nsh_base::{
-    SelectItem, alert_dialog, checkbox, pagination, tab, table, table_body, table_cell, table_head,
-    table_header, table_row, tabs, theme,
+    SelectItem, alert_dialog, avatar, avatar_group, checkbox, pagination, table, table_body,
+    table_cell, table_head, table_header, table_row, theme, toggle, toggle_group,
 };
 use nsh_core::prelude::*;
 use serde::Deserialize;
@@ -715,6 +715,19 @@ fn role_row(
                 .flex_wrap()
                 .gap(px(8.0))
                 .child(
+                    avatar()
+                        .size(px(22.0))
+                        .rounded(px(6.0))
+                        .overflow_hidden()
+                        .name(name.clone())
+                        .accessibility_label("")
+                        .fallback_class("flex items-center justify-center text-[10px] font-medium")
+                        .fallback_style(|s| {
+                            s.bg(move || theme().primary.opacity(0.12))
+                                .text_color(move || theme().primary)
+                        }),
+                )
+                .child(
                     text(SharedString::from(name))
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
@@ -958,6 +971,37 @@ pub fn roles_card(state: &RolesCardState) -> View {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
+                .child(
+                    avatar_group()
+                        .limit(3)
+                        .accessibility_label(nsh_core::t!("rbac.roles_title"))
+                        .children(list.clone().into_iter().map(|role| {
+                            avatar()
+                                .size(px(22.0))
+                                .rounded(px(6.0))
+                                .overflow_hidden()
+                                .name(role.name)
+                                .accessibility_label("")
+                                .fallback_class(
+                                    "flex items-center justify-center text-[10px] font-medium",
+                                )
+                                .fallback_style(|s| {
+                                    s.bg(move || theme().primary.opacity(0.12))
+                                        .text_color(move || theme().primary)
+                                })
+                        }))
+                        .overflow_class(
+                            "flex items-center justify-center size-[22px] rounded-[6px] text-[10px] font-medium",
+                        )
+                        .overflow_style(|s| {
+                            s.bg(move || theme().muted.opacity(0.45))
+                                .text_color(move || theme().muted_foreground)
+                        })
+                        .overflow(text(format!("+{}", total.saturating_sub(3))))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0)),
+                )
                 .child(status_badge(
                     nsh_core::t!("platform2_ui.rbac_roles_total", count = total),
                     || Tone::Info,
@@ -1490,15 +1534,15 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
 // Login logs
 // ---------------------------------------------------------------------------
 
-/// 过滤页签：与页面其余原生 `tabs()` 一致，选中态用主题主色。
+/// 过滤项：原生 `toggle()`，选中态用主题主色。
 fn filter_tab(
     label: String,
     selected: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
-) -> nsh_base::TabElement {
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
+) -> nsh_base::ToggleElement {
+    toggle()
+        .pressed(selected)
+        .on_change(move |_: &bool| on_press())
         .h(px(26.0))
         .px(px(10.0))
         .flex_row()
@@ -1567,6 +1611,22 @@ fn login_log_row(item: LoginLogItem) -> impl IntoElement {
             table_cell()
                 .w(px(100.0))
                 .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    avatar()
+                        .size(px(22.0))
+                        .rounded(px(11.0))
+                        .overflow_hidden()
+                        .name(username.clone())
+                        .accessibility_label("")
+                        .fallback_class("flex items-center justify-center text-[10px] font-medium")
+                        .fallback_style(|s| {
+                            s.bg(move || theme().muted.opacity(0.45))
+                                .text_color(move || theme().foreground)
+                        }),
+                )
                 .child(td(SharedString::from(username))),
         )
         .child(table_cell().w(px(146.0)).flex_none().child(copyable_value(
@@ -1628,8 +1688,8 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
         total.get().div_ceil(size).max(1)
     };
 
-    let mut result_tabs = tabs()
-        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+    let mut result_tabs = toggle_group()
+        .axis(Some(nsh_core::geometry::Axis::Horizontal))
         .flex_row()
         .items_center()
         .flex_wrap()
@@ -1651,8 +1711,8 @@ pub fn login_logs_card(state: &LoginLogsCardState) -> View {
         ));
     }
 
-    let mut range_tabs = tabs()
-        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+    let mut range_tabs = toggle_group()
+        .axis(Some(nsh_core::geometry::Axis::Horizontal))
         .flex_row()
         .items_center()
         .flex_wrap()

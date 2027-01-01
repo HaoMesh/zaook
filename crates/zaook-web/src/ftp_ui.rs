@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use nsh_base::theme;
+use nsh_base::{alert_dialog, theme};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -238,7 +238,6 @@ enum ActionTarget {
 #[derive(Clone, PartialEq)]
 enum Dialog {
     Editor(AccountEditor),
-    Confirm(ActionTarget),
     InstallPlan(AppPlanView),
 }
 
@@ -252,11 +251,14 @@ struct FtpState {
     notice: Message,
     dialog: Signal<Option<Dialog>>,
     dialog_error: Message,
+    owner: Owner,
+    confirm: Signal<Option<DialogCloser>>,
+    confirm_seq: Signal<u64>,
 }
 
 impl FtpState {
     fn new() -> Self {
-        Self {
+        let state = Self {
             accounts: signal(Vec::new()),
             status: signal(None),
             loading: signal(false),
@@ -265,6 +267,20 @@ impl FtpState {
             notice: signal(None),
             dialog: signal(None),
             dialog_error: signal(None),
+            owner: Owner::current(),
+            confirm: signal_with(None, SignalEquals::Never),
+            confirm_seq: signal(0),
+        };
+        // 离开页面时收起原生确认框，之后到达的答复不再生效。
+        state.owner.run(|| cleanup(move || state.drop_confirm()));
+        state
+    }
+
+    fn drop_confirm(self) {
+        if let Some(closer) = self.confirm.get_untracked() {
+            self.confirm.set(None);
+            self.confirm_seq.set(self.confirm_seq.get_untracked() + 1);
+            closer.close();
         }
     }
 
@@ -349,10 +365,57 @@ impl FtpState {
         });
     }
 
+    /// 启停与删除确认：原生 alert_dialog 承接确认，只有明确选择确认才发请求。
     fn ask_action(self, target: ActionTarget) {
+        if self.busy.get_untracked() || read_only() {
+            return;
+        }
         self.notice.set(None);
         self.dialog_error.set(None);
-        self.dialog.set(Some(Dialog::Confirm(target)));
+        self.error.set(None);
+        let (title, desc, destructive) = match &target {
+            ActionTarget::Delete(_, name) => (
+                nsh_core::t!("ftp.delete_title"),
+                nsh_core::t!("ftp.delete_desc", name = name.clone()),
+                true,
+            ),
+            ActionTarget::Enable(_, name) => (
+                nsh_core::t!("ftp.enable_title"),
+                nsh_core::t!("ftp.enable_desc", name = name.clone()),
+                false,
+            ),
+            ActionTarget::Disable(_, name) => (
+                nsh_core::t!("ftp.disable_title"),
+                nsh_core::t!("ftp.disable_desc", name = name.clone()),
+                true,
+            ),
+        };
+        let options = alert_dialog()
+            .title(title.clone())
+            .description(desc)
+            .cancel("cancel", nsh_core::t!("common.cancel"));
+        let options = if destructive {
+            options.destructive("confirm", title)
+        } else {
+            options.action("confirm", title)
+        };
+        let shown = options.close_on_escape(true).show();
+        let Some(closer) = shown.closer() else {
+            return;
+        };
+        let seq = self.confirm_seq.get_untracked() + 1;
+        self.confirm_seq.set(seq);
+        self.confirm.set(Some(closer));
+        spawn(async move {
+            let reply = shown.await;
+            if self.confirm_seq.get_untracked() != seq {
+                return;
+            }
+            self.confirm.set(None);
+            if reply.is_ok_and(|answer| answer.action.as_deref() == Some("confirm")) {
+                self.confirm_action(target);
+            }
+        });
     }
 
     fn confirm_action(self, target: ActionTarget) {
@@ -360,7 +423,7 @@ impl FtpState {
             return;
         }
         self.busy.set(true);
-        self.dialog_error.set(None);
+        self.error.set(None);
         spawn(async move {
             let result = match &target {
                 ActionTarget::Delete(id, _) => {
@@ -390,7 +453,7 @@ impl FtpState {
                     })));
                     self.load();
                 }
-                Err(e) => self.dialog_error.set(Some(e.into())),
+                Err(e) => self.error.set(Some(e.into())),
             }
         });
     }
@@ -458,7 +521,6 @@ fn page_view(state: FtpState) -> View {
         .child(dynamic(move || {
             state.dialog.get().map(|dialog| match dialog {
                 Dialog::Editor(ed) => editor_modal(state, ed).into_element(),
-                Dialog::Confirm(target) => confirm_modal(state, target).into_element(),
                 Dialog::InstallPlan(plan) => install_plan_modal(state, plan).into_element(),
             })
         }))
@@ -975,77 +1037,6 @@ fn editor_modal(state: FtpState, ed: AccountEditor) -> impl IntoElement {
         ));
     modal_frame(
         ModalFrame::new(title, 620.0, on_close, body)
-            .badge(badge_label, badge_tone)
-            .footer(footer),
-    )
-}
-
-fn confirm_modal(state: FtpState, target: ActionTarget) -> impl IntoElement {
-    let (title, desc) = match &target {
-        ActionTarget::Delete(_, name) => (
-            nsh_core::t!("ftp.delete_title"),
-            nsh_core::t!("ftp.delete_desc", name = name.clone()),
-        ),
-        ActionTarget::Enable(_, name) => (
-            nsh_core::t!("ftp.enable_title"),
-            nsh_core::t!("ftp.enable_desc", name = name.clone()),
-        ),
-        ActionTarget::Disable(_, name) => (
-            nsh_core::t!("ftp.disable_title"),
-            nsh_core::t!("ftp.disable_desc", name = name.clone()),
-        ),
-    };
-    let on_close: Rc<dyn Fn()> = Rc::new(move || {
-        if !state.busy.get_untracked() {
-            state.dialog.set(None);
-        }
-    });
-    let cancel = on_close.clone();
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(SECTION_GAP))
-        .child(
-            text(SharedString::from(desc))
-                .text_size(px(13.0))
-                .text_color(move || theme().foreground),
-        )
-        .child(dynamic(move || state.dialog_error.get().map(error_state)));
-    let deleting = matches!(&target, ActionTarget::Delete(..));
-    let dangerous = !matches!(&target, ActionTarget::Enable(..));
-    let (badge_label, badge_tone) = match &target {
-        ActionTarget::Delete(..) => (nsh_core::t!("dlginfra_badge_delete"), Tone::Danger),
-        ActionTarget::Enable(..) => (nsh_core::t!("dlginfra_badge_restore"), Tone::Success),
-        ActionTarget::Disable(..) => (nsh_core::t!("dlginfra_badge_warning"), Tone::Warning),
-    };
-    let mut footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || state.busy.get(),
-            move || cancel(),
-        ));
-    let ready_label = title.clone();
-    let label = move || {
-        if !state.busy.get() {
-            ready_label.clone()
-        } else if deleting {
-            nsh_core::t!("infra4_deleting")
-        } else {
-            nsh_core::t!("infra4_submitting")
-        }
-    };
-    let disabled = move || state.busy.get() || read_only();
-    let press = move || state.confirm_action(target.clone());
-    footer = if dangerous {
-        footer.child(danger_confirm(label, disabled, press))
-    } else {
-        footer.child(button_primary_state(label, disabled, press))
-    };
-    modal_frame(
-        ModalFrame::new(title, 440.0, on_close, body)
             .badge(badge_label, badge_tone)
             .footer(footer),
     )

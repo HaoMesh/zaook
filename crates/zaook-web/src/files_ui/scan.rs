@@ -1,7 +1,7 @@
 use super::*;
 use std::{collections::BTreeMap, rc::Rc, time::Duration};
 
-use nsh_base::{SliderValue, progress, slider, tab, tabs};
+use nsh_base::{SliderValue, menu, menu_item, progress, slider, tab, tabs};
 use nsh_core::{LiveRegion, geometry::Axis};
 
 const SCAN_ROOT_KEY: &str = "zaook.files.scan_root";
@@ -1048,8 +1048,6 @@ fn breadcrumb_segment_button(
 }
 
 fn breadcrumb_bar(s: Scan, report: &Report) -> View {
-    let more_open = signal(false);
-    let more_ref = element_ref();
     let root = report.root.clone();
     let focus_path = s.focus_path.get();
     let segments = breadcrumb_segments(&root, &focus_path);
@@ -1070,70 +1068,47 @@ fn breadcrumb_bar(s: Scan, report: &Report) -> View {
 
     if has_hidden {
         let more_label = nsh_core::t!("files_ui.treemap_more");
-        bar = bar
-            .child(hint("›"))
-            .child(
-                button()
-                    .h(px(24.0))
-                    .px(px(6.0))
-                    .flex_row()
-                    .items_center()
-                    .rounded(px(6.0))
-                    .hover(|st| st.bg(move || theme().accent))
-                    .accessibility_label(more_label)
-                    .element_ref(&more_ref)
-                    .on_press(move || more_open.set(!more_open.get_untracked()))
-                    .child(
-                        text("…")
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                    ),
-            )
-            .child(when(more_open, move || {
-                let items = hidden_items.clone();
-                overlay()
-                    .anchor(&more_ref)
-                    .placement(Placement::Bottom)
-                    .align(Align::Start)
-                    .margin(Points(4.0))
-                    .on_press_outside(move |_: &Point<Points>| more_open.set(false))
-                    .on_cancel(move || more_open.set(false))
-                    .child(
-                        card()
-                            .min_w(px(160.0))
-                            .max_w(px(320.0))
-                            .gap(px(2.0))
-                            .px(px(6.0))
-                            .py(px(6.0))
-                            .shadow_md()
-                            .children(items.into_iter().map(|seg| {
-                                let label = seg.label;
-                                let target = seg.focus_path;
-                                let full_path = target.clone();
-                                button()
-                                    .w_full()
-                                    .h(px(28.0))
-                                    .px(px(8.0))
-                                    .flex_row()
-                                    .items_center()
-                                    .rounded(px(6.0))
-                                    .hover(|st| st.bg(move || theme().accent))
-                                    .accessibility_label(full_path)
-                                    .on_press(move || {
-                                        more_open.set(false);
-                                        s.enter_focus(target.clone());
-                                        s.canvas_ref.focus();
-                                    })
-                                    .child(
-                                        text(label)
-                                            .max_w_full()
-                                            .truncate()
-                                            .text_size(px(12.0))
-                                            .text_color(move || theme().foreground),
-                                    )
-                            })),
-                    )
-            }));
+        let st_more = s;
+        bar = bar.child(hint("›")).child(
+            menu()
+                .popup_class(panes::MENU_POPUP_CLASS)
+                .popup_style(|st| st.max_w(px(320.0)))
+                .margin(px(4.0))
+                .trigger(
+                    button()
+                        .h(px(24.0))
+                        .px(px(6.0))
+                        .flex_row()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .hover(|st| st.bg(move || theme().accent))
+                        .accessibility_label(more_label)
+                        .child(
+                            text("…")
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .children(hidden_items.into_iter().map(|seg| {
+                    let label = seg.label;
+                    let target = seg.focus_path;
+                    let full_path = target.clone();
+                    menu_item()
+                        .app_class(panes::MENU_ITEM_CLASS)
+                        .accessibility_label(full_path)
+                        .on_select(move || {
+                            st_more.enter_focus(target.clone());
+                            st_more.canvas_ref.focus();
+                        })
+                        .child(
+                            text(label)
+                                .max_w_full()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(move || theme().popover_foreground),
+                        )
+                })),
+        );
 
         let trailing_len = collapsed.trailing.len();
         for (idx, seg) in collapsed.trailing.into_iter().enumerate() {

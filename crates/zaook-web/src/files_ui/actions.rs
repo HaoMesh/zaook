@@ -1,5 +1,5 @@
 use super::*;
-use nsh_base::{menu, menu_item, menu_separator};
+use nsh_base::{PopoverEvent, menu, menu_item, menu_separator, popover};
 use panes::Entry;
 
 #[derive(PartialEq)]
@@ -222,10 +222,10 @@ fn view_group(state: Files) -> impl IntoElement {
         .child(opt("gallery", "files_ui.view_gallery", Icon::Images))
 }
 
-fn sort_panel(state: Files, p: Pane, anchor: ElementRef) -> impl IntoElement {
+fn sort_panel(state: Files, p: Pane) -> impl IntoElement {
     let (key, desc) = p.sort_state();
-    let st_out = state.clone();
-    let st_cancel = state.clone();
+    let sort_open = state.sort_open;
+    let st_open = state.clone();
     let opt = |label: String, k: &'static str| {
         let st = state.clone();
         let active = key == k;
@@ -312,14 +312,24 @@ fn sort_panel(state: Files, p: Pane, anchor: ElementRef) -> impl IntoElement {
                     }),
             )
     };
-    overlay()
-        .anchor(&anchor)
+    popover()
+        .open(move || Some(sort_open.get()))
+        .on_open_change(move |e: &PopoverEvent| {
+            if let PopoverEvent::OpenChange(open, _) = e {
+                st_open.sort_open.set(*open);
+            }
+        })
         .placement(Placement::Bottom)
         .align(Align::End)
         .offset(Points(6.0))
         .margin(Points(8.0))
-        .on_press_outside(move |_: &Point<Points>| st_out.sort_open.set(false))
-        .on_cancel(move || st_cancel.sort_open.set(false))
+        .trigger(icon_button(
+            Icon::ArrowUpDown,
+            nsh_core::t!("files_ui.sort"),
+            move || sort_open.get(),
+            || false,
+            || {},
+        ))
         .child(
             view()
                 .w(px(244.0))
@@ -357,11 +367,8 @@ pub(super) fn pane_actions(state: Files, p: Pane) -> View {
     let st_mkdir = state.clone();
     let st_newfile = state.clone();
     let st_upload = state.clone();
-    let sort_open = state.sort_open;
-    let st_sort_btn = state.clone();
     let st_sort_panel = state.clone();
     let preview_pane = state.preview_pane;
-    let sort_ref = element_ref();
     let st_view = state.clone();
     let st_prev_toggle = state.clone();
     row()
@@ -405,20 +412,7 @@ pub(super) fn pane_actions(state: Files, p: Pane) -> View {
         ))
         .child(selection_menu(&state, p))
         .child(sep())
-        .child(
-            icon_button(
-                Icon::ArrowUpDown,
-                nsh_core::t!("files_ui.sort"),
-                move || sort_open.get(),
-                || false,
-                move || st_sort_btn.sort_open.update(|v| *v = !*v),
-            )
-            .element_ref(&sort_ref),
-        )
-        .child(when(
-            move || sort_open.get(),
-            move || sort_panel(st_sort_panel.clone(), p, sort_ref),
-        ))
+        .child(sort_panel(st_sort_panel.clone(), p))
         .child(view_group(st_view))
         .child(icon_button(
             Icon::PanelRight,
@@ -717,8 +711,8 @@ pub(super) fn layout_panel(state: Files, anchor: ElementRef) -> impl IntoElement
     let grouped = state.grouped;
     let show_hidden = state.show_hidden;
     let show_ext = state.show_ext;
-    let st_out = state.clone();
-    let st_cancel = state.clone();
+    let layout_open = state.layout_open;
+    let st_open = state.clone();
     let st_list = state.clone();
     let st_columns = state.clone();
     let st_grid = state.clone();
@@ -736,14 +730,18 @@ pub(super) fn layout_panel(state: Files, anchor: ElementRef) -> impl IntoElement
     let d0 = state.clone();
     let d1 = state.clone();
     let d2 = state.clone();
-    overlay()
-        .anchor(&anchor)
+    popover()
+        .open(move || Some(layout_open.get()))
+        .on_open_change(move |e: &PopoverEvent| {
+            if let PopoverEvent::OpenChange(open, _) = e {
+                st_open.layout_open.set(*open);
+            }
+        })
+        .anchor(anchor)
         .placement(Placement::Bottom)
         .align(Align::End)
         .offset(Points(6.0))
         .margin(Points(8.0))
-        .on_press_outside(move |_: &Point<Points>| st_out.layout_open.set(false))
-        .on_cancel(move || st_cancel.layout_open.set(false))
         .child(
             view()
                 .w(px(304.0))

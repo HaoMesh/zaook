@@ -1,6 +1,8 @@
 use super::*;
 use crate::icons::{FileKind, Icon, file_icon, file_kind, ui_icon};
-use nsh_base::{ContextMenuEvents, context_menu, menu_item, menu_separator, pagination, submenu};
+use nsh_base::{
+    ContextMenuEvents, context_menu, dialog, menu_item, menu_separator, pagination, submenu,
+};
 
 const PAGE_SIZE: usize = 80;
 const PREVIEW_MONO: &str = "Consolas, 'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, 'Liberation Mono', 'Courier New', monospace";
@@ -2332,9 +2334,8 @@ pub(super) fn quicklook(state: Files) -> impl IntoElement {
             let st_body = st.clone();
             let st_cancel = st.clone();
             let st_back = st.clone();
-            overlay()
-                .w_full()
-                .h_full()
+            dialog()
+                .label(nsh_core::t!("files_ui.preview"))
                 .on_cancel(move || st_cancel.quicklook.set(false))
                 .child(
                     view()

@@ -1,4 +1,4 @@
-//! 左侧导航栏模块：声明式菜单结构、单展开手风琴状态机与 NSH Collapsible 渲染。
+//! 左侧导航栏模块：声明式菜单结构、单展开手风琴状态机与 NSH Accordion 渲染。
 //!
 //! 设计约定（参考 Ant Design Menu / shadcn Sidebar）：
 //! - `NAV_LAYOUT` 是菜单分组与页面归属的唯一数据源，不再单独维护 `parent_group` 映射。
@@ -8,7 +8,9 @@
 
 use std::rc::Rc;
 
-use nsh_base::{button, collapsible, theme};
+use nsh_base::{
+    accordion, accordion_header, accordion_item, accordion_panel, accordion_trigger, button, theme,
+};
 use nsh_core::{AccessibilityCurrent, prelude::*};
 
 use crate::Page;
@@ -33,6 +35,22 @@ impl NavGroupId {
         match self {
             Self::Agents => "nav.agents",
             Self::Mail => "nav.mail",
+        }
+    }
+
+    /// 手风琴受控值的稳定字符串标识，与语言无关。
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agents => "sidebar-group-agents",
+            Self::Mail => "sidebar-group-mail",
+        }
+    }
+
+    fn from_value(value: &str) -> Option<Self> {
+        match value {
+            "sidebar-group-agents" => Some(Self::Agents),
+            "sidebar-group-mail" => Some(Self::Mail),
+            _ => None,
         }
     }
 }
@@ -387,7 +405,6 @@ fn group_trigger(
     active: impl Fn() -> bool + Copy + 'static,
     expanded: impl Fn() -> bool + Copy + 'static,
     is_rail: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
 ) -> View {
     let long = label.clone();
     let tooltip_label = SharedString::from(label.clone());
@@ -407,7 +424,7 @@ fn group_trigger(
     };
 
     view().px(px(8.0)).child(
-        button()
+        accordion_trigger()
             .w_full()
             .h(px(36.0))
             .relative()
@@ -429,11 +446,6 @@ fn group_trigger(
             .accessibility_label(label)
             .tooltip(text_tooltip(tooltip_label))
             .focus_visible(|s| s.bg(move || theme().sidebar_accent))
-            .accessibility_state(move || AccessibilityState {
-                expanded: Some(expanded()),
-                ..AccessibilityState::default()
-            })
-            .on_press(on_press)
             .child(when(
                 move || active() && (is_rail() || !expanded()),
                 move || {
@@ -674,6 +686,20 @@ fn brand_header(
         ))
 }
 
+/// 把当前展开分组映射为 NSH accordion 的受控值。
+fn open_group_values(state: SidebarState, drawer_mode: bool) -> Vec<SharedString> {
+    NAV_LAYOUT
+        .iter()
+        .flat_map(|section| section.entries)
+        .filter_map(|entry| match entry {
+            NavEntry::Group(group) if state.is_group_open(group.id, drawer_mode) => {
+                Some(SharedString::from(group.id.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// 渲染完整侧边栏面板（桌面固定侧栏与移动端抽屉共用）。
 pub(crate) fn sidebar_panel(
     state: SidebarState,
@@ -684,6 +710,22 @@ pub(crate) fn sidebar_panel(
     on_close: Option<Rc<dyn Fn()>>,
 ) -> View {
     let is_rail = move || !drawer_mode && state.collapsed.get();
+    // 受控值完全由 `SidebarState::open_group` 推导（图标栏模式下子项始终收起）。
+    let accordion_value: Signal<Vec<SharedString>> = signal(open_group_values(state, drawer_mode));
+    effect(move || {
+        accordion_value.set(open_group_values(state, drawer_mode));
+    });
+    let on_accordion_change = move |next: &Vec<SharedString>| {
+        let group = next.first().and_then(|value| NavGroupId::from_value(value));
+        if !drawer_mode && state.collapsed.get_untracked() {
+            // 图标栏模式下点击分组图标：先展开侧栏，再展开该分组。
+            if let Some(group) = group {
+                state.toggle_group(group, drawer_mode);
+            }
+        } else {
+            state.open_group.set(group);
+        }
+    };
     let nav_body = dynamic(move || {
         let mut nav_children: Vec<AnyElement> = Vec::new();
         for section in NAV_LAYOUT {
@@ -757,18 +799,21 @@ pub(crate) fn sidebar_panel(
                             }),
                         );
                         nav_children.push(
-                            collapsible()
-                                .open(is_open)
-                                .reveal(true)
-                                .content(sub_list)
-                                .child(group_trigger(
+                            accordion_item()
+                                .value(group_id.as_str())
+                                .child(accordion_header().level(2).child(group_trigger(
                                     nsh_core::t!(group_id.label_key()),
                                     group.icon,
                                     is_active,
                                     is_open,
                                     is_rail,
-                                    move || state.toggle_group(group_id, drawer_mode),
-                                ))
+                                )))
+                                .child(
+                                    accordion_panel()
+                                        .reveal(true)
+                                        .accessibility_label(nsh_core::t!(group_id.label_key()))
+                                        .child(sub_list),
+                                )
                                 .into_element(),
                         );
                     }
@@ -779,9 +824,15 @@ pub(crate) fn sidebar_panel(
             .role(AccessibilityRole::Navigation)
             .label(nsh_core::t!("chrome5_sidebar_navigation"))
             .flex_col()
-            .gap(px(2.0))
             .py(px(6.0))
-            .children(nav_children)
+            .child(
+                accordion()
+                    .value(accordion_value)
+                    .on_change(on_accordion_change)
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(nav_children),
+            )
             .into_element()
     });
 
@@ -841,7 +892,9 @@ pub(crate) fn sidebar_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_core::{ApproxTextEngine, Core, MountItem, NodeId, element::Root, platform::Os};
+    use nsh_core::{
+        AccessibilityRole, ApproxTextEngine, Core, MountItem, NodeId, element::Root, platform::Os,
+    };
 
     #[test]
     fn layout_covers_every_page_once_and_derives_group() {
@@ -952,6 +1005,23 @@ mod tests {
             .any(|item| matches!(item, MountItem::Text { text, .. } if text.text.contains(needle)))
     }
 
+    /// 手风琴原生 trigger 的 `aria-expanded` 状态，用于验证真实展开/收起。
+    fn trigger_expanded(items: &[MountItem], label: &str) -> Option<bool> {
+        items.iter().rev().find_map(|item| match item {
+            MountItem::ViewProps { props, .. }
+                if props.accessibility.role == AccessibilityRole::Button
+                    && props
+                        .accessibility
+                        .label
+                        .as_deref()
+                        .is_some_and(|value| value.contains(label)) =>
+            {
+                props.accessibility.state.expanded
+            }
+            _ => None,
+        })
+    }
+
     fn press_target(core: &Core<ApproxTextEngine>, items: &[MountItem], needle: &str) -> NodeId {
         let mut node = items
             .iter()
@@ -1012,33 +1082,40 @@ mod tests {
         });
         core.mount_root(&Root::new::<SidebarSurface>(|| ()));
 
-        let mounted = core.commit().unwrap().items;
+        let mut seen = core.commit().unwrap().items;
         assert_eq!(OPEN_GROUP_SNAPSHOT.with(std::cell::Cell::get), None);
-        assert!(!has_text(&mounted, "nav.mail_sent"));
+        assert_eq!(trigger_expanded(&seen, "nav.mail"), Some(false));
+        assert!(!has_text(&seen, "nav.mail_sent"));
 
-        // 点击「邮局」展开子菜单。
-        let mail_trigger = press_target(&core, &mounted, "nav.mail");
+        // 点击「邮局」的手风琴 trigger 展开子菜单。
+        let mail_trigger = press_target(&core, &seen, "nav.mail");
         core.component_event(mail_trigger, EventKind::Press, &EventPayload::None);
-        let expanded_items = core.commit().unwrap().items;
+        seen.extend(core.commit().unwrap().items);
         assert_eq!(
             OPEN_GROUP_SNAPSHOT.with(std::cell::Cell::get),
             Some(NavGroupId::Mail)
         );
-        assert!(has_text(&expanded_items, "nav.mail_sent"));
+        assert_eq!(trigger_expanded(&seen, "nav.mail"), Some(true));
+        assert_eq!(trigger_expanded(&seen, "nav.agents"), Some(false));
+        assert!(has_text(&seen, "nav.mail_sent"));
+        assert!(!has_text(&seen, "nav.agent_rooms"));
 
         // 点击子页「已发送」：邮局保持展开。
-        let sent_btn = press_target(&core, &expanded_items, "nav.mail_sent");
+        let sent_btn = press_target(&core, &seen, "nav.mail_sent");
         core.component_event(sent_btn, EventKind::Press, &EventPayload::None);
-        let _ = core.commit().unwrap();
+        seen.extend(core.commit().unwrap().items);
         assert_eq!(
             OPEN_GROUP_SNAPSHOT.with(std::cell::Cell::get),
             Some(NavGroupId::Mail)
         );
+        assert_eq!(trigger_expanded(&seen, "nav.mail"), Some(true));
 
         // 点击叶子页「终端」：邮局不再活跃，自动收起。
-        let term_btn = press_target(&core, &mounted, "nav.terminal");
+        let term_btn = press_target(&core, &seen, "nav.terminal");
         core.component_event(term_btn, EventKind::Press, &EventPayload::None);
-        let _ = core.commit().unwrap();
+        seen.extend(core.commit().unwrap().items);
         assert_eq!(OPEN_GROUP_SNAPSHOT.with(std::cell::Cell::get), None);
+        assert_eq!(trigger_expanded(&seen, "nav.mail"), Some(false));
+        assert!(has_text(&seen, "nav.terminal"));
     }
 }

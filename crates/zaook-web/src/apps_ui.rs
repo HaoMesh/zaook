@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use market::category_label;
 
-use nsh_base::{SelectItem, button, pagination, select, theme};
+use nsh_base::{SelectItem, button, combobox, pagination, select, theme};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 use serde::Deserialize;
@@ -1621,41 +1621,20 @@ fn param_select_field(
         .into_iter()
         .map(|option| SelectItem::new(option.clone(), option))
         .collect();
-    let titles = items.clone();
-    let trigger = view()
-        .w_full()
-        .h(px(32.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || theme().input)
-        .bg(move || theme().background)
-        .child(
-            text(move || {
-                let current = value.get();
-                titles
-                    .iter()
-                    .find(|item| item.value.as_ref() == current.as_str())
-                    .map(|item| item.title.clone())
-                    .unwrap_or_else(|| SharedString::from(current))
-            })
-            .text_size(px(13.0))
-            .text_color(move || theme().foreground),
-        )
-        .child(ui_icon(Icon::ChevronDown, 15.0).text_color(move || theme().muted_foreground));
-    select()
+    let trigger = ui_icon(Icon::ChevronDown, 15.0).text_color(move || theme().muted_foreground);
+    combobox()
         .w_full()
         .accessibility_label(label)
         .items(items)
-        .trigger(trigger)
+        .input_class(
+            "h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary",
+        )
+        .trigger_button(trigger)
         .popup_class("rounded-md border border-border bg-card p-1")
         .item_class("rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent selected:bg-muted")
-        .value(move || value.get())
-        .on_change(move |selected: &Option<SharedString>| {
-            if let Some(selected) = selected {
+        .value(move || Some(vec![SharedString::from(value.get())]))
+        .on_change(move |selected: &Vec<SharedString>| {
+            if let Some(selected) = selected.first() {
                 value.set(selected.to_string());
             }
         })
@@ -2830,7 +2809,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(inputs.len(), 5);
+        // 5 个文本字段与时区可搜索组合框的输入。
+        assert_eq!(inputs.len(), 6);
         let secure_id = init
             .iter()
             .find_map(|item| match item {
@@ -2862,7 +2842,10 @@ mod tests {
             .iter()
             .find(|id| !filled.contains(*id) && **id != secure_id)
             .unwrap();
-        assert!(has_text(&init, "UTC"));
+        assert!(init.iter().any(|item| matches!(
+            item,
+            MountItem::InputValue { text, .. } if text == "UTC"
+        )));
         core.component_event(
             port_input,
             EventKind::ChangeText,
@@ -2887,6 +2870,42 @@ mod tests {
         assert!(changed.iter().any(|item| matches!(
             item,
             MountItem::InputValue { id, text, .. } if *id == domain_input && text == "blog.example.com"
+        )));
+        let timezone = *inputs
+            .iter()
+            .find(|id| {
+                init.iter().any(|item| {
+                    matches!(
+                        item,
+                        MountItem::ViewProps { id: view_id, props }
+                            if view_id == *id
+                                && props.accessibility.role == AccessibilityRole::Combobox
+                                && label_matches(
+                                    props.accessibility.label.as_deref(),
+                                    "apps_ui.param_timezone"
+                                )
+                    )
+                })
+            })
+            .expect("timezone combobox");
+        core.component_event(
+            timezone,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "Shanghai".into(),
+                count: 1,
+            },
+        );
+        let searched = core.commit().unwrap().items;
+        assert!(searched.iter().any(|item| matches!(
+            item,
+            MountItem::ViewProps { props, .. }
+                if props.accessibility.role == AccessibilityRole::Option
+                    && props
+                        .accessibility
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label.contains("Asia/Shanghai"))
         )));
     }
 
@@ -3092,6 +3111,8 @@ mod tests {
                 press_view(&mut core, &mounted, AccessibilityRole::Button, label)
             } else if action.starts_with("apps_ui.cat_") {
                 press_chip(&mut core, &mounted, action)
+            } else if action == "apps_ui.source_docker" {
+                select_source(&mut core, &mounted, action)
             } else {
                 press(&mut core, &mounted, action)
             };
@@ -3136,7 +3157,10 @@ mod tests {
         )));
         assert!(mounted.iter().any(|item| matches!(item,
             MountItem::ViewProps { props, .. }
-                if props.accessibility.role == AccessibilityRole::Radiogroup
+                if matches!(
+                    props.accessibility.role,
+                    AccessibilityRole::Combobox | AccessibilityRole::Radiogroup
+                )
                     && label_matches(props.accessibility.label.as_deref(), "apps_ui.source_filter_label")
         )));
         assert!(view_disabled(
@@ -3239,8 +3263,31 @@ mod tests {
         let mut mounted = core.commit().unwrap().items;
         node_for(&mounted, "sample-00");
         settle(&mut core, &mut mounted);
+        let source_filter = mounted
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props, .. }
+                    if core.measure(*id).is_some()
+                        && matches!(
+                            props.accessibility.role,
+                            AccessibilityRole::Combobox | AccessibilityRole::Radiogroup
+                        )
+                        && label_matches(
+                            props.accessibility.label.as_deref(),
+                            "apps_ui.source_filter_label",
+                        ) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("missing narrow control: apps_ui.source_filter_label");
+        let measured = core.measure(source_filter).unwrap();
+        assert!(
+            measured.page.x.0 + measured.frame.size.width.0 <= size.width.0,
+            "apps_ui.source_filter_label"
+        );
         for (role, label) in [
-            (AccessibilityRole::Radiogroup, "apps_ui.source_filter_label"),
             (AccessibilityRole::Navigation, "apps_ui.pagination_label"),
             (AccessibilityRole::Button, "apps_ui.pagination_prev"),
             (AccessibilityRole::Button, "apps_ui.pagination_next"),
@@ -3454,6 +3501,72 @@ mod tests {
         let chosen = press_view(core, &mounted, AccessibilityRole::Option, size);
         core.run_component_tasks();
         chosen
+    }
+
+    /// 来源筛选按当前形态操作：可搜索 combobox 展开选项后按可访问名称选择，
+    /// 短选项 radio group 则直接点击对应项。
+    fn select_source(
+        core: &mut Core<ApproxTextEngine>,
+        items: &[MountItem],
+        label: &str,
+    ) -> Vec<MountItem> {
+        let combobox = items.iter().rev().find_map(|item| match item {
+            MountItem::ViewProps { id, props, .. }
+                if core.measure(*id).is_some()
+                    && props.accessibility.role == AccessibilityRole::Combobox
+                    && label_matches(
+                        props.accessibility.label.as_deref(),
+                        "apps_ui.source_filter_label",
+                    )
+                    && core.listens(*id, EventKind::Press) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        });
+        if combobox.is_none() {
+            return press(core, items, label);
+        }
+        let opened = press_view(
+            core,
+            items,
+            AccessibilityRole::Combobox,
+            "apps_ui.source_filter_label",
+        );
+        let chosen = press_option(core, &opened, label);
+        let mut out = opened;
+        out.extend(chosen);
+        out
+    }
+
+    fn press_option(
+        core: &mut Core<ApproxTextEngine>,
+        items: &[MountItem],
+        label: &str,
+    ) -> Vec<MountItem> {
+        let matches = |text: &str| {
+            text == label
+                || text.split_once('.').is_some_and(|(_, key)| key == label)
+                || text.contains(label)
+        };
+        let target = items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props, .. }
+                    if core.measure(*id).is_some()
+                        && props.accessibility.role == AccessibilityRole::Option
+                        && props.accessibility.label.as_deref().is_some_and(matches)
+                        && core.listens(*id, EventKind::Press) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing Option target: {label}"));
+        core.component_event(target, EventKind::Press, &EventPayload::None);
+        core.run_component_tasks();
+        core.commit().map(|b| b.items).unwrap_or_default()
     }
 
     fn props_of(items: &[MountItem], id: NodeId) -> ViewProps {

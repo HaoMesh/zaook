@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use nsh_base::{button, theme};
+use nsh_base::{avatar, theme, toggle};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -1792,12 +1792,17 @@ fn role_chip(
     selected: Signal<String>,
     on_select: impl Fn(String) + 'static,
 ) -> impl IntoElement {
-    let active_value = value.clone();
-    let active = Rc::new(move || selected.get() == active_value);
-    let a1 = active.clone();
-    let a2 = active.clone();
-    let a3 = active;
-    button()
+    let value = Rc::new(value);
+    let active = {
+        let value = value.clone();
+        move || selected.get() == *value
+    };
+    let bg_value = value.clone();
+    let border_value = value.clone();
+    let text_value = value.clone();
+    let on_value = value;
+    toggle()
+        .pressed(active)
         .h(px(26.0))
         .px(px(10.0))
         .flex_row()
@@ -1805,7 +1810,7 @@ fn role_chip(
         .justify_center()
         .rounded(px(6.0))
         .bg(move || {
-            if a1() {
+            if selected.get() == *bg_value {
                 theme().primary
             } else {
                 theme().background
@@ -1813,20 +1818,24 @@ fn role_chip(
         })
         .border_1()
         .border_color(move || {
-            if a2() {
+            if selected.get() == *border_value {
                 theme().primary
             } else {
                 theme().border
             }
         })
         .hover(|s| s.opacity(0.9))
-        .on_press(move || on_select(value.clone()))
+        .on_change(move |pressed: &bool| {
+            if *pressed {
+                on_select(on_value.as_ref().clone());
+            }
+        })
         .child(
             text(SharedString::from(label))
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
-                    if a3() {
+                    if selected.get() == *text_value {
                         theme().primary_foreground
                     } else {
                         theme().foreground
@@ -1865,6 +1874,7 @@ fn user_row(state: &UsersCardState, user: UserItem, confirm: Signal<Option<UserC
         .items_center()
         .gap(px(8.0))
         .flex_wrap()
+        .child(crate::ui::identity_avatar(username.clone(), Tone::Info))
         .child(
             text(username.clone())
                 .text_size(px(13.0))
@@ -2372,6 +2382,7 @@ fn session_row(
 ) -> View {
     let current = move || item.with(|entry| entry.current);
     let ip = move || item.with(|entry| audit_dash(entry.ip.clone()));
+    let avatar_name = move || Some(SharedString::from(ip()));
     let user_agent = move || item.with(|entry| audit_dash(entry.user_agent.clone()));
     let created = move || item.get().created_at.format();
     let last_active = move || item.get().last_active_at.format();
@@ -2400,6 +2411,21 @@ fn session_row(
                         .items_center()
                         .gap(px(8.0))
                         .flex_wrap()
+                        .child(
+                            avatar()
+                                .size(px(24.0))
+                                .rounded(px(12.0))
+                                .overflow_hidden()
+                                .name(avatar_name)
+                                .accessibility_label("")
+                                .fallback_class(
+                                    "flex items-center justify-center text-[10px] font-medium",
+                                )
+                                .fallback_style(|s| {
+                                    s.bg(move || theme().muted.opacity(0.45))
+                                        .text_color(move || theme().muted_foreground)
+                                }),
+                        )
                         .child(
                             text(ip)
                                 .text_size(px(13.0))
