@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use nsh_base::{SelectItem, button, theme};
+use nsh_base::{SelectItem, alert_dialog, button, switch, tab, tabs, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::json;
@@ -19,8 +19,8 @@ use crate::hub_ui::{copyable_value, danger_confirmation, working_label};
 use crate::monitor::fmt_bytes;
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
-    button_secondary_state, card, choice_field, field_group, filter_chip, inline_alert, kv_row,
-    modal_frame, status_badge, text_field,
+    button_secondary_state, card, choice_field, field_group, inline_alert, kv_row, modal_frame,
+    status_badge, text_field,
 };
 use crate::ui_layout::{
     SECTION_GAP, empty_state, form_cell, form_grid, loading_state, page_shell, td_muted, toolbar,
@@ -197,8 +197,6 @@ enum ModalKind {
     AddMember,
     Handoff,
     Review(i64),
-    DisableWorkbench,
-    Confirm(RoomAction),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -313,6 +311,79 @@ fn room_title(room: &Room) -> String {
     format!("{} · {}", room.name, room.branch)
 }
 
+/// 一个原生页签：选中态、键盘行为与读屏语义由 `tab()` / `tabs()` 提供。
+fn filter_tab(
+    label: impl Into<SharedString>,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    let label = label.into();
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+/// 原生开关：布尔设置由 `switch()` 承担语义，外观只用主题色。
+fn switch_field(
+    label: impl Into<SharedString>,
+    checked: impl Fn() -> bool + Copy + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_change: impl Fn(bool) + 'static,
+) -> impl IntoElement {
+    let label: SharedString = label.into();
+    switch()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .checked(checked)
+        .disabled(disabled)
+        .accessibility_label(label.clone())
+        .track_class("w-10 h-6 rounded-full bg-input checked:bg-primary transition-colors")
+        .thumb_class(
+            "w-5 h-5 rounded-full bg-background checked:translate-x-4 transition-transform",
+        )
+        .on_change(move |on: &bool| on_change(*on))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .text_color(move || theme().foreground),
+        )
+}
+
 /// Map backend validation errors to readable Chinese; keep localized messages as-is.
 fn humanize_agent_error(message: &str) -> String {
     let trimmed = message.trim();
@@ -402,6 +473,8 @@ struct AgentsState {
     loading: Signal<bool>,
     alive: Signal<bool>,
     modal: Signal<Option<ModalKind>>,
+    confirm: Signal<Option<DialogCloser>>,
+    confirm_seq: Signal<u64>,
     // 新建仓库表单
     repo_name: Signal<String>,
     repo_root: Signal<String>,
@@ -455,6 +528,8 @@ impl AgentsState {
             loading: signal(true),
             alive: signal(true),
             modal: signal(None),
+            confirm: signal_with(None, SignalEquals::Never),
+            confirm_seq: signal(0),
             repo_name: signal(String::new()),
             repo_root: signal(String::new()),
             repo_worktree_root: signal(String::new()),
@@ -484,6 +559,16 @@ impl AgentsState {
 
     fn stop(self) {
         self.alive.set(false);
+        self.drop_confirm();
+    }
+
+    /// 收起当前原生确认框：迟到答复因代际号不匹配而失效。
+    fn drop_confirm(self) {
+        if let Some(closer) = self.confirm.get_untracked() {
+            self.confirm.set(None);
+            self.confirm_seq.set(self.confirm_seq.get_untracked() + 1);
+            closer.close();
+        }
     }
 
     fn set_error(self, message: impl Into<String>) {
@@ -504,11 +589,115 @@ impl AgentsState {
         true
     }
 
+    /// 危险操作的原生确认：只有明确点下危险动作才请求，取消与关闭不产生写入。
     fn open_confirmation(self, action: RoomAction) {
-        if !self.busy.get_untracked() {
-            self.clear_feedback();
-            self.modal.set(Some(ModalKind::Confirm(action)));
+        if self.busy.get_untracked() {
+            return;
         }
+        self.clear_feedback();
+        self.drop_confirm();
+        let (title, scope) = self.room_action_text(action);
+        let shown = alert_dialog()
+            .title(title.clone())
+            .description(scope)
+            .cancel("cancel", nsh_core::t!("common.cancel"))
+            .destructive("confirm", title)
+            .close_on_escape(true)
+            .show();
+        let Some(closer) = shown.closer() else {
+            return;
+        };
+        let seq = self.confirm_seq.get_untracked() + 1;
+        self.confirm_seq.set(seq);
+        self.confirm.set(Some(closer));
+        spawn(async move {
+            let reply = shown.await;
+            if self.confirm_seq.get_untracked() != seq {
+                return;
+            }
+            self.confirm.set(None);
+            if reply.is_ok_and(|answer| answer.action.as_deref() == Some("confirm")) {
+                self.confirm_room_action(action);
+            }
+        });
+    }
+
+    /// 关闭工作台同样是危险操作，走原生确认框。
+    fn open_disable_workbench(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.clear_feedback();
+        self.drop_confirm();
+        let title = t!("platform6_agents_disable_workbench");
+        let shown = alert_dialog()
+            .title(title.clone())
+            .description(t!("platform6_agents_disable_workbench_scope"))
+            .cancel("cancel", nsh_core::t!("common.cancel"))
+            .destructive("disable", title)
+            .close_on_escape(true)
+            .show();
+        let Some(closer) = shown.closer() else {
+            return;
+        };
+        let seq = self.confirm_seq.get_untracked() + 1;
+        self.confirm_seq.set(seq);
+        self.confirm.set(Some(closer));
+        spawn(async move {
+            let reply = shown.await;
+            if self.confirm_seq.get_untracked() != seq {
+                return;
+            }
+            self.confirm.set(None);
+            if reply.is_ok_and(|answer| answer.action.as_deref() == Some("disable")) {
+                self.toggle_enabled(false);
+            }
+        });
+    }
+
+    /// 确认框标题与影响范围：取自当前房间详情，找不到时退化为编号。
+    fn room_action_text(self, action: RoomAction) -> (String, String) {
+        self.detail.with_untracked(|detail| match action {
+            RoomAction::DeleteRoom(id) => {
+                let room = detail
+                    .as_ref()
+                    .filter(|detail| detail.room.id == id)
+                    .map_or_else(|| format!("#{id}"), |detail| room_title(&detail.room));
+                (
+                    t!("agents_ui.delete_room"),
+                    t!("platform5_agent_delete_room_scope", room = room),
+                )
+            }
+            RoomAction::RemoveMember(room, member) | RoomAction::Interrupt(room, member) => {
+                let name = detail
+                    .as_ref()
+                    .filter(|detail| detail.room.id == room)
+                    .and_then(|detail| detail.members.iter().find(|item| item.id == member))
+                    .map_or_else(|| format!("#{member}"), |item| item.display_name.clone());
+                if matches!(action, RoomAction::Interrupt(..)) {
+                    (
+                        t!("agents_ui.interrupt"),
+                        t!("platform5_agent_interrupt_scope", member = name),
+                    )
+                } else {
+                    (
+                        t!("agents_ui.remove_member"),
+                        t!("platform5_agent_remove_member_scope", member = name),
+                    )
+                }
+            }
+            RoomAction::ReleaseLock(room, lock) => {
+                let path = detail
+                    .as_ref()
+                    .filter(|detail| detail.room.id == room)
+                    .and_then(|detail| detail.locks.iter().find(|item| item.id == lock))
+                    .map_or_else(|| format!("#{lock}"), |item| item.path_glob.clone());
+                (
+                    t!("platform5_agent_release_lock"),
+                    t!("platform5_agent_release_lock_scope", path = path),
+                )
+            }
+        })
     }
 
     fn refresh_all(self) {
@@ -1852,32 +2041,29 @@ fn room_controls(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> 
                     move || {
                         let st_p2p = st_mode;
                         let st_leader = st_mode;
-                        view()
+                        tabs()
+                            .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+                            .accessibility_label(nsh_core::t!("agents_ui.room_mode"))
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
-                            .child(filter_chip(
-                                nsh_core::t!("agents_ui.mode_p2p").to_string(),
+                            .child(filter_tab(
+                                nsh_core::t!("agents_ui.mode_p2p"),
                                 move || detail.get().is_some_and(|d| d.room.mode == "p2p"),
                                 move || st_p2p.update_room(json!({"mode": "p2p"})),
                             ))
-                            .child(filter_chip(
-                                nsh_core::t!("agents_ui.mode_leader").to_string(),
+                            .child(filter_tab(
+                                nsh_core::t!("agents_ui.mode_leader"),
                                 move || detail.get().is_some_and(|d| d.room.mode == "leader"),
                                 move || st_leader.update_room(json!({"mode": "leader"})),
                             ))
                     },
                 ))
-                .child(filter_chip(
-                    nsh_core::t!("agents_ui.auto_merge").to_string(),
+                .child(switch_field(
+                    nsh_core::t!("agents_ui.auto_merge"),
                     move || detail.get().is_some_and(|d| d.room.auto_merge),
-                    move || {
-                        let next = !detail
-                            .get_untracked()
-                            .map(|d| d.room.auto_merge)
-                            .unwrap_or(true);
-                        st_auto.update_room(json!({"auto_merge": next}));
-                    },
+                    || false,
+                    move |on| st_auto.update_room(json!({"auto_merge": on})),
                 )),
         )
 }
@@ -1976,17 +2162,14 @@ fn composer(state: AgentsState, detail: Signal<Option<RoomDetailData>>) -> View 
         for token in &names {
             let st_m = st_mention;
             let token = token.clone();
-            chips = chips.child(filter_chip(
-                token.clone(),
-                || false,
-                move || st_m.append_input(&token),
-            ));
+            chips = chips.child(button_secondary(token.clone(), move || {
+                st_m.append_input(&token)
+            }));
         }
         let parallel_names = names.clone();
         let st_par = st_parallel;
-        chips.child(filter_chip(
-            nsh_core::t!("agents_ui.parallel_chip").to_string(),
-            || false,
+        chips.child(button_secondary(
+            nsh_core::t!("agents_ui.parallel_chip"),
             move || {
                 let prefix = format!("# {}\n", parallel_names.join(", "));
                 let cur = st_par.input.get_untracked();
@@ -2628,12 +2811,14 @@ fn merge_queue_view(state: AgentsState) -> View {
                 )
                 .child(dynamic(move || {
                     let jobs = merge_jobs.get();
-                    let mut chips = view()
+                    let mut list = tabs()
+                        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+                        .accessibility_label(nsh_core::t!("agents_ui.merge_title"))
                         .flex_row()
                         .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
-                        .child(filter_chip(
+                        .child(filter_tab(
                             t!("platform6_agents_merge_queue_view_6", count = jobs.len()),
                             move || merge_filter.get().is_none(),
                             move || st_filter.merge_filter.set(None),
@@ -2642,13 +2827,13 @@ fn merge_queue_view(state: AgentsState) -> View {
                         let rid = room.id;
                         let count = jobs.iter().filter(|job| job.room_id == rid).count();
                         let st_chip = st_filter;
-                        chips = chips.child(filter_chip(
+                        list = list.child(filter_tab(
                             format!("{} {count}", room.name),
                             move || merge_filter.get() == Some(rid),
                             move || st_chip.merge_filter.set(Some(rid)),
                         ));
                     }
-                    chips
+                    list
                 })),
         )
         .child(dynamic(move || {
@@ -2999,10 +3184,7 @@ fn settings_view(state: AgentsState) -> View {
                         button_danger_outline(
                             t!("platform6_agents_disable_workbench"),
                             busy,
-                            move || {
-                                st_toggle.clear_feedback();
-                                st_toggle.modal.set(Some(ModalKind::DisableWorkbench));
-                            },
+                            move || st_toggle.open_disable_workbench(),
                         )
                     } else {
                         button_primary_state(
@@ -3117,8 +3299,6 @@ fn render_modals(state: AgentsState) -> impl IntoElement {
             Some(ModalKind::AddMember) => add_member_modal(state).into_element(),
             Some(ModalKind::Handoff) => handoff_modal(state).into_element(),
             Some(ModalKind::Review(id)) => review_modal(state, id).into_element(),
-            Some(ModalKind::DisableWorkbench) => disable_workbench_modal(state).into_element(),
-            Some(ModalKind::Confirm(action)) => room_action_modal(state, action).into_element(),
             None => view().into_element(),
         },
     ))
@@ -3290,23 +3470,29 @@ fn new_room_modal(state: AgentsState) -> impl IntoElement {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .child(filter_chip(
-                    nsh_core::t!("agents_ui.mode_p2p").to_string(),
-                    move || state.room_mode.get() == "p2p",
-                    move || state.room_mode.set("p2p".into()),
-                ))
-                .child(filter_chip(
-                    nsh_core::t!("agents_ui.mode_leader").to_string(),
-                    move || state.room_mode.get() == "leader",
-                    move || state.room_mode.set("leader".into()),
-                ))
-                .child(filter_chip(
-                    nsh_core::t!("agents_ui.auto_merge").to_string(),
+                .child(
+                    tabs()
+                        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+                        .accessibility_label(nsh_core::t!("agents_ui.room_mode"))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(filter_tab(
+                            nsh_core::t!("agents_ui.mode_p2p"),
+                            move || state.room_mode.get() == "p2p",
+                            move || state.room_mode.set("p2p".into()),
+                        ))
+                        .child(filter_tab(
+                            nsh_core::t!("agents_ui.mode_leader"),
+                            move || state.room_mode.get() == "leader",
+                            move || state.room_mode.set("leader".into()),
+                        )),
+                )
+                .child(switch_field(
+                    nsh_core::t!("agents_ui.auto_merge"),
                     move || st_auto.room_auto_merge.get(),
-                    move || {
-                        let cur = st_auto.room_auto_merge.get_untracked();
-                        st_auto.room_auto_merge.set(!cur);
-                    },
+                    || false,
+                    move |on| st_auto.room_auto_merge.set(on),
                 )),
         );
     modal_frame(
@@ -3464,22 +3650,18 @@ fn add_member_modal(state: AgentsState) -> impl IntoElement {
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
-                .child(filter_chip(
-                    nsh_core::t!("agents_ui.field_isolated").to_string(),
+                .gap(px(12.0))
+                .child(switch_field(
+                    nsh_core::t!("agents_ui.field_isolated"),
                     move || st_iso.member_isolated.get(),
-                    move || {
-                        let cur = st_iso.member_isolated.get_untracked();
-                        st_iso.member_isolated.set(!cur);
-                    },
+                    move || busy.get(),
+                    move |on| st_iso.member_isolated.set(on),
                 ))
-                .child(filter_chip(
-                    nsh_core::t!("agents_ui.field_leader").to_string(),
+                .child(switch_field(
+                    nsh_core::t!("agents_ui.field_leader"),
                     move || st_leader.member_leader.get(),
-                    move || {
-                        let cur = st_leader.member_leader.get_untracked();
-                        st_leader.member_leader.set(!cur);
-                    },
+                    move || busy.get(),
+                    move |on| st_leader.member_leader.set(on),
                 )),
         );
     modal_frame(
@@ -3615,106 +3797,6 @@ fn review_modal(state: AgentsState, id: i64) -> impl IntoElement {
     modal_frame(
         ModalFrame::new(nsh_core::t!("agents_ui.review_job"), 640.0, close, body)
             .subtitle(t!("platform6_agents_review_modal_subtitle"))
-            .footer(footer),
-    )
-}
-
-fn disable_workbench_modal(state: AgentsState) -> impl IntoElement {
-    let close = close_fn(state);
-    let cancel = close.clone();
-    let busy = move || state.busy.get();
-    let title = t!("platform6_agents_disable_workbench");
-    let body = view()
-        .flex_col()
-        .gap(px(8.0))
-        .child(inline_alert(
-            t!("platform6_agents_disable_workbench_scope"),
-            || Tone::Danger,
-        ))
-        .child(dynamic(move || {
-            state.error.get().map(crate::ui_layout::error_state)
-        }));
-    let footer = crate::ui_layout::action_group()
-        .child(button_secondary_state(
-            t!("common.cancel"),
-            busy,
-            move || cancel(),
-        ))
-        .child(danger_confirmation(title.clone(), busy, move || {
-            state.toggle_enabled(false)
-        }));
-    modal_frame(
-        ModalFrame::new(title, 460.0, close, body)
-            .badge(t!("dlginfra_badge_warning"), Tone::Warning)
-            .footer(footer),
-    )
-}
-
-fn room_action_modal(state: AgentsState, action: RoomAction) -> impl IntoElement {
-    let close = close_fn(state);
-    let cancel = close.clone();
-    let busy = move || state.busy.get();
-    let (title, scope) = state.detail.with_untracked(|detail| match action {
-        RoomAction::DeleteRoom(id) => {
-            let room = detail
-                .as_ref()
-                .filter(|detail| detail.room.id == id)
-                .map_or_else(|| format!("#{id}"), |detail| room_title(&detail.room));
-            (
-                t!("agents_ui.delete_room"),
-                t!("platform5_agent_delete_room_scope", room = room),
-            )
-        }
-        RoomAction::RemoveMember(room, member) | RoomAction::Interrupt(room, member) => {
-            let name = detail
-                .as_ref()
-                .filter(|detail| detail.room.id == room)
-                .and_then(|detail| detail.members.iter().find(|item| item.id == member))
-                .map_or_else(|| format!("#{member}"), |item| item.display_name.clone());
-            if matches!(action, RoomAction::Interrupt(..)) {
-                (
-                    t!("agents_ui.interrupt"),
-                    t!("platform5_agent_interrupt_scope", member = name),
-                )
-            } else {
-                (
-                    t!("agents_ui.remove_member"),
-                    t!("platform5_agent_remove_member_scope", member = name),
-                )
-            }
-        }
-        RoomAction::ReleaseLock(room, lock) => {
-            let path = detail
-                .as_ref()
-                .filter(|detail| detail.room.id == room)
-                .and_then(|detail| detail.locks.iter().find(|item| item.id == lock))
-                .map_or_else(|| format!("#{lock}"), |item| item.path_glob.clone());
-            (
-                t!("platform5_agent_release_lock"),
-                t!("platform5_agent_release_lock_scope", path = path),
-            )
-        }
-    });
-    let body = view()
-        .w_full()
-        .flex_col()
-        .gap(px(8.0))
-        .child(inline_alert(scope, || Tone::Danger))
-        .child(dynamic(move || {
-            state.error.get().map(crate::ui_layout::error_state)
-        }));
-    let footer = crate::ui_layout::action_group()
-        .child(button_secondary_state(
-            t!("common.cancel"),
-            busy,
-            move || cancel(),
-        ))
-        .child(danger_confirmation(title.clone(), busy, move || {
-            state.confirm_room_action(action)
-        }));
-    modal_frame(
-        ModalFrame::new(title, 460.0, close, body)
-            .badge(t!("chrome2_command_danger"), Tone::Danger)
             .footer(footer),
     )
 }

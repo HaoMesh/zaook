@@ -13,8 +13,8 @@ use std::time::Duration;
 use nsh_base::data_table::ColumnFixed;
 use nsh_base::text_view::PartStyle;
 use nsh_base::{
-    DataTableApi, DataTableCell, DataTableColumn, DataTableRows, DataTableStyles, button, checkbox,
-    data_table, radio, radio_group, theme,
+    DataTableApi, DataTableCell, DataTableColumn, DataTableRows, DataTableStyles, alert_dialog,
+    button, checkbox, data_table, radio, radio_group, tab, tabs, theme,
 };
 use nsh_core::element::StyleRefinement;
 use nsh_core::geometry::Axis;
@@ -362,16 +362,14 @@ struct ProcessInner {
     port_filter: Signal<String>,
     // 跳转高亮
     highlight: Signal<Option<u32>>,
-    // 终止确认
-    confirm: Signal<Option<ConfirmTarget>>,
-    confirm_error: Signal<Option<SharedString>>,
+    // 原生确认框（终止 / 批量 / nice / 断开连接）与代际
+    confirm: Signal<Option<DialogCloser>>,
+    confirm_seq: Signal<u64>,
     busy: Signal<bool>,
     notice: Signal<Option<(Tone, String)>>,
-    // 批量选择与批量确认
+    // 批量选择
     selected: Signal<Vec<u32>>,
-    batch_confirm: Signal<Option<SignalKind>>,
     batch_busy: Signal<bool>,
-    batch_error: Signal<Option<SharedString>>,
     // 进程详情
     detail: Signal<Option<ProcessDetail>>,
     detail_pid: Signal<Option<u32>>,
@@ -386,7 +384,6 @@ struct ProcessInner {
     conn_error: Signal<Option<SharedString>>,
     conn_notice: Signal<Option<SharedString>>,
     conn_busy: Signal<bool>,
-    conn_confirm: Signal<bool>,
     // 文件占用
     occ_path: Signal<String>,
     occ_items: Signal<Vec<Occupant>>,
@@ -448,14 +445,12 @@ impl ProcessState {
                 port_error: signal(None),
                 port_filter,
                 highlight: signal(None),
-                confirm: signal(None),
-                confirm_error: signal(None),
+                confirm: signal_with(None, SignalEquals::Never),
+                confirm_seq: signal(0u64),
                 busy: signal(false),
                 notice: signal(None),
                 selected: signal(Vec::<u32>::new()),
-                batch_confirm: signal(None),
                 batch_busy: signal(false),
-                batch_error: signal(None),
                 detail: signal(None),
                 detail_pid: signal(None),
                 detail_busy: signal(false),
@@ -468,7 +463,6 @@ impl ProcessState {
                 conn_error: signal(None),
                 conn_notice: signal(None),
                 conn_busy: signal(false),
-                conn_confirm: signal(false),
                 occ_path: signal(String::new()),
                 occ_items: signal(Vec::<Occupant>::new()),
                 occ_loaded: signal(false),
@@ -609,38 +603,107 @@ impl ProcessState {
         }
     }
 
+    /// 收起当前原生确认框，并让迟到答复失效。
+    fn drop_confirm(&self) {
+        let current = self.confirm.get_untracked();
+        if let Some(closer) = current {
+            self.confirm.set(None);
+            self.confirm_seq.set(self.confirm_seq.get_untracked() + 1);
+            closer.close();
+        }
+    }
+
+    /// 原生确认框：只有明确点下危险动作才执行 `on_confirm`，取消与关闭不产生任何写入。
+    fn show_confirm(
+        &self,
+        title: String,
+        description: String,
+        confirm_id: &'static str,
+        confirm_label: String,
+        on_confirm: impl FnOnce(ProcessState) + 'static,
+    ) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.drop_confirm();
+        let shown = alert_dialog()
+            .title(title)
+            .description(description)
+            .cancel("cancel", nsh_core::t!("common.cancel"))
+            .destructive(confirm_id, confirm_label)
+            .close_on_escape(true)
+            .show();
+        let Some(closer) = shown.closer() else {
+            return;
+        };
+        let seq = self.confirm_seq.get_untracked() + 1;
+        self.confirm_seq.set(seq);
+        self.confirm.set(Some(closer));
+        let st = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let reply = shown.await;
+            if st.confirm_seq.get_untracked() != seq {
+                return;
+            }
+            st.confirm.set(None);
+            if reply.is_ok_and(|answer| answer.action.as_deref() == Some(confirm_id)) {
+                on_confirm(st);
+            }
+        });
+    }
+
+    /// 终止进程：确认框列出 PID、属主与命令行，并说明无法撤销。
     fn open_confirm(&self, info: &ProcessInfo, signal: SignalKind) {
         if !can_signal(info.pid) {
             return;
         }
-        self.confirm_error.set(None);
-        self.confirm.set(Some(ConfirmTarget {
+        let target = ConfirmTarget {
             pid: info.pid,
             name: info.name.clone(),
             user: info.user.clone(),
             cmdline: info.cmdline.clone(),
             start_ticks: info.start_ticks,
             signal,
-        }));
-    }
-
-    fn close_confirm(&self) {
-        if self.busy.get_untracked() {
-            return;
-        }
-        self.confirm.set(None);
-        self.confirm_error.set(None);
-    }
-
-    fn submit_signal(&self) {
-        if self.busy.get_untracked() {
-            return;
-        }
-        let Some(target) = self.confirm.get_untracked() else {
-            return;
         };
+        let kill = signal == SignalKind::Kill;
+        let impact = if kill {
+            nsh_core::t!("system6_process_confirm_desc_kill")
+        } else {
+            nsh_core::t!("system6_process_confirm_desc_term")
+        };
+        let impact_line = if kill {
+            nsh_core::t!("system6_process_confirm_impact_kill")
+        } else {
+            nsh_core::t!("system6_process_confirm_impact_term")
+        };
+        let description = format!(
+            "{impact}\n\nPID: {pid}\n{name_label}: {name}\n{user_label}: {user}\n{cmdline_label}: {cmdline}\n\n{impact_line}\n{ticks}",
+            pid = target.pid,
+            name_label = nsh_core::t!("system6_process_col_name"),
+            name = target.name,
+            user_label = nsh_core::t!("system6_process_col_user"),
+            user = target.user,
+            cmdline_label = nsh_core::t!("system6_process_col_cmdline"),
+            cmdline = target.cmdline,
+            ticks = nsh_core::t!("system6_process_confirm_ticks_hint"),
+        );
+        self.show_confirm(
+            nsh_core::t!(
+                "system6_process_confirm_title_sig",
+                signal = signal.api_value()
+            ),
+            description,
+            "signal",
+            nsh_core::t!("system6_process_confirm_action"),
+            move |st| st.submit_signal(target),
+        );
+    }
+
+    fn submit_signal(&self, target: ConfirmTarget) {
+        if self.busy.get_untracked() {
+            return;
+        }
         self.busy.set(true);
-        self.confirm_error.set(None);
         let st = self.clone();
         crate::spawn_root(self.owner, async move {
             let body = json!({
@@ -653,8 +716,6 @@ impl ProcessState {
             st.busy.set(false);
             match result {
                 Ok(()) => {
-                    st.confirm.set(None);
-                    st.confirm_error.set(None);
                     st.notice.set(Some((
                         Tone::Success,
                         nsh_core::t!(
@@ -666,10 +727,7 @@ impl ProcessState {
                     )));
                     st.load_processes(false);
                 }
-                Err(message) => {
-                    // 失败保留弹窗，错误信息内联展示。
-                    st.confirm_error.set(Some(SharedString::from(message)));
-                }
+                Err(message) => st.notice.set(Some((Tone::Danger, message))),
             }
         });
     }
@@ -700,19 +758,28 @@ impl ProcessState {
         self.selected.set(Vec::new());
     }
 
+    /// 批量终止：确认框给出选中数量与信号；目标在确认后代入当前快照重新解析。
     fn open_batch_confirm(&self, kind: SignalKind) {
-        if self.selected.get_untracked().is_empty() {
+        let count = self.selected.with(Vec::len);
+        if count == 0 {
             return;
         }
-        self.batch_error.set(None);
-        self.batch_confirm.set(Some(kind));
-    }
-
-    fn close_batch_confirm(&self) {
-        if self.batch_busy.get_untracked() {
-            return;
-        }
-        self.batch_confirm.set(None);
+        let description = format!(
+            "{}\n\n{}",
+            nsh_core::t!(
+                "system6_process_batch_impact",
+                count = count,
+                signal = kind.api_value()
+            ),
+            nsh_core::t!("system6_process_batch_subtitle"),
+        );
+        self.show_confirm(
+            nsh_core::t!("system6_process_batch_title_sig", signal = kind.api_value()),
+            description,
+            "signal",
+            nsh_core::t!("system6_process_confirm_action"),
+            move |st| st.submit_batch(kind),
+        );
     }
 
     /// 批量目标始终从当前快照解析，避免刷新或重排后使用旧行的 start_ticks。
@@ -773,22 +840,19 @@ impl ProcessState {
         }
     }
 
-    fn submit_batch(&self) {
+    fn submit_batch(&self, kind: SignalKind) {
         if self.batch_busy.get_untracked() {
             return;
         }
-        let Some(kind) = self.batch_confirm.get_untracked() else {
-            return;
-        };
         let targets = self.batch_targets();
         if targets.is_empty() {
-            self.batch_error.set(Some(SharedString::from(nsh_core::t!(
-                "system6_process_batch_empty"
-            ))));
+            self.notice.set(Some((
+                Tone::Danger,
+                nsh_core::t!("system6_process_batch_empty"),
+            )));
             return;
         }
         self.batch_busy.set(true);
-        self.batch_error.set(None);
         let st = self.clone();
         crate::spawn_root(self.owner, async move {
             let body = json!({"targets": targets, "signal": kind.api_value(), "confirm": true});
@@ -832,9 +896,8 @@ impl ProcessState {
                         )
                     };
                     if result.succeeded == 0 {
-                        st.batch_error.set(Some(SharedString::from(text)));
+                        st.notice.set(Some((Tone::Danger, text)));
                     } else {
-                        st.batch_confirm.set(None);
                         st.selected.set(Vec::new());
                         let tone = if failed.is_empty() {
                             Tone::Success
@@ -847,7 +910,7 @@ impl ProcessState {
                 }
                 Err(message) => {
                     st.batch_busy.set(false);
-                    st.batch_error.set(Some(SharedString::from(message)));
+                    st.notice.set(Some((Tone::Danger, message)));
                 }
             }
         });
@@ -914,14 +977,29 @@ impl ProcessState {
             ))));
             return;
         }
+        let pid = detail.info.pid;
+        let start_ticks = detail.info.start_ticks;
+        self.show_confirm(
+            nsh_core::t!("system6_process_nice_confirm_title"),
+            nsh_core::t!("system6_process_nice_confirm", pid = pid, nice = nice),
+            "nice",
+            nsh_core::t!("system6_process_detail_apply_nice"),
+            move |st| st.submit_nice(pid, start_ticks, nice),
+        );
+    }
+
+    /// 确认后写入 nice；读取身份时带回的 start_ticks 由服务端校验。
+    fn submit_nice(&self, pid: u32, start_ticks: u64, nice: i32) {
+        if self.detail_busy.get_untracked() {
+            return;
+        }
         let st = self.clone();
         self.detail_busy.set(true);
         self.detail_error.set(None);
         self.detail_notice.set(None);
         crate::spawn_root(self.owner, async move {
-            let body =
-                json!({"nice": nice, "start_ticks": detail.info.start_ticks, "confirm": true});
-            let path = format!("/api/v1/processes/{}/nice", detail.info.pid);
+            let body = json!({"nice": nice, "start_ticks": start_ticks, "confirm": true});
+            let path = format!("/api/v1/processes/{pid}/nice");
             match crate::api_post_ok_authed(&path, &body).await {
                 Ok(()) => {
                     st.detail_notice.set(Some(SharedString::from(nsh_core::t!(
@@ -983,7 +1061,6 @@ impl ProcessState {
         self.conn_items.set(Vec::new());
         self.conn_error.set(None);
         self.conn_notice.set(None);
-        self.conn_confirm.set(false);
         self.load_connections();
     }
 
@@ -1019,12 +1096,27 @@ impl ProcessState {
         });
     }
 
-    fn toggle_conn_confirm(&self) {
-        self.conn_confirm.set(!self.conn_confirm.get_untracked());
+    /// 断开端口连接：原生确认框承接，只有明确选择断开才发请求。
+    fn confirm_disconnect(&self) {
+        let Some(port) = self.conn_port.get_untracked() else {
+            return;
+        };
+        let description = format!(
+            "{}\n{}",
+            nsh_core::t!("system6_process_conn_port", port = port),
+            nsh_core::t!("system6_process_conn_confirm_hint"),
+        );
+        self.show_confirm(
+            nsh_core::t!("system6_process_conn_disconnect_all"),
+            description,
+            "disconnect",
+            nsh_core::t!("system6_process_conn_confirm"),
+            move |st| st.disconnect_connections(),
+        );
     }
 
     fn disconnect_connections(&self) {
-        if self.conn_busy.get_untracked() || !self.conn_confirm.get_untracked() {
+        if self.conn_busy.get_untracked() {
             return;
         }
         let Some(port) = self.conn_port.get_untracked() else {
@@ -1048,7 +1140,6 @@ impl ProcessState {
                         .map(str::to_owned)
                         .unwrap_or_else(|| nsh_core::t!("system6_process_disconnected"));
                     st.conn_notice.set(Some(SharedString::from(detail)));
-                    st.conn_confirm.set(false);
                     st.load_connections();
                     st.load_ports(true);
                     return;
@@ -1545,41 +1636,44 @@ fn copy_detail_row(
         ))
 }
 
-fn tab_button(
+/// 一个原生页签：选中态、键盘行为与读屏语义由 `tab()` / `tabs()` 提供。
+fn filter_tab(
     label: impl Into<SharedString>,
-    tab: ProcessTab,
-    current: Signal<ProcessTab>,
-    on_select: impl Fn() + 'static,
-) -> impl IntoElement {
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
     let label: SharedString = label.into();
-    button()
-        .h(px(32.0))
-        .px(px(14.0))
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(28.0))
+        .px(px(12.0))
         .flex_row()
         .items_center()
-        .rounded(px(8.0))
-        .bg(move || {
-            if current.get() == tab {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
+        .justify_center()
+        .rounded(px(6.0))
         .border_1()
         .border_color(move || {
-            if current.get() == tab {
+            if selected() {
                 theme().primary
             } else {
                 theme().border
             }
         })
-        .on_press(on_select)
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
         .child(
             text(label)
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
-                    if current.get() == tab {
+                    if selected() {
                         theme().primary_foreground
                     } else {
                         theme().foreground
@@ -1656,23 +1750,27 @@ fn page_header(state: ProcessState) -> impl IntoElement {
     let st_processes = state.clone();
     let st_ports = state.clone();
     let st_occ = state.clone();
-    crate::ui_layout::action_group()
-        .child(tab_button(
+    let current = state.tab;
+    tabs()
+        .orientation(Some(Axis::Horizontal))
+        .accessibility_label(nsh_core::t!("system6_process_tabs"))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(filter_tab(
             nsh_core::t!("system6_process_tab_processes"),
-            ProcessTab::Processes,
-            state.tab,
+            move || current.get() == ProcessTab::Processes,
             move || st_processes.select_tab(ProcessTab::Processes),
         ))
-        .child(tab_button(
+        .child(filter_tab(
             nsh_core::t!("system6_process_tab_ports"),
-            ProcessTab::Ports,
-            state.tab,
+            move || current.get() == ProcessTab::Ports,
             move || st_ports.select_tab(ProcessTab::Ports),
         ))
-        .child(tab_button(
+        .child(filter_tab(
             nsh_core::t!("system6_process_tab_occupancy"),
-            ProcessTab::Occupancy,
-            state.tab,
+            move || current.get() == ProcessTab::Occupancy,
             move || st_occ.select_tab(ProcessTab::Occupancy),
         ))
 }
@@ -2397,137 +2495,6 @@ fn ports_panel(state: ProcessState) -> impl IntoElement {
         }))
 }
 
-fn confirm_modal(state: ProcessState) -> impl IntoElement {
-    let target = state.confirm;
-    let error = state.confirm_error;
-    let busy = state.busy;
-    let st_cancel = state.clone();
-    let st_confirm = state.clone();
-    let st_close = state.clone();
-
-    when(
-        move || target.get().is_some(),
-        move || {
-            let signal = target.with(|item| item.as_ref().map(|item| item.signal));
-            let is_kill = signal == Some(SignalKind::Kill);
-            let title = match signal {
-                Some(kind) => {
-                    nsh_core::t!(
-                        "system6_process_confirm_title_sig",
-                        signal = kind.api_value()
-                    )
-                }
-                None => nsh_core::t!("system6_process_confirm_title"),
-            };
-            let signal_label = if is_kill { "SIGKILL" } else { "SIGTERM" };
-            let signal_tone = if is_kill { Tone::Danger } else { Tone::Warning };
-            let on_close_state = st_close.clone();
-            let on_close: Rc<dyn Fn()> = Rc::new(move || {
-                if !busy.get_untracked() {
-                    on_close_state.close_confirm();
-                }
-            });
-            let st_cancel_button = st_cancel.clone();
-            let st_confirm_button = st_confirm.clone();
-            let body = view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(status_badge(signal_label, move || signal_tone))
-                        .child(
-                            text(if is_kill {
-                                nsh_core::t!("system6_process_confirm_desc_kill")
-                            } else {
-                                nsh_core::t!("system6_process_confirm_desc_term")
-                            })
-                            .text_size(px(12.0))
-                            .text_color(move || theme().muted_foreground),
-                        ),
-                )
-                .child(detail_row("PID", move || {
-                    target
-                        .get()
-                        .map(|item| item.pid.to_string())
-                        .unwrap_or_default()
-                }))
-                .child(detail_row(
-                    nsh_core::t!("system6_process_col_name"),
-                    move || target.get().map(|item| item.name).unwrap_or_default(),
-                ))
-                .child(detail_row(
-                    nsh_core::t!("system6_process_col_user"),
-                    move || target.get().map(|item| item.user).unwrap_or_default(),
-                ))
-                .child(detail_row(
-                    nsh_core::t!("system6_process_col_cmdline"),
-                    move || target.get().map(|item| item.cmdline).unwrap_or_default(),
-                ))
-                .child(
-                    text(move || match target.get().map(|item| item.signal) {
-                        Some(SignalKind::Kill) => {
-                            nsh_core::t!("system6_process_confirm_impact_kill")
-                        }
-                        _ => nsh_core::t!("system6_process_confirm_impact_term"),
-                    })
-                    .text_size(px(12.0))
-                    .line_height(px(19.0))
-                    .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    text(nsh_core::t!("system6_process_confirm_ticks_hint"))
-                        .text_size(px(11.0))
-                        .line_height(px(17.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(when(
-                    move || error.with(Option::is_some),
-                    move || {
-                        inline_alert(
-                            move || {
-                                error
-                                    .get()
-                                    .map(|value| value.to_string())
-                                    .unwrap_or_default()
-                            },
-                            || Tone::Danger,
-                        )
-                    },
-                ));
-            let footer = view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(button_secondary_state(
-                    nsh_core::t!("common.cancel"),
-                    move || busy.get(),
-                    move || st_cancel_button.close_confirm(),
-                ))
-                .child(danger_confirm_button(
-                    nsh_core::t!("system6_process_confirm_action"),
-                    busy,
-                    move || st_confirm_button.submit_signal(),
-                ));
-            modal_frame(
-                ModalFrame::new(title, 480.0, on_close, body)
-                    .subtitle(nsh_core::t!("system6_process_confirm_subtitle"))
-                    .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
-                    .footer(footer),
-            )
-        },
-    )
-}
-
 fn occupancy_panel(state: ProcessState) -> impl IntoElement {
     let st_rows = state.clone();
     let st_input = state.clone();
@@ -2685,112 +2652,6 @@ fn occupancy_panel(state: ProcessState) -> impl IntoElement {
                 .child(view().w_full().flex_col().child(rows))
                 .into_element()
         }))
-}
-
-fn batch_modal(state: ProcessState) -> impl IntoElement {
-    let kind = state.batch_confirm;
-    let error = state.batch_error;
-    let busy = state.batch_busy;
-    let selected = state.selected;
-    let st_cancel = state.clone();
-    let st_confirm = state.clone();
-    let st_close = state.clone();
-
-    when(
-        move || kind.get().is_some(),
-        move || {
-            let current = kind.get();
-            let is_kill = current == Some(SignalKind::Kill);
-            let signal_label = if is_kill { "SIGKILL" } else { "SIGTERM" };
-            let signal_tone = if is_kill { Tone::Danger } else { Tone::Warning };
-            let title = match current {
-                Some(item) => {
-                    nsh_core::t!("system6_process_batch_title_sig", signal = item.api_value())
-                }
-                None => nsh_core::t!("system6_process_batch_title"),
-            };
-            let cancel = st_cancel.clone();
-            let confirm = st_confirm.clone();
-            let close_state = st_close.clone();
-            let on_close: Rc<dyn Fn()> = Rc::new(move || {
-                if !busy.get_untracked() {
-                    close_state.close_batch_confirm();
-                }
-            });
-            let body = view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(status_badge(signal_label, move || signal_tone))
-                        .child(status_badge(
-                            move || {
-                                nsh_core::t!(
-                                    "system6_process_selected_count",
-                                    count = selected.with(Vec::len)
-                                )
-                            },
-                            || Tone::Info,
-                        )),
-                )
-                .child(
-                    text(move || {
-                        nsh_core::t!(
-                            "system6_process_batch_impact",
-                            count = selected.with(Vec::len),
-                            signal = kind.get().map(|item| item.api_value()).unwrap_or("")
-                        )
-                    })
-                    .text_size(px(12.0))
-                    .line_height(px(19.0))
-                    .text_color(move || theme().muted_foreground),
-                )
-                .child(when(
-                    move || error.with(Option::is_some),
-                    move || {
-                        inline_alert(
-                            move || {
-                                error
-                                    .get()
-                                    .map(|value| value.to_string())
-                                    .unwrap_or_default()
-                            },
-                            || Tone::Danger,
-                        )
-                    },
-                ));
-            let footer = view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(button_secondary_state(
-                    nsh_core::t!("common.cancel"),
-                    move || busy.get(),
-                    move || cancel.close_batch_confirm(),
-                ))
-                .child(danger_confirm_button(
-                    nsh_core::t!("system6_process_confirm_action"),
-                    busy,
-                    move || confirm.submit_batch(),
-                ));
-            modal_frame(
-                ModalFrame::new(title, 460.0, on_close, body)
-                    .subtitle(nsh_core::t!("system6_process_batch_subtitle"))
-                    .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
-                    .footer(footer),
-            )
-        },
-    )
 }
 
 fn section_hint(label: impl Into<SharedString>) -> impl IntoElement {
@@ -3291,21 +3152,18 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
     let error = state.conn_error;
     let notice = state.conn_notice;
     let busy = state.conn_busy;
-    let confirming = state.conn_confirm;
     let st_close = state.clone();
     let st_close_owner = state.clone();
     let st_empty = state.clone();
     let st_refresh = state.clone();
-    let st_toggle = state.clone();
-    let st_disconnect = state.clone();
+    let st_confirm = state.clone();
 
     when(
         move || port.get().is_some(),
         move || {
             let close = st_close.clone();
             let refresh = st_refresh.clone();
-            let toggle = st_toggle.clone();
-            let disconnect = st_disconnect.clone();
+            let confirm_disconnect = st_confirm.clone();
             let close_owner = st_close_owner.clone();
             let st_empty = st_empty.clone();
             let on_close: Rc<dyn Fn()> = Rc::new(move || {
@@ -3443,11 +3301,7 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                     },
                 ))
                 .child(when(busy, move || {
-                    crate::ui_layout::loading_state(if confirming.get() {
-                        nsh_core::t!("infra4_processing")
-                    } else {
-                        nsh_core::t!("system6_process_conn_loading")
-                    })
+                    crate::ui_layout::loading_state(nsh_core::t!("system6_process_conn_loading"))
                 }))
                 .child(when(
                     move || !busy.get() && error.with(Option::is_none) && items.with(Vec::is_empty),
@@ -3476,14 +3330,6 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                         .child(view().w_full().flex_col().gap(px(3.0)).child(rows)),
                 )
                 .child(inline_feedback(copied))
-                .child(when(
-                    move || confirming.get(),
-                    || {
-                        inline_alert(nsh_core::t!("system6_process_conn_confirm_hint"), || {
-                            Tone::Warning
-                        })
-                    },
-                ))
                 .child(
                     view()
                         .w_full()
@@ -3498,25 +3344,13 @@ fn connections_modal(state: ProcessState) -> impl IntoElement {
                             move || refresh.load_connections(),
                         ))
                         .child(when(
-                            move || confirming.get(),
+                            move || items.with(|list| !list.is_empty()),
                             move || {
-                                let disconnect = disconnect.clone();
+                                let confirm_disconnect = confirm_disconnect.clone();
                                 danger_confirm_button(
-                                    nsh_core::t!("system6_process_conn_confirm"),
-                                    busy,
-                                    move || disconnect.disconnect_connections(),
-                                )
-                            },
-                        ))
-                        .child(when(
-                            move || !confirming.get(),
-                            move || {
-                                let toggle = toggle.clone();
-                                row_signal_button(
                                     nsh_core::t!("system6_process_conn_disconnect_all"),
-                                    true,
-                                    move || busy.get(),
-                                    move || toggle.toggle_conn_confirm(),
+                                    busy,
+                                    move || confirm_disconnect.confirm_disconnect(),
                                 )
                             },
                         ))
@@ -3549,9 +3383,10 @@ pub fn process_page() -> impl IntoElement {
     let st_processes = state.clone();
     let st_ports = state.clone();
     let st_occ = state.clone();
-    let st_batch = state.clone();
     let st_detail = state.clone();
     let st_conn = state.clone();
+    let st_cleanup = state.clone();
+    cleanup(move || st_cleanup.drop_confirm());
     let tab = state.tab;
     let notice = state.notice;
 
@@ -3575,8 +3410,6 @@ pub fn process_page() -> impl IntoElement {
                 move || tab.get() == ProcessTab::Occupancy,
                 move || occupancy_panel(st_occ.clone()),
             ))
-            .child(confirm_modal(state.clone()))
-            .child(batch_modal(st_batch))
             .child(detail_modal(st_detail))
             .child(connections_modal(st_conn)),
     )

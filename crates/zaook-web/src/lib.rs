@@ -3501,7 +3501,6 @@ pub fn App() -> impl IntoElement {
         form_scopes: api_keys_form_scopes,
         form_expiry_days: api_keys_form_expiry,
         created: api_keys_created,
-        confirm: api_keys_confirm,
         on_load: Rc::new(load_api_keys),
         on_open_create: Rc::new(open_api_key_create),
         on_close_create: Rc::new(close_api_key_create),

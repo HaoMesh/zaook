@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use nsh_base::{checkbox, theme};
+use nsh_base::{switch, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -322,46 +322,20 @@ impl Form {
     }
 }
 
-fn check(label: String, value: Signal<bool>, busy: Signal<bool>) -> impl IntoElement {
-    checkbox()
-        .checked(move || value.get())
-        .disabled(move || busy.get())
-        .on_change(move |c: &bool| value.set(*c))
+/// 启用开关：原生 switch()，只改变布尔语义，不影响提交负载。
+fn enable_switch(label: String, value: Signal<bool>, busy: Signal<bool>) -> impl IntoElement {
+    switch()
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .child(
-            view()
-                .w(px(16.0))
-                .h(px(16.0))
-                .flex_none()
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(move || {
-                    if value.get() {
-                        theme().primary
-                    } else {
-                        theme().input
-                    }
-                })
-                .items_center()
-                .justify_center()
-                .bg(move || {
-                    if value.get() {
-                        theme().primary
-                    } else {
-                        theme().background
-                    }
-                })
-                .child(when(
-                    move || value.get(),
-                    || {
-                        text(t!("files_ui.check"))
-                            .text_size(px(11.0))
-                            .text_color(move || theme().primary_foreground)
-                    },
-                )),
+        .checked(move || value.get())
+        .disabled(move || busy.get())
+        .accessibility_label(label.clone())
+        .track_class("w-10 h-6 rounded-full bg-input checked:bg-primary transition-colors")
+        .thumb_class(
+            "w-5 h-5 rounded-full bg-background checked:translate-x-4 transition-transform",
         )
+        .on_change(move |checked: &bool| value.set(*checked))
         .child(
             text(label)
                 .text_size(px(12.0))
@@ -431,9 +405,13 @@ fn section_view(
                     },
                 )),
         )
-        .child(check(t!("settings.ext_auth_enabled"), s.enabled, form.busy))
+        .child(enable_switch(
+            t!("settings.ext_auth_enabled"),
+            s.enabled,
+            form.busy,
+        ))
         .child(grid)
-        .child(check(
+        .child(enable_switch(
             t!("settings.ext_auth_auto_create"),
             s.auto,
             form.busy,

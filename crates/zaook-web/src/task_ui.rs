@@ -529,16 +529,22 @@ fn render_task_panel_content(st: TaskCenterState) -> View {
         .child(when(
             move || !st_list.items.with(Vec::is_empty),
             move || {
-                view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(each(
-                        move || st_list.items.get(),
-                        |item| item.id.clone(),
-                        move |item, _index| render_task_item(st_list, item),
-                    ))
+                list(
+                    move || st_list.items.with(Vec::len),
+                    move |at| render_task_item(st_list, at.index()),
+                )
+                .key_at(move |index| {
+                    st_list.items.with(|items| {
+                        items
+                            .get(index)
+                            .map_or_else(String::new, |task| task.id.clone())
+                    })
+                })
+                .estimated_item_size(px(140.0))
+                .label(nsh_core::t!("core6_task_title"))
+                .w_full()
+                .min_w(px(0.0))
+                .h(px(360.0))
             },
         ))
 }
@@ -560,15 +566,87 @@ fn task_kind_meta(kind: &str) -> (&'static str, Tone) {
     (key, Tone::Info)
 }
 
-/// 渲染单条任务卡片（接收 ReadSignal<TaskItem> 确保响应式）
-fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
+/// 渲染第 `index` 条任务卡片：按位置从列表信号读取，虚拟列表复用时仍响应式更新。
+fn render_task_item(st: TaskCenterState, index: usize) -> View {
+    let items = st.items;
+    let id = move || {
+        items.with(|list| {
+            list.get(index)
+                .map_or_else(String::new, |task| task.id.clone())
+        })
+    };
     let title = move || {
-        item.with(|task| {
-            if task.title.is_empty() {
-                task.id.clone()
-            } else {
-                task.title.clone()
-            }
+        items.with(|list| {
+            list.get(index).map_or_else(String::new, |task| {
+                if task.title.is_empty() {
+                    task.id.clone()
+                } else {
+                    task.title.clone()
+                }
+            })
+        })
+    };
+    let elapsed = move || {
+        items.with(|list| {
+            list.get(index)
+                .map_or_else(String::new, |task| fmt_elapsed(effective_elapsed_ms(task)))
+        })
+    };
+    let status_label = move || {
+        items.with(|list| {
+            t!(list.get(index).map_or("servers_ui.status_unknown", |task| {
+                status_meta(&task.status).0
+            }))
+        })
+    };
+    let status_tone = move || {
+        items.with(|list| {
+            list.get(index)
+                .map_or(Tone::Muted, |task| status_meta(&task.status).1)
+        })
+    };
+    let kind_label = move || {
+        items.with(|list| {
+            t!(list.get(index).map_or("servers_ui.status_unknown", |task| {
+                task_kind_meta(&task.kind).0
+            }))
+        })
+    };
+    let kind_tone = move || {
+        items.with(|list| {
+            list.get(index)
+                .map_or(Tone::Muted, |task| task_kind_meta(&task.kind).1)
+        })
+    };
+    let kind_icon = move || {
+        items.with(|list| {
+            list.get(index)
+                .map_or(Icon::Refresh, |task| task_kind_icon(&task.kind))
+        })
+    };
+    let target = move || {
+        items.with(|list| {
+            list.get(index)
+                .map_or_else(String::new, |task| task.target.clone())
+        })
+    };
+    let detail = move || {
+        items.with(|list| {
+            list.get(index)
+                .map_or_else(String::new, |task| task.detail.clone())
+        })
+    };
+    let progress_pct = move || {
+        items.with(|list| {
+            list.get(index)
+                .and_then(|task| task.progress)
+                .map(|pct| pct.min(100))
+        })
+    };
+    let cancellable = move || {
+        items.with(|list| {
+            list.get(index)
+                .is_some_and(|task| task.cancellable && task.status == "running")
         })
     };
 
@@ -590,8 +668,8 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                             .items_center()
                             .gap(px(8.0))
                             .child(dynamic(move || {
-                                let icon = item.with(|t| task_kind_icon(&t.kind));
-                                ui_icon(icon, 16.0).text_color(move || theme().muted_foreground)
+                                ui_icon(kind_icon(), 16.0)
+                                    .text_color(move || theme().muted_foreground)
                             }))
                             .child(
                                 with_text_tooltip(
@@ -614,16 +692,11 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                text(move || {
-                                    item.with(|task| fmt_elapsed(effective_elapsed_ms(task)))
-                                })
-                                .text_size(px(11.0))
-                                .text_color(move || theme().muted_foreground),
+                                text(elapsed)
+                                    .text_size(px(11.0))
+                                    .text_color(move || theme().muted_foreground),
                             )
-                            .child(status_badge(
-                                move || t!(item.with(|task| status_meta(&task.status).0)),
-                                move || item.with(|task| status_meta(&task.status).1),
-                            )),
+                            .child(status_badge(status_label, status_tone)),
                     ),
             )
             .child(
@@ -634,32 +707,27 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
-                    .child(status_badge(
-                        move || t!(item.with(|task| task_kind_meta(&task.kind).0)),
-                        move || item.with(|task| task_kind_meta(&task.kind).1),
-                    ))
+                    .child(status_badge(kind_label, kind_tone))
                     .child(when(
-                        move || !item.with(|t| t.target.is_empty()),
+                        move || !target().is_empty(),
                         move || {
-                            let target = move || item.with(|t| t.target.clone());
                             with_text_tooltip(crate::ui_layout::td_muted(target), target).flex_1()
                         },
                     ))
                     .child(copy_button(nsh_core::t!("core5_task_id"), move || {
-                        item.with_untracked(|task| task.id.clone().into())
+                        id().into()
                     })),
             )
             .child(when(
-                move || item.with(|t| t.progress.is_some()),
+                move || progress_pct().is_some(),
                 move || {
-                    let prog_sig = item;
                     view()
                         .flex_col()
                         .gap(px(2.0))
                         .child(
                             view().flex_row().items_center().justify_between().child(
                                 text(move || {
-                                    let pct = prog_sig.with(|t| t.progress.unwrap_or(0).min(100));
+                                    let pct = progress_pct().unwrap_or(0);
                                     nsh_core::t!("task_ui.progress", pct = pct)
                                 })
                                 .text_size(px(11.0))
@@ -670,9 +738,7 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                             progress()
                                 .w_full()
                                 .h(px(6.0))
-                                .value(move || {
-                                    prog_sig.with(|t| t.progress.unwrap_or(0).min(100)) as f32
-                                })
+                                .value(move || progress_pct().unwrap_or(0) as f32)
                                 .accessibility_label(nsh_core::t!("task_ui.progress_label"))
                                 .track_class("w-full h-full rounded-full bg-muted overflow-hidden")
                                 .indicator_class("h-full rounded-full bg-primary"),
@@ -680,37 +746,31 @@ fn render_task_item(st: TaskCenterState, item: ReadSignal<TaskItem>) -> View {
                 },
             ))
             .child(when(
-                move || !item.with(|t| t.detail.is_empty()),
-                move || {
-                    let detail = move || item.with(|t| t.detail.clone());
-                    with_text_tooltip(crate::ui_layout::td_muted(detail), detail)
-                },
+                move || !detail().is_empty(),
+                move || with_text_tooltip(crate::ui_layout::td_muted(detail), detail),
             ))
-            .child(when(
-                move || item.with(|t| t.cancellable && t.status == "running"),
-                move || {
-                    view()
-                        .flex_row()
-                        .justify_end()
-                        .mt(px(4.0))
-                        .child(button_danger_outline(
-                            move || {
-                                if st.action_busy.get() {
-                                    nsh_core::t!("core4_task_cancelling").to_string()
-                                } else {
-                                    nsh_core::t!("core5_task_cancel").to_string()
-                                }
-                            },
-                            move || st.action_busy.get(),
-                            move || {
-                                st.request_action(TaskAction::Cancel {
-                                    id: item.with_untracked(|task| task.id.clone()),
-                                    target: title(),
-                                })
-                            },
-                        ))
-                },
-            )),
+            .child(when(cancellable, move || {
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .mt(px(4.0))
+                    .child(button_danger_outline(
+                        move || {
+                            if st.action_busy.get() {
+                                nsh_core::t!("core4_task_cancelling").to_string()
+                            } else {
+                                nsh_core::t!("core5_task_cancel").to_string()
+                            }
+                        },
+                        move || st.action_busy.get(),
+                        move || {
+                            st.request_action(TaskAction::Cancel {
+                                id: id(),
+                                target: title(),
+                            })
+                        },
+                    ))
+            })),
     )
 }
 

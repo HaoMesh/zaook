@@ -3,15 +3,15 @@
 use std::rc::Rc;
 
 use nsh_base::{
-    SelectItem, pagination, tab, table, table_body, table_cell, table_head, table_header,
-    table_row, tabs, theme, toggle, toggle_group,
+    SelectItem, alert_dialog, checkbox, pagination, tab, table, table_body, table_cell, table_head,
+    table_header, table_row, tabs, theme,
 };
 use nsh_core::prelude::*;
 use serde::Deserialize;
 
 use crate::{
     ApiTime,
-    hub_ui::{copyable_value, danger_confirmation, working_label},
+    hub_ui::{copyable_value, working_label},
     pages::role_label,
     ui::{
         ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
@@ -193,7 +193,6 @@ pub struct ApiKeysCardState {
     pub form_scopes: Signal<Vec<String>>,
     pub form_expiry_days: Signal<String>,
     pub created: Signal<Option<ApiKeyCreated>>,
-    pub confirm: Signal<Option<ApiKeyConfirm>>,
     pub on_load: Rc<dyn Fn()>,
     pub on_open_create: Rc<dyn Fn()>,
     pub on_close_create: Rc<dyn Fn()>,
@@ -420,48 +419,6 @@ fn scope_codes_for_role(
     )
 }
 
-/// Explicit confirmation gate for destructive or privilege-changing role actions.
-#[derive(Clone, Copy)]
-struct RoleConfirm {
-    delete_target: Signal<Option<RoleItem>>,
-    save_pending: Signal<bool>,
-}
-
-impl RoleConfirm {
-    fn new() -> Self {
-        Self {
-            delete_target: signal(None),
-            save_pending: signal(false),
-        }
-    }
-
-    fn request_delete(&self, role: RoleItem) {
-        self.save_pending.set(false);
-        self.delete_target.set(Some(role));
-    }
-
-    fn request_save(&self) {
-        self.delete_target.set(None);
-        self.save_pending.set(true);
-    }
-
-    fn cancel(&self) {
-        self.delete_target.set(None);
-        self.save_pending.set(false);
-    }
-
-    fn delete_id(&self) -> Option<i64> {
-        self.delete_target
-            .with_untracked(|target| target.as_ref().map(|role| role.id))
-    }
-
-    fn take_save(&self) -> bool {
-        let pending = self.save_pending.get_untracked();
-        self.save_pending.set(false);
-        pending
-    }
-}
-
 fn role_select_items(roles: Signal<Vec<RoleItem>>) -> Vec<SelectItem> {
     let list = roles.get();
     if list.is_empty() {
@@ -538,7 +495,6 @@ fn permission_editor(
     selected: Signal<Vec<String>>,
     scope_role: Option<Signal<String>>,
     scope_roles: Option<Signal<Vec<RoleItem>>>,
-    disabled: bool,
 ) -> impl IntoElement {
     dynamic(move || {
         let items = catalog.get();
@@ -559,25 +515,21 @@ fn permission_editor(
         }
         let mut col = view().w_full().min_w(px(0.0)).flex_col().gap(px(10.0));
         for (group, points) in groups {
-            let mut grid = toggle_group()
-                .axis(Some(nsh_core::geometry::Axis::Horizontal))
-                .flex_row()
-                .flex_wrap()
-                .gap(px(6.0));
+            let mut row = view().flex_row().flex_wrap().items_center().gap(px(12.0));
             for point in points {
                 let code = point.code.clone();
-                let pressed_code = code.clone();
-                let label_code = code.clone();
+                let checked_code = code.clone();
                 let is_checked = chosen.iter().any(|p| p == &code);
-                let enabled = !disabled
-                    && allowed
-                        .as_ref()
-                        .is_none_or(|codes| codes.iter().any(|c| c == &code));
-                grid = grid.child(
-                    toggle()
-                        .pressed(move || selected.get().iter().any(|p| p == &pressed_code))
+                let enabled = allowed
+                    .as_ref()
+                    .is_none_or(|codes| codes.iter().any(|c| c == &code));
+                let label = perm_label(&code);
+                row = row.child(
+                    checkbox()
+                        .checked(move || selected.get().iter().any(|p| p == &checked_code))
                         .disabled(!enabled)
-                        .accessibility_label(perm_label(&code))
+                        .disabled_style(|s| s.opacity(0.45))
+                        .accessibility_label(label.clone())
                         .on_change(move |next: &bool| {
                             if !enabled {
                                 return;
@@ -594,30 +546,44 @@ fn permission_editor(
                                 }
                             });
                         })
-                        .h(px(28.0))
-                        .px(px(8.0))
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(move || {
-                            if is_checked {
-                                theme().primary
-                            } else {
-                                theme().border
-                            }
-                        })
-                        .bg(move || {
-                            if is_checked {
-                                theme().primary.opacity(0.14)
-                            } else {
-                                theme().background
-                            }
-                        })
-                        .hover(move |s| s.bg(move || theme().accent))
                         .child(
-                            text(SharedString::from(perm_label(&label_code)))
+                            view()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_none()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(move || {
+                                    if is_checked {
+                                        theme().primary
+                                    } else {
+                                        theme().border
+                                    }
+                                })
+                                .bg(move || {
+                                    if is_checked {
+                                        theme().primary
+                                    } else {
+                                        theme().background
+                                    }
+                                })
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .child(when(
+                                    move || is_checked,
+                                    || {
+                                        text(nsh_core::t!("files_ui.check"))
+                                            .text_size(px(10.0))
+                                            .text_color(move || theme().primary_foreground)
+                                    },
+                                )),
+                        )
+                        .child(
+                            text(SharedString::from(label))
                                 .text_size(px(12.0))
                                 .text_color(move || {
                                     if is_checked {
@@ -640,7 +606,7 @@ fn permission_editor(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(move || theme().muted_foreground),
                     )
-                    .child(grid),
+                    .child(row),
             );
         }
         col
@@ -677,7 +643,11 @@ fn roles_header() -> impl IntoElement {
     )
 }
 
-fn role_row(state: &RolesCardState, confirm: RoleConfirm, role: RoleItem) -> impl IntoElement {
+fn role_row(
+    state: &RolesCardState,
+    on_delete: Rc<dyn Fn(RoleItem)>,
+    role: RoleItem,
+) -> impl IntoElement {
     let name = role.name.clone();
     let description = if role.description.trim().is_empty() {
         nsh_core::t!("rbac.roles_no_desc").to_string()
@@ -721,10 +691,11 @@ fn role_row(state: &RolesCardState, confirm: RoleConfirm, role: RoleItem) -> imp
         },
     ));
     if !builtin {
+        let request_delete = on_delete.clone();
         actions = actions.child(button_danger_outline(
             nsh_core::t!("rbac.roles_delete"),
             move || busy.get(),
-            move || confirm.request_delete(role_for_delete.clone()),
+            move || request_delete(role_for_delete.clone()),
         ));
     }
 
@@ -777,7 +748,34 @@ fn role_row(state: &RolesCardState, confirm: RoleConfirm, role: RoleItem) -> imp
         .child(table_cell().flex_none().child(actions))
 }
 
-fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
+/// 删除角色：原生 alert_dialog 承接确认，只有明确选择删除才发请求。
+fn request_role_delete(state: &RolesCardState, pending: Signal<Option<i64>>, role: RoleItem) {
+    if state.busy.get_untracked() || pending.with_untracked(Option::is_some) {
+        return;
+    }
+    let id = role.id;
+    let shown = alert_dialog()
+        .title(nsh_core::t!("monitor.delete_confirm_title"))
+        .description(nsh_core::t!(
+            "platform5_role_delete_scope",
+            name = role.name.clone()
+        ))
+        .cancel("cancel", nsh_core::t!("common.cancel"))
+        .destructive("delete", nsh_core::t!("monitor.delete_confirm_btn"))
+        .close_on_escape(true)
+        .show();
+    pending.set(Some(id));
+    let on_delete = state.on_delete.clone();
+    spawn(async move {
+        let reply = shown.await;
+        pending.set(None);
+        if reply.is_ok_and(|answer| answer.action.as_deref() == Some("delete")) {
+            on_delete(id);
+        }
+    });
+}
+
+fn role_modal(state: RolesCardState) -> impl IntoElement {
     let editing_id = state.editing_id;
     let editing = editing_id.get().is_some();
     let title = if editing {
@@ -792,18 +790,36 @@ fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
     };
     let cancel = state.on_close_modal.clone();
     let busy = state.busy;
+    let on_save = state.on_save.clone();
     let close_confirm = Rc::new(move || {
         if !busy.get_untracked() {
-            confirm.cancel();
             cancel();
         }
     });
     let cancel_btn = close_confirm.clone();
-    let review_save = move || {
-        if !busy.get_untracked() {
-            confirm.request_save();
+    let review_save: Rc<dyn Fn()> = Rc::new(move || {
+        if busy.get_untracked() {
+            return;
         }
-    };
+        let shown = alert_dialog()
+            .title(nsh_core::t!("platform3_rbac_save_role_title"))
+            .description(nsh_core::t!("rbac.roles_edit_hint"))
+            .cancel("cancel", nsh_core::t!("common.cancel"))
+            .action("save", nsh_core::t!("rbac.save"))
+            .close_on_escape(true)
+            .show();
+        let save = on_save.clone();
+        spawn(async move {
+            if shown
+                .await
+                .is_ok_and(|answer| answer.action.as_deref() == Some("save"))
+            {
+                save();
+            }
+        });
+    });
+    let submit_name = review_save.clone();
+    let submit_desc = review_save.clone();
     let name = state.form_name;
     let desc = state.form_desc;
     let perms = state.form_perms;
@@ -832,7 +848,7 @@ fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
                         name,
                         move |value| name.set(value),
                     )
-                    .on_submit(move |_: &str| review_save()),
+                    .on_submit(move |_: &str| submit_name()),
                     Some(nsh_core::t!("rbac.roles_name_hint").to_string()),
                 )))
                 .child(form_cell(field_group(
@@ -842,7 +858,7 @@ fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
                         desc,
                         move |value| desc.set(value),
                     )
-                    .on_submit(move |_: &str| review_save()),
+                    .on_submit(move |_: &str| submit_desc()),
                     None,
                 ))),
         )
@@ -863,7 +879,7 @@ fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
                         .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground),
                 )
-                .child(permission_editor(catalog, perms, None, None, false)),
+                .child(permission_editor(catalog, perms, None, None)),
         );
 
     let footer = action_group()
@@ -883,159 +899,13 @@ fn role_modal(state: RolesCardState, confirm: RoleConfirm) -> impl IntoElement {
                 }
             },
             move || busy.get(),
-            review_save,
+            move || review_save(),
         ));
     modal_frame(
         ModalFrame::new(title, 680.0, close_confirm, body)
             .badge(badge_label, badge_tone)
             .subtitle(nsh_core::t!("platform3_rbac_role_dialog_desc"))
             .footer(footer),
-    )
-}
-
-fn role_delete_confirm_modal(
-    role: RoleItem,
-    confirm: RoleConfirm,
-    state: &RolesCardState,
-) -> impl IntoElement {
-    let id = role.id;
-    let busy = state.busy;
-    let message = state.message;
-    let is_error = state.is_error;
-    let on_delete = state.on_delete.clone();
-    let submitted = signal(false);
-    effect(move || {
-        if submitted.get() && !busy.get() && !is_error.get() && message.with(|msg| !msg.is_empty())
-        {
-            confirm.cancel();
-        }
-    });
-    let permissions = if role.permissions.iter().any(|p| p == "*") {
-        nsh_core::t!("rbac.roles_all_perms").to_string()
-    } else {
-        nsh_core::t!(
-            "rbac.roles_perm_count",
-            count = role.permissions.len() as u64
-        )
-        .to_string()
-    };
-    let users = nsh_core::t!("rbac.roles_user_count", count = role.user_count).to_string();
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    text(SharedString::from(role.name.clone()))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground),
-                )
-                .child(status_badge(
-                    nsh_core::t!("platform3_rbac_custom_role"),
-                    || Tone::Info,
-                ))
-                .child(status_badge(permissions, || Tone::Info))
-                .child(status_badge(SharedString::from(users), || Tone::Muted)),
-        )
-        .child(inline_alert(
-            nsh_core::t!("platform5_role_delete_scope", name = role.name),
-            || Tone::Danger,
-        ))
-        .child(when(
-            move || submitted.get() && is_error.get(),
-            move || inline_alert(move || message.get(), || Tone::Danger),
-        ));
-    let cancel = move || {
-        if !busy.get_untracked() {
-            confirm.cancel();
-        }
-    };
-    let cancel_close = Rc::new(cancel);
-    let cancel_btn = cancel_close.clone();
-    let confirm_btn = move || {
-        if !busy.get_untracked() && confirm.delete_id() == Some(id) {
-            on_delete(id);
-            submitted.set(true);
-        }
-    };
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || busy.get(),
-            move || cancel_btn(),
-        ))
-        .child(danger_confirmation(
-            nsh_core::t!("monitor.delete_confirm_btn"),
-            move || busy.get(),
-            confirm_btn,
-        ));
-    modal_frame(
-        ModalFrame::new(
-            nsh_core::t!("monitor.delete_confirm_title"),
-            420.0,
-            cancel_close,
-            body,
-        )
-        .badge(nsh_core::t!("dlginfra_badge_delete"), Tone::Danger)
-        .subtitle(nsh_core::t!("platform3_rbac_delete_role_subtitle"))
-        .footer(footer),
-    )
-}
-
-fn role_save_confirm_modal(
-    confirm: RoleConfirm,
-    busy: Signal<bool>,
-    on_save: Rc<dyn Fn()>,
-) -> impl IntoElement {
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(10.0))
-        .child(inline_alert(nsh_core::t!("rbac.roles_edit_hint"), || {
-            Tone::Warning
-        }));
-    let cancel = move || confirm.cancel();
-    let cancel_close = Rc::new(cancel);
-    let cancel_btn = cancel_close.clone();
-    let confirm_btn = move || {
-        if confirm.take_save() {
-            on_save();
-        }
-    };
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || busy.get(),
-            move || cancel_btn(),
-        ))
-        .child(button_primary_state(
-            nsh_core::t!("rbac.save"),
-            move || busy.get(),
-            confirm_btn,
-        ));
-    modal_frame(
-        ModalFrame::new(
-            nsh_core::t!("platform3_rbac_save_role_title"),
-            460.0,
-            cancel_close,
-            body,
-        )
-        .subtitle(nsh_core::t!("platform3_rbac_save_role_desc"))
-        .footer(footer),
     )
 }
 
@@ -1049,12 +919,13 @@ pub fn roles_card(state: &RolesCardState) -> View {
     let on_load = state.on_load.clone();
     let on_open_create = state.on_open_create.clone();
     let on_open_create_empty = state.on_open_create.clone();
-    let on_save = state.on_save.clone();
     let rows_state = state.clone();
     let modal_state = state.clone();
-    let confirm = RoleConfirm::new();
-    let row_confirm = confirm;
-    let modal_confirm = confirm;
+    let pending_delete = signal(None::<i64>);
+    let request_delete: Rc<dyn Fn(RoleItem)> = {
+        let delete_state = state.clone();
+        Rc::new(move |role| request_role_delete(&delete_state, pending_delete, role))
+    };
 
     let card_view = card()
         .child(card_head(
@@ -1126,7 +997,7 @@ pub fn roles_card(state: &RolesCardState) -> View {
             }
             let mut rows = table_body();
             for role in list {
-                rows = rows.child(role_row(&rows_state, row_confirm, role));
+                rows = rows.child(role_row(&rows_state, request_delete.clone(), role));
             }
             view().w_full().min_w(px(0.0)).child(
                 table()
@@ -1143,17 +1014,10 @@ pub fn roles_card(state: &RolesCardState) -> View {
         .flex_col()
         .gap(px(10.0))
         .child(card_view)
-        .child(dynamic(move || {
-            if confirm.save_pending.get() {
-                Some(role_save_confirm_modal(confirm, busy, on_save.clone()).into_element())
-            } else if modal_state.modal_open.get() {
-                Some(role_modal(modal_state.clone(), modal_confirm).into_element())
-            } else {
-                confirm.delete_target.get().map(|role| {
-                    role_delete_confirm_modal(role, confirm, &modal_state).into_element()
-                })
-            }
-        }))
+        .child(when(
+            move || modal_state.modal_open.get(),
+            move || role_modal(modal_state.clone()),
+        ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,7 +1050,51 @@ fn api_keys_header() -> impl IntoElement {
     )
 }
 
-fn api_key_row(state: &ApiKeysCardState, item: ApiKeyItem) -> impl IntoElement {
+/// 吊销 / 删除密钥：原生 alert_dialog 承接确认，只有明确确认才发请求。
+fn request_api_key_confirm(state: &ApiKeysCardState, pending: Signal<bool>, action: ApiKeyConfirm) {
+    if state.busy.get_untracked() || pending.get_untracked() {
+        return;
+    }
+    let (title, desc, confirm_label) = match &action {
+        ApiKeyConfirm::Revoke(item) => (
+            nsh_core::t!("rbac.api_key_revoke_title"),
+            nsh_core::t!("rbac.api_key_revoke_desc", name = item.name.clone()),
+            nsh_core::t!("rbac.api_key_revoke_confirm"),
+        ),
+        ApiKeyConfirm::Delete(item) => (
+            nsh_core::t!("rbac.api_key_delete_title"),
+            nsh_core::t!("rbac.api_key_delete_desc", name = item.name.clone()),
+            nsh_core::t!("rbac.api_key_delete_confirm"),
+        ),
+    };
+    let shown = alert_dialog()
+        .title(title)
+        .description(desc)
+        .cancel("cancel", nsh_core::t!("common.cancel"))
+        .destructive("confirm", confirm_label)
+        .close_on_escape(true)
+        .show();
+    pending.set(true);
+    let request = state.on_request_confirm.clone();
+    let confirm = state.on_confirm_action.clone();
+    let cancel = state.on_cancel_confirm.clone();
+    spawn(async move {
+        let reply = shown.await;
+        pending.set(false);
+        if reply.is_ok_and(|answer| answer.action.as_deref() == Some("confirm")) {
+            request(action);
+            confirm();
+        } else {
+            cancel();
+        }
+    });
+}
+
+fn api_key_row(
+    state: &ApiKeysCardState,
+    pending: Signal<bool>,
+    item: ApiKeyItem,
+) -> impl IntoElement {
     let name = item.name.clone();
     let prefix = item.key_prefix.clone();
     let role = role_label(&item.role);
@@ -1204,29 +1112,21 @@ fn api_key_row(state: &ApiKeysCardState, item: ApiKeyItem) -> impl IntoElement {
         None => nsh_core::t!("rbac.api_key_never_used").to_string(),
     };
     let busy = state.busy;
-    let on_confirm = state.on_request_confirm.clone();
-    let item_for_action = item;
-
-    let mut actions = action_group();
-    if status == "revoked" {
-        actions = actions.child(button_danger_outline(
-            nsh_core::t!("rbac.api_key_delete"),
-            move || busy.get(),
-            move || {
-                let f = on_confirm.clone();
-                f(ApiKeyConfirm::Delete(item_for_action.clone()));
-            },
-        ));
+    let row_state = state.clone();
+    let action = if status == "revoked" {
+        ApiKeyConfirm::Delete(item)
     } else {
-        actions = actions.child(button_danger_outline(
-            nsh_core::t!("rbac.api_key_revoke"),
-            move || busy.get(),
-            move || {
-                let f = on_confirm.clone();
-                f(ApiKeyConfirm::Revoke(item_for_action.clone()));
-            },
-        ));
-    }
+        ApiKeyConfirm::Revoke(item)
+    };
+    let label = match &action {
+        ApiKeyConfirm::Revoke(_) => nsh_core::t!("rbac.api_key_revoke"),
+        ApiKeyConfirm::Delete(_) => nsh_core::t!("rbac.api_key_delete"),
+    };
+    let actions = action_group().child(button_danger_outline(
+        label,
+        move || busy.get(),
+        move || request_api_key_confirm(&row_state, pending, action.clone()),
+    ));
 
     table_row()
         .items_center()
@@ -1372,7 +1272,6 @@ fn api_key_create_modal(state: ApiKeysCardState) -> impl IntoElement {
                     scopes,
                     Some(role),
                     Some(roles_sig),
-                    false,
                 )),
         );
 
@@ -1475,97 +1374,6 @@ fn api_key_created_modal(state: ApiKeysCardState) -> impl IntoElement {
     )
 }
 
-fn api_key_confirm_modal(
-    state: ApiKeysCardState,
-    displayed: Signal<Option<ApiKeyConfirm>>,
-    action: ApiKeyConfirm,
-) -> impl IntoElement {
-    let (title, desc, danger_label, subtitle, role_badge, status_label, status_tone) = match &action
-    {
-        ApiKeyConfirm::Revoke(item) => (
-            nsh_core::t!("rbac.api_key_revoke_title"),
-            nsh_core::t!("rbac.api_key_revoke_desc", name = item.name.clone()),
-            nsh_core::t!("rbac.api_key_revoke_confirm"),
-            nsh_core::t!("platform3_rbac_apikey_revoke_subtitle"),
-            role_label(&item.role),
-            api_key_status_label(&item.status),
-            api_key_status_tone(&item.status),
-        ),
-        ApiKeyConfirm::Delete(item) => (
-            nsh_core::t!("rbac.api_key_delete_title"),
-            nsh_core::t!("rbac.api_key_delete_desc", name = item.name.clone()),
-            nsh_core::t!("rbac.api_key_delete_confirm"),
-            nsh_core::t!("platform3_rbac_apikey_delete_subtitle"),
-            role_label(&item.role),
-            api_key_status_label(&item.status),
-            api_key_status_tone(&item.status),
-        ),
-    };
-    let close = state.on_cancel_confirm.clone();
-    let busy = state.busy;
-    let on_close = Rc::new(move || {
-        if !busy.get_untracked() {
-            displayed.set(None);
-            close();
-        }
-    });
-    let cancel = on_close.clone();
-    let confirm = state.on_confirm_action.clone();
-    let request_confirm = state.on_request_confirm.clone();
-    let requested = state.confirm;
-    let is_error = state.is_error;
-    let message = state.message;
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(status_badge(SharedString::from(role_badge), || Tone::Info))
-                .child(status_badge(SharedString::from(status_label), move || {
-                    status_tone
-                })),
-        )
-        .child(inline_alert(SharedString::from(desc), || Tone::Danger))
-        .child(when(
-            move || is_error.get(),
-            move || inline_alert(move || message.get(), || Tone::Danger),
-        ));
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || busy.get(),
-            move || cancel(),
-        ))
-        .child(danger_confirmation(
-            danger_label,
-            move || busy.get(),
-            move || {
-                if !busy.get_untracked() {
-                    if requested.with_untracked(Option::is_none) {
-                        request_confirm(action.clone());
-                    }
-                    confirm();
-                }
-            },
-        ));
-    modal_frame(
-        ModalFrame::new(title, 460.0, on_close, body)
-            .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
-            .subtitle(subtitle)
-            .footer(footer),
-    )
-}
-
 pub fn api_keys_card(state: &ApiKeysCardState) -> View {
     let items = state.items;
     let loading = state.loading;
@@ -1578,18 +1386,7 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
     let on_open_create_empty = state.on_open_create.clone();
     let rows_state = state.clone();
     let modal_state = state.clone();
-    let requested = state.confirm;
-    let displayed = signal(None::<ApiKeyConfirm>);
-    effect(move || {
-        let action = requested.get();
-        // The request callback clears its target after either outcome.
-        // Keep the confirmation visible while the user can review and retry a failure.
-        if (action.is_some() || (!busy.get() && !is_error.get()))
-            && displayed.with_untracked(|current| current != &action)
-        {
-            displayed.set(action);
-        }
-    });
+    let pending_confirm = signal(false);
 
     let card_view = card()
         .child(card_head(
@@ -1661,7 +1458,7 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
             }
             let mut rows = table_body();
             for item in list {
-                rows = rows.child(api_key_row(&rows_state, item));
+                rows = rows.child(api_key_row(&rows_state, pending_confirm, item));
             }
             view().w_full().min_w(px(0.0)).child(
                 table()
@@ -1684,9 +1481,7 @@ pub fn api_keys_card(state: &ApiKeysCardState) -> View {
             } else if modal_state.created.get().is_some() {
                 Some(api_key_created_modal(modal_state.clone()).into_element())
             } else {
-                displayed.get().map(|action| {
-                    api_key_confirm_modal(modal_state.clone(), displayed, action).into_element()
-                })
+                None
             }
         }))
 }
@@ -2077,7 +1872,47 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    use nsh_core::{ApproxTextEngine, Core, MountItem, NodeId, element::Root, platform::Os};
+    use nsh_core::{
+        ApproxTextEngine, Command, Core, EventPayload, MountItem, NodeId, PayloadValue, ROOT_ID,
+        element::Root, platform::Os,
+    };
+
+    fn dialog_command(items: &[MountItem]) -> Option<(u32, nsh_core::AlertDialogRequest)> {
+        items.iter().rev().find_map(|item| match item {
+            MountItem::Command {
+                command: Command::Dialog(request),
+                ..
+            } => Some((request.id, (**request).clone())),
+            _ => None,
+        })
+    }
+
+    fn answer_dialog(
+        core: &mut Core<ApproxTextEngine>,
+        dialog_id: u32,
+        index: i32,
+    ) -> Vec<MountItem> {
+        core.component_event(
+            ROOT_ID,
+            EventKind::Dialog,
+            &EventPayload::Map(vec![
+                ("id", PayloadValue::Number(f64::from(dialog_id))),
+                ("index", PayloadValue::Number(f64::from(index))),
+            ]),
+        );
+        let mut items = core.commit().map(|batch| batch.items).unwrap_or_default();
+        loop {
+            core.run_component_tasks();
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            if batch.items.is_empty() {
+                break;
+            }
+            items.extend(batch.items);
+        }
+        items
+    }
 
     type RolesStateFixture = (RolesCardState, Rc<Cell<Option<i64>>>, Rc<Cell<usize>>);
 
@@ -2206,33 +2041,29 @@ mod tests {
         let labels = || ROLE_LABELS.with(|cell| cell.borrow().clone().unwrap());
         let (delete_label, confirm_title, confirm_btn) = labels();
         assert!(has_text(&init, "dev-team"));
-        assert!(!has_text(&init, &confirm_title));
+        assert!(dialog_command(&init).is_none());
 
         let deleted = || ROLE_DELETED.with(|cell| cell.borrow().clone().unwrap().get());
         let after_click = press(&mut core, &init, &delete_label);
         assert_eq!(deleted(), None, "delete must not fire before confirmation");
-        assert!(has_text(&after_click, &confirm_title));
-        assert!(has_text(&after_click, "dev-team"));
+        let (dialog_id, request) = dialog_command(&after_click).expect("role deletion dialog");
+        assert_eq!(request.title.as_deref(), Some(confirm_title.as_str()));
+        assert!(request.message.is_some());
+        assert!(request.buttons.iter().any(|btn| btn.text == confirm_btn));
 
-        let dialog = after_click
-            .iter()
-            .find_map(|item| match item {
-                MountItem::Events { id, events } if events.contains(EventKind::RequestClose) => {
-                    Some(*id)
-                }
-                _ => None,
-            })
-            .expect("role confirmation dialog");
-        core.component_event(dialog, EventKind::RequestClose, &EventPayload::None);
-        core.commit();
-        assert!(core.measure(dialog).is_none());
+        // 取消与关闭都不删除。
+        answer_dialog(&mut core, dialog_id, 0);
+        assert_eq!(deleted(), None);
+        let reopened = press(&mut core, &init, &delete_label);
+        let (dialog_id, _) = dialog_command(&reopened).expect("role deletion dialog again");
+        answer_dialog(&mut core, dialog_id, -1);
         assert_eq!(deleted(), None);
 
+        // 明确确认之后才删除，失败信息留在卡片上。
         let reopened = press(&mut core, &init, &delete_label);
-        let title = node_for(&reopened, &confirm_title);
-        let after_confirm = press(&mut core, &reopened, &confirm_btn);
+        let (dialog_id, _) = dialog_command(&reopened).expect("role deletion dialog again");
+        let after_confirm = answer_dialog(&mut core, dialog_id, 1);
         assert_eq!(deleted(), Some(42));
-        assert!(core.measure(title).is_some());
         assert!(has_text(&after_confirm, "角色仍分配给用户"));
     }
 
@@ -2284,8 +2115,26 @@ mod tests {
         let review = core.commit().unwrap().items;
         let save_title = ROLE_SAVE_TITLE.with(|slot| slot.borrow().clone());
         assert!(!save_title.is_empty());
-        assert!(has_text(&review, &save_title));
-        ROLE_SAVE_CALLS.with(|slot| assert_eq!(slot.borrow().as_ref().unwrap().get(), 0));
+        let (dialog_id, request) = dialog_command(&review).expect("role save review dialog");
+        assert_eq!(request.title.as_deref(), Some(save_title.as_str()));
+        let saves = || ROLE_SAVE_CALLS.with(|slot| slot.borrow().as_ref().unwrap().get());
+        assert_eq!(saves(), 0, "save must wait for the confirmation");
+
+        // 取消不保存；明确确认后才保存。
+        answer_dialog(&mut core, dialog_id, 0);
+        assert_eq!(saves(), 0);
+        core.component_event(
+            input,
+            EventKind::SubmitEditing,
+            &EventPayload::Text {
+                text: "ops-team".into(),
+                count: 1,
+            },
+        );
+        let reopened = core.commit().unwrap().items;
+        let (dialog_id, _) = dialog_command(&reopened).expect("role save review dialog again");
+        answer_dialog(&mut core, dialog_id, 1);
+        assert_eq!(saves(), 1);
     }
 
     #[test]
@@ -2376,31 +2225,8 @@ mod tests {
     }
 
     #[test]
-    fn role_confirm_gates_delete_and_save() {
+    fn scope_codes_follow_role_permissions() {
         crate::with_page_owner(|| {
-            let confirm = RoleConfirm::new();
-            let role = RoleItem {
-                id: 7,
-                name: "ops".to_string(),
-                ..Default::default()
-            };
-            confirm.request_delete(role.clone());
-            assert_eq!(confirm.delete_id(), Some(7));
-            confirm.cancel();
-            assert_eq!(confirm.delete_id(), None);
-
-            confirm.request_save();
-            assert!(confirm.take_save());
-            assert!(!confirm.take_save());
-
-            confirm.request_delete(role);
-            confirm.request_save();
-            assert_eq!(confirm.delete_target.get_untracked(), None);
-            assert!(confirm.save_pending.get_untracked());
-            confirm.cancel();
-            assert_eq!(confirm.delete_target.get_untracked(), None);
-            assert!(!confirm.save_pending.get_untracked());
-
             let scopes = signal(vec!["agents.run".to_string(), "system.read".to_string()]);
             let roles = vec![
                 RoleItem {

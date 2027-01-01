@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use nsh_base::theme;
+use nsh_base::{tab, table, table_body, table_cell, table_row, tabs, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -9,9 +9,9 @@ use super::feedback::{busy_label, copy_button, danger_confirm_button, with_text_
 use crate::{
     ui::{
         ModalFrame, Tone, button_danger_outline, button_secondary_state, card, field_group,
-        filter_chip, inline_alert, modal_frame, status_badge, text_field,
+        inline_alert, modal_frame, status_badge, text_field,
     },
-    ui_layout::{action_group, chip_group, empty_state, loading_state, td},
+    ui_layout::{action_group, empty_state, loading_state, td},
 };
 
 const USERS_API: &str = "/api/v1/users";
@@ -224,6 +224,50 @@ impl Form {
     }
 }
 
+/// 资源类型 / 用户 / 权限选择条：原生 tabs()，选中态用主题主色。
+fn choice_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
 fn confirm_scopes(form: Form) -> impl IntoElement {
     let name = form
         .users
@@ -338,10 +382,16 @@ pub(super) fn scopes_card() -> View {
             if users.is_empty() {
                 return None;
             }
-            let mut choices = chip_group();
+            let mut choices = tabs()
+                .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+                .accessibility_label(t!("settings.scope_title"))
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0));
             for user in users {
                 let id = user.id;
-                choices = choices.child(filter_chip(
+                choices = choices.child(choice_tab(
                     user.username.clone(),
                     move || form.selected.get() == Some(id),
                     move || form.select(id),
@@ -387,15 +437,16 @@ pub(super) fn scopes_card() -> View {
                     .flex_col()
                     .gap(px(10.0))
                     .child(dynamic(move || {
-                        let mut list = view().w_full().flex_col().gap(px(6.0));
                         let rows = form.rows.get();
                         if rows.is_empty() {
-                            list =
-                                list.child(action_group().child(status_badge(
-                                    t!("settings.scope_unrestricted"),
-                                    || Tone::Muted,
-                                )));
+                            return Some(
+                                action_group()
+                                    .child(status_badge(t!("settings.scope_unrestricted"), || {
+                                        Tone::Muted
+                                    })),
+                            );
                         }
+                        let mut body = table_body();
                         for (i, (ty, id, manage)) in rows.into_iter().enumerate() {
                             let action = if manage {
                                 t!("settings.scope_manage")
@@ -403,35 +454,62 @@ pub(super) fn scopes_card() -> View {
                                 t!("settings.scope_read")
                             };
                             let action_tone = if manage { Tone::Success } else { Tone::Info };
-                            let type_label = scope_type_label(&ty);
-                            list = list.child(
-                                view()
-                                    .w_full()
-                                    .min_w(px(0.0))
-                                    .flex_row()
-                                    .flex_wrap()
+                            let copy_id = id.clone();
+                            body = body.child(
+                                table_row()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(status_badge(type_label, || Tone::Info))
-                                    .child(with_text_tooltip(td(id.clone()), id.clone()).flex_1())
-                                    .child(copy_button(
+                                    .gap(px(12.0))
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .border_b_1()
+                                    .border_color(move || theme().border)
+                                    .child(
+                                        table_cell()
+                                            .flex_none()
+                                            .child(status_badge(scope_type_label(&ty), || {
+                                                Tone::Info
+                                            })),
+                                    )
+                                    .child(
+                                        table_cell()
+                                            .flex_1()
+                                            .min_w(px(160.0))
+                                            .child(with_text_tooltip(td(id.clone()), id.clone())),
+                                    )
+                                    .child(table_cell().flex_none().child(copy_button(
                                         t!("settings.scope_resource_id"),
-                                        move || id.clone().into(),
-                                    ))
-                                    .child(status_badge(action, move || action_tone))
-                                    .child(button_secondary_state(
+                                        move || copy_id.clone().into(),
+                                    )))
+                                    .child(
+                                        table_cell()
+                                            .flex_none()
+                                            .child(status_badge(action, move || action_tone)),
+                                    )
+                                    .child(table_cell().flex_none().child(button_secondary_state(
                                         t!("settings.scope_remove"),
                                         move || form.busy.get(),
                                         move || form.remove(i),
-                                    )),
+                                    ))),
                             );
                         }
-                        Some(list)
+                        Some(
+                            view().w_full().min_w(px(0.0)).child(
+                                table()
+                                    .w_full()
+                                    .accessibility_label(t!("settings.scope_title"))
+                                    .child(body),
+                            ),
+                        )
                     }))
                     .child({
-                        let mut types = chip_group();
+                        let mut types = tabs()
+                            .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0));
                         for ty in TYPES {
-                            types = types.child(filter_chip(
+                            types = types.child(choice_tab(
                                 scope_type_label(ty),
                                 move || form.new_type.get() == ty,
                                 move || form.new_type.set(ty.to_string()),
@@ -447,13 +525,18 @@ pub(super) fn scopes_card() -> View {
                         Some(t!("settings.scope_id_hint")),
                     ))
                     .child(
-                        chip_group()
-                            .child(filter_chip(
+                        tabs()
+                            .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(choice_tab(
                                 t!("settings.scope_read"),
                                 move || !form.new_manage.get(),
                                 move || form.new_manage.set(false),
                             ))
-                            .child(filter_chip(
+                            .child(choice_tab(
                                 t!("settings.scope_manage"),
                                 move || form.new_manage.get(),
                                 move || form.new_manage.set(true),

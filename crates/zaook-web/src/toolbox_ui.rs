@@ -1,23 +1,23 @@
 //! 工具箱页面（Page::Toolbox）：网络检测、系统清理、Supervisor 进程管理与系统配置（Hosts / Swap）。
 
-use std::collections::BTreeSet;
-use std::rc::Rc;
-
-use nsh_base::{checkbox, theme};
+use nsh_base::{
+    alert_dialog, checkbox, number_input, tab, table, table_body, table_cell, table_head,
+    table_header, table_row, tabs, theme, toggle, toggle_group,
+};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 use crate::files_ui::{copy_button, inline_feedback};
 use crate::monitor::fmt_bytes;
-use crate::process_ui::danger_confirm_button;
 use crate::ui::{
-    ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state, card,
-    field_group, filter_chip, inline_alert, kv_row, modal_frame, status_badge, text_field,
+    Tone, button_danger_outline, button_primary_state, button_secondary_state, card, field_group,
+    inline_alert, kv_row, status_badge, text_field,
 };
 use crate::ui_layout::{
-    SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
-    loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, text_tooltip, th,
+    action_group, empty_state, error_state, form_cell, form_grid, loading_state, page_shell, td,
+    td_muted, text_tooltip, th,
 };
 
 const API: &str = "/api/v1/toolbox";
@@ -254,6 +254,50 @@ fn valid_domain(raw: &str) -> bool {
     valid_host(raw) && raw.trim().parse::<std::net::IpAddr>().is_err()
 }
 
+/// 原生数字输入的取值收窄为整数并校验范围；越界或非整数返回 `None`，
+/// 由调用方给出既有错误提示（不做静默截断）。
+fn bounded_u32(value: Option<f64>, min: u32, max: u32) -> Option<u32> {
+    let value = value?;
+    if !value.is_finite() || value.fract() != 0.0 {
+        return None;
+    }
+    let value = value as i64;
+    (i64::from(min)..=i64::from(max))
+        .contains(&value)
+        .then_some(value as u32)
+}
+
+/// 原生数字输入：整数步进由组件提供，范围仍由页面校验后给出既有错误提示
+/// （不在输入框里静默截断）。
+fn number_field(
+    label: String,
+    value: Signal<Option<f64>>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    hint: Option<String>,
+) -> View {
+    field_group(
+        label.clone(),
+        number_input()
+            .w_full()
+            .h(px(32.0))
+            .app_class(
+                "flex-row items-center rounded-md border border-input bg-background disabled:opacity-50",
+            )
+            .input_class("flex-1 text-center text-foreground text-sm")
+            .input_style(|s| s.h(px(30.0)))
+            .accessibility_label(label)
+            .step(1.0)
+            .decrement_button(td("−"))
+            .increment_button(td("+"))
+            .decrement_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+            .increment_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+            .disabled(disabled)
+            .value(move || value.get())
+            .on_change(move |next: &Option<f64>| value.set(*next)),
+        hint,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // 状态
 // ---------------------------------------------------------------------------
@@ -282,18 +326,18 @@ struct ToolboxState {
     tab: Signal<ToolboxTab>,
     port_host: Signal<String>,
     port_port: Signal<String>,
-    port_timeout: Signal<String>,
+    port_timeout: Signal<Option<f64>>,
     port_busy: Signal<bool>,
     port_error: Message,
     port_result: Signal<Option<PortResult>>,
     dns_domain: Signal<String>,
-    dns_timeout: Signal<String>,
+    dns_timeout: Signal<Option<f64>>,
     dns_busy: Signal<bool>,
     dns_error: Message,
     dns_result: Signal<Option<DnsResult>>,
     trace_target: Signal<String>,
-    trace_hops: Signal<String>,
-    trace_timeout: Signal<String>,
+    trace_hops: Signal<Option<f64>>,
+    trace_timeout: Signal<Option<f64>>,
     trace_busy: Signal<bool>,
     trace_error: Message,
     trace_result: Signal<Option<TraceResult>>,
@@ -306,7 +350,6 @@ struct ToolboxState {
     cleanup_error: Message,
     cleanup_notice: Message,
     cleanup_result: Signal<Option<CleanupRunResult>>,
-    confirm_open: Signal<bool>,
     status: Signal<Option<SupervisorStatus>>,
     programs: Signal<Vec<SupervisorProgram>>,
     programs_message: Message,
@@ -314,8 +357,6 @@ struct ToolboxState {
     sup_error: Message,
     sup_notice: Message,
     sup_busy: Signal<bool>,
-    sup_confirm: Signal<Option<(String, &'static str)>>,
-    install_plan: Signal<Option<AppPlanView>>,
     hosts: Signal<Option<HostsData>>,
     hosts_content: Signal<String>,
     hosts_loading: Signal<bool>,
@@ -325,10 +366,9 @@ struct ToolboxState {
     swap: Signal<Option<SwapStatus>>,
     swap_loading: Signal<bool>,
     swap_busy: Signal<bool>,
-    swap_size: Signal<String>,
+    swap_size: Signal<Option<f64>>,
     swap_error: Message,
     swap_notice: Message,
-    swap_confirm: Signal<bool>,
 }
 
 impl ToolboxState {
@@ -337,18 +377,18 @@ impl ToolboxState {
             tab: signal(ToolboxTab::Network),
             port_host: signal(String::new()),
             port_port: signal(String::new()),
-            port_timeout: signal("3".to_string()),
+            port_timeout: signal(Some(3.0)),
             port_busy: signal(false),
             port_error: signal(None),
             port_result: signal(None),
             dns_domain: signal(String::new()),
-            dns_timeout: signal("3".to_string()),
+            dns_timeout: signal(Some(3.0)),
             dns_busy: signal(false),
             dns_error: signal(None),
             dns_result: signal(None),
             trace_target: signal(String::new()),
-            trace_hops: signal("30".to_string()),
-            trace_timeout: signal("2".to_string()),
+            trace_hops: signal(Some(30.0)),
+            trace_timeout: signal(Some(2.0)),
             trace_busy: signal(false),
             trace_error: signal(None),
             trace_result: signal(None),
@@ -361,7 +401,6 @@ impl ToolboxState {
             cleanup_error: signal(None),
             cleanup_notice: signal(None),
             cleanup_result: signal(None),
-            confirm_open: signal(false),
             status: signal(None),
             programs: signal(Vec::new()),
             programs_message: signal(None),
@@ -369,8 +408,6 @@ impl ToolboxState {
             sup_error: signal(None),
             sup_notice: signal(None),
             sup_busy: signal(false),
-            sup_confirm: signal(None),
-            install_plan: signal(None),
             hosts: signal(None),
             hosts_content: signal(String::new()),
             hosts_loading: signal(false),
@@ -380,10 +417,9 @@ impl ToolboxState {
             swap: signal(None),
             swap_loading: signal(false),
             swap_busy: signal(false),
-            swap_size: signal("2048".to_string()),
+            swap_size: signal(Some(2048.0)),
             swap_error: signal(None),
             swap_notice: signal(None),
-            swap_confirm: signal(false),
         }
     }
 
@@ -476,6 +512,43 @@ impl ToolboxState {
         self.selected.set(BTreeSet::new());
     }
 
+    /// 清理是不可撤销的删除：先由原生确认弹窗列出将被清理的项目与可释放空间。
+    fn request_cleanup(self) {
+        if self.cleanup_busy.get_untracked()
+            || read_only()
+            || !self
+                .preview
+                .with_untracked(|preview| preview.as_ref().is_some_and(|preview| preview.is_root))
+        {
+            return;
+        }
+        let selected = self.selected.get_untracked();
+        let Some(preview) = self.preview.get_untracked() else {
+            return;
+        };
+        let Some(description) = cleanup_confirm_text(&preview, &selected) else {
+            return;
+        };
+        let shown = alert_dialog()
+            .title(nsh_core::t!("toolbox.cleanup_confirm_title"))
+            .description(description)
+            .cancel("cancel", nsh_core::t!("common.cancel"))
+            .destructive("confirm", nsh_core::t!("toolbox.cleanup_confirm_btn"))
+            .close_on_escape(true)
+            .show();
+        if shown.closer().is_none() {
+            return;
+        }
+        spawn(async move {
+            if shown
+                .await
+                .is_ok_and(|answer| answer.action.as_deref() == Some("confirm"))
+            {
+                self.run_cleanup();
+            }
+        });
+    }
+
     fn run_cleanup(self) {
         if self.cleanup_busy.get_untracked() || read_only() {
             return;
@@ -505,7 +578,6 @@ impl ToolboxState {
                             ))));
                     }
                     if data.ok || data.results.iter().any(|item| item.ok) {
-                        self.confirm_open.set(false);
                         self.cleanup_result.set(Some(data));
                         self.load_preview();
                     } else {
@@ -536,7 +608,6 @@ impl ToolboxState {
         }
         let host = self.port_host.get_untracked().trim().to_string();
         let port_raw = self.port_port.get_untracked().trim().to_string();
-        let timeout_raw = self.port_timeout.get_untracked().trim().to_string();
         if !valid_host(&host) {
             self.port_error
                 .set(Some(SharedString::from(nsh_core::t!("toolbox.err_host"))));
@@ -552,18 +623,12 @@ impl ToolboxState {
                 .set(Some(SharedString::from(nsh_core::t!("toolbox.err_port"))));
             return;
         }
-        let Ok(timeout) = timeout_raw.parse::<u32>() else {
+        let Some(timeout) = bounded_u32(self.port_timeout.get_untracked(), 1, 10) else {
             self.port_error.set(Some(SharedString::from(nsh_core::t!(
                 "toolbox.err_timeout"
             ))));
             return;
         };
-        if !(1..=10).contains(&timeout) {
-            self.port_error.set(Some(SharedString::from(nsh_core::t!(
-                "toolbox.err_timeout"
-            ))));
-            return;
-        }
         self.port_error.set(None);
         self.port_busy.set(true);
         spawn(async move {
@@ -588,24 +653,17 @@ impl ToolboxState {
             return;
         }
         let domain = self.dns_domain.get_untracked().trim().to_string();
-        let timeout_raw = self.dns_timeout.get_untracked().trim().to_string();
         if !valid_domain(&domain) {
             self.dns_error
                 .set(Some(SharedString::from(nsh_core::t!("toolbox.err_domain"))));
             return;
         }
-        let Ok(timeout) = timeout_raw.parse::<u32>() else {
+        let Some(timeout) = bounded_u32(self.dns_timeout.get_untracked(), 1, 10) else {
             self.dns_error.set(Some(SharedString::from(nsh_core::t!(
                 "toolbox.err_timeout"
             ))));
             return;
         };
-        if !(1..=10).contains(&timeout) {
-            self.dns_error.set(Some(SharedString::from(nsh_core::t!(
-                "toolbox.err_timeout"
-            ))));
-            return;
-        }
         self.dns_error.set(None);
         self.dns_busy.set(true);
         spawn(async move {
@@ -630,35 +688,22 @@ impl ToolboxState {
             return;
         }
         let target = self.trace_target.get_untracked().trim().to_string();
-        let hops_raw = self.trace_hops.get_untracked().trim().to_string();
-        let timeout_raw = self.trace_timeout.get_untracked().trim().to_string();
         if !valid_host(&target) {
             self.trace_error
                 .set(Some(SharedString::from(nsh_core::t!("toolbox.err_host"))));
             return;
         }
-        let Ok(max_hops) = hops_raw.parse::<u32>() else {
+        let Some(max_hops) = bounded_u32(self.trace_hops.get_untracked(), 1, 30) else {
             self.trace_error
                 .set(Some(SharedString::from(nsh_core::t!("toolbox.err_hops"))));
             return;
         };
-        if !(1..=30).contains(&max_hops) {
-            self.trace_error
-                .set(Some(SharedString::from(nsh_core::t!("toolbox.err_hops"))));
-            return;
-        }
-        let Ok(timeout) = timeout_raw.parse::<u32>() else {
+        let Some(timeout) = bounded_u32(self.trace_timeout.get_untracked(), 1, 5) else {
             self.trace_error.set(Some(SharedString::from(nsh_core::t!(
                 "toolbox.err_trace_timeout"
             ))));
             return;
         };
-        if !(1..=5).contains(&timeout) {
-            self.trace_error.set(Some(SharedString::from(nsh_core::t!(
-                "toolbox.err_trace_timeout"
-            ))));
-            return;
-        }
         self.trace_error.set(None);
         self.trace_busy.set(true);
         spawn(async move {
@@ -732,16 +777,35 @@ impl ToolboxState {
         });
     }
 
+    /// 停止 / 重启会中断进程：先由原生确认弹窗确认；启动无破坏性，直接执行。
     fn run_program_action(self, name: String, action: &'static str) {
         if self.sup_busy.get_untracked() || read_only() {
             return;
         }
-        if action != "start" {
-            self.sup_error.set(None);
-            self.sup_confirm.set(Some((name, action)));
+        if action == "start" {
+            self.execute_program_action(name, action);
             return;
         }
-        self.execute_program_action(name, action);
+        self.sup_error.set(None);
+        let description = supervisor_confirm_text(&name, action);
+        let shown = alert_dialog()
+            .title(nsh_core::t!("toolbox.supervisor_confirm_title"))
+            .description(description)
+            .cancel("cancel", nsh_core::t!("common.cancel"))
+            .destructive("confirm", nsh_core::t!("toolbox.supervisor_confirm_btn"))
+            .close_on_escape(true)
+            .show();
+        if shown.closer().is_none() {
+            return;
+        }
+        spawn(async move {
+            if shown
+                .await
+                .is_ok_and(|answer| answer.action.as_deref() == Some("confirm"))
+            {
+                self.execute_program_action(name, action);
+            }
+        });
     }
 
     fn execute_program_action(self, name: String, action: &'static str) {
@@ -770,7 +834,6 @@ impl ToolboxState {
                     } else {
                         data.message
                     };
-                    self.sup_confirm.set(None);
                     self.sup_notice.set(Some(SharedString::from(message)));
                     self.load_programs();
                 }
@@ -793,8 +856,61 @@ impl ToolboxState {
             .await;
             self.sup_busy.set(false);
             match result {
-                Ok(view) => self.install_plan.set(Some(view)),
+                Ok(view) => self.review_install_plan(view),
                 Err(error) => self.sup_error.set(Some(SharedString::from(error))),
+            }
+        });
+    }
+
+    /// 安装计划的最后一步确认：原生弹窗列出步骤与冲突，只有明确确认才提交。
+    fn review_install_plan(self, plan: AppPlanView) {
+        if self.sup_busy.get_untracked() || read_only() {
+            return;
+        }
+        let mut description = nsh_core::t!(
+            "toolbox.supervisor_install_plan_desc",
+            app = plan.app_id.clone()
+        )
+        .to_string();
+        if !plan.steps.is_empty() {
+            description.push('\n');
+            description.push_str(&plan.steps.join("  →  "));
+        }
+        let notes = plan
+            .conflicts
+            .iter()
+            .chain(plan.warnings.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("；");
+        if !notes.is_empty() {
+            description.push('\n');
+            description.push_str(&notes);
+        }
+        let dialog = alert_dialog()
+            .title(nsh_core::t!("toolbox.supervisor_install_plan_title"))
+            .description(description)
+            .cancel("cancel", nsh_core::t!("common.cancel"))
+            .action("apps", nsh_core::t!("toolbox.supervisor_open_apps"))
+            .close_on_escape(true);
+        let dialog = if plan.executable {
+            dialog.action("confirm", nsh_core::t!("toolbox.supervisor_execute_plan"))
+        } else {
+            dialog
+        };
+        let shown = dialog.show();
+        if shown.closer().is_none() {
+            return;
+        }
+        spawn(async move {
+            let picked = shown
+                .await
+                .ok()
+                .and_then(|answer| answer.action.map(|action| action.to_string()));
+            match picked.as_deref() {
+                Some("confirm") => self.apply_install_plan(plan),
+                Some("apps") => self.goto_apps(),
+                _ => {}
             }
         });
     }
@@ -818,7 +934,6 @@ impl ToolboxState {
             self.sup_busy.set(false);
             match result {
                 Ok(_) => {
-                    self.install_plan.set(None);
                     self.sup_notice.set(Some(SharedString::from(nsh_core::t!(
                         "toolbox.supervisor_install_submitted"
                     ))));
@@ -892,27 +1007,16 @@ impl ToolboxState {
         });
     }
 
-    fn select_swap_size(self, size: &'static str) {
-        self.swap_size.set(size.to_string());
-    }
-
     fn create_swap(self) {
         if self.swap_busy.get_untracked() || read_only() {
             return;
         }
-        let raw = self.swap_size.get_untracked().trim().to_string();
-        let Ok(size_mb) = raw.parse::<u32>() else {
+        let Some(size_mb) = bounded_u32(self.swap_size.get_untracked(), 128, 16384) else {
             self.swap_error.set(Some(SharedString::from(nsh_core::t!(
                 "toolbox.swap_invalid_size"
             ))));
             return;
         };
-        if !(128..=16384).contains(&size_mb) {
-            self.swap_error.set(Some(SharedString::from(nsh_core::t!(
-                "toolbox.swap_invalid_size"
-            ))));
-            return;
-        }
         self.swap_error.set(None);
         self.swap_notice.set(None);
         self.swap_busy.set(true);
@@ -936,12 +1040,36 @@ impl ToolboxState {
         });
     }
 
+    /// 移除托管 swap 会影响可用内存：先由原生确认弹窗确认。
     fn request_remove_swap(self) {
         if self.swap_busy.get_untracked() || read_only() {
             return;
         }
         self.swap_error.set(None);
-        self.swap_confirm.set(true);
+        let path = self.swap.with_untracked(|data| {
+            data.as_ref()
+                .map(|swap| swap.managed_path.clone())
+                .unwrap_or_default()
+        });
+        let description = swap_remove_confirm_text(&path);
+        let shown = alert_dialog()
+            .title(nsh_core::t!("toolbox.swap_confirm_title"))
+            .description(description)
+            .cancel("cancel", nsh_core::t!("common.cancel"))
+            .destructive("confirm", nsh_core::t!("toolbox.swap_confirm_btn"))
+            .close_on_escape(true)
+            .show();
+        if shown.closer().is_none() {
+            return;
+        }
+        spawn(async move {
+            if shown
+                .await
+                .is_ok_and(|answer| answer.action.as_deref() == Some("confirm"))
+            {
+                self.remove_swap();
+            }
+        });
     }
 
     fn remove_swap(self) {
@@ -956,7 +1084,6 @@ impl ToolboxState {
             self.swap_busy.set(false);
             match result {
                 Ok(()) => {
-                    self.swap_confirm.set(false);
                     self.swap_notice.set(Some(SharedString::from(nsh_core::t!(
                         "toolbox.swap_removed"
                     ))));
@@ -990,33 +1117,37 @@ fn page_view(state: ToolboxState) -> View {
         .overflow_hidden()
         .flex_col()
         .child(page_shell(body_view(state, narrow)))
-        .child(dynamic(move || {
-            state
-                .confirm_open
-                .get()
-                .then(|| cleanup_confirm_modal(state).into_element())
-        }))
-        .child(dynamic(move || {
-            state
-                .install_plan
-                .get()
-                .map(|plan| install_plan_modal(state, plan).into_element())
-        }))
-        .child(dynamic(move || {
-            state
-                .sup_confirm
-                .get()
-                .map(|_| supervisor_confirm_modal(state).into_element())
-        }))
-        .child(dynamic(move || {
-            state
-                .swap_confirm
-                .get()
-                .then(|| swap_remove_confirm_modal(state).into_element())
-        }))
 }
 
 fn body_view(state: ToolboxState, narrow: Memo<bool>) -> View {
+    let current = state.tab;
+    let tab_bar = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_label(nsh_core::t!("toolbox.tabs_label"))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(view_tab(
+            nsh_core::t!(ToolboxTab::Network.key()).to_string(),
+            move || current.get() == ToolboxTab::Network,
+            move || state.select_tab(ToolboxTab::Network),
+        ))
+        .child(view_tab(
+            nsh_core::t!(ToolboxTab::Cleanup.key()).to_string(),
+            move || current.get() == ToolboxTab::Cleanup,
+            move || state.select_tab(ToolboxTab::Cleanup),
+        ))
+        .child(view_tab(
+            nsh_core::t!(ToolboxTab::Supervisor.key()).to_string(),
+            move || current.get() == ToolboxTab::Supervisor,
+            move || state.select_tab(ToolboxTab::Supervisor),
+        ))
+        .child(view_tab(
+            nsh_core::t!(ToolboxTab::System.key()).to_string(),
+            move || current.get() == ToolboxTab::System,
+            move || state.select_tab(ToolboxTab::System),
+        ));
     view()
         .w_full()
         .min_w(px(0.0))
@@ -1032,13 +1163,7 @@ fn body_view(state: ToolboxState, narrow: Memo<bool>) -> View {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .child(
-                        chip_group()
-                            .child(tab_chip(state, ToolboxTab::Network))
-                            .child(tab_chip(state, ToolboxTab::Cleanup))
-                            .child(tab_chip(state, ToolboxTab::Supervisor))
-                            .child(tab_chip(state, ToolboxTab::System)),
-                    )
+                    .child(tab_bar)
                     .child(when(read_only, move || {
                         text(nsh_core::t!("toolbox.readonly_hint"))
                             .text_size(px(11.0))
@@ -1054,13 +1179,49 @@ fn body_view(state: ToolboxState, narrow: Memo<bool>) -> View {
         }))
 }
 
-fn tab_chip(state: ToolboxState, tab: ToolboxTab) -> impl IntoElement {
-    let sig = state.tab;
-    filter_chip(
-        nsh_core::t!(tab.key()).to_string(),
-        move || sig.get() == tab,
-        move || state.select_tab(tab),
-    )
+/// 原生页签：选中态、键盘方向键与读屏语义都由 `tab()` / `tabs()` 提供。
+fn view_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
 }
 
 fn section_heading(title_key: &'static str, desc_key: &'static str) -> View {
@@ -1144,13 +1305,10 @@ fn port_card(state: ToolboxState) -> View {
                     ),
                     None,
                 )))
-                .child(form_cell(field_group(
+                .child(form_cell(number_field(
                     nsh_core::t!("toolbox.timeout").to_string(),
-                    text_field(
-                        nsh_core::t!("toolbox.timeout_placeholder").to_string(),
-                        state.port_timeout,
-                        move |value| state.port_timeout.set(value),
-                    ),
+                    state.port_timeout,
+                    move || state.port_busy.get() || read_only(),
                     None,
                 ))),
         )
@@ -1274,13 +1432,10 @@ fn dns_card(state: ToolboxState) -> View {
                     ),
                     None,
                 )))
-                .child(form_cell(field_group(
+                .child(form_cell(number_field(
                     nsh_core::t!("toolbox.timeout").to_string(),
-                    text_field(
-                        nsh_core::t!("toolbox.timeout_placeholder").to_string(),
-                        state.dns_timeout,
-                        move |value| state.dns_timeout.set(value),
-                    ),
+                    state.dns_timeout,
+                    move || state.dns_busy.get() || read_only(),
                     None,
                 ))),
         )
@@ -1464,22 +1619,16 @@ fn trace_card(state: ToolboxState) -> View {
                     ),
                     None,
                 )))
-                .child(form_cell(field_group(
+                .child(form_cell(number_field(
                     nsh_core::t!("toolbox.trace_hops").to_string(),
-                    text_field(
-                        nsh_core::t!("toolbox.trace_hops_placeholder").to_string(),
-                        state.trace_hops,
-                        move |value| state.trace_hops.set(value),
-                    ),
+                    state.trace_hops,
+                    move || state.trace_busy.get() || read_only(),
                     None,
                 )))
-                .child(form_cell(field_group(
+                .child(form_cell(number_field(
                     nsh_core::t!("toolbox.trace_timeout").to_string(),
-                    text_field(
-                        nsh_core::t!("toolbox.trace_timeout_placeholder").to_string(),
-                        state.trace_timeout,
-                        move |value| state.trace_timeout.set(value),
-                    ),
+                    state.trace_timeout,
+                    move || state.trace_busy.get() || read_only(),
                     None,
                 ))),
         )
@@ -1639,6 +1788,34 @@ fn cleanup_item_label(id: &str) -> String {
     }
 }
 
+fn cleanup_confirm_text(preview: &CleanupPreview, selected: &BTreeSet<String>) -> Option<String> {
+    let mut total = 0u64;
+    let mut labels: Vec<String> = Vec::new();
+    for item in &preview.items {
+        if selected.contains(&item.id) {
+            total = total.saturating_add(item.bytes);
+            labels.push(cleanup_item_label(&item.id));
+        }
+    }
+    if labels.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}\n{}\n{}",
+        nsh_core::t!(
+            "toolbox.cleanup_confirm_desc",
+            n = labels.len(),
+            bytes = fmt_bytes(total)
+        ),
+        labels
+            .iter()
+            .map(|label| format!("• {label}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        nsh_core::t!("toolbox.cleanup_confirm_warning")
+    ))
+}
+
 fn cleanup_item_desc(id: &str) -> String {
     match id {
         "apt_cache" => nsh_core::t!("toolbox.cleanup_item_apt_cache_desc").to_string(),
@@ -1775,7 +1952,7 @@ fn cleanup_view(state: ToolboxState, narrow: Memo<bool>) -> View {
                                 })
                             },
                             move || !can_run(),
-                            move || state.confirm_open.set(true),
+                            move || state.request_cleanup(),
                         )),
                 ),
         )
@@ -1823,60 +2000,73 @@ fn cleanup_view(state: ToolboxState, narrow: Memo<bool>) -> View {
         }))
 }
 
-fn cleanup_list(state: ToolboxState, preview: &CleanupPreview, narrow: Memo<bool>) -> View {
-    table_panel().w_full().children(
-        preview
-            .items
-            .iter()
-            .map(|item| cleanup_item_row(state, item, narrow)),
+fn cleanup_list(state: ToolboxState, preview: &CleanupPreview, narrow: Memo<bool>) -> AnyElement {
+    data_table(SharedString::from(nsh_core::t!(
+        "toolbox.cleanup_table_label"
+    )))
+    .child(
+        table_body().w_full().min_w(px(0.0)).flex_col().children(
+            preview
+                .items
+                .iter()
+                .map(|item| cleanup_item_row(state, item, narrow)),
+        ),
     )
+    .into_element()
 }
 
-fn cleanup_item_row(state: ToolboxState, item: &CleanupEntry, narrow: Memo<bool>) -> View {
+fn cleanup_item_row(
+    state: ToolboxState,
+    item: &CleanupEntry,
+    narrow: Memo<bool>,
+) -> nsh_base::TableRowElement {
     let id = item.id.clone();
     let id_check = id.clone();
     let id_indicator = id.clone();
     let id_opacity = id.clone();
+    let id_bg = id.clone();
     let checked = move || state.selected.with(|set| set.contains(&id_check));
     let checked_indicator = move || state.selected.with(|set| set.contains(&id_indicator));
     let checked_opacity = move || state.selected.with(|set| set.contains(&id_opacity));
+    let checked_bg = move || state.selected.with(|set| set.contains(&id_bg));
     let available = item.available;
     let disabled = move || !available || state.cleanup_busy.get() || read_only();
     let check = checkbox()
-        .checked(checked)
-        .disabled(disabled)
-        .on_change(move |next: &bool| state.toggle_selected(&id, *next))
+        .w(px(16.0))
+        .h(px(16.0))
+        .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .justify_center()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(move || {
+            if checked_indicator() {
+                theme().primary
+            } else {
+                theme().input
+            }
+        })
+        .bg(move || {
+            if checked_bg() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .disabled(disabled)
+        .disabled_style(|s| s.opacity(0.45))
+        .accessibility_label(cleanup_item_label(&item.id))
+        .checked(checked)
+        .on_change(move |next: &bool| state.toggle_selected(&id, *next))
         .child(
-            view()
-                .w(px(16.0))
-                .h(px(16.0))
-                .flex_none()
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(move || theme().input)
-                .items_center()
-                .justify_center()
-                .bg(move || {
-                    if checked_indicator() {
-                        theme().primary
-                    } else {
-                        theme().background
-                    }
-                })
-                .child(
-                    text("✓")
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(move || theme().primary_foreground)
-                        .opacity(move || if checked_opacity() { 1.0_f32 } else { 0.0_f32 }),
-                ),
+            text("✓")
+                .text_size(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(move || theme().primary_foreground)
+                .opacity(move || if checked_opacity() { 1.0_f32 } else { 0.0_f32 }),
         );
     let info = view()
-        .flex_1()
-        .min_w(px(200.0))
         .flex_col()
         .gap(px(2.0))
         .child(
@@ -1936,20 +2126,15 @@ fn cleanup_item_row(state: ToolboxState, item: &CleanupEntry, narrow: Memo<bool>
             )
             .child(cleanup_availability_badge(available))
     };
-    let base = view()
-        .w_full()
-        .min_w(px(0.0))
-        .gap(px(8.0))
-        .px(px(12.0))
-        .py(px(10.0))
-        .border_b_1()
-        .border_color(move || theme().border);
+    let base = data_row().gap(px(8.0)).px(px(12.0)).py(px(10.0));
     let row = if narrow.get() {
         base.flex_col().items_start()
     } else {
-        base.flex_row().items_center()
+        base.items_center()
     };
-    row.child(check).child(info).child(right)
+    row.child(check)
+        .child(table_cell().flex_1().min_w(px(200.0)).child(info))
+        .child(table_cell().child(right))
 }
 
 fn cleanup_availability_badge(available: bool) -> View {
@@ -2055,154 +2240,6 @@ fn cleanup_result_view(result: CleanupRunResult) -> View {
         )
 }
 
-fn modal_error(error: Message) -> impl IntoElement {
-    dynamic(move || {
-        error
-            .get()
-            .map(|reason| inline_alert(reason, || Tone::Danger))
-    })
-}
-
-fn supervisor_confirm_modal(state: ToolboxState) -> AnyElement {
-    let Some((name, action)) = state.sup_confirm.get_untracked() else {
-        return view().into_element();
-    };
-    let on_close: Rc<dyn Fn()> = Rc::new(move || {
-        if !state.sup_busy.get_untracked() {
-            state.sup_confirm.set(None);
-        }
-    });
-    let cancel = on_close.clone();
-    let st_exec = state;
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(SECTION_GAP))
-        .child(
-            text(nsh_core::t!(
-                "toolbox.supervisor_confirm_desc",
-                action = action_label(action),
-                name = name.clone()
-            ))
-            .text_size(px(13.0))
-            .text_color(move || theme().foreground),
-        )
-        .child(inline_alert(
-            nsh_core::t!("toolbox.supervisor_confirm_warning"),
-            || Tone::Danger,
-        ))
-        .child(modal_error(state.sup_error));
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || state.sup_busy.get(),
-            move || cancel(),
-        ))
-        .child(when(
-            || !read_only(),
-            move || {
-                let name = name.clone();
-                danger_confirm_button(
-                    nsh_core::t!("toolbox.supervisor_confirm_btn"),
-                    state.sup_busy,
-                    move || st_exec.execute_program_action(name.clone(), action),
-                )
-            },
-        ));
-    modal_frame(
-        ModalFrame::new(
-            nsh_core::t!("toolbox.supervisor_confirm_title"),
-            480.0,
-            on_close,
-            body,
-        )
-        .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
-        .footer(footer),
-    )
-    .into_element()
-}
-
-fn cleanup_confirm_modal(state: ToolboxState) -> impl IntoElement {
-    let on_close: Rc<dyn Fn()> = Rc::new(move || {
-        if !state.cleanup_busy.get_untracked() {
-            state.confirm_open.set(false);
-        }
-    });
-    let cancel = on_close.clone();
-    let selected = state.selected.get_untracked();
-    let mut total = 0u64;
-    let mut labels: Vec<String> = Vec::new();
-    if let Some(preview) = state.preview.get_untracked() {
-        for item in &preview.items {
-            if selected.contains(&item.id) {
-                total = total.saturating_add(item.bytes);
-                labels.push(cleanup_item_label(&item.id));
-            }
-        }
-    }
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(SECTION_GAP))
-        .child(
-            text(nsh_core::t!(
-                "toolbox.cleanup_confirm_desc",
-                n = labels.len(),
-                bytes = fmt_bytes(total)
-            ))
-            .text_size(px(13.0))
-            .text_color(move || theme().foreground),
-        )
-        .child(
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(4.0))
-                .children(labels.iter().map(|label| {
-                    text(format!("• {label}"))
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground)
-                })),
-        )
-        .child(inline_alert(
-            nsh_core::t!("toolbox.cleanup_confirm_warning"),
-            || Tone::Danger,
-        ))
-        .child(modal_error(state.cleanup_error));
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || state.cleanup_busy.get(),
-            move || cancel(),
-        ))
-        .child(when(
-            || !read_only(),
-            move || {
-                danger_confirm_button(
-                    nsh_core::t!("toolbox.cleanup_confirm_btn"),
-                    state.cleanup_busy,
-                    move || state.run_cleanup(),
-                )
-            },
-        ));
-    modal_frame(
-        ModalFrame::new(
-            nsh_core::t!("toolbox.cleanup_confirm_title"),
-            480.0,
-            on_close,
-            body,
-        )
-        .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
-        .footer(footer),
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Supervisor
 // ---------------------------------------------------------------------------
@@ -2227,6 +2264,18 @@ fn program_state_tone(state: &str) -> Tone {
         "FATAL" | "STOPPED" | "EXITED" => Tone::Danger,
         _ => Tone::Muted,
     }
+}
+
+fn supervisor_confirm_text(name: &str, action: &str) -> String {
+    format!(
+        "{}\n{}",
+        nsh_core::t!(
+            "toolbox.supervisor_confirm_desc",
+            action = action_label(action),
+            name = name
+        ),
+        nsh_core::t!("toolbox.supervisor_confirm_warning")
+    )
 }
 
 fn action_label(action: &str) -> String {
@@ -2475,17 +2524,26 @@ fn supervisor_programs_card(state: ToolboxState, narrow: Memo<bool>) -> View {
         ));
     } else {
         col = col.child(
-            table_panel().w_full().children(
-                programs
-                    .iter()
-                    .map(|program| program_row(state, program, narrow)),
+            data_table(SharedString::from(nsh_core::t!(
+                "toolbox.supervisor_programs_table_label"
+            )))
+            .child(
+                table_body().w_full().min_w(px(0.0)).flex_col().children(
+                    programs
+                        .iter()
+                        .map(|program| program_row(state, program, narrow)),
+                ),
             ),
         );
     }
     col
 }
 
-fn program_row(state: ToolboxState, program: &SupervisorProgram, narrow: Memo<bool>) -> View {
+fn program_row(
+    state: ToolboxState,
+    program: &SupervisorProgram,
+    narrow: Memo<bool>,
+) -> nsh_base::TableRowElement {
     let state_label = program_state_label(&program.state);
     let tone = program_state_tone(&program.state);
     let upper = program.state.to_ascii_uppercase();
@@ -2497,21 +2555,14 @@ fn program_row(state: ToolboxState, program: &SupervisorProgram, narrow: Memo<bo
     let name_start = program.name.clone();
     let name_stop = program.name.clone();
     let name_restart = program.name.clone();
-    let base = view()
-        .w_full()
-        .min_w(px(0.0))
-        .gap(px(8.0))
-        .px(px(12.0))
-        .py(px(10.0))
-        .border_b_1()
-        .border_color(move || theme().border);
+    let base = data_row().gap(px(8.0)).px(px(12.0)).py(px(10.0));
     let row = if narrow.get() {
         base.flex_col().items_start()
     } else {
-        base.flex_row().items_center()
+        base.items_center()
     };
     row.child(
-        view()
+        table_cell()
             .flex_1()
             .min_w(px(160.0))
             .flex_col()
@@ -2532,99 +2583,28 @@ fn program_row(state: ToolboxState, program: &SupervisorProgram, narrow: Memo<bo
                 .text_color(move || theme().muted_foreground),
             ),
     )
-    .child(status_badge(state_label, move || tone))
+    .child(table_cell().child(status_badge(state_label, move || tone)))
     .child(
-        action_group()
-            .child(button_secondary_state(
-                nsh_core::t!("toolbox.supervisor_start"),
-                move || state.sup_busy.get() || read_only() || !can_start,
-                move || state.run_program_action(name_start.clone(), "start"),
-            ))
-            .child(button_secondary_state(
-                nsh_core::t!("toolbox.supervisor_stop"),
-                move || state.sup_busy.get() || read_only() || !can_stop,
-                move || state.run_program_action(name_stop.clone(), "stop"),
-            ))
-            .child(button_secondary_state(
-                nsh_core::t!("toolbox.supervisor_restart"),
-                move || state.sup_busy.get() || read_only(),
-                move || state.run_program_action(name_restart.clone(), "restart"),
-            )),
+        table_cell().child(
+            action_group()
+                .child(button_secondary_state(
+                    nsh_core::t!("toolbox.supervisor_start"),
+                    move || state.sup_busy.get() || read_only() || !can_start,
+                    move || state.run_program_action(name_start.clone(), "start"),
+                ))
+                .child(button_secondary_state(
+                    nsh_core::t!("toolbox.supervisor_stop"),
+                    move || state.sup_busy.get() || read_only() || !can_stop,
+                    move || state.run_program_action(name_stop.clone(), "stop"),
+                ))
+                .child(button_secondary_state(
+                    nsh_core::t!("toolbox.supervisor_restart"),
+                    move || state.sup_busy.get() || read_only(),
+                    move || state.run_program_action(name_restart.clone(), "restart"),
+                )),
+        ),
     )
 }
-
-fn install_plan_modal(state: ToolboxState, plan: AppPlanView) -> impl IntoElement {
-    let on_close: Rc<dyn Fn()> = Rc::new(move || {
-        if !state.sup_busy.get_untracked() {
-            state.install_plan.set(None);
-        }
-    });
-    let cancel = on_close.clone();
-    let steps = view().w_full().flex_col().gap(px(6.0)).children(
-        plan.steps
-            .iter()
-            .map(|step| text(SharedString::from(step.clone())).text_size(px(12.0))),
-    );
-    let warnings = if plan.conflicts.is_empty() && plan.warnings.is_empty() {
-        view()
-    } else {
-        view().child(inline_alert(
-            plan.conflicts
-                .iter()
-                .chain(plan.warnings.iter())
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("；"),
-            || Tone::Warning,
-        ))
-    };
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(SECTION_GAP))
-        .child(
-            text(nsh_core::t!(
-                "toolbox.supervisor_install_plan_desc",
-                app = plan.app_id.clone()
-            ))
-            .text_size(px(13.0))
-            .text_color(move || theme().foreground),
-        )
-        .child(warnings)
-        .child(steps);
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || state.sup_busy.get(),
-            move || cancel(),
-        ))
-        .child(button_secondary_state(
-            nsh_core::t!("toolbox.supervisor_open_apps"),
-            || false,
-            move || state.goto_apps(),
-        ))
-        .child(button_primary_state(
-            nsh_core::t!("toolbox.supervisor_execute_plan"),
-            move || state.sup_busy.get() || read_only() || !plan.executable,
-            move || state.apply_install_plan(plan.clone()),
-        ));
-    modal_frame(
-        ModalFrame::new(
-            nsh_core::t!("toolbox.supervisor_install_plan_title"),
-            560.0,
-            on_close,
-            body,
-        )
-        .footer(footer),
-    )
-}
-
-// ---------------------------------------------------------------------------
-// 系统配置：Hosts 与 Swap
-// ---------------------------------------------------------------------------
 
 fn system_view(state: ToolboxState) -> View {
     view()
@@ -2728,66 +2708,125 @@ fn hosts_card(state: ToolboxState) -> View {
         }))
 }
 
-fn fixed_cell(content: impl IntoElement, width: f32) -> View {
-    view().w(px(width)).flex_none().child(content)
+/// 原生表格容器：
+/// `table()` / `table_header()` / `table_body()` 提供表格语义，描边与底色沿用主题。
+fn data_table(label: SharedString) -> nsh_base::TableElement {
+    table()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .overflow_hidden()
+        .accessibility_label(label)
 }
 
-fn grow_cell(content: impl IntoElement) -> View {
-    view().flex_1().min_w(px(0.0)).child(content)
+/// 原生表格数据行：行语义由 `table_row()` 提供，这里补齐行高与悬停底色。
+fn data_row() -> nsh_base::TableRowElement {
+    table_row()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(44.0))
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
 }
 
-fn hosts_entries_view(entries: &[HostsEntry]) -> View {
+fn hosts_entries_view(entries: &[HostsEntry]) -> AnyElement {
     if entries.is_empty() {
         return empty_state(
             nsh_core::t!("toolbox.hosts_empty"),
             Some(nsh_core::t!("system3_toolbox_hosts_empty").to_string()),
             None,
-        );
-    }
-    table_panel()
-        .w_full()
-        .child(
-            table_head()
-                .child(fixed_cell(th(nsh_core::t!("toolbox.hosts_col_ip")), 140.0))
-                .child(grow_cell(th(nsh_core::t!("toolbox.hosts_col_names"))))
-                .child(fixed_cell(
-                    th(nsh_core::t!("toolbox.hosts_col_comment")),
-                    160.0,
-                )),
         )
-        .children(entries.iter().map(|entry| {
-            let ip = entry.ip.clone();
-            let names = entry.hosts.join(" ");
-            let comment = entry.comment.clone();
+        .into_element();
+    }
+    data_table(SharedString::from(nsh_core::t!(
+        "toolbox.hosts_entries_label"
+    )))
+    .child(
+        table_header().w_full().min_w(px(0.0)).flex_col().child(
             table_row()
-                .child(fixed_cell(
-                    text(ip.clone())
-                        .max_w_full()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .font_family(crate::ui::mono_font)
-                        .text_color(move || theme().foreground)
-                        .tooltip(text_tooltip(ip.clone())),
-                    140.0,
-                ))
-                .child(grow_cell(
-                    text(names.clone())
-                        .max_w_full()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground)
-                        .tooltip(text_tooltip(names.clone())),
-                ))
-                .child(fixed_cell(
-                    text(comment.clone())
-                        .max_w_full()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .text_color(move || theme().muted_foreground)
-                        .tooltip(text_tooltip(comment.clone())),
-                    160.0,
-                ))
-        }))
+                .w_full()
+                .min_w(px(0.0))
+                .h(px(34.0))
+                .flex_none()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(12.0))
+                .border_b_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
+                .child(
+                    table_head()
+                        .w(px(140.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("toolbox.hosts_col_ip"))),
+                )
+                .child(
+                    table_head()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(th(nsh_core::t!("toolbox.hosts_col_names"))),
+                )
+                .child(
+                    table_head()
+                        .w(px(160.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("toolbox.hosts_col_comment"))),
+                ),
+        ),
+    )
+    .child(
+        table_body()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .children(entries.iter().map(|entry| {
+                let ip = entry.ip.clone();
+                let names = entry.hosts.join(" ");
+                let comment = entry.comment.clone();
+                data_row()
+                    .child(
+                        table_cell().w(px(140.0)).flex_none().child(
+                            text(ip.clone())
+                                .max_w_full()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font_family(crate::ui::mono_font)
+                                .text_color(move || theme().foreground)
+                                .tooltip(text_tooltip(ip.clone())),
+                        ),
+                    )
+                    .child(
+                        table_cell().flex_1().min_w(px(0.0)).child(
+                            text(names.clone())
+                                .max_w_full()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground)
+                                .tooltip(text_tooltip(names.clone())),
+                        ),
+                    )
+                    .child(
+                        table_cell().w(px(160.0)).flex_none().child(
+                            text(comment.clone())
+                                .max_w_full()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground)
+                                .tooltip(text_tooltip(comment.clone())),
+                        ),
+                    )
+            })),
+    )
+    .into_element()
 }
 
 fn swap_card(state: ToolboxState) -> View {
@@ -2801,19 +2840,61 @@ fn swap_card(state: ToolboxState) -> View {
             })
     };
     let remove_disabled = move || state.swap_busy.get() || read_only();
-    let chips: &[(&str, &'static str)] = &[
-        ("512", "toolbox.swap_chip_512"),
-        ("1024", "toolbox.swap_chip_1024"),
-        ("2048", "toolbox.swap_chip_2048"),
-        ("4096", "toolbox.swap_chip_4096"),
+    let sizes: &[(u32, &'static str)] = &[
+        (512, "toolbox.swap_chip_512"),
+        (1024, "toolbox.swap_chip_1024"),
+        (2048, "toolbox.swap_chip_2048"),
+        (4096, "toolbox.swap_chip_4096"),
     ];
-    let mut chip_bar = chip_group();
-    for &(size, label_key) in chips {
-        chip_bar = chip_bar.child(filter_chip(
-            nsh_core::t!(label_key).to_string(),
-            move || state.swap_size.with(|raw| raw == size),
-            move || state.select_swap_size(size),
-        ));
+    let mut size_picks = toggle_group()
+        .axis(nsh_core::geometry::Axis::Horizontal)
+        .accessibility_label(nsh_core::t!("toolbox.swap_size"))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0));
+    for &(size, label_key) in sizes {
+        let label = nsh_core::t!(label_key).to_string();
+        let active = move || state.swap_size.with(|raw| *raw == Some(f64::from(size)));
+        size_picks = size_picks.child(
+            toggle()
+                .pressed(active)
+                .accessibility_label(label.clone())
+                .h(px(26.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || {
+                    if active() {
+                        theme().primary
+                    } else {
+                        theme().border
+                    }
+                })
+                .bg(move || {
+                    if active() {
+                        theme().primary
+                    } else {
+                        theme().background
+                    }
+                })
+                .on_change(move |_: &bool| state.swap_size.set(Some(f64::from(size))))
+                .child(
+                    text(label)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if active() {
+                                theme().primary_foreground
+                            } else {
+                                theme().foreground
+                            }
+                        }),
+                ),
+        );
     }
     card()
         .w_full()
@@ -2876,14 +2957,11 @@ fn swap_card(state: ToolboxState) -> View {
                         .text_size(px(12.0))
                         .text_color(move || theme().muted_foreground),
                 )
-                .child(chip_bar)
-                .child(form_grid().child(form_cell(field_group(
+                .child(size_picks)
+                .child(form_grid().child(form_cell(number_field(
                     nsh_core::t!("toolbox.swap_size").to_string(),
-                    text_field(
-                        nsh_core::t!("toolbox.swap_size_placeholder").to_string(),
-                        state.swap_size,
-                        move |value| state.swap_size.set(value),
-                    ),
+                    state.swap_size,
+                    move || state.swap_busy.get() || read_only(),
                     Some(nsh_core::t!("toolbox.swap_size_hint").to_string()),
                 ))))
                 .child(
@@ -2933,111 +3011,117 @@ fn swap_card(state: ToolboxState) -> View {
         }))
 }
 
-fn swap_devices_view(devices: &[SwapDevice]) -> View {
+fn swap_remove_confirm_text(path: &str) -> String {
+    format!(
+        "{}\n{}",
+        nsh_core::t!("toolbox.swap_confirm_desc", path = path),
+        nsh_core::t!("toolbox.swap_confirm_warning")
+    )
+}
+
+fn swap_devices_view(devices: &[SwapDevice]) -> AnyElement {
     if devices.is_empty() {
         return empty_state(
             nsh_core::t!("toolbox.swap_devices_empty"),
             Some(nsh_core::t!("system3_toolbox_swap_empty").to_string()),
             None,
-        );
+        )
+        .into_element();
     }
-    table_panel()
-        .w_full()
-        .child(
-            table_head()
-                .child(grow_cell(th(nsh_core::t!("toolbox.swap_col_path"))))
-                .child(fixed_cell(th(nsh_core::t!("toolbox.swap_col_kind")), 90.0))
-                .child(fixed_cell(th(nsh_core::t!("toolbox.swap_col_size")), 100.0))
-                .child(fixed_cell(th(nsh_core::t!("toolbox.swap_col_used")), 100.0))
-                .child(fixed_cell(
-                    th(nsh_core::t!("toolbox.swap_col_priority")),
-                    70.0,
-                )),
-        )
-        .children(devices.iter().map(|device| {
-            let path = device.path.clone();
-            let kind = device.kind.clone();
-            let size = fmt_bytes(device.size_bytes);
-            let used = fmt_bytes(device.used_bytes);
-            let priority = device.priority.to_string();
+    data_table(SharedString::from(nsh_core::t!(
+        "toolbox.swap_devices_label"
+    )))
+    .child(
+        table_header().w_full().min_w(px(0.0)).flex_col().child(
             table_row()
-                .child(grow_cell(
-                    text(path.clone())
-                        .max_w_full()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .font_family(crate::ui::mono_font)
-                        .text_color(move || theme().foreground)
-                        .tooltip(text_tooltip(path.clone())),
-                ))
-                .child(fixed_cell(status_badge(kind, || Tone::Info), 90.0))
-                .child(fixed_cell(td(size), 100.0))
-                .child(fixed_cell(td(used), 100.0))
-                .child(fixed_cell(td_muted(priority), 70.0))
-        }))
-}
-
-fn swap_remove_confirm_modal(state: ToolboxState) -> impl IntoElement {
-    let on_close: Rc<dyn Fn()> = Rc::new(move || {
-        if !state.swap_busy.get_untracked() {
-            state.swap_confirm.set(false);
-        }
-    });
-    let cancel = on_close.clone();
-    let path = state.swap.with(|data| {
-        data.as_ref()
-            .map(|s| s.managed_path.clone())
-            .unwrap_or_default()
-    });
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(SECTION_GAP))
-        .child(
-            text(nsh_core::t!("toolbox.swap_confirm_desc", path = path))
-                .text_size(px(13.0))
-                .text_color(move || theme().foreground),
-        )
-        .child(inline_alert(
-            nsh_core::t!("toolbox.swap_confirm_warning"),
-            || Tone::Danger,
-        ))
-        .child(modal_error(state.swap_error));
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || state.swap_busy.get(),
-            move || cancel(),
-        ))
-        .child(when(
-            || !read_only(),
-            move || {
-                danger_confirm_button(
-                    nsh_core::t!("toolbox.swap_confirm_btn"),
-                    state.swap_busy,
-                    move || state.remove_swap(),
+                .w_full()
+                .min_w(px(0.0))
+                .h(px(34.0))
+                .flex_none()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(12.0))
+                .border_b_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
+                .child(
+                    table_head()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(th(nsh_core::t!("toolbox.swap_col_path"))),
                 )
-            },
-        ));
-    modal_frame(
-        ModalFrame::new(
-            nsh_core::t!("toolbox.swap_confirm_title"),
-            480.0,
-            on_close,
-            body,
-        )
-        .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
-        .footer(footer),
+                .child(
+                    table_head()
+                        .w(px(90.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("toolbox.swap_col_kind"))),
+                )
+                .child(
+                    table_head()
+                        .w(px(100.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("toolbox.swap_col_size"))),
+                )
+                .child(
+                    table_head()
+                        .w(px(100.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("toolbox.swap_col_used"))),
+                )
+                .child(
+                    table_head()
+                        .w(px(70.0))
+                        .flex_none()
+                        .child(th(nsh_core::t!("toolbox.swap_col_priority"))),
+                ),
+        ),
     )
+    .child(
+        table_body()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .children(devices.iter().map(|device| {
+                let path = device.path.clone();
+                let kind = device.kind.clone();
+                let size = fmt_bytes(device.size_bytes);
+                let used = fmt_bytes(device.used_bytes);
+                let priority = device.priority.to_string();
+                data_row()
+                    .child(
+                        table_cell().flex_1().min_w(px(0.0)).child(
+                            text(path.clone())
+                                .max_w_full()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font_family(crate::ui::mono_font)
+                                .text_color(move || theme().foreground)
+                                .tooltip(text_tooltip(path.clone())),
+                        ),
+                    )
+                    .child(
+                        table_cell()
+                            .w(px(90.0))
+                            .flex_none()
+                            .child(status_badge(kind, || Tone::Info)),
+                    )
+                    .child(table_cell().w(px(100.0)).flex_none().child(td(size)))
+                    .child(table_cell().w(px(100.0)).flex_none().child(td(used)))
+                    .child(
+                        table_cell()
+                            .w(px(70.0))
+                            .flex_none()
+                            .child(td_muted(priority)),
+                    )
+            })),
+    )
+    .into_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+    use nsh_core::{ApproxTextEngine, Command, Core, MountItem, element::Root, platform::Os};
 
     fn has(items: &[MountItem], needle: &str) -> bool {
         items
@@ -3065,6 +3149,21 @@ mod tests {
                 .unwrap_or_else(|| panic!("text {needle} has no pressable ancestor"));
         }
         core.component_event(node, EventKind::Press, &EventPayload::None);
+    }
+
+    /// 危险操作由原生确认弹窗承接：在提交批次里找它发出的弹窗请求。
+    fn confirm_dialog(items: &[MountItem]) -> nsh_core::AlertDialogRequest {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::Command {
+                    command: Command::Dialog(request),
+                    ..
+                } => Some((**request).clone()),
+                _ => None,
+            })
+            .expect("native confirm dialog")
     }
 
     #[test]
@@ -3180,7 +3279,7 @@ mod tests {
     }
 
     #[test]
-    fn rendered_cleanup_tab_lists_items_and_opens_confirm_modal() {
+    fn rendered_cleanup_tab_lists_items_and_opens_confirm_dialog() {
         let size = Size::new(Points(1280.0), Points(800.0));
         let mut core = Core::new(ApproxTextEngine, size);
         core.set_environment(Environment {
@@ -3196,8 +3295,25 @@ mod tests {
         assert!(has(&mounted, "2.0 KB"));
         press_text(&mut core, &mounted, "toolbox.cleanup_run");
         let changes = core.commit().unwrap().items;
-        assert!(has(&changes, "toolbox.cleanup_confirm_title"));
-        assert!(has(&changes, "toolbox.cleanup_confirm_btn"));
+        let dialog = confirm_dialog(&changes);
+        let title = "toolbox.cleanup_confirm_title";
+        assert!(
+            dialog
+                .title
+                .as_deref()
+                .is_some_and(|text| text.ends_with(title))
+        );
+        let message = dialog.message.unwrap_or_default();
+        assert!(message.contains("toolbox.cleanup_confirm_desc"));
+        assert!(message.contains("toolbox.cleanup_item_apt_cache"));
+        assert!(message.contains("toolbox.cleanup_confirm_warning"));
+        let confirm = "toolbox.cleanup_confirm_btn";
+        assert!(
+            dialog
+                .buttons
+                .iter()
+                .any(|button| button.text.ends_with(confirm))
+        );
     }
 
     #[component]
@@ -3288,8 +3404,24 @@ mod tests {
         assert!(has(&mounted, "toolbox.supervisor_restart"));
         press_text(&mut core, &mounted, "toolbox.supervisor_stop");
         let changes = core.commit().unwrap().items;
-        assert!(has(&changes, "toolbox.supervisor_confirm_title"));
-        assert!(has(&changes, "toolbox.supervisor_confirm_btn"));
+        let dialog = confirm_dialog(&changes);
+        let title = "toolbox.supervisor_confirm_title";
+        assert!(
+            dialog
+                .title
+                .as_deref()
+                .is_some_and(|text| text.ends_with(title))
+        );
+        let message = dialog.message.unwrap_or_default();
+        assert!(message.contains("toolbox.supervisor_confirm_desc"));
+        assert!(message.contains("toolbox.supervisor_confirm_warning"));
+        let confirm = "toolbox.supervisor_confirm_btn";
+        assert!(
+            dialog
+                .buttons
+                .iter()
+                .any(|button| button.text.ends_with(confirm))
+        );
     }
 
     #[component]
@@ -3362,8 +3494,24 @@ mod tests {
         assert!(has(&mounted, "toolbox.swap_remove"));
         press_text(&mut core, &mounted, "toolbox.swap_remove");
         let changes = core.commit().unwrap().items;
-        assert!(has(&changes, "toolbox.swap_confirm_title"));
-        assert!(has(&changes, "toolbox.swap_confirm_btn"));
+        let dialog = confirm_dialog(&changes);
+        let title = "toolbox.swap_confirm_title";
+        assert!(
+            dialog
+                .title
+                .as_deref()
+                .is_some_and(|text| text.ends_with(title))
+        );
+        let message = dialog.message.unwrap_or_default();
+        assert!(message.contains("toolbox.swap_confirm_desc"));
+        assert!(message.contains("toolbox.swap_confirm_warning"));
+        let confirm = "toolbox.swap_confirm_btn";
+        assert!(
+            dialog
+                .buttons
+                .iter()
+                .any(|button| button.text.ends_with(confirm))
+        );
     }
 
     #[test]

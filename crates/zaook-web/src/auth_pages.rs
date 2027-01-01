@@ -1,12 +1,12 @@
 //! 首次启动引导与登录页面。
 
-use nsh_base::theme;
+use nsh_base::{progress, theme};
 use nsh_core::{AccessibilityCurrent, prelude::*};
 
 use crate::command_ui::{AuthSuccess, ToastState};
 use crate::ui::{
     Tone, button_primary_state, button_secondary_state, field_group, inline_alert, kv_row,
-    password_field, status_badge, text_field, theme_option, tone_fg,
+    password_field, status_badge, text_field, theme_option,
 };
 use crate::ui_layout::{
     CONTROL_H, CopyAction, action_group, error_state, loading_state, text_tooltip,
@@ -535,7 +535,6 @@ fn step_indicator(step: Signal<u8>) -> View {
         ("auth.onboarding.steps.done", 4),
     ];
     let mut badges: Vec<View> = Vec::new();
-    let mut bars: Vec<View> = Vec::new();
     for (key, n) in STEP_KEYS {
         badges.push(
             status_badge(nsh_core::t!(key), move || {
@@ -554,16 +553,6 @@ fn step_indicator(step: Signal<u8>) -> View {
             })
             .flex_none(),
         );
-        bars.push(view().flex_1().h(px(4.0)).rounded(px(999.0)).bg(move || {
-            let current = step.get();
-            if current > n {
-                tone_fg(Tone::Success)
-            } else if current == n {
-                tone_fg(Tone::Info)
-            } else {
-                theme().muted
-            }
-        }));
     }
     view()
         .w_full()
@@ -579,12 +568,12 @@ fn step_indicator(step: Signal<u8>) -> View {
                 .children(badges),
         )
         .child(
-            view()
+            progress()
                 .w_full()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .children(bars),
+                .h(px(4.0))
+                .value(move || (f32::from(step.get().min(4)) / 4.0) * 100.0)
+                .track_class("w-full h-full rounded-full bg-muted overflow-hidden")
+                .indicator_class("h-full rounded-full bg-primary"),
         )
 }
 

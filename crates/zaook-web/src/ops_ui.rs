@@ -5,21 +5,20 @@
 
 use std::rc::Rc;
 
-use nsh_base::{button, editor, theme};
+use nsh_base::{
+    alert_dialog, button, editor, tab, table, table_body, table_cell, table_head, table_header,
+    table_row, tabs, theme, toggle, toggle_group,
+};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 
 use crate::monitor::fmt_bytes;
-use crate::pages::feedback::{
-    busy_label, copy_button, copyable_row, danger_confirm_button, with_text_tooltip,
-};
+use crate::pages::feedback::{busy_label, copy_button, copyable_row, with_text_tooltip};
 use crate::ui::{
-    Tone, button_danger_outline, button_secondary, button_secondary_state, card,
-    filter_chip as ui_filter_chip, inline_alert, mono_font, status_badge, text_field, tone_fg,
+    Tone, button_danger_outline, button_secondary, button_secondary_state, card, inline_alert,
+    mono_font, status_badge, text_field, tone_fg,
 };
-use crate::ui_layout::{
-    action_group, chip_group, empty_state, error_state, loading_state, page_shell, toolbar,
-};
+use crate::ui_layout::{action_group, empty_state, loading_state, page_shell, toolbar};
 
 // ---------------------------------------------------------------------------
 // API 数据类型
@@ -189,26 +188,6 @@ impl ConfirmAction {
             ),
         }
     }
-    fn badge(&self) -> (String, Tone) {
-        match self {
-            Self::ProcessSignal { .. } => {
-                (nsh_core::t!("core3_ops_confirm_kind_process"), Tone::Danger)
-            }
-            Self::ServiceAction { action, .. } => (
-                nsh_core::t!("core3_ops_confirm_kind_service"),
-                if matches!(action.as_str(), "stop" | "restart") {
-                    Tone::Warning
-                } else {
-                    Tone::Info
-                },
-            ),
-            Self::UnitSave { .. } => (nsh_core::t!("core3_ops_confirm_kind_unit_save"), Tone::Info),
-            Self::UnitRollback { .. } => (
-                nsh_core::t!("core3_ops_confirm_kind_rollback"),
-                Tone::Warning,
-            ),
-        }
-    }
 }
 
 pub struct OpsInner {
@@ -238,7 +217,7 @@ pub struct OpsInner {
     svc_loading: Signal<bool>,
     // 日志弹窗
     pub journal_unit: Signal<Option<SharedString>>,
-    pub journal_text: Signal<String>,
+    pub journal_lines: Signal<Vec<SharedString>>,
     pub journal_error: Signal<Option<SharedString>>,
     journal_loading: Signal<bool>,
     journal_request: Signal<u64>,
@@ -251,8 +230,7 @@ pub struct OpsInner {
     unit_loading: Signal<bool>,
     unit_notice: Signal<Option<SharedString>>,
     // 通用
-    pub confirm: Signal<Option<ConfirmAction>>,
-    confirm_error: Signal<Option<SharedString>>,
+    pub confirm: Signal<Option<DialogCloser>>,
     pub busy: Signal<bool>,
     pub toast: Signal<Option<SharedString>>,
 }
@@ -271,7 +249,7 @@ impl std::ops::Deref for OpsState {
 
 impl OpsState {
     pub fn new() -> Self {
-        Self {
+        let state = Self {
             inner: Rc::new(OpsInner {
                 owner: Owner::current(),
                 tab: signal(OpsTab::Processes),
@@ -295,7 +273,7 @@ impl OpsState {
                 svc_loaded: signal(false),
                 svc_loading: signal(false),
                 journal_unit: signal(None),
-                journal_text: signal(String::new()),
+                journal_lines: signal(Vec::new()),
                 journal_error: signal(None),
                 journal_loading: signal(false),
                 journal_request: signal(0),
@@ -306,12 +284,22 @@ impl OpsState {
                 unit_preview_diff: signal(false),
                 unit_loading: signal(false),
                 unit_notice: signal(None),
-                confirm: signal(None),
-                confirm_error: signal(None),
+                confirm: signal_with(None, SignalEquals::Never),
                 busy: signal(false),
                 toast: signal(None),
             }),
-        }
+        };
+        // 页面卸载时收回仍挂在屏幕上的系统确认框，避免答案落到已离开的页面。
+        state.owner.run(|| {
+            let st = state.clone();
+            cleanup(move || {
+                if let Some(closer) = st.confirm.get_untracked() {
+                    st.confirm.set(None);
+                    closer.close();
+                }
+            });
+        });
+        state
     }
 
     fn loading(&self, tab: OpsTab) -> Signal<bool> {
@@ -337,6 +325,90 @@ impl OpsState {
             }
             loading.set(false);
         });
+    }
+
+    /// 危险操作一律先由原生确认弹窗二次确认；只有明确确认才发请求。
+    fn ask_confirm(&self, action: ConfirmAction) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        // 覆盖仍在屏幕上的旧确认，避免两个弹窗争同一个动作。
+        if let Some(previous) = self.confirm.get_untracked() {
+            previous.close();
+            self.confirm.set(None);
+        }
+        let kill_switch = matches!(
+            &action,
+            ConfirmAction::ProcessSignal { signal, .. } if signal.as_str() == "TERM"
+        );
+        let destructive = match &action {
+            ConfirmAction::ProcessSignal { .. } | ConfirmAction::UnitRollback { .. } => true,
+            ConfirmAction::ServiceAction { action, .. } => action.as_str() != "start",
+            ConfirmAction::UnitSave { .. } => false,
+        };
+        let title = action.title();
+        let detail = action.detail();
+        let options = alert_dialog()
+            .title(title)
+            .description(detail)
+            .cancel("cancel", nsh_core::t!("ops.cancel"))
+            .close_on_escape(true);
+        let options = if kill_switch {
+            options.action("kill", nsh_core::t!("ops.upgrade_kill"))
+        } else {
+            options
+        };
+        let options = if destructive {
+            options.destructive("confirm", nsh_core::t!("ops.confirm"))
+        } else {
+            options.action("confirm", nsh_core::t!("ops.confirm"))
+        };
+        let shown = options.show();
+        let Some(closer) = shown.closer() else {
+            return;
+        };
+        self.confirm.set(Some(closer));
+        let state = self.clone();
+        crate::spawn_root(self.owner, async move {
+            let picked = shown
+                .await
+                .ok()
+                .and_then(|answer| answer.action.map(|action| action.to_string()));
+            state.confirm.set(None);
+            match picked.as_deref() {
+                Some("confirm") => state.submit_confirm(action),
+                // 先发 SIGTERM 后仍可升级为强制终止：关弹窗后重开一轮确认。
+                Some("kill") => {
+                    if let ConfirmAction::ProcessSignal {
+                        pid,
+                        name,
+                        start_ticks,
+                        ..
+                    } = action
+                    {
+                        state.ask_confirm(ConfirmAction::ProcessSignal {
+                            pid,
+                            name,
+                            start_ticks,
+                            signal: "KILL".to_string(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+
+    /// 确认后发请求：期间 `busy` 为真，阻止重复提交。
+    fn submit_confirm(&self, action: ConfirmAction) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        self.unit_notice.set(None);
+        self.toast.set(None);
+        let state = self.clone();
+        crate::spawn_root(self.owner, run_confirm(state, action));
     }
 }
 
@@ -519,20 +591,8 @@ fn start_journal_socket(st: OpsState, unit: String) {
             }
             match msg {
                 JMsg::Line(line) => {
-                    st.journal_text.update(|text| {
-                        if !text.is_empty() && !text.ends_with('\n') {
-                            text.push('\n');
-                        }
-                        text.push_str(&line);
-                        text.push('\n');
-                        if text.len() > 200_000 {
-                            let mut cut = text.len() - 200_000;
-                            while cut < text.len() && !text.is_char_boundary(cut) {
-                                cut += 1;
-                            }
-                            text.drain(0..cut);
-                        }
-                    });
+                    st.journal_lines
+                        .update(|lines| push_journal_lines(lines, &line));
                 }
                 JMsg::Error(message) => {
                     st.journal_follow_error
@@ -555,10 +615,26 @@ fn start_journal_socket(st: OpsState, unit: String) {
     });
 }
 
+/// 日志行上限：与初次拉取一致，超出后丢弃最早的行，避免长期跟随把内存吃满。
+#[cfg(target_arch = "wasm32")]
+const JOURNAL_MAX_LINES: usize = 2000;
+
+/// 追加一段流式日志（可能含多行），并把总量限制在上限内。
+#[cfg(target_arch = "wasm32")]
+fn push_journal_lines(lines: &mut Vec<SharedString>, chunk: &str) {
+    for line in chunk.split('\n') {
+        lines.push(SharedString::from(line.to_owned()));
+    }
+    if lines.len() > JOURNAL_MAX_LINES {
+        let cut = lines.len() - JOURNAL_MAX_LINES;
+        lines.drain(0..cut);
+    }
+}
+
 fn open_journal(st: OpsState, unit: String) {
     stop_journal_socket();
     st.journal_unit.set(Some(SharedString::from(unit.clone())));
-    st.journal_text.set(String::new());
+    st.journal_lines.set(Vec::new());
     st.journal_error.set(None);
     st.journal_follow.set(false);
     st.journal_follow_error.set(None);
@@ -610,11 +686,12 @@ async fn load_journal(st: OpsState, unit: String, request: u64) {
     st.journal_loading.set(false);
     match result {
         Ok(data) => {
-            st.journal_text.set(data.lines.join("\n"));
+            st.journal_lines
+                .set(data.lines.into_iter().map(SharedString::from).collect());
             st.journal_error.set(data.error.map(SharedString::from));
         }
         Err(e) => {
-            st.journal_text.set(String::new());
+            st.journal_lines.set(Vec::new());
             st.journal_error.set(Some(SharedString::from(e)));
         }
     }
@@ -759,7 +836,6 @@ async fn run_confirm(st: OpsState, action: ConfirmAction) {
     st.busy.set(false);
     match result {
         Ok(msg) => {
-            st.confirm.set(None);
             let message = SharedString::from(msg);
             match action {
                 ConfirmAction::ProcessSignal { .. } | ConfirmAction::ServiceAction { .. } => {
@@ -771,8 +847,12 @@ async fn run_confirm(st: OpsState, action: ConfirmAction) {
                 }
             }
         }
-        Err(e) => {
-            st.confirm_error.set(Some(e.into()));
+        Err(error) => {
+            st.toast.set(Some(SharedString::from(t!(
+                "core6_ops_action_error",
+                label = t!("ops.failed"),
+                error = error
+            ))));
             // 刷新当前列表，避免界面停留在过期数据上
             st.load(st.tab.get_untracked());
         }
@@ -858,32 +938,104 @@ fn th(label: String, width: f32) -> impl IntoElement {
         .text_color(move || theme().muted_foreground)
 }
 
-fn small_button(label: String, on_press: impl Fn() + 'static) -> impl IntoElement {
-    button()
-        .h(px(24.0))
-        .px(px(8.0))
+/// 原生页签：选中态、方向键与读屏语义都由 `tab()` / `tabs()` 提供。
+fn view_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
         .flex_row()
         .items_center()
         .justify_center()
         .rounded(px(6.0))
         .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().background)
-        .hover(move |s| s.bg(move || theme().accent))
-        .on_press(on_press)
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
         .child(
             text(label)
-                .text_size(px(11.0))
-                .text_color(move || theme().foreground),
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
         )
 }
 
-fn sort_chip(key: &'static str, label: String, state: OpsState) -> impl IntoElement {
-    let sig = state.proc_sort;
-    ui_filter_chip(
+/// 原生开关式按钮：按下态与读屏语义由 `toggle()` 提供，外观沿用主题色。
+fn toggle_chip(
+    label: String,
+    pressed: impl Fn() -> bool + Copy + 'static,
+    on_change: impl Fn(bool) + 'static,
+) -> nsh_base::ToggleElement {
+    toggle()
+        .pressed(pressed)
+        .accessibility_label(label.clone())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if pressed() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if pressed() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .on_change(move |next: &bool| on_change(*next))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if pressed() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+/// 进程排序按钮：切换后重新拉取。
+fn sort_chip(key: &'static str, label: String, state: OpsState) -> nsh_base::ToggleElement {
+    let sort = state.proc_sort;
+    toggle_chip(
         label,
-        move || sig.get().as_ref() == key,
-        move || {
+        move || sort.get().as_ref() == key,
+        move |_| {
             if !state.proc_loading.get_untracked() {
                 state.proc_sort.set(SharedString::from(key));
                 state.load(OpsTab::Processes);
@@ -892,11 +1044,16 @@ fn sort_chip(key: &'static str, label: String, state: OpsState) -> impl IntoElem
     )
 }
 
-fn filter_chip(key: &'static str, label: String, filter: Signal<SharedString>) -> impl IntoElement {
-    ui_filter_chip(
+/// 服务状态筛选按钮。
+fn filter_chip(
+    key: &'static str,
+    label: String,
+    filter: Signal<SharedString>,
+) -> nsh_base::ToggleElement {
+    toggle_chip(
         label,
         move || filter.get().as_ref() == key,
-        move || filter.set(SharedString::from(key)),
+        move |_| filter.set(SharedString::from(key)),
     )
 }
 
@@ -921,9 +1078,8 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
             let st_ports = state_rows.clone();
             let st_kill = state_rows.clone();
             let name = move || item.with(|process| process.name.clone());
-            view()
+            table_row()
                 .w_full()
-                .flex_row()
                 .items_center()
                 .gap(px(10.0))
                 .px(px(10.0))
@@ -931,7 +1087,7 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                 .border_b_1()
                 .border_color(move || theme().border)
                 .child(
-                    view()
+                    table_cell()
                         .w(px(106.0))
                         .flex_none()
                         .flex_row()
@@ -946,60 +1102,58 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                             item.with_untracked(|process| process.pid.to_string().into())
                         })),
                 )
-                .child(with_text_tooltip(
-                    text(name)
-                        .w(px(150.0))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().foreground)
-                        .truncate(),
-                    name,
-                ))
-                .child(cell(move || item.get().user, 80.0, false))
-                .child(cell(
+                .child(
+                    table_cell().flex_none().child(with_text_tooltip(
+                        text(name)
+                            .w(px(150.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().foreground)
+                            .truncate(),
+                        name,
+                    )),
+                )
+                .child(
+                    table_cell()
+                        .flex_none()
+                        .child(cell(move || item.get().user, 80.0, false)),
+                )
+                .child(table_cell().flex_none().child(cell(
                     move || format!("{:.1}%", item.get().cpu_pct),
                     62.0,
                     false,
-                ))
-                .child(cell(move || fmt_bytes(item.get().rss_bytes), 76.0, false))
-                .child(view().w(px(104.0)).flex_none().child(status_badge(
+                )))
+                .child(table_cell().flex_none().child(cell(
+                    move || fmt_bytes(item.get().rss_bytes),
+                    76.0,
+                    false,
+                )))
+                .child(table_cell().w(px(104.0)).flex_none().child(status_badge(
                     move || item.get().state,
                     move || process_state_tone(&item.get().state),
                 )))
-                .child(
-                    button()
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .flex_row()
-                        .items_center()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .on_press(move || {
-                            let pid = item.get().pid;
-                            st_ports.tab.set(OpsTab::Ports);
-                            st_ports.port_pid_filter.set(Some(pid));
-                            st_ports.load(OpsTab::Ports);
-                        })
-                        .child(
-                            text(nsh_core::t!("ops.view_ports"))
-                                .text_size(px(11.0))
-                                .text_color(move || theme().foreground),
-                        ),
-                )
-                .child(button_danger_outline(
+                .child(table_cell().flex_none().child(button_secondary(
+                    nsh_core::t!("ops.view_ports"),
+                    move || {
+                        let pid = item.get().pid;
+                        st_ports.tab.set(OpsTab::Ports);
+                        st_ports.port_pid_filter.set(Some(pid));
+                        st_ports.load(OpsTab::Ports);
+                    },
+                )))
+                .child(table_cell().flex_none().child(button_danger_outline(
                     t!("ops.terminate"),
                     move || busy.get() || loading.get(),
                     move || {
                         let p = item.get();
-                        st_kill.confirm.set(Some(ConfirmAction::ProcessSignal {
+                        st_kill.ask_confirm(ConfirmAction::ProcessSignal {
                             pid: p.pid,
                             name: p.name,
                             start_ticks: p.start_ticks,
                             signal: "TERM".to_string(),
-                        }));
+                        });
                     },
-                ))
+                )))
         },
     );
 
@@ -1039,21 +1193,30 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
                             st_clear.load(OpsTab::Processes);
                         },
                     ))
-                    .child(sort_chip(
-                        "cpu",
-                        nsh_core::t!("ops.sort_cpu"),
-                        state.clone(),
-                    ))
-                    .child(sort_chip(
-                        "mem",
-                        nsh_core::t!("ops.sort_mem"),
-                        state.clone(),
-                    ))
-                    .child(sort_chip(
-                        "pid",
-                        nsh_core::t!("ops.sort_pid"),
-                        state.clone(),
-                    ))
+                    .child(
+                        toggle_group()
+                            .axis(nsh_core::geometry::Axis::Horizontal)
+                            .accessibility_label(nsh_core::t!("ops.sort_label"))
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(sort_chip(
+                                "cpu",
+                                nsh_core::t!("ops.sort_cpu"),
+                                state.clone(),
+                            ))
+                            .child(sort_chip(
+                                "mem",
+                                nsh_core::t!("ops.sort_mem"),
+                                state.clone(),
+                            ))
+                            .child(sort_chip(
+                                "pid",
+                                nsh_core::t!("ops.sort_pid"),
+                                state.clone(),
+                            )),
+                    )
                     .child(status_badge(
                         move || nsh_core::t!("ops.proc_total", n = total.get()),
                         || Tone::Info,
@@ -1086,30 +1249,57 @@ fn processes_panel(state: OpsState) -> impl IntoElement {
             ))
             .child(
                 scroll().horizontal().w_full().min_w(px(0.0)).child(
-                    view()
+                    table()
                         .w_full()
                         .min_w(px(780.0))
                         .flex_col()
+                        .accessibility_label(nsh_core::t!("ops.tab_processes"))
                         .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .child(th(nsh_core::t!("ops.th_pid"), 106.0))
-                                .child(th(nsh_core::t!("ops.th_name"), 150.0))
-                                .child(th(nsh_core::t!("ops.th_user"), 80.0))
-                                .child(th(nsh_core::t!("ops.th_cpu"), 62.0))
-                                .child(th(nsh_core::t!("ops.th_mem"), 76.0))
-                                .child(th(nsh_core::t!("ops.th_state"), 104.0)),
+                            table_header().w_full().min_w(px(0.0)).flex_col().child(
+                                table_row()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .child(
+                                        table_head()
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("ops.th_pid"), 106.0)),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("ops.th_name"), 150.0)),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("ops.th_user"), 80.0)),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("ops.th_cpu"), 62.0)),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("ops.th_mem"), 76.0)),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("ops.th_state"), 104.0)),
+                                    ),
+                            ),
                         )
                         .child(
                             scroll()
                                 .w_full()
                                 .h(px(440.0))
-                                .child(view().w_full().flex_col().child(rows)),
+                                .child(table_body().w_full().min_w(px(0.0)).flex_col().child(rows)),
                         ),
                 ),
             )
@@ -1185,9 +1375,8 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                     }
                 })
             };
-            view()
+            table_row()
                 .w_full()
-                .flex_row()
                 .items_center()
                 .gap(px(10.0))
                 .px(px(10.0))
@@ -1195,13 +1384,13 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                 .border_b_1()
                 .border_color(move || theme().border)
                 .child(
-                    view()
+                    table_cell()
                         .w(px(68.0))
                         .flex_none()
                         .child(status_badge(move || item.get().proto, || Tone::Info)),
                 )
                 .child(
-                    view()
+                    table_cell()
                         .w(px(210.0))
                         .min_w(px(0.0))
                         .flex_none()
@@ -1213,11 +1402,11 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                             item.with_untracked(|port| SharedString::from(port.address.clone()))
                         })),
                 )
-                .child(view().w(px(110.0)).flex_none().child(status_badge(
+                .child(table_cell().w(px(110.0)).flex_none().child(status_badge(
                     move || item.get().state,
                     move || port_state_tone(&item.get().state),
                 )))
-                .child(cell(
+                .child(table_cell().flex_none().child(cell(
                     move || {
                         item.get()
                             .pid
@@ -1226,38 +1415,27 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
                     },
                     64.0,
                     false,
-                ))
-                .child(cell(
+                )))
+                .child(table_cell().flex_none().child(cell(
                     move || item.get().process.unwrap_or_else(|| "--".to_string()),
                     140.0,
                     false,
-                ))
+                )))
                 .child(when(
                     move || item.get().pid.is_some(),
                     move || {
                         let st_jump_in = st_jump.clone();
-                        button()
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .flex_row()
-                            .items_center()
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(move || theme().border)
-                            .disabled(move || proc_loading.get())
-                            .disabled_style(|s| s.opacity(0.5))
-                            .on_press(move || {
+                        table_cell().flex_none().child(button_secondary_state(
+                            nsh_core::t!("ops.view_process"),
+                            move || proc_loading.get(),
+                            move || {
                                 if let Some(pid) = item.get().pid {
                                     st_jump_in.tab.set(OpsTab::Processes);
                                     st_jump_in.proc_search.set(pid.to_string());
                                     st_jump_in.load(OpsTab::Processes);
                                 }
-                            })
-                            .child(
-                                text(nsh_core::t!("ops.view_process"))
-                                    .text_size(px(11.0))
-                                    .text_color(move || theme().foreground),
-                            )
+                            },
+                        ))
                     },
                 ))
         },
@@ -1309,29 +1487,52 @@ fn ports_panel(state: OpsState) -> impl IntoElement {
             ))
             .child(
                 scroll().horizontal().w_full().min_w(px(0.0)).child(
-                    view()
+                    table()
                         .w_full()
                         .min_w(px(760.0))
                         .flex_col()
+                        .accessibility_label(nsh_core::t!("ops.tab_ports"))
                         .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .child(th(nsh_core::t!("ops.th_proto"), 68.0))
-                                .child(th(nsh_core::t!("ops.th_local"), 210.0))
-                                .child(th(nsh_core::t!("ops.th_state"), 110.0))
-                                .child(th(nsh_core::t!("ops.th_pid"), 64.0))
-                                .child(th(nsh_core::t!("ops.th_process"), 140.0)),
+                            table_header().w_full().min_w(px(0.0)).flex_col().child(
+                                table_row()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .child(
+                                        table_head()
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("ops.th_proto"), 68.0)),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("ops.th_local"), 210.0)),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("ops.th_state"), 110.0)),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("ops.th_pid"), 64.0)),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("ops.th_process"), 140.0)),
+                                    ),
+                            ),
                         )
                         .child(
                             scroll()
                                 .w_full()
                                 .h(px(440.0))
-                                .child(view().w_full().flex_col().child(rows)),
+                                .child(table_body().w_full().min_w(px(0.0)).flex_col().child(rows)),
                         ),
                 ),
             )
@@ -1460,30 +1661,40 @@ fn services_panel(state: OpsState) -> impl IntoElement {
             let st_act3 = state_svc_rows.clone();
             let unit = move || item.with(|service| service.unit.clone());
             let description = move || item.with(|service| service.description.clone());
-            view()
+            table_row()
                 .w_full()
-                .flex_row()
                 .items_center()
                 .gap(px(10.0))
                 .px(px(10.0))
                 .py(px(5.0))
                 .border_b_1()
                 .border_color(move || theme().border)
-                .child(with_text_tooltip(cell(unit, 230.0, true), unit))
-                .child(view().w(px(110.0)).flex_none().child(status_badge(
+                .child(
+                    table_cell()
+                        .flex_none()
+                        .child(with_text_tooltip(cell(unit, 230.0, true), unit)),
+                )
+                .child(table_cell().w(px(110.0)).flex_none().child(status_badge(
                     move || service_state_label(&item.get().active),
                     move || tier_for_state(&item.get().active),
                 )))
                 .child(
-                    with_text_tooltip(crate::ui_layout::td_muted(description), description)
+                    table_cell()
                         .flex_1()
-                        .min_w(px(160.0)),
+                        .min_w(px(160.0))
+                        .child(with_text_tooltip(
+                            crate::ui_layout::td_muted(description),
+                            description,
+                        )),
                 )
-                .child(small_button(nsh_core::t!("ops.view_logs"), move || {
-                    let unit = item.get().unit;
-                    open_journal(st_log.clone(), unit);
-                }))
-                .child(button_secondary_state(
+                .child(table_cell().flex_none().child(button_secondary(
+                    nsh_core::t!("ops.view_logs"),
+                    move || {
+                        let unit = item.get().unit;
+                        open_journal(st_log.clone(), unit);
+                    },
+                )))
+                .child(table_cell().flex_none().child(button_secondary_state(
                     busy_label(
                         nsh_core::t!("ops.edit_unit"),
                         nsh_core::t!("core5_ops_unit_loading"),
@@ -1491,44 +1702,52 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                     ),
                     move || unit_loading.get(),
                     move || open_unit_editor(st_edit.clone(), unit()),
-                ))
+                )))
                 .child(when(
                     move || item.get().active == "active",
                     move || {
                         let st_in = st_act.clone();
-                        button_danger_outline(t!("ops.svc_stop"), action_disabled, move || {
-                            let unit = item.get().unit;
-                            st_in.confirm.set(Some(ConfirmAction::ServiceAction {
-                                unit,
-                                action: "stop".to_string(),
-                            }));
-                        })
+                        table_cell().flex_none().child(button_danger_outline(
+                            t!("ops.svc_stop"),
+                            action_disabled,
+                            move || {
+                                let unit = item.get().unit;
+                                st_in.ask_confirm(ConfirmAction::ServiceAction {
+                                    unit,
+                                    action: "stop".to_string(),
+                                });
+                            },
+                        ))
                     },
                 ))
                 .child(when(
                     move || item.get().active != "active",
                     move || {
                         let st_in = st_act2.clone();
-                        button_secondary_state(t!("ops.svc_start"), action_disabled, move || {
-                            let unit = item.get().unit;
-                            st_in.confirm.set(Some(ConfirmAction::ServiceAction {
-                                unit,
-                                action: "start".to_string(),
-                            }));
-                        })
+                        table_cell().flex_none().child(button_secondary_state(
+                            t!("ops.svc_start"),
+                            action_disabled,
+                            move || {
+                                let unit = item.get().unit;
+                                st_in.ask_confirm(ConfirmAction::ServiceAction {
+                                    unit,
+                                    action: "start".to_string(),
+                                });
+                            },
+                        ))
                     },
                 ))
-                .child(button_danger_outline(
+                .child(table_cell().flex_none().child(button_danger_outline(
                     t!("ops.svc_restart"),
                     action_disabled,
                     move || {
                         let unit = item.get().unit;
-                        st_act3.confirm.set(Some(ConfirmAction::ServiceAction {
+                        st_act3.ask_confirm(ConfirmAction::ServiceAction {
                             unit,
                             action: "restart".to_string(),
-                        }));
+                        });
                     },
-                ))
+                )))
         },
     );
 
@@ -1616,22 +1835,31 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .child(filter_chip("all", nsh_core::t!("ops.filter_all"), filter))
-                        .child(filter_chip(
-                            "running",
-                            nsh_core::t!("ops.filter_running"),
-                            filter,
-                        ))
-                        .child(filter_chip(
-                            "failed",
-                            nsh_core::t!("ops.filter_failed"),
-                            filter,
-                        ))
-                        .child(filter_chip(
-                            "stopped",
-                            nsh_core::t!("ops.filter_stopped"),
-                            filter,
-                        )),
+                        .child(
+                            toggle_group()
+                                .axis(nsh_core::geometry::Axis::Horizontal)
+                                .accessibility_label(nsh_core::t!("ops.th_state"))
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(filter_chip("all", nsh_core::t!("ops.filter_all"), filter))
+                                .child(filter_chip(
+                                    "running",
+                                    nsh_core::t!("ops.filter_running"),
+                                    filter,
+                                ))
+                                .child(filter_chip(
+                                    "failed",
+                                    nsh_core::t!("ops.filter_failed"),
+                                    filter,
+                                ))
+                                .child(filter_chip(
+                                    "stopped",
+                                    nsh_core::t!("ops.filter_stopped"),
+                                    filter,
+                                )),
+                        ),
                 )
                 .child(when(
                     move || error.get().is_some(),
@@ -1644,28 +1872,40 @@ fn services_panel(state: OpsState) -> impl IntoElement {
                 ))
                 .child(
                     scroll().horizontal().w_full().min_w(px(0.0)).child(
-                        view()
+                        table()
                             .w_full()
                             .min_w(px(860.0))
                             .flex_col()
+                            .accessibility_label(nsh_core::t!("ops.tab_services"))
                             .child(
-                                view()
-                                    .w_full()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .child(th(nsh_core::t!("ops.th_unit"), 230.0))
-                                    .child(th(nsh_core::t!("ops.th_state"), 110.0))
-                                    .child(th(nsh_core::t!("ops.th_desc"), 200.0)),
+                                table_header().w_full().min_w(px(0.0)).flex_col().child(
+                                    table_row()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .child(
+                                            table_head()
+                                                .flex_none()
+                                                .child(th(nsh_core::t!("ops.th_unit"), 230.0)),
+                                        )
+                                        .child(
+                                            table_head()
+                                                .flex_none()
+                                                .child(th(nsh_core::t!("ops.th_state"), 110.0)),
+                                        )
+                                        .child(
+                                            table_head()
+                                                .flex_none()
+                                                .child(th(nsh_core::t!("ops.th_desc"), 200.0)),
+                                        ),
+                                ),
                             )
-                            .child(
-                                scroll()
-                                    .w_full()
-                                    .h(px(440.0))
-                                    .child(view().w_full().flex_col().child(rows)),
-                            ),
+                            .child(scroll().w_full().h(px(440.0)).child(
+                                table_body().w_full().min_w(px(0.0)).flex_col().child(rows),
+                            )),
                     ),
                 )
                 .child(when(
@@ -1737,26 +1977,42 @@ pub fn services_page(state: OpsState, _wide: Memo<bool>) -> impl IntoElement {
         let state = state.clone();
         move || state.loading(tab.get()).get()
     });
-    let tabs = chip_group().children(
-        [
-            (OpsTab::Processes, "ops.tab_processes"),
-            (OpsTab::Ports, "ops.tab_ports"),
-            (OpsTab::Services, "ops.tab_services"),
-        ]
-        .map(|(target, key)| {
-            let state = state.clone();
-            ui_filter_chip(
-                t!(key),
-                move || tab.get() == target,
-                move || {
-                    tab.set(target);
-                    if target != OpsTab::Processes || !state.proc_loaded.get_untracked() {
-                        state.load(target);
-                    }
-                },
-            )
-        }),
-    );
+    let st_proc = state.clone();
+    let st_ports = state.clone();
+    let st_svc = state.clone();
+    let tab_bar = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_label(nsh_core::t!("ops.tabs_label"))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(view_tab(
+            t!("ops.tab_processes").to_string(),
+            move || tab.get() == OpsTab::Processes,
+            move || {
+                tab.set(OpsTab::Processes);
+                if !st_proc.proc_loaded.get_untracked() {
+                    st_proc.load(OpsTab::Processes);
+                }
+            },
+        ))
+        .child(view_tab(
+            t!("ops.tab_ports").to_string(),
+            move || tab.get() == OpsTab::Ports,
+            move || {
+                tab.set(OpsTab::Ports);
+                st_ports.load(OpsTab::Ports);
+            },
+        ))
+        .child(view_tab(
+            t!("ops.tab_services").to_string(),
+            move || tab.get() == OpsTab::Services,
+            move || {
+                tab.set(OpsTab::Services);
+                st_svc.load(OpsTab::Services);
+            },
+        ));
     let refresh = state.clone();
     page_shell(
         view()
@@ -1765,7 +2021,7 @@ pub fn services_page(state: OpsState, _wide: Memo<bool>) -> impl IntoElement {
             .flex_col()
             .gap(px(12.0))
             .child(toolbar(
-                tabs,
+                tab_bar,
                 action_group().child(button_secondary_state(
                     busy_label(t!("common.refresh"), t!("core5_refreshing"), move || {
                         loading.get()
@@ -1787,15 +2043,12 @@ pub fn services_page(state: OpsState, _wide: Memo<bool>) -> impl IntoElement {
 // ---------------------------------------------------------------------------
 
 pub fn ops_overlays(state: OpsState) -> View {
-    let confirm = state.confirm;
     let busy = state.busy;
-    let confirm_error = state.confirm_error;
-    let st_y = state.clone();
     let st_jcancel = state.clone();
     let j_open = state.journal_unit;
     let journal_error = state.journal_error;
     let journal_loading = state.journal_loading;
-    let journal_text = state.journal_text;
+    let journal_lines = state.journal_lines;
     let j_follow = state.journal_follow;
     let j_follow_err = state.journal_follow_error;
     let st_ucl = state.clone();
@@ -1804,89 +2057,6 @@ pub fn ops_overlays(state: OpsState) -> View {
     let st_draft = state.unit_draft;
     let st_pv = state.unit_preview_diff;
     let toast = state.toast;
-
-    let confirm_dialog = dynamic(move || {
-        let action = confirm.get()?;
-        let s_danger = st_y.clone();
-        let on_close: Rc<dyn Fn()> = Rc::new(move || {
-            if !busy.get_untracked() {
-                confirm.set(None);
-                confirm_error.set(None);
-            }
-        });
-        let cancel = on_close.clone();
-        let title = action.title();
-        let (label, tone) = action.badge();
-        let body = view()
-            .w_full()
-            .min_w(px(0.0))
-            .flex_col()
-            .gap(px(12.0))
-            .child(inline_alert(action.detail(), || Tone::Warning))
-            .child(dynamic(move || confirm_error.get().map(error_state)))
-            .child(when(
-                move || {
-                    matches!(
-                        confirm.get(),
-                        Some(ConfirmAction::ProcessSignal { signal, .. }) if signal == "TERM"
-                    )
-                },
-                move || {
-                    button_danger_outline(
-                        nsh_core::t!("ops.upgrade_kill"),
-                        move || busy.get(),
-                        move || {
-                            if let Some(ConfirmAction::ProcessSignal {
-                                pid,
-                                name,
-                                start_ticks,
-                                ..
-                            }) = confirm.get()
-                            {
-                                confirm_error.set(None);
-                                confirm.set(Some(ConfirmAction::ProcessSignal {
-                                    pid,
-                                    name,
-                                    start_ticks,
-                                    signal: "KILL".to_string(),
-                                }));
-                            }
-                        },
-                    )
-                },
-            ));
-        let footer = view()
-            .w_full()
-            .flex_row()
-            .flex_wrap()
-            .justify_end()
-            .gap(px(8.0))
-            .child(button_secondary_state(
-                nsh_core::t!("ops.cancel"),
-                move || busy.get(),
-                move || cancel(),
-            ))
-            .child(danger_confirm_button(
-                nsh_core::t!("ops.confirm"),
-                nsh_core::t!("infra4_processing"),
-                move || busy.get(),
-                move || {
-                    busy.set(true);
-                    confirm_error.set(None);
-                    s_danger.unit_notice.set(None);
-                    s_danger.toast.set(None);
-                    crate::spawn_root(
-                        s_danger.owner,
-                        run_confirm(s_danger.clone(), action.clone()),
-                    );
-                },
-            ));
-        Some(crate::ui::modal_frame(
-            crate::ui::ModalFrame::new(title, 460.0, on_close, body)
-                .badge(label, tone)
-                .footer(footer),
-        ))
-    });
 
     let journal_dialog = when(
         move || j_open.get().is_some(),
@@ -1919,10 +2089,16 @@ pub fn ops_overlays(state: OpsState) -> View {
                             move || toggle_journal_follow(s_follow.clone()),
                         ))
                         .child(when(
-                            move || !journal_text.with(String::is_empty),
+                            move || !journal_lines.with(Vec::is_empty),
                             move || {
                                 copy_button(nsh_core::t!("syslog.message"), move || {
-                                    journal_text.get_untracked().into()
+                                    SharedString::from(journal_lines.with_untracked(|lines| {
+                                        lines
+                                            .iter()
+                                            .map(|line| line.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    }))
                                 })
                             },
                         ))
@@ -1992,26 +2168,37 @@ pub fn ops_overlays(state: OpsState) -> View {
                             move || {
                                 !journal_loading.get()
                                     && journal_error.with(Option::is_none)
-                                    && journal_text.with(String::is_empty)
+                                    && journal_lines.with(Vec::is_empty)
                             },
                             || empty_state(nsh_core::t!("core3_ops_journal_empty"), None, None),
                         ))
-                        .child(
-                            scroll()
-                                .flex_1()
+                        .child(when(
+                            move || journal_lines.with(|lines| !lines.is_empty()),
+                            move || {
+                                list(
+                                    move || journal_lines.with(Vec::len),
+                                    move |at| {
+                                        text(move || {
+                                            journal_lines.with(|lines| {
+                                                lines.get(at.index()).cloned().unwrap_or_default()
+                                            })
+                                        })
+                                        .font_family(mono_font)
+                                        .text_size(px(11.0))
+                                        .line_height(px(17.0))
+                                        .text_color(move || theme().foreground)
+                                    },
+                                )
+                                .estimated_item_size(px(17.0))
+                                .follow_end(move || j_follow.get().then_some(px(36.0)))
+                                .follow_end_animated(false)
+                                .label(nsh_core::t!("ops.journal_label"))
                                 .w_full()
                                 .min_w(px(0.0))
+                                .flex_1()
                                 .min_h(px(0.0))
-                                .child(
-                                    scroll().horizontal().w_full().child(
-                                        text(move || journal_text.get())
-                                            .font_family(mono_font)
-                                            .text_size(px(11.0))
-                                            .line_height(px(17.0))
-                                            .text_color(move || theme().foreground),
-                                    ),
-                                ),
-                        ),
+                            },
+                        )),
                 );
             let footer = view().child(button_secondary(nsh_core::t!("ops.close"), move || {
                 close_journal(&s_close);
@@ -2163,13 +2350,10 @@ pub fn ops_overlays(state: OpsState) -> View {
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .child(ui_filter_chip(
-                            nsh_core::t!("ops.preview_diff").to_string(),
+                        .child(toggle_chip(
+                            nsh_core::t!("ops.preview_diff"),
                             move || st_pv.get(),
-                            move || {
-                                let cur = s_pv.unit_preview_diff.get_untracked();
-                                s_pv.unit_preview_diff.set(!cur);
-                            },
+                            move |next: bool| s_pv.unit_preview_diff.set(next),
                         ))
                         .child(button_danger_outline(
                             nsh_core::t!("ops.unit_rollback"),
@@ -2183,10 +2367,10 @@ pub fn ops_overlays(state: OpsState) -> View {
                                 if let Some(u) = unit_open.get()
                                     && let Some(b) = u.backups.first()
                                 {
-                                    s_roll.confirm.set(Some(ConfirmAction::UnitRollback {
+                                    s_roll.ask_confirm(ConfirmAction::UnitRollback {
                                         unit: u.unit,
                                         backup: b.clone(),
-                                    }));
+                                    });
                                 }
                             },
                         ))
@@ -2202,10 +2386,10 @@ pub fn ops_overlays(state: OpsState) -> View {
                             },
                             move || {
                                 if let Some(u) = unit_open.get_untracked().filter(|u| u.editable) {
-                                    s_save.confirm.set(Some(ConfirmAction::UnitSave {
+                                    s_save.ask_confirm(ConfirmAction::UnitSave {
                                         unit: u.unit,
                                         sha256: u.sha256,
-                                    }));
+                                    });
                                 }
                             },
                         )),
@@ -2259,7 +2443,6 @@ pub fn ops_overlays(state: OpsState) -> View {
     view()
         .flex_col()
         .child(toast_box)
-        .child(confirm_dialog)
         .child(journal_dialog)
         .child(unit_dialog)
 }
