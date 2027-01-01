@@ -53,13 +53,27 @@ struct Confirmation {
     notice: String,
 }
 
+/// 仍挂着的原生确认框：seq 让迟到或已撤回的回答失效。
+#[derive(Clone)]
+struct Handle {
+    seq: u64,
+    closer: DialogCloser,
+}
+
+impl PartialEq for Handle {
+    fn eq(&self, other: &Self) -> bool {
+        self.seq == other.seq
+    }
+}
+
 #[derive(Clone, Copy)]
 struct F2b {
     status: Signal<Option<Result<Rc<F2bStatus>, SharedString>>>,
     busy: Signal<bool>,
     notice: Signal<Option<SharedString>>,
     error: Signal<Option<SharedString>>,
-    confirm: Signal<Option<Rc<Confirmation>>>,
+    confirm: Signal<Option<Handle>>,
+    confirm_seq: Signal<u64>,
     jail: Signal<String>,
     ip: Signal<String>,
 }
@@ -69,10 +83,55 @@ impl F2b {
         load_resource(self.status, F2B_API.to_owned());
     }
 
+    /// 撤下仍挂着的原生确认框：关闭它并让它的回答失效。
+    fn drop_confirm(self) {
+        if let Some(handle) = self.confirm.get_untracked() {
+            self.confirm.set(None);
+            handle.closer.close();
+        }
+    }
+
+    /// 原生确认框：确认后提交，取消、Esc 或关闭不做任何事。
     fn ask(self, target: Confirmation) {
+        if self.busy.get_untracked() || read_only() {
+            return;
+        }
+        self.drop_confirm();
         self.error.set(None);
         self.notice.set(None);
-        self.confirm.set(Some(Rc::new(target)));
+        let confirm_label = target.title.clone();
+        let options = alert_dialog()
+            .title(target.title.clone())
+            .description(target.scope.clone())
+            .cancel("cancel", t!("common.cancel"))
+            .close_on_escape(true);
+        let options = if target.path == "/ban" {
+            options.destructive("confirm", confirm_label)
+        } else {
+            options.action("confirm", confirm_label)
+        };
+        let shown = options.show();
+        let Some(closer) = shown.closer() else {
+            return;
+        };
+        let seq = self.confirm_seq.get_untracked() + 1;
+        self.confirm_seq.set(seq);
+        self.confirm.set(Some(Handle { seq, closer }));
+        spawn(async move {
+            let approved = shown
+                .await
+                .is_ok_and(|reply| reply.action.as_deref() == Some("confirm"));
+            if !self
+                .confirm
+                .with_untracked(|current| current.as_ref().is_some_and(|c| c.seq == seq))
+            {
+                return;
+            }
+            self.confirm.set(None);
+            if approved {
+                self.submit(target);
+            }
+        });
     }
 
     fn ask_ban(self, jail: &str, ip: &str, ban: bool) {
@@ -110,7 +169,7 @@ impl F2b {
         });
     }
 
-    fn submit(self, target: Rc<Confirmation>) {
+    fn submit(self, target: Confirmation) {
         if self.busy.get_untracked() || read_only() {
             return;
         }
@@ -140,10 +199,12 @@ pub(super) fn fail2ban_tab(can_manage: impl Fn() -> bool + Copy + 'static) -> Vi
         notice: signal(None),
         error: signal(None),
         confirm: signal(None),
+        confirm_seq: signal(0),
         jail: signal(String::new()),
         ip: signal(String::new()),
     };
     st.load();
+    cleanup(move || st.drop_confirm());
     let disabled = move || st.busy.get() || !can_manage() || read_only();
     view()
         .w_full()
@@ -158,63 +219,6 @@ pub(super) fn fail2ban_tab(can_manage: impl Fn() -> bool + Copy + 'static) -> Vi
             };
             f2b_body(st, data, disabled)
         }))
-        .child(dynamic(move || {
-            st.confirm
-                .get()
-                .map(|target| confirm_modal(st, target, disabled))
-        }))
-}
-
-fn confirm_modal(
-    st: F2b,
-    target: Rc<Confirmation>,
-    disabled: impl Fn() -> bool + Copy + 'static,
-) -> impl IntoElement {
-    let close: Rc<dyn Fn()> = Rc::new(move || {
-        if !st.busy.get_untracked() {
-            st.confirm.set(None);
-            st.error.set(None);
-        }
-    });
-    let cancel = close.clone();
-    let title = target.title.clone();
-    let label = title.clone();
-    let (badge_label, badge_tone) = match target.path {
-        "/ban" => (t!("dlginfra_badge_danger"), Tone::Danger),
-        "/unban" => (t!("dlginfra_badge_restore"), Tone::Success),
-        _ => (t!("dlginfra_badge_warning"), Tone::Warning),
-    };
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(8.0))
-        .child(inline_alert(target.scope.clone(), || Tone::Warning))
-        .child(dynamic(move || st.error.get().map(error_state)));
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            t!("common.cancel"),
-            move || st.busy.get(),
-            move || cancel(),
-        ))
-        .child(danger_confirm(
-            move || {
-                if st.busy.get() {
-                    t!("infra4_processing")
-                } else {
-                    label.clone()
-                }
-            },
-            disabled,
-            move || st.submit(target.clone()),
-        ));
-    modal_frame(
-        ModalFrame::new(title, 480.0, close, body)
-            .badge(badge_label, badge_tone)
-            .footer(footer),
-    )
 }
 
 fn f2b_body(st: F2b, data: Rc<F2bStatus>, disabled: impl Fn() -> bool + Copy + 'static) -> View {
@@ -375,13 +379,20 @@ fn jail_view(st: F2b, jail: &Jail, disabled: impl Fn() -> bool + Copy + 'static)
             let name = jail.name.clone();
             let target = ip.clone();
             table_row()
-                .child(col().child(copyable(
+                .min_h(px(44.0))
+                .items_center()
+                .gap(px(12.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(move || theme().border)
+                .child(table_cell().flex_1().min_w(px(0.0)).child(copyable(
                     td_mono(ip.clone()),
                     t!("firewall.f2b_ip"),
                     ip.clone(),
                 )))
                 .child(
-                    fixed(80.0).justify_end().child(
+                    table_cell().w(px(80.0)).flex_none().justify_end().child(
                         icon_button_danger(
                             Icon::Trash2,
                             t!("firewall.f2b_unban"),
@@ -394,13 +405,41 @@ fn jail_view(st: F2b, jail: &Jail, disabled: impl Fn() -> bool + Copy + 'static)
                 )
         });
         body = body.child(
-            table_panel()
-                .child(
-                    table_head()
-                        .child(col().child(th(t!("firewall.f2b_banned_ips"))))
-                        .child(fixed(80.0).justify_end().child(th(t!("firewall.actions")))),
-                )
-                .child(view().w_full().flex_col().children(rows)),
+            table_panel().child(
+                table()
+                    .accessibility_label(t!("firewall.f2b_banned_ips"))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .child(
+                        table_header()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .h(px(34.0))
+                            .flex_none()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.0))
+                            .px(px(12.0))
+                            .border_b_1()
+                            .border_color(move || theme().border)
+                            .bg(move || theme().background)
+                            .child(
+                                table_head()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(th(t!("firewall.f2b_banned_ips"))),
+                            )
+                            .child(
+                                table_head()
+                                    .w(px(80.0))
+                                    .flex_none()
+                                    .justify_end()
+                                    .child(th(t!("firewall.actions"))),
+                            ),
+                    )
+                    .child(table_body().w_full().flex_col().children(rows)),
+            ),
         );
     }
     section(jail.name.clone(), None, body)

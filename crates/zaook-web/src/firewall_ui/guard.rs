@@ -129,11 +129,11 @@ impl State {
                         } else {
                             status.detail.clone()
                         };
-                        self.dialog_error.set(Some(detail.into()));
+                        self.fail(detail);
                     }
                     self.guard.set(Some(Ok(Rc::new(status))));
                 }
-                Err(error) => self.dialog_error.set(Some(error.into())),
+                Err(error) => self.fail(error),
             }
         });
     }
@@ -158,7 +158,14 @@ pub(super) fn guard_view(state: State) -> View {
             actions = actions.child(button_danger_outline(
                 t!("firewall.guard_disable"),
                 move || state.write_disabled(),
-                move || state.open(Dialog::GuardDisable),
+                move || {
+                    state.confirm_dialog(
+                        t!("firewall.guard_disable"),
+                        t!("firewall.guard_disable_warning"),
+                        t!("firewall.guard_confirm_disable"),
+                        move || state.submit_guard(None),
+                    )
+                },
             ));
         }
         let edit = if status.active {
@@ -188,6 +195,14 @@ pub(super) fn guard_view(state: State) -> View {
     if !status.detail.is_empty() {
         panel = panel.child(inline_alert(status.detail.clone(), move || tone));
     }
+    // 原生确认框已关闭时，写操作失败的原因直接显示在页内。
+    panel = panel.child(dynamic(move || {
+        if state.dialog.with(Option::is_none) {
+            state.dialog_error.get().map(error_state)
+        } else {
+            None
+        }
+    }));
     if status.active {
         let ports = chip_group().children(status.ports.iter().map(|p| {
             let protocol = match p.protocol {

@@ -7,7 +7,10 @@ mod findings;
 mod geoip;
 use std::{net::IpAddr, rc::Rc};
 
-use nsh_base::{SelectEntry, SelectItem, checkbox, select, theme};
+use nsh_base::{
+    SelectEntry, SelectItem, alert_dialog, checkbox, radio, radio_group, select, tab, table,
+    table_body, table_cell, table_head, table_header, table_row, tabs, theme,
+};
 use nsh_core::{prelude::*, t};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -16,13 +19,11 @@ use crate::{
     icons::{Icon, ui_icon},
     ui::{
         ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state,
-        field_group, filter_chip, icon_button_danger, inline_alert, modal_frame, status_badge,
-        text_field,
+        field_group, icon_button_danger, inline_alert, modal_frame, status_badge, text_field,
     },
     ui_layout::{
         SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
-        loading_state, page_shell, section, table_head, table_panel, table_row, td, td_mono,
-        td_muted, th, toolbar,
+        loading_state, page_shell, section, table_panel, td, td_mono, td_muted, th, toolbar,
     },
 };
 
@@ -521,21 +522,29 @@ enum Tab {
     Security,
 }
 
+/// 仍在 modal_frame 里的弹窗：需要输入的编辑表单。
+/// 纯确认（删规则、启停、重载、封禁/解封、删转发、停用卫士、批量应用）走原生 alert_dialog。
 #[derive(Clone, PartialEq)]
 enum Dialog {
     Add(Editor),
-    Delete { id: String, description: String },
-    Toggle(bool),
-    Reload,
     BanAdd(BanEditor),
-    BanConfirm { id: i64, ip: String, plan: String },
-    BanDelete { id: i64, ip: String },
     ForwardAdd(ForwardEditor),
-    ForwardDelete { id: i64, description: String },
     GuardApply(GuardEditor),
-    GuardDisable,
     Bulk(BulkEditor),
     BulkConfirm(BulkEditor),
+}
+
+/// 仍挂着的原生确认框：seq 让迟到或已撤回的回答失效。
+#[derive(Clone)]
+struct Confirmation {
+    seq: u64,
+    closer: DialogCloser,
+}
+
+impl PartialEq for Confirmation {
+    fn eq(&self, other: &Self) -> bool {
+        self.seq == other.seq
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -558,6 +567,8 @@ struct State {
     notice: Signal<Option<SharedString>>,
     dialog: Signal<Option<Dialog>>,
     dialog_error: Signal<Option<SharedString>>,
+    confirm: Signal<Option<Confirmation>>,
+    confirm_seq: Signal<u64>,
 }
 
 fn read_only() -> bool {
@@ -586,6 +597,8 @@ impl State {
             notice: signal(None),
             dialog: signal(None),
             dialog_error: signal(None),
+            confirm: signal(None),
+            confirm_seq: signal(0),
         }
     }
 
@@ -686,54 +699,64 @@ impl State {
         }
     }
 
+    /// 表单弹窗提交：只有需要输入的表单还会进 dialog。
     fn submit(self) {
         if self.disabled() {
             return;
         }
-        let Some(dialog) = self.dialog.get_untracked() else {
+        let Some(Dialog::Add(ed)) = self.dialog.get_untracked() else {
             return;
         };
-        let (method, path, body, notice) = match dialog {
-            Dialog::Add(ed) => {
-                let body = match ed.payload() {
-                    Ok(data) => data,
-                    Err(e) => {
-                        self.dialog_error.set(Some(e.into()));
-                        return;
-                    }
-                };
-                (
-                    "POST",
-                    format!("{API}/rules"),
-                    Some(body),
-                    t!("firewall.added"),
-                )
+        let body = match ed.payload() {
+            Ok(data) => data,
+            Err(e) => {
+                self.dialog_error.set(Some(e.into()));
+                return;
             }
-            Dialog::Delete { id, .. } => {
-                let segment = crate::encode_segment(&id);
-                (
-                    "DELETE",
-                    format!("{API}/rules/{segment}"),
-                    None,
-                    t!("firewall.deleted"),
-                )
-            }
-            Dialog::Toggle(enabled) if !self.nftables() => (
-                "POST",
-                format!("{API}/toggle"),
-                Some(json!({"enabled":enabled})),
-                t!("firewall.toggled"),
-            ),
-            Dialog::Reload if !self.nftables() => (
-                "POST",
-                format!("{API}/reload"),
-                None,
-                t!("firewall.reloaded"),
-            ),
-            _ => return,
         };
         self.busy.set(true);
         self.dialog_error.set(None);
+        spawn(async move {
+            let path = format!("{API}/rules");
+            let result = crate::api_request::<Status>(
+                "POST",
+                &path,
+                Some(&body),
+                crate::session_token().as_deref(),
+                crate::session_csrf().as_deref(),
+            )
+            .await;
+            self.busy.set(false);
+            match result {
+                Ok(data) if data.available => {
+                    self.notice.set(Some(t!("firewall.added").into()));
+                    self.status.set(Some(Rc::new(data)));
+                    self.close();
+                }
+                Ok(data) => {
+                    self.status.set(Some(Rc::new(data)));
+                    self.dialog_error
+                        .set(Some(t!("firewall.no_backend").into()));
+                }
+                Err(e) => self.dialog_error.set(Some(e.into())),
+            }
+        });
+    }
+
+    /// 规则表上的写操作（删规则、启停、重载）：结果写回状态，错误回到页面提示。
+    fn rule_command(
+        self,
+        method: &'static str,
+        path: String,
+        body: Option<Value>,
+        notice: SharedString,
+    ) {
+        if self.disabled() {
+            return;
+        }
+        self.busy.set(true);
+        self.error.set(None);
+        self.notice.set(None);
         spawn(async move {
             let result = crate::api_request::<Status>(
                 method,
@@ -746,16 +769,107 @@ impl State {
             self.busy.set(false);
             match result {
                 Ok(data) if data.available => {
-                    self.notice.set(Some(notice.into()));
                     self.status.set(Some(Rc::new(data)));
-                    self.close();
+                    self.notice.set(Some(notice));
                 }
                 Ok(data) => {
                     self.status.set(Some(Rc::new(data)));
-                    self.dialog_error
-                        .set(Some(t!("firewall.no_backend").into()));
+                    self.error.set(Some(t!("firewall.no_backend").into()));
                 }
-                Err(e) => self.dialog_error.set(Some(e.into())),
+                Err(e) => self.error.set(Some(e.into())),
+            }
+        });
+    }
+
+    fn delete_rule(self, id: String) {
+        let segment = crate::encode_segment(&id);
+        self.rule_command(
+            "DELETE",
+            format!("{API}/rules/{segment}"),
+            None,
+            t!("firewall.deleted").into(),
+        );
+    }
+
+    fn set_enabled(self, enabled: bool) {
+        if self.nftables() {
+            return;
+        }
+        self.rule_command(
+            "POST",
+            format!("{API}/toggle"),
+            Some(json!({"enabled": enabled})),
+            t!("firewall.toggled").into(),
+        );
+    }
+
+    fn reload_rules(self) {
+        if self.nftables() {
+            return;
+        }
+        self.rule_command(
+            "POST",
+            format!("{API}/reload"),
+            None,
+            t!("firewall.reloaded").into(),
+        );
+    }
+
+    /// 失败提示：表单弹窗开着进弹窗，否则进页面提示（确认框已关掉）。
+    fn fail(self, message: impl Into<SharedString>) {
+        let message = message.into();
+        self.dialog_error.set(Some(message.clone()));
+        if self.dialog.with_untracked(Option::is_none) {
+            self.error.set(Some(message));
+        }
+    }
+
+    /// 撤下仍挂着的原生确认框：关闭它并让它的回答失效。
+    fn drop_confirm(self) {
+        if let Some(confirm) = self.confirm.get_untracked() {
+            self.confirm.set(None);
+            confirm.closer.close();
+        }
+    }
+
+    /// 原生确认框：确认后执行 `action`，取消、Esc 或关闭不做任何事。
+    fn confirm_dialog(
+        self,
+        title: impl Into<SharedString>,
+        description: impl Into<SharedString>,
+        confirm_label: impl Into<SharedString>,
+        action: impl FnOnce() + 'static,
+    ) {
+        if self.disabled() {
+            return;
+        }
+        self.drop_confirm();
+        let shown = alert_dialog()
+            .title(title)
+            .description(description)
+            .cancel("cancel", t!("common.cancel"))
+            .destructive("confirm", confirm_label)
+            .close_on_escape(true)
+            .show();
+        let Some(closer) = shown.closer() else {
+            return;
+        };
+        let seq = self.confirm_seq.get_untracked() + 1;
+        self.confirm_seq.set(seq);
+        self.confirm.set(Some(Confirmation { seq, closer }));
+        spawn(async move {
+            let approved = shown
+                .await
+                .is_ok_and(|reply| reply.action.as_deref() == Some("confirm"));
+            if !self
+                .confirm
+                .with_untracked(|current| current.as_ref().is_some_and(|c| c.seq == seq))
+            {
+                return;
+            }
+            self.confirm.set(None);
+            if approved {
+                action();
             }
         });
     }
@@ -876,7 +990,7 @@ impl State {
                     self.notice.set(Some(t!("firewall.ban_applied").into()));
                     self.load_bans();
                 }
-                Err(e) => self.dialog_error.set(Some(e.into())),
+                Err(e) => self.fail(e),
             }
         });
     }
@@ -897,7 +1011,7 @@ impl State {
                     self.notice.set(Some(t!("firewall.ban_removed").into()));
                     self.load_bans();
                 }
-                Err(e) => self.dialog_error.set(Some(e.into())),
+                Err(e) => self.fail(e),
             }
         });
     }
@@ -946,7 +1060,7 @@ impl State {
                     self.notice.set(Some(t!("firewall.fwd_deleted").into()));
                     self.load_forwards();
                 }
-                Err(e) => self.dialog_error.set(Some(e.into())),
+                Err(e) => self.fail(e),
             }
         });
     }
@@ -1019,11 +1133,16 @@ pub fn unified_page(
         .flex_col()
         .child(
             view().w_full().px(px(16.0)).pt(px(12.0)).child(
-                chip_group()
+                tabs()
+                    .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+                    .accessibility_label(t!("nav.firewall"))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
                     .child(when(
                         move || firewall.get() || !net.get(),
                         move || {
-                            filter_chip(
+                            section_tab(
                                 t!("nav.firewall"),
                                 move || tab.get() == UnifiedTab::Firewall,
                                 move || requested.set(UnifiedTab::Firewall),
@@ -1033,7 +1152,7 @@ pub fn unified_page(
                     .child(when(
                         move || net.get() || !firewall.get(),
                         move || {
-                            filter_chip(
+                            section_tab(
                                 t!("nav.network_overview"),
                                 move || tab.get() == UnifiedTab::Network,
                                 move || requested.set(UnifiedTab::Network),
@@ -1078,37 +1197,90 @@ pub fn unified_page(
         )
 }
 
+/// 页内页签：原生 tab 负责语义、键盘与选中态，外观由本页给。
+fn section_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(28.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
 fn page_view(state: State) -> View {
-    let tabs = chip_group()
+    let mounted = state;
+    cleanup(move || mounted.drop_confirm());
+    let tabs_bar = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_label(t!("firewall.tabs_label"))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
         .flex_auto()
         .min_w(px(0.0))
         .max_w_full()
-        .child(filter_chip(
+        .child(section_tab(
             t!("firewall.tab_rules"),
             move || state.tab.get() == Tab::Rules,
             move || state.tab.set(Tab::Rules),
         ))
-        .child(filter_chip(
+        .child(section_tab(
             t!("firewall.tab_bans"),
             move || state.tab.get() == Tab::Bans,
             move || state.tab.set(Tab::Bans),
         ))
-        .child(filter_chip(
+        .child(section_tab(
             t!("firewall.tab_forwards"),
             move || state.tab.get() == Tab::Forwards,
             move || state.tab.set(Tab::Forwards),
         ))
-        .child(filter_chip(
+        .child(section_tab(
             t!("firewall.tab_guard"),
             move || state.tab.get() == Tab::Guard,
             move || state.tab.set(Tab::Guard),
         ))
-        .child(filter_chip(
+        .child(section_tab(
             t!("firewall.tab_fail2ban"),
             move || state.tab.get() == Tab::Fail2ban,
             move || state.tab.set(Tab::Fail2ban),
         ))
-        .child(filter_chip(
+        .child(section_tab(
             t!("firewall.tab_crowdsec"),
             move || state.tab.get() == Tab::Crowdsec,
             move || {
@@ -1118,12 +1290,12 @@ fn page_view(state: State) -> View {
                 }
             },
         ))
-        .child(filter_chip(
+        .child(section_tab(
             t!("firewall.tab_geoip"),
             move || state.tab.get() == Tab::GeoIp,
             move || state.tab.set(Tab::GeoIp),
         ))
-        .child(filter_chip(
+        .child(section_tab(
             t!("firewall.tab_security"),
             move || state.tab.get() == Tab::Security,
             move || state.tab.set(Tab::Security),
@@ -1134,7 +1306,7 @@ fn page_view(state: State) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            tabs,
+            tabs_bar,
             action_group()
                 .max_w_full()
                 .child(dynamic(move || {
@@ -1304,7 +1476,14 @@ fn rules_view(state: State) -> View {
                             .child(button_secondary_state(
                                 t!("firewall.reload"),
                                 move || state.disabled() || !active(state),
-                                move || state.open(Dialog::Reload),
+                                move || {
+                                    state.confirm_dialog(
+                                        t!("firewall.reload"),
+                                        t!("firewall.reload_warning"),
+                                        t!("firewall.reload"),
+                                        move || state.reload_rules(),
+                                    )
+                                },
                             ))
                             .child(button_secondary_state(
                                 move || {
@@ -1315,7 +1494,27 @@ fn rules_view(state: State) -> View {
                                     }
                                 },
                                 move || state.disabled(),
-                                move || state.open(Dialog::Toggle(!active(state))),
+                                move || {
+                                    let enable = !active(state);
+                                    state.confirm_dialog(
+                                        if enable {
+                                            t!("firewall.enable")
+                                        } else {
+                                            t!("firewall.disable")
+                                        },
+                                        if enable {
+                                            t!("firewall.enable_warning")
+                                        } else {
+                                            t!("firewall.disable_warning")
+                                        },
+                                        if enable {
+                                            t!("firewall.enable")
+                                        } else {
+                                            t!("firewall.disable")
+                                        },
+                                        move || state.set_enabled(enable),
+                                    )
+                                },
                             ))
                     },
                 ))
@@ -1334,32 +1533,72 @@ fn rules_view(state: State) -> View {
             move || state.nftables(),
             || inline_alert(t!("firewall.nft_hint"), || Tone::Info),
         ))
+        .child(table_panel().child(dynamic(move || rules_table(state))))
+}
+
+fn rule_header() -> AnyElement {
+    table_header()
+        .w_full()
+        .min_w(px(0.0))
+        .h(px(34.0))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
         .child(
-            table_panel()
-                .child(when(|| window().width.0 >= 680.0, rule_header))
-                .child(dynamic(move || rule_rows(state))),
+            table_head()
+                .w(px(76.0))
+                .flex_none()
+                .child(th(t!("firewall.action"))),
         )
+        .child(
+            table_head()
+                .w(px(76.0))
+                .flex_none()
+                .child(th(t!("firewall.protocol"))),
+        )
+        .child(
+            table_head()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(th(t!("firewall.port"))),
+        )
+        .child(
+            table_head()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(th(t!("firewall.source"))),
+        )
+        .child(
+            table_head()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(th(t!("firewall.comment"))),
+        )
+        .child(
+            table_head()
+                .w(px(48.0))
+                .flex_none()
+                .justify_end()
+                .child(th(t!("firewall.actions"))),
+        )
+        .into_element()
 }
 
-fn rule_header() -> View {
-    table_head()
-        .child(fixed(76.0).child(th(t!("firewall.action"))))
-        .child(fixed(76.0).child(th(t!("firewall.protocol"))))
-        .child(col().child(th(t!("firewall.port"))))
-        .child(col().child(th(t!("firewall.source"))))
-        .child(col().child(th(t!("firewall.comment"))))
-        .child(fixed(48.0).justify_end().child(th(t!("firewall.actions"))))
-}
-
-fn rule_rows(state: State) -> View {
+fn rules_table(state: State) -> AnyElement {
     if state.loading.get() {
-        return loading_state(t!("firewall.loading"));
+        return loading_state(t!("firewall.loading")).into_element();
     }
     let Some(status) = state.status.get() else {
-        return view();
+        return view().into_element();
     };
     if !status.available {
-        return empty_state(t!("firewall.none"), Some(t!("firewall.no_backend")), None);
+        return empty_state(t!("firewall.none"), Some(t!("firewall.no_backend")), None)
+            .into_element();
     }
     if !status.active && status.backend != "nftables" {
         let hint = if status.backend == "ufw" {
@@ -1374,11 +1613,19 @@ fn rule_rows(state: State) -> View {
                 button_primary_state(
                     t!("firewall.enable"),
                     move || state.disabled(),
-                    move || state.open(Dialog::Toggle(true)),
+                    move || {
+                        state.confirm_dialog(
+                            t!("firewall.enable"),
+                            t!("firewall.enable_warning"),
+                            t!("firewall.enable"),
+                            move || state.set_enabled(true),
+                        )
+                    },
                 )
                 .into_element(),
             ),
-        );
+        )
+        .into_element();
     }
     if status.rules.is_empty() {
         return empty_state(
@@ -1392,18 +1639,28 @@ fn rule_rows(state: State) -> View {
                 )
                 .into_element(),
             ),
-        );
+        )
+        .into_element();
     }
     let narrow = window().width.0 < 680.0;
-    view().w_full().flex_col().children(
-        status
-            .rules
-            .iter()
-            .map(|rule| rule_row(state, rule, narrow)),
-    )
+    table()
+        .accessibility_label(t!("firewall.tab_rules"))
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .child(when(move || !narrow, rule_header))
+        .child(
+            table_body().w_full().min_w(px(0.0)).flex_col().children(
+                status
+                    .rules
+                    .iter()
+                    .map(|rule| rule_row(state, rule, narrow)),
+            ),
+        )
+        .into_element()
 }
 
-fn rule_row(state: State, rule: &Rule, narrow: bool) -> View {
+fn rule_row(state: State, rule: &Rule, narrow: bool) -> AnyElement {
     let (label, tone) = rule.action();
     let protocol = if rule.protocol.is_empty() {
         t!("common.unknown")
@@ -1433,13 +1690,17 @@ fn rule_row(state: State, rule: &Rule, narrow: bool) -> View {
     let id = rule.id.clone();
     let missing = id.is_empty();
     let disabled = move || missing || state.disabled();
-    let description = format!("{label} · {protocol} · {destination} · {source} · {comment}");
-    let delete = fixed(48.0).justify_end().child(
+    let summary = format!("{label} · {protocol} · {destination} · {source} · {comment}");
+    let confirm_text = format!("{}\n{id}\n{summary}", t!("firewall.delete_warning"));
+    let delete = table_cell().w(px(48.0)).flex_none().justify_end().child(
         icon_button_danger(Icon::Trash2, t!("firewall.delete"), disabled, move || {
-            state.open(Dialog::Delete {
-                id: id.clone(),
-                description: description.clone(),
-            })
+            let id = id.clone();
+            state.confirm_dialog(
+                t!("firewall.delete"),
+                confirm_text.clone(),
+                t!("firewall.confirm_delete"),
+                move || state.delete_rule(id.clone()),
+            )
         })
         .disabled(disabled)
         .tooltip(tip(t!("firewall.delete"))),
@@ -1456,9 +1717,19 @@ fn rule_row(state: State, rule: &Rule, narrow: bool) -> View {
     if narrow {
         return table_row()
             .flex_wrap()
+            .min_h(px(44.0))
+            .items_center()
+            .gap(px(12.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(move || theme().border)
+            .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
             .child(
-                col()
+                table_cell()
+                    .flex_1()
                     .min_w(px(120.0))
+                    .flex_col()
                     .gap(px(4.0))
                     .child(
                         action_group()
@@ -1469,15 +1740,40 @@ fn rule_row(state: State, rule: &Rule, narrow: bool) -> View {
                     .child(action_group().child(source_view))
                     .child(with_tip(td_muted(comment), comment_tip)),
             )
-            .child(delete);
+            .child(delete)
+            .into_element();
     }
     table_row()
-        .child(fixed(76.0).child(badge))
-        .child(fixed(76.0).child(status_badge(protocol, move || protocol_tone)))
-        .child(col().child(with_tip(td(destination), destination_tip)))
-        .child(col().child(source_view))
-        .child(col().child(with_tip(td_muted(comment), comment_tip)))
+        .min_h(px(44.0))
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
+        .child(table_cell().w(px(76.0)).flex_none().child(badge))
+        .child(
+            table_cell()
+                .w(px(76.0))
+                .flex_none()
+                .child(status_badge(protocol, move || protocol_tone)),
+        )
+        .child(
+            table_cell()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(with_tip(td(destination), destination_tip)),
+        )
+        .child(table_cell().flex_1().min_w(px(0.0)).child(source_view))
+        .child(
+            table_cell()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(with_tip(td_muted(comment), comment_tip)),
+        )
         .child(delete)
+        .into_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -1534,22 +1830,66 @@ fn bans_view(state: State) -> View {
             )),
         ))
         .child(inline_alert(t!("firewall.bans_hint"), || Tone::Info))
-        .child(
-            table_panel()
-                .child(when(|| window().width.0 >= 780.0, ban_header))
-                .child(dynamic(move || ban_rows(state))),
-        )
+        .child(table_panel().child(dynamic(move || bans_table(state))))
 }
 
-fn ban_header() -> View {
-    table_head()
-        .child(fixed(140.0).child(th(t!("firewall.ban_ip"))))
-        .child(col().child(th(t!("firewall.ban_reason"))))
-        .child(fixed(92.0).child(th(t!("firewall.ban_source"))))
-        .child(fixed(72.0).child(th(t!("firewall.ban_failed"))))
-        .child(fixed(130.0).child(th(t!("firewall.ban_expires"))))
-        .child(fixed(96.0).child(th(t!("firewall.ban_status"))))
-        .child(fixed(110.0).justify_end().child(th(t!("firewall.actions"))))
+fn ban_header() -> AnyElement {
+    table_header()
+        .w_full()
+        .min_w(px(0.0))
+        .h(px(34.0))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .child(
+            table_head()
+                .w(px(140.0))
+                .flex_none()
+                .child(th(t!("firewall.ban_ip"))),
+        )
+        .child(
+            table_head()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(th(t!("firewall.ban_reason"))),
+        )
+        .child(
+            table_head()
+                .w(px(92.0))
+                .flex_none()
+                .child(th(t!("firewall.ban_source"))),
+        )
+        .child(
+            table_head()
+                .w(px(72.0))
+                .flex_none()
+                .child(th(t!("firewall.ban_failed"))),
+        )
+        .child(
+            table_head()
+                .w(px(130.0))
+                .flex_none()
+                .child(th(t!("firewall.ban_expires"))),
+        )
+        .child(
+            table_head()
+                .w(px(96.0))
+                .flex_none()
+                .child(th(t!("firewall.ban_status"))),
+        )
+        .child(
+            table_head()
+                .w(px(110.0))
+                .flex_none()
+                .justify_end()
+                .child(th(t!("firewall.actions"))),
+        )
+        .into_element()
 }
 
 fn ban_expires(ban: &IpBan) -> String {
@@ -1559,10 +1899,10 @@ fn ban_expires(ban: &IpBan) -> String {
     }
 }
 
-fn ban_rows(state: State) -> View {
+fn bans_table(state: State) -> AnyElement {
     let data = match state.bans.get() {
-        None => return loading_state(t!("firewall.loading")),
-        Some(Err(error)) => return retry_error(error, move || state.load_bans()),
+        None => return loading_state(t!("firewall.loading")).into_element(),
+        Some(Err(error)) => return retry_error(error, move || state.load_bans()).into_element(),
         Some(Ok(data)) => data,
     };
     if data.items.is_empty() {
@@ -1577,16 +1917,27 @@ fn ban_rows(state: State) -> View {
                 )
                 .into_element(),
             ),
-        );
+        )
+        .into_element();
     }
     let narrow = window().width.0 < 780.0;
-    view()
+    table()
+        .accessibility_label(t!("firewall.tab_bans"))
         .w_full()
+        .min_w(px(0.0))
         .flex_col()
-        .children(data.items.iter().map(|ban| ban_row(state, ban, narrow)))
+        .child(when(move || !narrow, ban_header))
+        .child(
+            table_body()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .children(data.items.iter().map(|ban| ban_row(state, ban, narrow))),
+        )
+        .into_element()
 }
 
-fn ban_row(state: State, ban: &IpBan, narrow: bool) -> View {
+fn ban_row(state: State, ban: &IpBan, narrow: bool) -> AnyElement {
     let (label, tone) = ban.badge();
     let badge = status_badge(label, move || tone);
     let ip = ban.ip.clone();
@@ -1608,11 +1959,13 @@ fn ban_row(state: State, ban: &IpBan, narrow: bool) -> View {
             t!("firewall.ban_confirm_apply"),
             move || state.write_disabled(),
             move || {
-                state.open(Dialog::BanConfirm {
-                    id,
-                    ip: ip_c.clone(),
-                    plan: plan.clone(),
-                })
+                let scope = t!("infra5_firewall_ban_scope", ip = ip_c.clone());
+                state.confirm_dialog(
+                    t!("firewall.ban_confirm_apply"),
+                    format!("{scope}\n{}", plan.clone()),
+                    t!("firewall.ban_confirm_apply"),
+                    move || state.confirm_ban(id),
+                )
             },
         ));
     }
@@ -1624,25 +1977,42 @@ fn ban_row(state: State, ban: &IpBan, narrow: bool) -> View {
             t!("firewall.ban_unban"),
             disabled,
             move || {
-                state.open(Dialog::BanDelete {
-                    id,
-                    ip: ip_del.clone(),
-                })
+                let scope = t!("infra5_firewall_unban_scope", ip = ip_del.clone());
+                state.confirm_dialog(
+                    t!("firewall.ban_unban"),
+                    scope,
+                    t!("firewall.ban_unban"),
+                    move || state.delete_ban(id),
+                )
             },
         )
         .disabled(disabled)
         .tooltip(tip(t!("firewall.ban_unban"))),
     );
-    let actions = fixed(110.0).justify_end().child(actions);
+    let actions = table_cell()
+        .w(px(110.0))
+        .flex_none()
+        .justify_end()
+        .child(actions);
     let ip = copyable(td_mono(ip.clone()), t!("firewall.ban_ip"), ip);
     let reason_tip = reason.clone();
     let source_tip = source.clone();
     if narrow {
         return table_row()
             .flex_wrap()
+            .min_h(px(44.0))
+            .items_center()
+            .gap(px(12.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(move || theme().border)
+            .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
             .child(
-                col()
+                table_cell()
+                    .flex_1()
                     .min_w(px(140.0))
+                    .flex_col()
                     .gap(px(4.0))
                     .child(action_group().child(ip).child(badge).child(with_tip(
                         status_badge(source, move || source_tone),
@@ -1651,19 +2021,39 @@ fn ban_row(state: State, ban: &IpBan, narrow: bool) -> View {
                     .child(with_tip(td_muted(reason), reason_tip))
                     .child(td_muted(format!("{failed} · {expires}"))),
             )
-            .child(actions);
+            .child(actions)
+            .into_element();
     }
     table_row()
-        .child(fixed(140.0).child(ip))
-        .child(col().child(with_tip(td_muted(reason), reason_tip)))
-        .child(fixed(92.0).child(with_tip(
+        .min_h(px(44.0))
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
+        .child(table_cell().w(px(140.0)).flex_none().child(ip))
+        .child(
+            table_cell()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(with_tip(td_muted(reason), reason_tip)),
+        )
+        .child(table_cell().w(px(92.0)).flex_none().child(with_tip(
             status_badge(source, move || source_tone),
             source_tip,
         )))
-        .child(fixed(72.0).child(td_muted(failed)))
-        .child(fixed(130.0).child(td_muted(expires)))
-        .child(fixed(96.0).child(badge))
+        .child(table_cell().w(px(72.0)).flex_none().child(td_muted(failed)))
+        .child(
+            table_cell()
+                .w(px(130.0))
+                .flex_none()
+                .child(td_muted(expires)),
+        )
+        .child(table_cell().w(px(96.0)).flex_none().child(badge))
         .child(actions)
+        .into_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -1725,27 +2115,68 @@ fn forwards_view(state: State) -> View {
             t!("firewall.fwd_hint", min = bounds.0, max = bounds.1),
             || Tone::Info,
         ))
+        .child(table_panel().child(dynamic(move || forwards_table(state))))
+}
+
+fn forward_header() -> AnyElement {
+    table_header()
+        .w_full()
+        .min_w(px(0.0))
+        .h(px(34.0))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
         .child(
-            table_panel()
-                .child(when(|| window().width.0 >= 680.0, forward_header))
-                .child(dynamic(move || forward_rows(state))),
+            table_head()
+                .w(px(110.0))
+                .flex_none()
+                .child(th(t!("firewall.fwd_listen"))),
         )
+        .child(
+            table_head()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(th(t!("firewall.fwd_target_host"))),
+        )
+        .child(
+            table_head()
+                .w(px(90.0))
+                .flex_none()
+                .child(th(t!("firewall.fwd_target_port"))),
+        )
+        .child(
+            table_head()
+                .w(px(76.0))
+                .flex_none()
+                .child(th(t!("firewall.fwd_protocol"))),
+        )
+        .child(
+            table_head()
+                .w(px(110.0))
+                .flex_none()
+                .child(th(t!("firewall.fwd_status"))),
+        )
+        .child(
+            table_head()
+                .w(px(48.0))
+                .flex_none()
+                .justify_end()
+                .child(th(t!("firewall.actions"))),
+        )
+        .into_element()
 }
 
-fn forward_header() -> View {
-    table_head()
-        .child(fixed(110.0).child(th(t!("firewall.fwd_listen"))))
-        .child(col().child(th(t!("firewall.fwd_target_host"))))
-        .child(fixed(90.0).child(th(t!("firewall.fwd_target_port"))))
-        .child(fixed(76.0).child(th(t!("firewall.fwd_protocol"))))
-        .child(fixed(110.0).child(th(t!("firewall.fwd_status"))))
-        .child(fixed(48.0).justify_end().child(th(t!("firewall.actions"))))
-}
-
-fn forward_rows(state: State) -> View {
+fn forwards_table(state: State) -> AnyElement {
     let data = match state.forwards.get() {
-        None => return loading_state(t!("firewall.loading")),
-        Some(Err(error)) => return retry_error(error, move || state.load_forwards()),
+        None => return loading_state(t!("firewall.loading")).into_element(),
+        Some(Err(error)) => {
+            return retry_error(error, move || state.load_forwards()).into_element();
+        }
         Some(Ok(data)) => data,
     };
     if data.items.is_empty() {
@@ -1760,16 +2191,27 @@ fn forward_rows(state: State) -> View {
                 )
                 .into_element(),
             ),
-        );
+        )
+        .into_element();
     }
     let narrow = window().width.0 < 680.0;
-    view()
+    table()
+        .accessibility_label(t!("firewall.tab_forwards"))
         .w_full()
+        .min_w(px(0.0))
         .flex_col()
-        .children(data.items.iter().map(|row| forward_row(state, row, narrow)))
+        .child(when(move || !narrow, forward_header))
+        .child(
+            table_body()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .children(data.items.iter().map(|row| forward_row(state, row, narrow))),
+        )
+        .into_element()
 }
 
-fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
+fn forward_row(state: State, forward: &Forward, narrow: bool) -> AnyElement {
     let (label, tone) = if forward.applied {
         (t!("firewall.fwd_applied"), Tone::Success)
     } else {
@@ -1790,16 +2232,19 @@ fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
         "{}:{} -> {}:{}",
         forward.protocol, forward.listen_port, forward.target_host, forward.target_port
     );
-    let actions = fixed(48.0).justify_end().child(
+    let actions = table_cell().w(px(48.0)).flex_none().justify_end().child(
         icon_button_danger(
             Icon::Trash2,
             t!("firewall.fwd_delete"),
             disabled,
             move || {
-                state.open(Dialog::ForwardDelete {
-                    id,
-                    description: desc.clone(),
-                })
+                let desc = desc.clone();
+                state.confirm_dialog(
+                    t!("firewall.fwd_delete"),
+                    format!("{}\n{desc}", t!("infra5_firewall_forward_delete_scope")),
+                    t!("firewall.confirm_delete"),
+                    move || state.delete_forward(id),
+                )
             },
         )
         .disabled(disabled)
@@ -1809,9 +2254,19 @@ fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
         let summary = format!("{target}:{target_port}");
         return table_row()
             .flex_wrap()
+            .min_h(px(44.0))
+            .items_center()
+            .gap(px(12.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(move || theme().border)
+            .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
             .child(
-                col()
+                table_cell()
+                    .flex_1()
                     .min_w(px(140.0))
+                    .flex_col()
                     .gap(px(4.0))
                     .child(
                         action_group()
@@ -1825,19 +2280,34 @@ fn forward_row(state: State, forward: &Forward, narrow: bool) -> View {
                         target,
                     )),
             )
-            .child(actions);
+            .child(actions)
+            .into_element();
     }
     table_row()
-        .child(fixed(110.0).child(td_mono(listen)))
-        .child(col().child(copyable(
+        .min_h(px(44.0))
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
+        .child(table_cell().w(px(110.0)).flex_none().child(td_mono(listen)))
+        .child(table_cell().flex_1().min_w(px(0.0)).child(copyable(
             td_mono(target.clone()),
             t!("firewall.fwd_target_host"),
             target,
         )))
-        .child(fixed(90.0).child(td_muted(target_port)))
-        .child(fixed(76.0).child(protocol))
-        .child(fixed(110.0).child(badge))
+        .child(
+            table_cell()
+                .w(px(90.0))
+                .flex_none()
+                .child(td_muted(target_port)),
+        )
+        .child(table_cell().w(px(76.0)).flex_none().child(protocol))
+        .child(table_cell().w(px(110.0)).flex_none().child(badge))
         .child(actions)
+        .into_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -1854,13 +2324,18 @@ fn selected_report(state: State) -> Option<ScanReport> {
 }
 
 fn security_view(state: State) -> View {
-    let subtabs = chip_group()
-        .child(filter_chip(
+    let subtabs = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_label(t!("firewall.security_subtabs_label"))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(section_tab(
             t!("firewall.security_subtab_report"),
             move || state.security_subtab.get() == findings::SecuritySubTab::Report,
             move || state.security_subtab.set(findings::SecuritySubTab::Report),
         ))
-        .child(filter_chip(
+        .child(section_tab(
             t!("firewall.security_subtab_findings"),
             move || state.security_subtab.get() == findings::SecuritySubTab::Findings,
             move || {
@@ -1885,19 +2360,43 @@ fn security_view(state: State) -> View {
         }))
 }
 
-fn security_report_view(state: State) -> View {
-    let history = state.scans.with(|data| {
-        data.as_ref().and_then(|data| data.as_ref().ok()).map(|d| {
-            chip_group().children(d.items.iter().take(8).map(|scan| {
-                let id = scan.id;
-                filter_chip(
-                    format!("#{} · {}", scan.id, scan.score),
-                    move || state.selected_scan.with(|s| *s == Some(id)),
-                    move || state.selected_scan.set(Some(id)),
-                )
-            }))
+/// 体检历史里的一个报告版本：选中即展示该报告。
+fn scan_radio(state: State, id: i64, score: i64) -> impl IntoElement {
+    let selected = move || state.selected_scan.with(|s| *s == Some(id));
+    radio()
+        .checked(selected)
+        .on_change(move |checked: &bool| {
+            if *checked {
+                state.selected_scan.set(Some(id));
+            }
         })
-    });
+        .h(px(26.0))
+        .px(px(9.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(6.0))
+        .bg(move || {
+            if selected() {
+                theme().primary.opacity(0.12)
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.bg(move || theme().accent))
+        .child(
+            text(format!("#{id} · {score}"))
+                .text_size(px(11.5))
+                .text_color(move || {
+                    if selected() {
+                        theme().primary
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+fn security_report_view(state: State) -> View {
     view()
         .w_full()
         .flex_col()
@@ -1924,12 +2423,28 @@ fn security_report_view(state: State) -> View {
                     .with(|d| matches!(d, Some(Ok(data)) if !data.items.is_empty()))
             },
             move || {
+                let history = state.scans.with(|data| {
+                    data.as_ref().and_then(|data| data.as_ref().ok()).map(|d| {
+                        radio_group()
+                            .accessibility_label(t!("firewall.scan_history"))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(
+                                d.items
+                                    .iter()
+                                    .take(8)
+                                    .map(|scan| scan_radio(state, scan.id, scan.score)),
+                            )
+                    })
+                });
                 view()
                     .w_full()
                     .flex_col()
                     .gap(px(6.0))
                     .child(text(t!("firewall.scan_history")).text_size(px(12.0)))
-                    .child(history.clone().unwrap_or_else(chip_group))
+                    .child(history.unwrap_or_else(radio_group))
             },
         ))
         .child(dynamic(move || {
@@ -2236,22 +2751,82 @@ fn forward_editor(state: State, ed: ForwardEditor) -> View {
         )
 }
 
-fn bulk_rejected_header() -> View {
-    table_head()
-        .child(fixed(48.0).child(th(t!("firewall.bulk_col_line"))))
-        .child(col().child(th(t!("firewall.bulk_col_raw"))))
-        .child(col().child(th(t!("firewall.bulk_col_reason"))))
+fn bulk_rejected_header() -> AnyElement {
+    table_header()
+        .w_full()
+        .min_w(px(0.0))
+        .h(px(34.0))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .child(
+            table_head()
+                .w(px(48.0))
+                .flex_none()
+                .child(th(t!("firewall.bulk_col_line"))),
+        )
+        .child(
+            table_head()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(th(t!("firewall.bulk_col_raw"))),
+        )
+        .child(
+            table_head()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(th(t!("firewall.bulk_col_reason"))),
+        )
+        .into_element()
 }
 
-fn bulk_rejected_table(rows: &[BulkRejected]) -> View {
+fn bulk_rejected_table(rows: &[BulkRejected]) -> AnyElement {
     table_panel()
-        .child(when(|| window().width.0 >= 680.0, bulk_rejected_header))
-        .child(view().w_full().flex_col().children(rows.iter().map(|row| {
-            table_row()
-                .child(fixed(48.0).child(td_muted(row.line.to_string())))
-                .child(col().child(with_tip(td_mono(row.raw.clone()), row.raw.clone())))
-                .child(col().child(with_tip(td_muted(row.reason.clone()), row.reason.clone())))
-        })))
+        .child(
+            table()
+                .accessibility_label(t!("firewall.bulk_rejected_title"))
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .child(when(|| window().width.0 >= 680.0, bulk_rejected_header))
+                .child(
+                    table_body()
+                        .w_full()
+                        .flex_col()
+                        .children(rows.iter().map(|row| {
+                            table_row()
+                                .min_h(px(44.0))
+                                .items_center()
+                                .gap(px(12.0))
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .border_b_1()
+                                .border_color(move || theme().border)
+                                .child(
+                                    table_cell()
+                                        .w(px(48.0))
+                                        .flex_none()
+                                        .child(td_muted(row.line.to_string())),
+                                )
+                                .child(
+                                    table_cell()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(with_tip(td_mono(row.raw.clone()), row.raw.clone())),
+                                )
+                                .child(table_cell().flex_1().min_w(px(0.0)).child(with_tip(
+                                    td_muted(row.reason.clone()),
+                                    row.reason.clone(),
+                                )))
+                        })),
+                ),
+        )
+        .into_element()
 }
 
 fn bulk_preview_view(result: &BulkResult) -> View {
@@ -2335,25 +2910,61 @@ fn bulk_result_view(result: &BulkResult) -> View {
                     .text_color(move || theme().foreground),
             )
             .child(
-                table_panel()
-                    .child(
-                        table_head()
-                            .child(fixed(48.0).child(th(t!("firewall.bulk_col_line"))))
-                            .child(col().child(th(t!("firewall.bulk_col_reason")))),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_col()
-                            .children(result.failed.iter().map(|row| {
+                table_panel().child(
+                    table()
+                        .accessibility_label(t!("firewall.bulk_failed_title"))
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .child(
+                            table_header()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .h(px(34.0))
+                                .flex_none()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.0))
+                                .px(px(12.0))
+                                .border_b_1()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().background)
+                                .child(
+                                    table_head()
+                                        .w(px(48.0))
+                                        .flex_none()
+                                        .child(th(t!("firewall.bulk_col_line"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(th(t!("firewall.bulk_col_reason"))),
+                                ),
+                        )
+                        .child(table_body().w_full().flex_col().children(
+                            result.failed.iter().map(|row| {
                                 table_row()
-                                    .child(fixed(48.0).child(td_muted(row.line.to_string())))
-                                    .child(col().child(with_tip(
+                                    .min_h(px(44.0))
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .border_b_1()
+                                    .border_color(move || theme().border)
+                                    .child(
+                                        table_cell()
+                                            .w(px(48.0))
+                                            .flex_none()
+                                            .child(td_muted(row.line.to_string())),
+                                    )
+                                    .child(table_cell().flex_1().min_w(px(0.0)).child(with_tip(
                                         td_muted(row.reason.clone()),
                                         row.reason.clone(),
                                     )))
-                            })),
-                    ),
+                            }),
+                        )),
+                ),
             );
     }
     panel
@@ -2409,19 +3020,11 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
     let footer_dialog = dialog.clone();
     let badge: Option<(String, Tone)> = match &dialog {
         Dialog::Add(_) => Some((t!("dlginfra_badge_create"), Tone::Info)),
-        Dialog::Delete { .. } => Some((t!("dlginfra_badge_delete"), Tone::Danger)),
-        Dialog::Toggle(enabled) => Some(if *enabled {
-            (t!("dlginfra_badge_warning"), Tone::Warning)
-        } else {
-            (t!("dlginfra_badge_danger"), Tone::Danger)
-        }),
-        Dialog::Reload | Dialog::BanConfirm { .. } => {
-            Some((t!("dlginfra_badge_danger"), Tone::Danger))
-        }
-        Dialog::BanDelete { .. } => Some((t!("dlginfra_badge_restore"), Tone::Success)),
+        Dialog::BanAdd(_) => Some((t!("dlginfra_badge_create"), Tone::Info)),
+        Dialog::ForwardAdd(_) => Some((t!("dlginfra_badge_create"), Tone::Info)),
+        Dialog::GuardApply(_) => Some((t!("dlginfra_badge_warning"), Tone::Warning)),
         Dialog::Bulk(_) => Some((t!("dlginfra_badge_batch"), Tone::Warning)),
         Dialog::BulkConfirm(_) => Some((t!("dlginfra_badge_batch"), Tone::Danger)),
-        _ => None,
     };
     let mut body = view()
         .w_full()
@@ -2437,81 +3040,12 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 }));
             (t!("firewall.add"), t!("firewall.save"), 600.0, true)
         }
-        Dialog::Delete { id, description } => {
-            body = body
-                .child(inline_alert(t!("firewall.delete_warning"), || {
-                    Tone::Warning
-                }))
-                .child(copyable(td_mono(id.clone()), t!("infra5_id"), id))
-                .child(
-                    text(description)
-                        .text_size(px(13.0))
-                        .text_color(move || theme().foreground),
-                );
-            (
-                t!("firewall.delete"),
-                t!("firewall.confirm_delete"),
-                480.0,
-                true,
-            )
-        }
-        Dialog::Toggle(enabled) => {
-            let (label, warning) = if enabled {
-                (t!("firewall.enable"), t!("firewall.enable_warning"))
-            } else {
-                (t!("firewall.disable"), t!("firewall.disable_warning"))
-            };
-            body = body.child(inline_alert(warning, || Tone::Warning));
-            (label.clone(), label, 480.0, !enabled)
-        }
-        Dialog::Reload => {
-            body = body.child(inline_alert(t!("firewall.reload_warning"), || {
-                Tone::Warning
-            }));
-            (t!("firewall.reload"), t!("firewall.reload"), 480.0, true)
-        }
         Dialog::BanAdd(ed) => {
             body = body.child(ban_editor(state, ed));
             (
                 t!("firewall.ban_add_title"),
                 t!("firewall.ban_add"),
                 560.0,
-                true,
-            )
-        }
-        Dialog::BanConfirm { ip, plan, .. } => {
-            body = body
-                .child(inline_alert(
-                    t!("infra5_firewall_ban_scope", ip = ip),
-                    || Tone::Warning,
-                ))
-                .child(copyable(td_mono(ip.clone()), t!("firewall.ban_ip"), ip))
-                .child(
-                    text(plan)
-                        .w_full()
-                        .min_w(px(0.0))
-                        .font_family(crate::ui::mono_font)
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground),
-                );
-            (
-                t!("firewall.ban_confirm_apply"),
-                t!("firewall.ban_confirm_apply"),
-                480.0,
-                true,
-            )
-        }
-        Dialog::BanDelete { ip, .. } => {
-            body = body
-                .child(inline_alert(
-                    t!("infra5_firewall_unban_scope", ip = ip),
-                    || Tone::Warning,
-                ))
-                .child(copyable(td_mono(ip.clone()), t!("firewall.ban_ip"), ip));
-            (
-                t!("firewall.ban_unban"),
-                t!("firewall.ban_unban"),
-                420.0,
                 true,
             )
         }
@@ -2524,17 +3058,6 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 true,
             )
         }
-        Dialog::GuardDisable => {
-            body = body.child(inline_alert(t!("firewall.guard_disable_warning"), || {
-                Tone::Warning
-            }));
-            (
-                t!("firewall.guard_disable"),
-                t!("firewall.guard_confirm_disable"),
-                480.0,
-                true,
-            )
-        }
         Dialog::ForwardAdd(ed) => {
             body = body.child(forward_editor(state, ed));
             (
@@ -2542,27 +3065,6 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 t!("firewall.fwd_add"),
                 560.0,
                 false,
-            )
-        }
-        Dialog::ForwardDelete { description, .. } => {
-            body = body
-                .child(inline_alert(
-                    t!("infra5_firewall_forward_delete_scope"),
-                    || Tone::Warning,
-                ))
-                .child(
-                    text(description)
-                        .w_full()
-                        .min_w(px(0.0))
-                        .font_family(crate::ui::mono_font)
-                        .text_size(px(12.0))
-                        .text_color(move || theme().foreground),
-                );
-            (
-                t!("firewall.fwd_delete"),
-                t!("firewall.confirm_delete"),
-                440.0,
-                true,
             )
         }
         Dialog::Bulk(ed) => {
@@ -2595,10 +3097,7 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
         }
     };
     body = body.child(dynamic(move || state.dialog_error.get().map(error_state)));
-    let rule_action = matches!(
-        &footer_dialog,
-        Dialog::Add(_) | Dialog::Delete { .. } | Dialog::Toggle(_) | Dialog::Reload
-    );
+    let rule_action = matches!(&footer_dialog, Dialog::Add(_));
     let footer = match footer_dialog {
         Dialog::Bulk(ed) => {
             let has_result = move || ed.result.with(Option::is_some);
@@ -2685,12 +3184,8 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
             };
             let press = move || match state.dialog.get_untracked() {
                 Some(Dialog::BanAdd(ed)) => state.submit_ban(ed),
-                Some(Dialog::BanConfirm { id, .. }) => state.confirm_ban(id),
-                Some(Dialog::BanDelete { id, .. }) => state.delete_ban(id),
                 Some(Dialog::GuardApply(ed)) => state.submit_guard(Some(ed)),
-                Some(Dialog::GuardDisable) => state.submit_guard(None),
                 Some(Dialog::ForwardAdd(ed)) => state.submit_forward(ed),
-                Some(Dialog::ForwardDelete { id, .. }) => state.delete_forward(id),
                 _ => state.submit(),
             };
             let footer = action_group()
@@ -2724,15 +3219,62 @@ fn cs_service_badge(service: &str) -> (String, Tone) {
     }
 }
 
-fn crowdsec_decision_header() -> View {
-    table_head()
-        .child(fixed(88.0).child(th(t!("firewall.crowdsec_col_id"))))
-        .child(fixed(152.0).child(th(t!("firewall.crowdsec_col_ip"))))
-        .child(fixed(68.0).child(th(t!("firewall.crowdsec_col_type"))))
-        .child(fixed(70.0).child(th(t!("firewall.crowdsec_col_scope"))))
-        .child(col().child(th(t!("firewall.crowdsec_col_reason"))))
-        .child(fixed(150.0).child(th(t!("firewall.crowdsec_col_until"))))
-        .child(fixed(56.0).child(th(t!("firewall.crowdsec_col_country"))))
+fn crowdsec_decision_header() -> AnyElement {
+    table_header()
+        .w_full()
+        .min_w(px(0.0))
+        .h(px(34.0))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .child(
+            table_head()
+                .w(px(88.0))
+                .flex_none()
+                .child(th(t!("firewall.crowdsec_col_id"))),
+        )
+        .child(
+            table_head()
+                .w(px(152.0))
+                .flex_none()
+                .child(th(t!("firewall.crowdsec_col_ip"))),
+        )
+        .child(
+            table_head()
+                .w(px(68.0))
+                .flex_none()
+                .child(th(t!("firewall.crowdsec_col_type"))),
+        )
+        .child(
+            table_head()
+                .w(px(70.0))
+                .flex_none()
+                .child(th(t!("firewall.crowdsec_col_scope"))),
+        )
+        .child(
+            table_head()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(th(t!("firewall.crowdsec_col_reason"))),
+        )
+        .child(
+            table_head()
+                .w(px(150.0))
+                .flex_none()
+                .child(th(t!("firewall.crowdsec_col_until"))),
+        )
+        .child(
+            table_head()
+                .w(px(56.0))
+                .flex_none()
+                .child(th(t!("firewall.crowdsec_col_country"))),
+        )
+        .into_element()
 }
 
 fn decision_kind_badge(kind: &str) -> View {
@@ -2748,7 +3290,7 @@ fn decision_kind_badge(kind: &str) -> View {
     status_badge(label, move || tone)
 }
 
-fn crowdsec_decision_row(decision: &CrowdSecDecision, narrow: bool) -> View {
+fn crowdsec_decision_row(decision: &CrowdSecDecision, narrow: bool) -> AnyElement {
     let (scope_label, scope_tone) = if decision.scope.is_empty() {
         (t!("common.unknown"), Tone::Muted)
     } else {
@@ -2768,36 +3310,73 @@ fn crowdsec_decision_row(decision: &CrowdSecDecision, narrow: bool) -> View {
         decision.value.clone(),
     );
     if narrow {
-        return table_row().flex_wrap().child(
-            col()
-                .min_w(px(160.0))
-                .gap(px(4.0))
-                .child(
-                    action_group()
-                        .child(id)
-                        .child(kind)
-                        .child(status_badge(scope_label, move || scope_tone))
-                        .child(status_badge(country_label, move || country_tone)),
-                )
-                .child(value)
-                .child(with_tip(
-                    td_muted(decision.reason.clone()),
-                    decision.reason.clone(),
-                ))
-                .child(td_muted(decision.until.clone())),
-        );
+        return table_row()
+            .flex_wrap()
+            .min_h(px(44.0))
+            .items_center()
+            .gap(px(12.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(move || theme().border)
+            .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
+            .child(
+                table_cell()
+                    .flex_1()
+                    .min_w(px(160.0))
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        action_group()
+                            .child(id)
+                            .child(kind)
+                            .child(status_badge(scope_label, move || scope_tone))
+                            .child(status_badge(country_label, move || country_tone)),
+                    )
+                    .child(value)
+                    .child(with_tip(
+                        td_muted(decision.reason.clone()),
+                        decision.reason.clone(),
+                    ))
+                    .child(td_muted(decision.until.clone())),
+            )
+            .into_element();
     }
     table_row()
-        .child(fixed(88.0).child(id))
-        .child(fixed(152.0).child(value))
-        .child(fixed(68.0).child(kind))
-        .child(fixed(70.0).child(status_badge(scope_label, move || scope_tone)))
-        .child(col().child(with_tip(
+        .min_h(px(44.0))
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
+        .child(table_cell().w(px(88.0)).flex_none().child(id))
+        .child(table_cell().w(px(152.0)).flex_none().child(value))
+        .child(table_cell().w(px(68.0)).flex_none().child(kind))
+        .child(
+            table_cell()
+                .w(px(70.0))
+                .flex_none()
+                .child(status_badge(scope_label, move || scope_tone)),
+        )
+        .child(table_cell().flex_1().min_w(px(0.0)).child(with_tip(
             td(decision.reason.clone()),
             decision.reason.clone(),
         )))
-        .child(fixed(150.0).child(td_muted(decision.until.clone())))
-        .child(fixed(56.0).child(status_badge(country_label, move || country_tone)))
+        .child(
+            table_cell()
+                .w(px(150.0))
+                .flex_none()
+                .child(td_muted(decision.until.clone())),
+        )
+        .child(
+            table_cell()
+                .w(px(56.0))
+                .flex_none()
+                .child(status_badge(country_label, move || country_tone)),
+        )
+        .into_element()
 }
 
 fn crowdsec_view(state: State) -> View {
@@ -2931,16 +3510,25 @@ fn crowdsec_view(state: State) -> View {
                     .into_element(),
                 ),
             )
+            .into_element()
         } else {
             table_panel()
-                .child(when(move || !narrow, crowdsec_decision_header))
                 .child(
-                    view().w_full().flex_col().children(
-                        decisions
-                            .iter()
-                            .map(|decision| crowdsec_decision_row(decision, narrow)),
-                    ),
+                    table()
+                        .accessibility_label(t!("firewall.crowdsec_decisions_title"))
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .child(when(move || !narrow, crowdsec_decision_header))
+                        .child(
+                            table_body().w_full().min_w(px(0.0)).flex_col().children(
+                                decisions
+                                    .iter()
+                                    .map(|decision| crowdsec_decision_row(decision, narrow)),
+                            ),
+                        ),
                 )
+                .into_element()
         });
     body = body.child(section(
         t!("firewall.crowdsec_decisions_title"),
@@ -2998,7 +3586,38 @@ fn crowdsec_view(state: State) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_core::{ApproxTextEngine, Core, MountItem, element::Root, platform::Os};
+    use nsh_core::{
+        ApproxTextEngine, Command, Core, MountItem, PayloadValue, ROOT_ID, element::Root,
+        platform::Os,
+    };
+
+    /// 当前批次里的原生确认框（最近打开的那个）。
+    fn dialog_request(items: &[MountItem]) -> Option<(u32, nsh_core::AlertDialogRequest)> {
+        items.iter().rev().find_map(|item| match item {
+            MountItem::Command {
+                command: Command::Dialog(request),
+                ..
+            } => Some((request.id, (**request).clone())),
+            _ => None,
+        })
+    }
+
+    /// 按序号作答：0 为取消，1 为确认。
+    fn answer_dialog(
+        core: &mut Core<ApproxTextEngine>,
+        dialog_id: u32,
+        index: i32,
+    ) -> Vec<MountItem> {
+        core.component_event(
+            ROOT_ID,
+            EventKind::Dialog,
+            &EventPayload::Map(vec![
+                ("id", PayloadValue::Number(f64::from(dialog_id))),
+                ("index", PayloadValue::Number(f64::from(index))),
+            ]),
+        );
+        core.commit().map(|batch| batch.items).unwrap_or_default()
+    }
 
     #[test]
     fn unified_tabs_prefer_available_services_and_keep_both_recovery_paths() {
@@ -3368,8 +3987,30 @@ mod tests {
                 assert!(has(&mounted, label), "missing {label}");
             }
             click(&mut core, &mut mounted, "firewall.guard_disable", 0);
-            assert!(has(&mounted, "firewall.guard_disable_warning"));
-            click(&mut core, &mut mounted, "common.cancel", 0);
+            let (dialog_id, dialog) = dialog_request(&mounted).expect("native alert dialog");
+            let title = dialog.title.clone().unwrap_or_default();
+            assert!(title.ends_with("firewall.guard_disable"), "{title}");
+            let message = dialog.message.clone().unwrap_or_default();
+            assert!(
+                message.ends_with("firewall.guard_disable_warning"),
+                "{message}"
+            );
+            assert!(dialog.cancelable, "Esc 可取消停用保护");
+            assert!(!dialog.sheet, "停用保护是确认弹窗，不是操作表");
+            assert_eq!(dialog.buttons.len(), 2);
+            assert!(
+                dialog.buttons[0].text.ends_with("common.cancel"),
+                "取消按钮"
+            );
+            assert!(
+                dialog.buttons[1]
+                    .text
+                    .ends_with("firewall.guard_confirm_disable"),
+                "确认停用按钮"
+            );
+            let answered = answer_dialog(&mut core, dialog_id, 0);
+            assert!(dialog_request(&answered).is_none(), "取消后确认框已关闭");
+            mounted.extend(answered);
             click(&mut core, &mut mounted, "firewall.tab_security", 0);
             for text in [
                 "firewall.scan_score",

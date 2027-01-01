@@ -230,6 +230,44 @@ impl Geo {
     }
 }
 
+/// 屏蔽模式的一选一：拒绝或放行。
+fn mode_radio(
+    st: Geo,
+    value: &'static str,
+    label: String,
+    disabled: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    let selected = move || st.mode.get() == value;
+    radio()
+        .checked(selected)
+        .disabled(disabled)
+        .on_change(move |checked: &bool| {
+            if *checked {
+                st.mode.set(value.to_string());
+            }
+        })
+        .h(px(28.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(6.0))
+        .bg(move || {
+            if selected() {
+                theme().primary.opacity(0.12)
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.bg(move || theme().accent))
+        .child(text(label).text_size(px(12.0)).text_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().foreground
+            }
+        }))
+}
+
 pub(super) fn geoip_tab(can_manage: impl Fn() -> bool + Copy + 'static) -> View {
     let st = Geo {
         status: signal(None),
@@ -335,22 +373,51 @@ fn geo_body(st: Geo, data: Rc<GeoStatus>, disabled: impl Fn() -> bool + Copy + '
     let field = move |hint: String, value: Signal<String>| {
         text_field(hint, value, move |v| value.set(v)).readonly(move || st.busy.get())
     };
-    let chips = chip_group()
-        .child(filter_chip(
-            t!("firewall.geoip_enabled"),
-            move || st.enabled.get(),
-            move || st.enabled.set(!st.enabled.get_untracked()),
-        ))
-        .child(filter_chip(
-            t!("firewall.geoip_mode_deny"),
-            move || st.mode.get() == "deny",
-            move || st.mode.set("deny".into()),
-        ))
-        .child(filter_chip(
-            t!("firewall.geoip_mode_allow"),
-            move || st.mode.get() == "allow",
-            move || st.mode.set("allow".into()),
-        ));
+    let enabled_label = t!("firewall.geoip_enabled");
+    let chips = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            nsh_base::switch()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .checked(move || st.enabled.get())
+                .disabled(disabled)
+                .accessibility_label(enabled_label.clone())
+                .track_class("w-10 h-6 rounded-full bg-input checked:bg-primary transition-colors")
+                .thumb_class(
+                    "w-5 h-5 rounded-full bg-background checked:translate-x-4 transition-transform",
+                )
+                .on_change(move |checked: &bool| st.enabled.set(*checked))
+                .child(
+                    text(enabled_label)
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground),
+                ),
+        )
+        .child(
+            radio_group()
+                .accessibility_label(t!("firewall.geoip_mode_label"))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(mode_radio(
+                    st,
+                    "deny",
+                    t!("firewall.geoip_mode_deny"),
+                    disabled,
+                ))
+                .child(mode_radio(
+                    st,
+                    "allow",
+                    t!("firewall.geoip_mode_allow"),
+                    disabled,
+                )),
+        );
     let confirm = checkbox()
         .accessibility_label(t!("firewall.geoip_confirm"))
         .disabled(disabled)

@@ -381,52 +381,113 @@ impl FindingsState {
     }
 }
 
+/// 筛选条里的一选一：选中即按该值重新拉取。
+fn filter_radio(
+    active: Signal<SharedString>,
+    value: &'static str,
+    label: String,
+    on_select: impl Fn(&'static str) + Copy + 'static,
+) -> impl IntoElement {
+    let selected = move || active.with(|v| v.as_ref() == value);
+    radio()
+        .checked(selected)
+        .on_change(move |checked: &bool| {
+            if *checked {
+                on_select(value);
+            }
+        })
+        .h(px(26.0))
+        .px(px(9.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(6.0))
+        .bg(move || {
+            if selected() {
+                theme().primary.opacity(0.12)
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.bg(move || theme().accent))
+        .child(text(label).text_size(px(11.5)).text_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().foreground
+            }
+        }))
+}
+
 pub(super) fn findings_view(
     fs: FindingsState,
     write_disabled: impl Fn() -> bool + Copy + 'static,
 ) -> View {
-    let status_chips = chip_group()
+    let status_chips = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
         .child(td_muted(t!("firewall.finding_filter_status")))
-        .children(
-            [
-                ("", t!("firewall.finding_filter_all")),
-                ("open", t!("firewall.finding_status_open")),
-                ("verified", t!("firewall.finding_status_verified")),
-                ("fixed", t!("firewall.finding_status_fixed")),
-                (
-                    "cannot_confirm",
-                    t!("firewall.finding_status_cannot_confirm"),
+        .child(
+            radio_group()
+                .accessibility_label(t!("firewall.finding_filter_status"))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .children(
+                    [
+                        ("", t!("firewall.finding_filter_all")),
+                        ("open", t!("firewall.finding_status_open")),
+                        ("verified", t!("firewall.finding_status_verified")),
+                        ("fixed", t!("firewall.finding_status_fixed")),
+                        (
+                            "cannot_confirm",
+                            t!("firewall.finding_status_cannot_confirm"),
+                        ),
+                        ("ignored", t!("firewall.finding_status_ignored")),
+                    ]
+                    .into_iter()
+                    .map(|(key, label)| {
+                        filter_radio(fs.status_filter, key, label, move |key| {
+                            fs.set_status_filter(key)
+                        })
+                    }),
                 ),
-                ("ignored", t!("firewall.finding_status_ignored")),
-            ]
-            .into_iter()
-            .map(|(key, label)| {
-                filter_chip(
-                    label,
-                    move || fs.status_filter.with(|v| v.as_ref() == key),
-                    move || fs.set_status_filter(key),
-                )
-            }),
         );
-    let severity_chips = chip_group()
+    let severity_chips = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
         .child(td_muted(t!("firewall.finding_filter_severity")))
-        .children(
-            [
-                ("", t!("firewall.finding_filter_all")),
-                ("critical", t!("firewall.scan_severity_critical")),
-                ("high", t!("firewall.scan_severity_high")),
-                ("medium", t!("firewall.scan_severity_medium")),
-                ("low", t!("firewall.scan_severity_low")),
-                ("info", t!("firewall.scan_severity_info")),
-            ]
-            .into_iter()
-            .map(|(key, label)| {
-                filter_chip(
-                    label,
-                    move || fs.severity_filter.with(|v| v.as_ref() == key),
-                    move || fs.set_severity_filter(key),
-                )
-            }),
+        .child(
+            radio_group()
+                .accessibility_label(t!("firewall.finding_filter_severity"))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .children(
+                    [
+                        ("", t!("firewall.finding_filter_all")),
+                        ("critical", t!("firewall.scan_severity_critical")),
+                        ("high", t!("firewall.scan_severity_high")),
+                        ("medium", t!("firewall.scan_severity_medium")),
+                        ("low", t!("firewall.scan_severity_low")),
+                        ("info", t!("firewall.scan_severity_info")),
+                    ]
+                    .into_iter()
+                    .map(|(key, label)| {
+                        filter_radio(fs.severity_filter, key, label, move |key| {
+                            fs.set_severity_filter(key)
+                        })
+                    }),
+                ),
         );
 
     view()
@@ -464,11 +525,7 @@ pub(super) fn findings_view(
                 .child(status_chips)
                 .child(severity_chips),
         )
-        .child(
-            table_panel()
-                .child(when(|| window().width.0 >= 760.0, findings_header))
-                .child(dynamic(move || findings_rows(fs, write_disabled))),
-        )
+        .child(table_panel().child(dynamic(move || findings_table(fs, write_disabled))))
 }
 
 fn summary_badges(fs: FindingsState) -> View {
@@ -501,24 +558,71 @@ fn summary_badges(fs: FindingsState) -> View {
         ))
 }
 
-fn findings_header() -> View {
-    table_head()
-        .child(fixed(72.0).child(th(t!("firewall.finding_col_severity"))))
-        .child(col().child(th(t!("firewall.finding_col_title"))))
-        .child(fixed(92.0).child(th(t!("firewall.finding_col_poe"))))
-        .child(fixed(92.0).child(th(t!("firewall.finding_col_status"))))
-        .child(fixed(72.0).child(th(t!("firewall.finding_col_retests"))))
-        .child(fixed(132.0).child(th(t!("firewall.finding_col_latest_retest"))))
+fn findings_header() -> AnyElement {
+    table_header()
+        .w_full()
+        .min_w(px(0.0))
+        .h(px(34.0))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
         .child(
-            fixed(136.0)
+            table_head()
+                .w(px(72.0))
+                .flex_none()
+                .child(th(t!("firewall.finding_col_severity"))),
+        )
+        .child(
+            table_head()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(th(t!("firewall.finding_col_title"))),
+        )
+        .child(
+            table_head()
+                .w(px(92.0))
+                .flex_none()
+                .child(th(t!("firewall.finding_col_poe"))),
+        )
+        .child(
+            table_head()
+                .w(px(92.0))
+                .flex_none()
+                .child(th(t!("firewall.finding_col_status"))),
+        )
+        .child(
+            table_head()
+                .w(px(72.0))
+                .flex_none()
+                .child(th(t!("firewall.finding_col_retests"))),
+        )
+        .child(
+            table_head()
+                .w(px(132.0))
+                .flex_none()
+                .child(th(t!("firewall.finding_col_latest_retest"))),
+        )
+        .child(
+            table_head()
+                .w(px(136.0))
+                .flex_none()
                 .justify_end()
                 .child(th(t!("firewall.finding_col_actions"))),
         )
+        .into_element()
 }
 
-fn findings_rows(fs: FindingsState, write_disabled: impl Fn() -> bool + Copy + 'static) -> View {
+fn findings_table(
+    fs: FindingsState,
+    write_disabled: impl Fn() -> bool + Copy + 'static,
+) -> AnyElement {
     if fs.loading.get() && fs.items.with(Option::is_none) {
-        return loading_state(t!("firewall.loading"));
+        return loading_state(t!("firewall.loading")).into_element();
     }
     let Some(data) = fs.items.get() else {
         if fs.error.with(Option::is_some) {
@@ -529,13 +633,15 @@ fn findings_rows(fs: FindingsState, write_disabled: impl Fn() -> bool + Copy + '
                     t!("common.refresh"),
                     move || fs.loading.get(),
                     move || fs.load(),
-                ));
+                ))
+                .into_element();
         }
         return empty_state(
             t!("firewall.finding_empty"),
             Some(t!("firewall.finding_empty_desc")),
             None,
-        );
+        )
+        .into_element();
     };
     let st = fs.status_filter.get();
     let sev = fs.severity_filter.get();
@@ -553,20 +659,31 @@ fn findings_rows(fs: FindingsState, write_disabled: impl Fn() -> bool + Copy + '
                     )
                     .into_element(),
                 ),
-            );
+            )
+            .into_element();
         }
         return empty_state(
             t!("firewall.finding_empty"),
             Some(t!("firewall.finding_empty_desc")),
             None,
-        );
+        )
+        .into_element();
     }
     let narrow = window().width.0 < 760.0;
-    view().w_full().flex_col().children(
-        filtered
-            .into_iter()
-            .map(|item| finding_row(fs, item, narrow, write_disabled)),
-    )
+    table()
+        .accessibility_label(t!("firewall.security_subtab_findings"))
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .child(when(move || !narrow, findings_header))
+        .child(
+            table_body().w_full().min_w(px(0.0)).flex_col().children(
+                filtered
+                    .into_iter()
+                    .map(|item| finding_row(fs, item, narrow, write_disabled)),
+            ),
+        )
+        .into_element()
 }
 
 fn finding_row(
@@ -574,7 +691,7 @@ fn finding_row(
     finding: &SecurityFinding,
     narrow: bool,
     write_disabled: impl Fn() -> bool + Copy + 'static,
-) -> View {
+) -> AnyElement {
     let (sev_label, sev_tone) = severity_badge(&finding.severity);
     let (poe_label, poe_tone) = poe_badge(&finding.poe);
     let (st_label, st_tone) = finding_status_badge(&finding.status);
@@ -615,9 +732,19 @@ fn finding_row(
         );
         return table_row()
             .flex_wrap()
+            .min_h(px(44.0))
+            .items_center()
+            .gap(px(12.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(move || theme().border)
+            .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
             .child(
-                col()
+                table_cell()
+                    .flex_1()
                     .min_w(px(160.0))
+                    .flex_col()
                     .gap(px(4.0))
                     .child(
                         action_group()
@@ -629,21 +756,91 @@ fn finding_row(
                     .child(with_tip(td_muted(meta.clone()), meta))
                     .child(action_group().child(latest_view)),
             )
-            .child(actions);
+            .child(actions)
+            .into_element();
     }
 
     table_row()
-        .child(fixed(72.0).child(status_badge(sev_label, move || sev_tone)))
+        .min_h(px(44.0))
+        .items_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .hover(move |s| s.bg(move || theme().accent.opacity(0.45)))
         .child(
-            col()
+            table_cell()
+                .w(px(72.0))
+                .flex_none()
+                .child(status_badge(sev_label, move || sev_tone)),
+        )
+        .child(
+            table_cell()
+                .flex_1()
+                .min_w(px(0.0))
                 .child(with_tip(td(title.clone()), title))
                 .child(with_tip(td_muted(code.clone()), code)),
         )
-        .child(fixed(92.0).child(status_badge(poe_label, move || poe_tone)))
-        .child(fixed(92.0).child(status_badge(st_label, move || st_tone)))
-        .child(fixed(72.0).child(td_muted(retest_count)))
-        .child(fixed(132.0).child(latest_view))
-        .child(fixed(136.0).justify_end().child(actions))
+        .child(
+            table_cell()
+                .w(px(92.0))
+                .flex_none()
+                .child(status_badge(poe_label, move || poe_tone)),
+        )
+        .child(
+            table_cell()
+                .w(px(92.0))
+                .flex_none()
+                .child(status_badge(st_label, move || st_tone)),
+        )
+        .child(
+            table_cell()
+                .w(px(72.0))
+                .flex_none()
+                .child(td_muted(retest_count)),
+        )
+        .child(table_cell().w(px(132.0)).flex_none().child(latest_view))
+        .child(
+            table_cell()
+                .w(px(136.0))
+                .flex_none()
+                .justify_end()
+                .child(actions),
+        )
+        .into_element()
+}
+
+/// 详情弹窗里的一选一状态：选中即写入待提交的状态。
+fn edit_status_radio(fs: FindingsState, value: &'static str, label: String) -> impl IntoElement {
+    let selected = move || fs.edit_status.with(|v| v.as_ref() == value);
+    radio()
+        .checked(selected)
+        .on_change(move |checked: &bool| {
+            if *checked {
+                fs.edit_status.set(value.into());
+            }
+        })
+        .h(px(26.0))
+        .px(px(9.0))
+        .flex_row()
+        .items_center()
+        .rounded(px(6.0))
+        .bg(move || {
+            if selected() {
+                theme().primary.opacity(0.12)
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.bg(move || theme().accent))
+        .child(text(label).text_size(px(11.5)).text_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().foreground
+            }
+        }))
 }
 
 pub(super) fn detail_modal(
@@ -676,14 +873,17 @@ pub(super) fn detail_modal(
             .child(mono_block(finding.evidence.clone()))
     };
 
-    let status_selector = chip_group().children(allowed.into_iter().map(|key| {
-        let label = finding_status_badge(key).0;
-        filter_chip(
-            label,
-            move || fs.edit_status.with(|v| v.as_ref() == key),
-            move || fs.edit_status.set(key.into()),
-        )
-    }));
+    let status_selector = radio_group()
+        .accessibility_label(t!("firewall.finding_update_status"))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .children(
+            allowed
+                .into_iter()
+                .map(|key| edit_status_radio(fs, key, finding_status_badge(key).0)),
+        );
 
     let history_view = if finding.retests.is_empty() {
         view().child(td_muted(t!("firewall.finding_retest_history_empty")))
