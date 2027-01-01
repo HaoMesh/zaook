@@ -118,39 +118,53 @@ fn run(state: Files) {
     );
     crate::spawn_root(state.owner, async move {
         let result = request::<FindResult>("GET", &endpoint, None).await;
-        if search.seq.get_untracked() != seq {
-            return;
-        }
-        match result {
-            Ok(res) => {
-                let count = res.items.len();
-                let note = if res.truncated {
-                    nsh_core::t!(
-                        "files_ui.find_truncated",
-                        count = count,
-                        scanned = res.scanned,
-                        ms = res.elapsed_ms
-                    )
-                } else {
-                    nsh_core::t!(
-                        "files_ui.find_done",
-                        count = count,
-                        scanned = res.scanned,
-                        ms = res.elapsed_ms
-                    )
-                };
-                search
-                    .items
-                    .set(res.items.into_iter().map(Rc::new).collect());
-                search.note.set(Some(note));
-            }
-            Err(e) => {
-                search.items.set(Vec::new());
-                search.error.set(Some(e));
-            }
-        }
-        search.busy.set(false);
+        apply_search_result(search, seq, result);
     });
+}
+
+/// 失败时清空结果并只渲染错误态；过期序号的迟到响应直接丢弃。
+fn apply_search_result(search: SearchState, seq: u64, result: Result<FindResult, String>) {
+    if search.seq.get_untracked() != seq {
+        return;
+    }
+    match result {
+        Ok(res) => {
+            let count = res.items.len();
+            let note = if res.truncated {
+                nsh_core::t!(
+                    "files_ui.find_truncated",
+                    count = count,
+                    scanned = res.scanned,
+                    ms = res.elapsed_ms
+                )
+            } else {
+                nsh_core::t!(
+                    "files_ui.find_done",
+                    count = count,
+                    scanned = res.scanned,
+                    ms = res.elapsed_ms
+                )
+            };
+            search.error.set(None);
+            search
+                .items
+                .set(res.items.into_iter().map(Rc::new).collect());
+            search.note.set(Some(note));
+        }
+        Err(e) => {
+            search.items.set(Vec::new());
+            search.error.set(Some(e));
+        }
+    }
+    search.busy.set(false);
+}
+
+/// 空结果提示与错误态互斥。
+fn shows_empty_results(search: SearchState) -> bool {
+    search.searched.get()
+        && !search.busy.get()
+        && search.error.with(Option::is_none)
+        && search.items.with(Vec::is_empty)
 }
 
 fn reveal(state: Files, found: Rc<Found>) {
@@ -274,6 +288,20 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
                     move || hint(move || search.note.get().unwrap_or_default()),
                 ))
                 .child(errors(search.error))
+                .child({
+                    let retry_state = state.clone();
+                    when(
+                        move || search.error.with(Option::is_some) && !search.busy.get(),
+                        move || {
+                            let retry_state = retry_state.clone();
+                            row()
+                                .gap(px(6.0))
+                                .child(button_secondary(nsh_core::t!("common.retry"), move || {
+                                    run(retry_state.clone())
+                                }))
+                        },
+                    )
+                })
                 .child(
                     scroll().flex_1().min_h(px(0.0)).child(
                         view()
@@ -292,11 +320,7 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
                                 },
                             ))
                             .child(when(
-                                move || {
-                                    search.searched.get()
-                                        && !search.busy.get()
-                                        && search.items.with(Vec::is_empty)
-                                },
+                                move || shows_empty_results(search),
                                 move || {
                                     crate::ui_layout::empty_state(
                                         nsh_core::t!("files_ui.find_empty"),
@@ -394,4 +418,47 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
             modal(720.0, panel, move || close(&close_state))
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_error_excludes_empty_state() {
+        crate::with_page_owner(|| {
+            let search = SearchState::new();
+            let stale = search.seq.get_untracked().wrapping_add(1);
+            let current = stale.wrapping_add(1);
+            search.seq.set(current);
+            search.searched.set(true);
+            search.busy.set(true);
+
+            apply_search_result(search, stale, Err("stale failure".into()));
+            assert_eq!(search.error.get_untracked(), None);
+            assert!(search.busy.get_untracked());
+
+            apply_search_result(search, current, Err("network down".into()));
+            assert_eq!(
+                search.error.get_untracked().as_deref(),
+                Some("network down")
+            );
+            assert!(search.items.with(Vec::is_empty));
+            assert!(!shows_empty_results(search));
+            assert!(!search.busy.get_untracked());
+
+            apply_search_result(
+                search,
+                current,
+                Ok(FindResult {
+                    items: Vec::new(),
+                    truncated: false,
+                    scanned: 0,
+                    elapsed_ms: 1,
+                }),
+            );
+            assert_eq!(search.error.get_untracked(), None);
+            assert!(shows_empty_results(search));
+        });
+    }
 }

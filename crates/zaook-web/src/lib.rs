@@ -405,6 +405,7 @@ struct AuthSignals {
     token: Signal<Option<SharedString>>,
     csrf: Signal<Option<SharedString>>,
     permissions: Signal<Vec<String>>,
+    session_generation: Signal<u64>,
 }
 
 thread_local! {
@@ -431,12 +432,42 @@ pub(crate) fn session_csrf() -> Option<String> {
         .map(|token| token.to_string())
 }
 
+/// 登录、登出与 401 各递增一次，用于丢弃跨会话的在途请求响应。
+fn bump_session_generation() {
+    if let Some(auth) = auth_signals() {
+        auth.session_generation
+            .update(|value| *value = value.wrapping_add(1));
+    }
+}
+
+pub(crate) fn current_session_generation() -> u64 {
+    auth_signals()
+        .map(|auth| auth.session_generation.get_untracked())
+        .unwrap_or(0)
+}
+
+pub(crate) fn session_matches(generation: u64) -> bool {
+    match auth_signals() {
+        Some(auth) => auth.session_generation.get_untracked() == generation,
+        None => generation == 0,
+    }
+}
+
+/// 只有发起请求时的会话仍然有效，401 才允许重置当前会话。
+fn should_handle_unauthorized(generation: u64, status: u16) -> bool {
+    status == 401 && session_matches(generation)
+}
+
+const STALE_SESSION_ERROR: &str = "session changed";
+
 /// A 401 from any endpoint clears the local session and shows the login page.
 fn handle_unauthorized() {
     let Some(auth) = auth_signals() else {
         return;
     };
     let already_signed_out = auth.state.get_untracked() == AuthState::Unauthenticated;
+    bump_session_generation();
+    crate::monitor::stop_metrics_socket();
     auth.token.set(None);
     auth.csrf.set(None);
     auth.username.set(None);
@@ -474,6 +505,7 @@ async fn api_send(
     token: Option<&str>,
     csrf: Option<&str>,
 ) -> Result<(u16, String), String> {
+    let generation = current_session_generation();
     let url = format!("{}{}", api_base(), path);
     let method = method.to_ascii_uppercase();
     let mut request = HttpRequest::new(method.as_str(), url).header("Accept", "application/json");
@@ -491,9 +523,12 @@ async fn api_send(
             .body(body.to_string().into_bytes());
     }
     let response = fetch(request).await?;
+    if !session_matches(generation) {
+        return Err(STALE_SESSION_ERROR.to_string());
+    }
     let status = response.status();
     let text = response.text();
-    if status == 401 {
+    if should_handle_unauthorized(generation, status) {
         handle_unauthorized();
     }
     Ok((status, text))
@@ -596,6 +631,7 @@ async fn api_put_settings(body: &serde_json::Value) -> Result<SettingsData, Stri
 }
 
 fn apply_session(auth: AuthSignals, data: AuthSessionData) {
+    bump_session_generation();
     auth.username.set(Some(SharedString::from(data.username)));
     auth.role.set(Some(SharedString::from(data.role)));
     auth.totp_enabled.set(data.totp_enabled);
@@ -2020,6 +2056,7 @@ pub fn App() -> impl IntoElement {
     let auth_role: Signal<Option<SharedString>> = signal(None);
     let auth_totp_enabled = signal(false);
     let auth_permissions: Signal<Vec<String>> = signal(Vec::new());
+    let session_generation = signal(0_u64);
     let auth = AuthSignals {
         state: auth_state,
         username: auth_username,
@@ -2028,6 +2065,7 @@ pub fn App() -> impl IntoElement {
         token: auth_token,
         csrf: csrf_token,
         permissions: auth_permissions,
+        session_generation,
     };
     set_auth_signals(auth);
 
@@ -3265,6 +3303,8 @@ pub fn App() -> impl IntoElement {
             .await;
             let seq = audit_seq.get_untracked() + 1;
             audit_seq.set(seq);
+            bump_session_generation();
+            crate::monitor::stop_metrics_socket();
             auth.token.set(None);
             auth.csrf.set(None);
             auth.username.set(None);
@@ -3543,6 +3583,7 @@ pub fn App() -> impl IntoElement {
             current_url.set(SharedString::from(hash_of(&u)));
         }
 
+        bump_session_generation();
         match api_request::<AuthStatusData>("GET", "/api/v1/auth/status", None, None, None).await {
             Ok(status) => {
                 crate::auth_pages::set_dev_mode(status.dev);
@@ -3677,11 +3718,13 @@ pub fn App() -> impl IntoElement {
     let sessions = terminal_state.clone();
     let modules_for_auth = modules_state.clone();
     let apps_for_auth = apps_state.clone();
+    let monitor_for_auth = monitor_state.clone();
     effect(move || {
         if auth_state.get() == AuthState::Authenticated {
             let modules = modules_for_auth.clone();
             untracked(move || modules.load());
         } else {
+            monitor_for_auth.stop_session();
             workspace_ui::set_nav_state(None);
             sessions.sign_out();
             desk.reset();
@@ -3955,6 +3998,42 @@ mod nav_tests {
         );
         assert_eq!(Page::from_url("#/website/unknown"), Page::Website);
         assert_eq!(crate::website_ui::kind_from_url("#/website/unknown"), None);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::{
+        AUTH_SIGNALS, AuthSignals, AuthState, bump_session_generation, current_session_generation,
+        session_matches, set_auth_signals, should_handle_unauthorized, signal,
+    };
+
+    #[test]
+    fn session_generation_guards_late_401() {
+        crate::with_page_owner(|| {
+            let previous = AUTH_SIGNALS.with(|slot| slot.get());
+            set_auth_signals(AuthSignals {
+                state: signal(AuthState::Unauthenticated),
+                username: signal(None),
+                role: signal(None),
+                totp_enabled: signal(false),
+                token: signal(None),
+                csrf: signal(None),
+                permissions: signal(Vec::new()),
+                session_generation: signal(0_u64),
+            });
+            let generation = current_session_generation();
+            assert!(session_matches(generation));
+            assert!(should_handle_unauthorized(generation, 401));
+            assert!(!should_handle_unauthorized(generation, 500));
+
+            bump_session_generation();
+            assert_ne!(current_session_generation(), generation);
+            assert!(!session_matches(generation));
+            assert!(!should_handle_unauthorized(generation, 401));
+            assert!(session_matches(current_session_generation()));
+            AUTH_SIGNALS.with(|slot| slot.set(previous));
+        });
     }
 }
 

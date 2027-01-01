@@ -232,8 +232,21 @@ fn visible_toasts(manager: &ToastManager<u64, ToastContent>, limit: usize) -> Ve
     shown
 }
 
+/// 窄屏没有桌面模式界面，隐藏该动作以免提示成功却无任何变化。
+pub(super) fn desktop_action_available() -> bool {
+    untracked(|| horizontal_size_class() != SizeClass::Compact)
+}
+
 /// 构建命令列表：所有已启用页面 + 常用全局动作。
 pub(super) fn build_items(enabled: impl Fn(&str) -> bool, theme_label: String) -> Vec<CommandItem> {
+    build_items_for_size(enabled, theme_label, desktop_action_available())
+}
+
+fn build_items_for_size(
+    enabled: impl Fn(&str) -> bool,
+    theme_label: String,
+    allow_desktop: bool,
+) -> Vec<CommandItem> {
     let mut items = Vec::new();
     for page in crate::nav_all_pages() {
         let slug = page.slug();
@@ -273,19 +286,21 @@ pub(super) fn build_items(enabled: impl Fn(&str) -> bool, theme_label: String) -
         ])
         .group(nsh_core::t!("command_palette.group_actions")),
     );
-    items.push(
-        CommandItem::new(
-            "action:desktop",
-            SharedString::from(nsh_core::t!("desktop_ui.mode_switch_desktop")),
-        )
-        .keywords([
-            SharedString::from("desktop"),
-            SharedString::from("webos"),
-            nsh_core::t!("desktop_ui.desktop_title").into(),
-            nsh_core::t!("desktop_ui.experimental_badge").into(),
-        ])
-        .group(nsh_core::t!("command_palette.group_actions")),
-    );
+    if allow_desktop {
+        items.push(
+            CommandItem::new(
+                "action:desktop",
+                SharedString::from(nsh_core::t!("desktop_ui.mode_switch_desktop")),
+            )
+            .keywords([
+                SharedString::from("desktop"),
+                SharedString::from("webos"),
+                nsh_core::t!("desktop_ui.desktop_title").into(),
+                nsh_core::t!("desktop_ui.experimental_badge").into(),
+            ])
+            .group(nsh_core::t!("command_palette.group_actions")),
+        );
+    }
     items
 }
 
@@ -426,7 +441,7 @@ pub(super) fn overlay(
                     match id.as_ref() {
                         "action:theme" => on_theme(),
                         "action:refresh" => on_refresh(),
-                        "action:desktop" => on_desktop(),
+                        "action:desktop" if desktop_action_available() => on_desktop(),
                         _ => {}
                     }
                 }
@@ -737,6 +752,16 @@ mod tests {
             assert_eq!(state.items.get_untracked().len(), 1);
             state.close();
             assert!(!state.open.get_untracked());
+
+            let compact = build_items_for_size(|_| true, "Theme".into(), false);
+            let has = |items: &[CommandItem], id: &str| {
+                items.iter().any(|item| item.id.to_string() == id)
+            };
+            assert!(has(&compact, "action:refresh"));
+            assert!(has(&compact, "action:theme"));
+            assert!(!has(&compact, "action:desktop"));
+            let wide = build_items_for_size(|_| true, "Theme".into(), true);
+            assert!(has(&wide, "action:desktop"));
         });
     }
 

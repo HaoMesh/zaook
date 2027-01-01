@@ -569,6 +569,7 @@ pub struct AggState {
     pub dialog: Signal<Option<AggDialog>>,
     pub confirm: Signal<Option<DialogCloser>>,
     pub confirm_seq: Signal<u64>,
+    load_seq: Signal<u64>,
 }
 
 impl AggState {
@@ -597,7 +598,18 @@ impl AggState {
             dialog: signal(None),
             confirm: signal_with(None, SignalEquals::Never),
             confirm_seq: signal(0),
+            load_seq: signal(0),
         }
+    }
+
+    fn next_load_seq(self) -> u64 {
+        let seq = self.load_seq.get_untracked().wrapping_add(1);
+        self.load_seq.set(seq);
+        seq
+    }
+
+    fn is_current_load(self, seq: u64) -> bool {
+        self.load_seq.get_untracked() == seq
     }
 
     fn drop_confirm(self) {
@@ -609,6 +621,7 @@ impl AggState {
     }
 
     pub fn load(self) {
+        let seq = self.next_load_seq();
         self.loading.set(true);
         self.error.set(None);
         spawn(async move {
@@ -616,6 +629,9 @@ impl AggState {
                 crate::api_get_authed(&format!("{API}/providers")).await;
             let accounts: Result<AccountsData, String> =
                 crate::api_get_authed(&format!("{API}/accounts")).await;
+            if !self.is_current_load(seq) {
+                return;
+            }
             let fixtures = accounts
                 .as_ref()
                 .ok()
@@ -640,27 +656,37 @@ impl AggState {
             } else if let Err(e) = accounts {
                 self.error.set(Some(e.into()));
             }
-            self.load_secondary().await;
-            self.loading.set(false);
+            self.load_secondary(seq).await;
+            if self.is_current_load(seq) {
+                self.loading.set(false);
+            }
         });
     }
 
-    async fn load_secondary(self) {
+    async fn load_secondary(self, seq: u64) {
         let account_query = account_query(self.account_id.get_untracked());
         match self.scope {
-            AggScope::Mail => self.load_mail().await,
+            AggScope::Mail => self.load_mail(seq).await,
             AggScope::Drafts => {
-                match crate::api_get_authed::<DraftsData>(&format!("{API}/drafts{account_query}"))
-                    .await
-                {
+                let result =
+                    crate::api_get_authed::<DraftsData>(&format!("{API}/drafts{account_query}"))
+                        .await;
+                if !self.is_current_load(seq) {
+                    return;
+                }
+                match result {
                     Ok(data) => self.drafts.set(data.items),
                     Err(e) => self.error.set(Some(e.into())),
                 }
             }
             AggScope::Outbox => {
-                match crate::api_get_authed::<OutboxData>(&format!("{API}/outbox{account_query}"))
-                    .await
-                {
+                let result =
+                    crate::api_get_authed::<OutboxData>(&format!("{API}/outbox{account_query}"))
+                        .await;
+                if !self.is_current_load(seq) {
+                    return;
+                }
+                match result {
                     Ok(data) => self.outbox.set(data.items),
                     Err(e) => self.error.set(Some(e.into())),
                 }
@@ -669,7 +695,25 @@ impl AggState {
         }
     }
 
-    async fn load_mail(self) {
+    fn apply_messages(self, seq: u64, result: Result<PagedData, String>) {
+        if !self.is_current_load(seq) {
+            return;
+        }
+        match result {
+            Ok(data) => {
+                self.error.set(None);
+                self.total.set(data.total);
+                self.messages.set(data.items);
+            }
+            Err(e) => {
+                self.messages.set(Vec::new());
+                self.total.set(0);
+                self.error.set(Some(e.into()));
+            }
+        }
+    }
+
+    async fn load_mail(self, seq: u64) {
         let account_id = self.account_id.get_untracked();
         let search = self.search.get_untracked();
         let unread = self.unread_only.get_untracked();
@@ -677,6 +721,9 @@ impl AggState {
         let special_use = self.special_use;
         let folders: Result<FoldersData, String> =
             crate::api_get_authed(&format!("{API}/folders?account_id={account_id}")).await;
+        if !self.is_current_load(seq) {
+            return;
+        }
         let mut folder_id = self.folder_id.get_untracked();
         let mut missing_special = false;
         match folders {
@@ -723,13 +770,8 @@ impl AggState {
         if !search.trim().is_empty() {
             query.push_str(&format!("&search={}", url_encode(search.trim())));
         }
-        match crate::api_get_authed::<PagedData>(&format!("{API}/messages?{query}")).await {
-            Ok(data) => {
-                self.total.set(data.total);
-                self.messages.set(data.items);
-            }
-            Err(e) => self.error.set(Some(e.into())),
-        }
+        let messages = crate::api_get_authed::<PagedData>(&format!("{API}/messages?{query}")).await;
+        self.apply_messages(seq, messages);
     }
 
     fn select_account(self, id: i64) {
@@ -742,10 +784,13 @@ impl AggState {
 
     fn refresh(self) {
         // 二次刷新只更新 busy 态，避免与初始 load() 争用 loading 导致列表卡在加载中。
+        let seq = self.next_load_seq();
         self.busy.set(true);
         spawn(async move {
-            self.load_secondary().await;
-            self.busy.set(false);
+            self.load_secondary(seq).await;
+            if self.is_current_load(seq) {
+                self.busy.set(false);
+            }
         });
     }
 
@@ -3110,6 +3155,27 @@ mod tests {
             ed.set_account(state, 8);
             assert_eq!(ed.account_id.get_untracked(), 8);
             assert_eq!(ed.account_key.get_untracked(), "8");
+
+            let mail = AggState::new(AggScope::Mail, "");
+            let stale = mail.next_load_seq();
+            let current = mail.next_load_seq();
+            mail.apply_messages(stale, Err("old account failed".into()));
+            assert_eq!(mail.error.get_untracked(), None);
+            assert!(mail.messages.with(Vec::is_empty));
+            mail.apply_messages(current, Err("offline".into()));
+            assert_eq!(
+                mail.error.get_untracked().map(|v| v.to_string()),
+                Some("offline".to_string())
+            );
+            mail.apply_messages(
+                current,
+                Ok(PagedData {
+                    items: Vec::new(),
+                    total: 0,
+                }),
+            );
+            assert_eq!(mail.error.get_untracked(), None);
+            assert_eq!(mail.total.get_untracked(), 0);
         });
     }
 

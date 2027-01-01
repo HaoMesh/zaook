@@ -496,9 +496,11 @@ pub struct Inner {
     pub error: Signal<Option<SharedString>>,
     #[cfg(target_arch = "wasm32")]
     connecting: Cell<bool>,
+    socket_generation: Cell<Option<u64>>,
     owner: Owner,
     history_owner: Cell<Option<Owner>>,
     pub history_range: Signal<SharedString>,
+    history_seq: Signal<u64>,
     pub history: Signal<Vec<HistoryPoint>>,
     pub history_loading: Signal<bool>,
     pub history_error: Signal<Option<SharedString>>,
@@ -630,9 +632,11 @@ impl MonitorState {
                 error: signal::<Option<SharedString>>(None),
                 #[cfg(target_arch = "wasm32")]
                 connecting: Cell::new(false),
+                socket_generation: Cell::new(None),
                 owner: Owner::current(),
                 history_owner: Cell::new(None),
                 history_range: signal::<SharedString>(SharedString::from("1h")),
+                history_seq: signal(0_u64),
                 history: signal::<Vec<HistoryPoint>>(Vec::new()),
                 history_loading: signal::<bool>(false),
                 history_error: signal::<Option<SharedString>>(None),
@@ -793,6 +797,18 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// 401 / 登出时立即关闭监控 WebSocket；无需持有 `MonitorState`。
+pub(crate) fn stop_metrics_socket() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        METRICS_SOCKET.with(|slot| {
+            if let Some(ws) = slot.borrow_mut().take() {
+                let _ = ws.close();
+            }
+        });
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn ws_metrics_url() -> String {
     let base = crate::api_base();
@@ -826,20 +842,42 @@ fn ws_metrics_url() -> String {
 }
 
 impl MonitorState {
-    /// 进入监控页时确保 WebSocket 已建立（幂等）。
+    /// 会话结束时断开监控 WebSocket 并阻止在途消息或重连继续写入状态。
+    pub fn stop_session(&self) {
+        self.socket_generation.set(None);
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.connecting.set(false);
+            self.connected.set(false);
+            self.status
+                .set(SharedString::from(nsh_core::t!("monitor.ws_idle")));
+            self.error.set(None);
+            stop_metrics_socket();
+        }
+    }
+
+    /// 进入监控页时确保当前会话的 WebSocket 已建立（幂等）。
     pub fn ensure_connected(&self) {
+        let generation = crate::current_session_generation();
+        if self.socket_generation.get() == Some(generation) {
+            return;
+        }
+        self.socket_generation.set(Some(generation));
         #[cfg(target_arch = "wasm32")]
         {
             if self.connecting.get() {
                 return;
             }
             self.connecting.set(true);
-            self.open_socket();
+            self.open_socket(generation);
         }
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn open_socket(&self) {
+    fn open_socket(&self, generation: u64) {
+        if self.socket_generation.get() != Some(generation) || !crate::session_matches(generation) {
+            return;
+        }
         use futures_channel::mpsc;
         use wasm_bindgen::{JsCast, closure::Closure};
         use web_sys::{MessageEvent, WebSocket};
@@ -860,7 +898,7 @@ impl MonitorState {
             Err(_) => {
                 self.status
                     .set(SharedString::from(nsh_core::t!("monitor.ws_failed")));
-                self.schedule_retry();
+                self.schedule_retry(generation);
                 return;
             }
         };
@@ -909,6 +947,11 @@ impl MonitorState {
         let state = self.clone();
         spawn(async move {
             while let Ok(msg) = rx.recv().await {
+                if state.socket_generation.get() != Some(generation)
+                    || !crate::session_matches(generation)
+                {
+                    break;
+                }
                 match msg {
                     WsMsg::Open => {
                         state.connected.set(true);
@@ -931,7 +974,7 @@ impl MonitorState {
                         state
                             .status
                             .set(SharedString::from(nsh_core::t!("monitor.ws_disconnected")));
-                        state.schedule_retry();
+                        state.schedule_retry(generation);
                         break;
                     }
                 }
@@ -940,32 +983,56 @@ impl MonitorState {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn schedule_retry(&self) {
+    fn schedule_retry(&self, generation: u64) {
         // 回调经 NSH `set_timeout` 在所属 Owner 的响应式上下文中执行；
         // 不能在原生 JS 定时器回调里直接写 Signal（会触发 no reactive runtime）。
         let st = self.clone();
         let owner = self.owner;
         owner.clone().run(move || {
             set_timeout(std::time::Duration::from_secs(3), move || {
-                st.open_socket();
+                if st.socket_generation.get() == Some(generation)
+                    && crate::session_matches(generation)
+                {
+                    st.open_socket(generation);
+                }
             });
         });
     }
 
+    fn next_history_seq(&self) -> u64 {
+        let seq = self.history_seq.get_untracked().wrapping_add(1);
+        self.history_seq.set(seq);
+        seq
+    }
+
+    /// 仅当区间选择与会话代际未变时才提交历史结果，保留真实错误与空态区分。
+    fn apply_history_result(&self, seq: u64, generation: u64, result: Result<HistoryData, String>) {
+        if self.history_seq.get_untracked() != seq || !crate::session_matches(generation) {
+            return;
+        }
+        match result {
+            Ok(data) => {
+                self.history.set(data.points);
+                self.history_error.set(None);
+            }
+            Err(e) => {
+                self.history.set(Vec::new());
+                self.history_error.set(Some(SharedString::from(e)));
+            }
+        }
+        self.history_loading.set(false);
+    }
+
     fn refresh_history(&self) {
         let st = self.clone();
+        let seq = st.next_history_seq();
+        let generation = crate::current_session_generation();
         let range = st.history_range.get_untracked().to_string();
         st.history_loading.set(true);
         crate::spawn_root(self.owner, async move {
             let path = format!("/api/v1/system/metrics/history?range={range}");
-            match crate::api_get_authed::<HistoryData>(&path).await {
-                Ok(data) => {
-                    st.history.set(data.points);
-                    st.history_error.set(None);
-                }
-                Err(e) => st.history_error.set(Some(SharedString::from(e))),
-            }
-            st.history_loading.set(false);
+            let result = crate::api_get_authed::<HistoryData>(&path).await;
+            st.apply_history_result(seq, generation, result);
         });
     }
 
@@ -3700,7 +3767,7 @@ fn history_section(state: MonitorState) -> View {
             move || loading_state(t!("monitor.history_loading")),
         ))
         .child(when(
-            move || !loading.get() && hist.get().is_empty(),
+            move || !loading.get() && hist.get().is_empty() && herror.get().is_none(),
             move || {
                 let refresh_state = st_refresh.clone();
                 card().child(empty_state(
@@ -6713,6 +6780,33 @@ mod tests {
                 level_label("critical"),
                 nsh_core::t!("monitor.level_critical").to_string()
             );
+        });
+    }
+
+    #[test]
+    fn history_response_discards_stale_range_and_keeps_errors() {
+        crate::with_page_owner(|| {
+            let state = MonitorState::new();
+            let generation = crate::current_session_generation();
+            let seq = state.next_history_seq();
+            let newest = state.next_history_seq();
+            state.history_loading.set(true);
+
+            state.apply_history_result(seq, generation, Err("late range response".to_string()));
+            assert_eq!(state.history_error.get_untracked(), None);
+            assert!(state.history_loading.get_untracked());
+
+            state.apply_history_result(newest, generation, Err("offline".to_string()));
+            assert_eq!(
+                state.history_error.get_untracked().map(|v| v.to_string()),
+                Some("offline".to_string())
+            );
+            assert!(state.history.with(Vec::is_empty));
+            assert!(!state.history_loading.get_untracked());
+
+            state.apply_history_result(newest, generation, Ok(HistoryData::default()));
+            assert_eq!(state.history_error.get_untracked(), None);
+            assert!(state.history.with(Vec::is_empty));
         });
     }
 
