@@ -1854,6 +1854,11 @@ impl State {
                 } else {
                     t!("servers_ui.add")
                 };
+                let badge = if edit_id.is_some() {
+                    t!("dlgcore_edit")
+                } else {
+                    t!("dlgcore_new")
+                };
                 let key_ph = if edit_id.is_some() {
                     t!("servers_ui.field_key_keep_ph")
                 } else {
@@ -1983,6 +1988,7 @@ impl State {
                 modal_frame(
                     ModalFrame::new(title, 560.0, close, body)
                         .subtitle(t!("core3_servers_form_desc"))
+                        .badge(badge, Tone::Info)
                         .footer(footer),
                 )
             }
@@ -2040,6 +2046,7 @@ impl State {
                 modal_frame(
                     ModalFrame::new(t!("servers_ui.delete"), 440.0, close, body)
                         .subtitle(subtitle)
+                        .badge(t!("chrome2_command_danger"), Tone::Danger)
                         .footer(footer),
                 )
             }

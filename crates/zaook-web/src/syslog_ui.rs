@@ -416,6 +416,7 @@ fn source_dialog(state: SyslogState) -> impl IntoElement {
             Rc::new(move || state.dialog.set(None)),
             body,
         )
+        .badge(t!("dlgcore_config"), Tone::Info)
         .subtitle(t!("core3_syslog_source_desc"))
         .footer(footer),
     )

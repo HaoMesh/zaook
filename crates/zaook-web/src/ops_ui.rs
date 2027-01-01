@@ -1822,7 +1822,6 @@ pub fn ops_overlays(state: OpsState) -> View {
             .min_w(px(0.0))
             .flex_col()
             .gap(px(12.0))
-            .child(status_badge(label, move || tone))
             .child(inline_alert(action.detail(), || Tone::Warning))
             .child(dynamic(move || confirm_error.get().map(error_state)))
             .child(when(
@@ -1883,7 +1882,9 @@ pub fn ops_overlays(state: OpsState) -> View {
                 },
             ));
         Some(crate::ui::modal_frame(
-            crate::ui::ModalFrame::new(title, 460.0, on_close, body).footer(footer),
+            crate::ui::ModalFrame::new(title, 460.0, on_close, body)
+                .badge(label, tone)
+                .footer(footer),
         ))
     });
 
@@ -2213,6 +2214,7 @@ pub fn ops_overlays(state: OpsState) -> View {
                 crate::ui::ModalFrame::new(title, 900.0, on_close, body)
                     .height(640.0)
                     .subtitle(nsh_core::t!("core3_ops_unit_desc"))
+                    .badge(nsh_core::t!("dlgcore_config"), Tone::Info)
                     .footer(footer),
             )
         },

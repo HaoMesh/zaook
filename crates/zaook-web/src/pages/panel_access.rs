@@ -174,7 +174,9 @@ fn confirm_access(form: Form) -> impl IntoElement {
             move || form.request(true),
         ));
     modal_frame(
-        ModalFrame::new(t!("settings.access_save"), 480.0, Rc::new(close), body).footer(footer),
+        ModalFrame::new(t!("settings.access_save"), 480.0, Rc::new(close), body)
+            .badge(t!("chrome2_command_danger"), Tone::Danger)
+            .footer(footer),
     )
 }
 

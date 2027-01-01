@@ -455,6 +455,7 @@ fn task_confirmation(st: TaskCenterState, action: TaskAction) -> impl IntoElemen
         ));
     modal_frame(
         ModalFrame::new(title, 460.0, Rc::new(move || st.close_confirmation()), body)
+            .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
             .footer(footer),
     )
 }

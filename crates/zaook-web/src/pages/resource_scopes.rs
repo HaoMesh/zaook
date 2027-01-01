@@ -267,7 +267,9 @@ fn confirm_scopes(form: Form) -> impl IntoElement {
             move || form.save(),
         ));
     modal_frame(
-        ModalFrame::new(t!("settings.scope_save"), 480.0, Rc::new(close), body).footer(footer),
+        ModalFrame::new(t!("settings.scope_save"), 480.0, Rc::new(close), body)
+            .badge(t!("chrome2_command_danger"), Tone::Danger)
+            .footer(footer),
     )
 }
 

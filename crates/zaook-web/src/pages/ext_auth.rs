@@ -485,7 +485,9 @@ fn confirm_providers(form: Form) -> impl IntoElement {
             move || form.save(),
         ));
     modal_frame(
-        ModalFrame::new(t!("settings.ext_auth_save"), 480.0, Rc::new(close), body).footer(footer),
+        ModalFrame::new(t!("settings.ext_auth_save"), 480.0, Rc::new(close), body)
+            .badge(t!("chrome2_command_danger"), Tone::Danger)
+            .footer(footer),
     )
 }
 
