@@ -153,10 +153,6 @@ fn health_card(
                         .child(button_secondary(nsh_core::t!("common.refresh"), on_refresh)),
                 ),
         )
-        .child(badge_kv_row(
-            nsh_core::t!("overview.status"),
-            status_badge(status_text, badge_tone),
-        ))
         .child(
             view()
                 .flex_col()

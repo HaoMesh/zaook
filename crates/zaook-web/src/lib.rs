@@ -51,6 +51,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use nsh_base::{button, dialog, menu, menu_item, menu_separator, theme};
+use nsh_core::desktop::WindowAttributes;
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::platform::{Appearance, Locale};
 use nsh_core::prelude::*;
@@ -3768,7 +3769,12 @@ pub fn App() -> impl IntoElement {
             ))
     };
 
-    app_window().id("main").content(content)
+    let mut window_attrs = WindowAttributes::default();
+    window_attrs.smooth_wheel = Some(true);
+    app_window()
+        .id("main")
+        .attributes(window_attrs)
+        .content(content)
 }
 
 #[cfg(test)]

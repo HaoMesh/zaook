@@ -2327,7 +2327,13 @@ fn cpu_card(latest: Signal<Option<Sample>>) -> View {
             })
             .text_size(px(30.0))
             .font_weight(FontWeight::BOLD)
-            .text_color(move || theme().foreground),
+            .text_color(move || {
+                latest
+                    .get()
+                    .and_then(|s| s.cpu.usage_pct)
+                    .map(|pct| tone_fg(usage_tone(pct)))
+                    .unwrap_or_else(|| tone_fg(Tone::Muted))
+            }),
         )
         .child(thin_bar(
             move || latest.get().and_then(|s| s.cpu.usage_pct).unwrap_or(0.0),
@@ -2488,7 +2494,12 @@ fn memory_card(latest: Signal<Option<Sample>>) -> View {
             })
             .text_size(px(30.0))
             .font_weight(FontWeight::BOLD)
-            .text_color(move || theme().foreground),
+            .text_color(move || {
+                latest
+                    .get()
+                    .map(|s| tone_fg(usage_tone(mem_pct(&s))))
+                    .unwrap_or_else(|| tone_fg(Tone::Muted))
+            }),
         )
         .child(thin_bar(
             move || latest.get().map(|s| mem_pct(&s)).unwrap_or(0.0),
@@ -2914,7 +2925,22 @@ fn disks_card(latest: Signal<Option<Sample>>) -> View {
         .w_full()
         .min_w(px(0.0))
         .overflow_hidden()
-        .child(section_title("monitor.disks_title"))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(section_title("monitor.disks_title"))
+                .child(status_badge(
+                    move || {
+                        let count = latest.get().map(|s| s.disks.len()).unwrap_or(0);
+                        nsh_core::t!("monitor.disks_count", count = count).to_string()
+                    },
+                    || Tone::Info,
+                )),
+        )
         .child(
             scroll().horizontal().w_full().min_w(px(0.0)).child(
                 view()
@@ -3062,7 +3088,22 @@ fn filesystems_card(latest: Signal<Option<Sample>>) -> View {
         .w_full()
         .min_w(px(0.0))
         .overflow_hidden()
-        .child(section_title("monitor.fs_title"))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(section_title("monitor.fs_title"))
+                .child(status_badge(
+                    move || {
+                        let count = latest.get().map(|s| s.filesystems.len()).unwrap_or(0);
+                        nsh_core::t!("monitor.fs_count", count = count).to_string()
+                    },
+                    || Tone::Info,
+                )),
+        )
         .children(rows)
         .child(card_placeholder(
             move || latest.get().is_none(),
@@ -3192,7 +3233,22 @@ fn networks_card(latest: Signal<Option<Sample>>) -> View {
         .w_full()
         .min_w(px(0.0))
         .overflow_hidden()
-        .child(section_title("monitor.nets_title"))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(section_title("monitor.nets_title"))
+                .child(status_badge(
+                    move || {
+                        let count = latest.get().map(|s| s.networks.len()).unwrap_or(0);
+                        nsh_core::t!("monitor.nets_count", count = count).to_string()
+                    },
+                    || Tone::Info,
+                )),
+        )
         .child(
             scroll().horizontal().w_full().min_w(px(0.0)).child(
                 view()

@@ -326,6 +326,9 @@ monitor:
   cpu_cores_badge: "%{count} 核"
   cpu_summary: "峰值 %{peak} · 均值 %{avg} · 最高频 %{freq} GHz"
   cpu_more_cores: "+%{count} 核"
+  disks_count: "%{count} 块磁盘"
+  fs_count: "%{count} 个挂载点"
+  nets_count: "%{count} 个接口"
   gpu:
     title: "GPU"
     loading: "正在检测 GPU…"
