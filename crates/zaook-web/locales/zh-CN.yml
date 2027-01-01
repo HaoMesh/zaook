@@ -323,6 +323,9 @@ monitor:
   updated_pending: "等待首次采样"
   cpu_title: "CPU 使用率"
   cpu_warmup: "预热中，等待第二次采样…"
+  cpu_cores_badge: "%{count} 核"
+  cpu_summary: "峰值 %{peak} · 均值 %{avg} · 最高频 %{freq} GHz"
+  cpu_more_cores: "+%{count} 核"
   gpu:
     title: "GPU"
     loading: "正在检测 GPU…"
@@ -336,6 +339,8 @@ monitor:
   mem_detail: "已用 %{used} / 总计 %{total} · 可用 %{available} · 缓存 %{cached} · 缓冲 %{buffers}"
   swap_none: "未启用 Swap"
   swap_detail: "Swap 已用 %{used} / %{total}"
+  swap_badge: "Swap %{pct}"
+  swap_badge_none: "无 Swap"
   load_detail: "负载 %{one} / %{five} / %{fifteen} · 进程 %{running}/%{total}"
   cpu_trend: "CPU 趋势（最近 60 秒）"
   mem_trend: "内存趋势（最近 60 秒）"

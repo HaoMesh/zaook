@@ -214,6 +214,7 @@ pub fn page_shell(body: impl IntoElement) -> View {
         .overflow_hidden()
         .child(
             scroll()
+                .smooth_wheel(true)
                 .flex_1()
                 .w_full()
                 .min_w(px(0.0))
@@ -382,6 +383,7 @@ pub fn split_layout(sidebar_w: f32, sidebar: View, content: View) -> View {
                 .bg(move || theme().card)
                 .child(
                     scroll()
+                        .smooth_wheel(true)
                         .flex_1()
                         .w_full()
                         .min_w(px(0.0))
@@ -419,6 +421,7 @@ pub fn split_content(body: impl IntoElement) -> View {
         .overflow_hidden()
         .child(
             scroll()
+                .smooth_wheel(true)
                 .flex_1()
                 .w_full()
                 .min_w(px(0.0))

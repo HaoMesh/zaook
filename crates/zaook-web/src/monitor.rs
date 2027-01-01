@@ -2269,17 +2269,129 @@ fn header_row(
     )
 }
 
+const MAX_CORE_CELLS: usize = 64;
+
 fn cpu_card(latest: Signal<Option<Sample>>) -> View {
+    let mut core_cells: Vec<AnyElement> = Vec::new();
+    for idx in 0..MAX_CORE_CELLS {
+        let i = idx;
+        let cell_latest = latest;
+        core_cells.push(
+            when(
+                move || {
+                    cell_latest
+                        .get()
+                        .is_some_and(|s| i < s.cpu.per_core_pct.len())
+                },
+                move || {
+                    let pct = move || {
+                        cell_latest
+                            .get()
+                            .and_then(|s| s.cpu.per_core_pct.get(i).copied().flatten())
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 100.0)
+                    };
+                    let tone = move || usage_tone(pct());
+                    view()
+                        .w(px(78.0))
+                        .flex_col()
+                        .gap(px(4.0))
+                        .rounded(px(6.0))
+                        .px(px(6.0))
+                        .py(px(5.0))
+                        .bg(move || theme().muted.opacity(0.45))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    text(format!("C{i}"))
+                                        .text_size(px(10.0))
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(
+                                    text(move || fmt_pct(Some(pct())))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || tone_fg(tone())),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded(px(999.0))
+                                .bg(move || theme().muted)
+                                .child(
+                                    view()
+                                        .h(px(4.0))
+                                        .rounded(px(999.0))
+                                        .w(move || relative((pct() / 100.0) as f32))
+                                        .bg(move || tone_fg(tone())),
+                                ),
+                        )
+                },
+            )
+            .into_element(),
+        );
+    }
+    let more_latest = latest;
+    core_cells.push(
+        when(
+            move || {
+                more_latest
+                    .get()
+                    .is_some_and(|s| s.cpu.per_core_pct.len() > MAX_CORE_CELLS)
+            },
+            move || {
+                status_badge(
+                    move || {
+                        let extra = more_latest
+                            .get()
+                            .map(|s| s.cpu.per_core_pct.len() - MAX_CORE_CELLS)
+                            .unwrap_or(0);
+                        nsh_core::t!("monitor.cpu_more_cores", count = extra).to_string()
+                    },
+                    || Tone::Muted,
+                )
+            },
+        )
+        .into_element(),
+    );
+
     card()
         .w_full()
         .min_w(px(0.0))
         .overflow_hidden()
         .flex_1()
         .child(
-            text(nsh_core::t!("monitor.cpu_title"))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(nsh_core::t!("monitor.cpu_title"))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(status_badge(
+                    move || {
+                        let count = latest
+                            .get()
+                            .map(|s| s.cpu.logical_cores.max(s.cpu.per_core_pct.len()))
+                            .unwrap_or(0);
+                        nsh_core::t!("monitor.cpu_cores_badge", count = count).to_string()
+                    },
+                    move || match latest.get().and_then(|s| s.cpu.usage_pct) {
+                        Some(v) if v >= 90.0 => Tone::Danger,
+                        Some(v) if v >= 75.0 => Tone::Warning,
+                        Some(_) => Tone::Success,
+                        None => Tone::Muted,
+                    },
+                )),
         )
         .child(
             text(move || {
@@ -2301,30 +2413,30 @@ fn cpu_card(latest: Signal<Option<Sample>>) -> View {
                 let Some(s) = latest.get() else {
                     return dash();
                 };
-                let cores: Vec<String> = s
-                    .cpu
-                    .per_core_pct
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        let freq = s
-                            .cpu
-                            .freq_mhz
-                            .get(i)
-                            .map(|mhz| format!(" @{:.2}GHz", mhz / 1000.0))
-                            .unwrap_or_default();
-                        format!("C{i} {}{freq}", fmt_pct(*v))
-                    })
-                    .collect();
-                if cores.is_empty() {
-                    nsh_core::t!("monitor.cpu_warmup")
-                } else {
-                    cores.join("  ")
+                let vals: Vec<f64> = s.cpu.per_core_pct.iter().filter_map(|v| *v).collect();
+                if vals.is_empty() {
+                    return nsh_core::t!("monitor.cpu_warmup").to_string();
                 }
+                let peak = vals.iter().cloned().fold(0.0_f64, f64::max);
+                let avg = vals.iter().sum::<f64>() / vals.len() as f64;
+                let freq = s.cpu.freq_mhz.iter().cloned().fold(0.0_f64, f64::max) / 1000.0;
+                nsh_core::t!(
+                    "monitor.cpu_summary",
+                    peak = format!("{peak:.1}%"),
+                    avg = format!("{avg:.1}%"),
+                    freq = format!("{freq:.2}")
+                )
+                .to_string()
             })
             .text_size(px(11.0))
-            .line_height(px(18.0))
             .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.0))
+                .children(core_cells),
         )
 }
 
@@ -2335,10 +2447,39 @@ fn memory_card(latest: Signal<Option<Sample>>) -> View {
         .overflow_hidden()
         .flex_1()
         .child(
-            text(nsh_core::t!("monitor.mem_title"))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(nsh_core::t!("monitor.mem_title"))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(status_badge(
+                    move || match latest.get() {
+                        Some(s) if s.memory.swap_total_bytes > 0 => {
+                            let pct = s.memory.swap_used_bytes as f64
+                                / s.memory.swap_total_bytes as f64
+                                * 100.0;
+                            nsh_core::t!("monitor.swap_badge", pct = format!("{pct:.0}%"))
+                                .to_string()
+                        }
+                        Some(_) => nsh_core::t!("monitor.swap_badge_none").to_string(),
+                        None => dash(),
+                    },
+                    move || match latest.get() {
+                        Some(s) if s.memory.swap_total_bytes > 0 => {
+                            let pct = s.memory.swap_used_bytes as f64
+                                / s.memory.swap_total_bytes as f64
+                                * 100.0;
+                            usage_tone(pct)
+                        }
+                        _ => Tone::Muted,
+                    },
+                )),
         )
         .child(
             text(move || {

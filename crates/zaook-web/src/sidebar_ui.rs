@@ -769,7 +769,7 @@ pub(crate) fn sidebar_panel(
             })
         })
         .child(brand_header(state, drawer_mode, is_rail))
-        .child(scroll().flex_1().child(nav_body))
+        .child(scroll().smooth_wheel(true).flex_1().child(nav_body))
         .child(when(
             move || !is_rail(),
             move || {

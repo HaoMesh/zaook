@@ -908,6 +908,7 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
     } else {
         card.max_h(move || px(modal_viewport_height())).child(
             scroll()
+                .smooth_wheel(true)
                 .w_full()
                 .min_w(px(0.0))
                 .flex_auto()
