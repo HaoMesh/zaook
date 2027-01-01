@@ -1,6 +1,6 @@
 # zaook-web
 
-zaook 面板前端：NSH 0.11.1 纯 Rust Web / WASM 应用，入口为 `src/lib.rs` 中的 `App`，应用元数据见 `nsh.json`。打包产物由后端 `rust-embed` 内嵌进单个 `zaook-server` 二进制。
+zaook 面板前端：NSH 0.12.0 纯 Rust Web / WASM 应用，入口为 `src/lib.rs` 中的 `App`，应用元数据见 `nsh.json`。打包产物由后端 `rust-embed` 内嵌进单个 `zaook-server` 二进制。
 
 常用命令（在仓库根目录执行）：
 

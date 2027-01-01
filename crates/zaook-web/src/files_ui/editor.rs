@@ -257,7 +257,9 @@ pub(super) fn overlay(state: Files) -> impl IntoElement {
                                 .soft_wrap(false)
                                 .read_only(move || doc.saving.get() || doc.discard.get())
                                 .value(move || doc.draft.get())
-                                .on_change(move |v: &SharedString| doc.draft.set(v.clone())),
+                                .on_change(move |c: &nsh_base::EditorChange| {
+                                    doc.draft.set(c.value.clone())
+                                }),
                         ),
                 )
                 .child(

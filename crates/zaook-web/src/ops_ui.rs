@@ -2135,8 +2135,8 @@ pub fn ops_overlays(state: OpsState) -> View {
                                         || !unit_open
                                             .with(|unit| unit.as_ref().is_some_and(|u| u.editable))
                                 })
-                                .on_change(move |value: &SharedString| {
-                                    draft_ed.set(value.to_string());
+                                .on_change(move |c: &nsh_base::EditorChange| {
+                                    draft_ed.set(c.value.to_string());
                                 }),
                         ),
                 );
