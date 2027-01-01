@@ -1,6 +1,6 @@
 //! 连接器目录：按权限展示可用工具、风险分类、审批策略与参数说明。
 
-use nsh_base::theme;
+use nsh_base::{collapsible, table, table_body, table_cell, table_row, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 
@@ -182,7 +182,7 @@ fn param_row(param: &Param) -> View {
     body
 }
 
-fn tool_row(tool: &Tool, last: bool) -> View {
+fn tool_row(tool: &Tool) -> impl IntoElement {
     let (risk_label, risk_tone) = classification_view(&tool.classification);
     let (approval_label, approval_tone) = approval_view(&tool.approval);
     let badges = action_group()
@@ -269,24 +269,23 @@ fn tool_row(tool: &Tool, last: bool) -> View {
                 .children(tool.parameters.iter().map(param_row)),
         );
     }
-    let mut row = view()
-        .w_full()
-        .min_w(px(0.0))
-        .px(px(12.0))
+    table_row()
         .py(px(10.0))
-        .child(body);
-    if !last {
-        row = row.border_b_1().border_color(move || theme().border);
-    }
-    row
+        .child(table_cell().flex_1().min_w(px(0.0)).child(body))
 }
 
-fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> View {
+fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> impl IntoElement {
     let tools = connector.tools;
     let count = tools.len();
     let toggle_label_id = connector.id.clone();
     let toggle_press_id = connector.id.clone();
-    let body_id = connector.id.clone();
+    let open_id = connector.id.clone();
+    let open = move || {
+        wide.get()
+            || st
+                .expanded
+                .with(|ids| ids.iter().any(|value| value == &open_id))
+    };
     let name = if connector.name.trim().is_empty() {
         connector.id.clone()
     } else {
@@ -339,24 +338,30 @@ fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> View {
                             "platform6_connectors_connector_card",
                             count = count
                         )))
-                        .child(dynamic(move || {
-                            if wide.get() {
-                                return None;
-                            }
-                            let open = st
-                                .expanded
-                                .with(|ids| ids.iter().any(|value| value == &toggle_label_id));
-                            let press_id = toggle_press_id.clone();
-                            Some(view().flex_none().child(button_secondary_state(
-                                if open {
-                                    t!("platform6_connectors_connector_card_2")
-                                } else {
-                                    t!("platform6_connectors_connector_card_3", count = count)
-                                },
-                                || false,
-                                move || st.toggle(press_id.clone()),
-                            )))
-                        })),
+                        .child(when(
+                            move || !wide.get(),
+                            move || {
+                                let label_id = toggle_label_id.clone();
+                                let press_id = toggle_press_id.clone();
+                                button_secondary_state(
+                                    move || {
+                                        if st
+                                            .expanded
+                                            .with(|ids| ids.iter().any(|value| value == &label_id))
+                                        {
+                                            t!("platform6_connectors_connector_card_2")
+                                        } else {
+                                            t!(
+                                                "platform6_connectors_connector_card_3",
+                                                count = count
+                                            )
+                                        }
+                                    },
+                                    || false,
+                                    move || st.toggle(press_id.clone()),
+                                )
+                            },
+                        )),
                 ),
         );
     if !description.trim().is_empty() {
@@ -370,31 +375,8 @@ fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> View {
         );
     }
 
-    let tools_body = dynamic(move || {
-        let open = wide.get()
-            || st
-                .expanded
-                .with(|ids| ids.iter().any(|value| value == &body_id));
-        if !open || tools.is_empty() {
-            return None;
-        }
-        Some(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .border_t_1()
-                .border_color(move || theme().border)
-                .children(
-                    tools
-                        .iter()
-                        .enumerate()
-                        .map(|(index, tool)| tool_row(tool, index + 1 == count)),
-                ),
-        )
-    });
-
-    view()
+    let mut card = collapsible()
+        .open(open)
         .w_full()
         .min_w(px(0.0))
         .flex_col()
@@ -403,8 +385,35 @@ fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> View {
         .border_color(move || theme().border)
         .bg(move || theme().card)
         .overflow_hidden()
-        .child(header)
-        .child(tools_body)
+        .child(header);
+    if !tools.is_empty() {
+        card = card.content(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .child(
+                    table()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .accessibility_label(t!(
+                            "platform6_connectors_connector_card",
+                            count = count
+                        ))
+                        .child(
+                            table_body()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .children(tools.iter().map(tool_row)),
+                        ),
+                ),
+        );
+    }
+    card
 }
 
 fn summary_badges(st: State) -> AnyElement {

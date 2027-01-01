@@ -2,23 +2,27 @@
 
 use std::{rc::Rc, time::Duration};
 
-use nsh_base::{ColumnVisibility, SplitColumnWidth, nav_page, nav_stack, split_view, theme};
+use nsh_base::{
+    ColumnVisibility, SplitColumnWidth, alert_dialog, nav_page, nav_stack, split_view, tab, table,
+    table_body, table_cell, table_head, table_header, tabs, theme,
+};
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::hub_ui::{copyable_value, danger_confirmation, working_label};
+use crate::hub_ui::{copyable_value, working_label};
 use crate::icons::Icon;
 use crate::monitor::fmt_bytes;
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
-    button_secondary_state, field_group, filter_chip, icon_button, inline_alert, modal_frame,
-    password_field, status_badge, text_field,
+    button_secondary_state, field_group, icon_button, inline_alert, modal_frame, password_field,
+    status_badge, text_field,
 };
 use crate::ui_layout::{
-    SECTION_GAP, action_group, chip_group, empty_state, error_state, loading_state, page_shell,
-    table_head, table_panel, table_row, td, td_muted, text_tooltip, th, toolbar,
+    SECTION_GAP, action_group, empty_state, error_state, loading_state, page_shell, table_panel,
+    td, td_muted, text_tooltip, th, toolbar,
 };
+use crate::website_ui::feedback::{data_row, head_row, toggle_chip};
 
 const API: &str = "/api/v1/mail";
 
@@ -238,7 +242,6 @@ fn t(key: &str) -> String {
 pub enum AggDialog {
     Account(AccountEditor),
     Compose(ComposeEditor),
-    Confirm(MailAction),
 }
 
 #[derive(Clone, PartialEq)]
@@ -564,6 +567,8 @@ pub struct AggState {
     pub error: Message,
     pub notice: Message,
     pub dialog: Signal<Option<AggDialog>>,
+    pub confirm: Signal<Option<DialogCloser>>,
+    pub confirm_seq: Signal<u64>,
 }
 
 impl AggState {
@@ -590,6 +595,16 @@ impl AggState {
             error: signal(None),
             notice: signal(None),
             dialog: signal(None),
+            confirm: signal_with(None, SignalEquals::Never),
+            confirm_seq: signal(0),
+        }
+    }
+
+    fn drop_confirm(self) {
+        if let Some(closer) = self.confirm.get_untracked() {
+            self.confirm.set(None);
+            self.confirm_seq.set(self.confirm_seq.get_untracked() + 1);
+            closer.close();
         }
     }
 
@@ -787,12 +802,69 @@ impl AggState {
         });
     }
 
+    /// 纯确认的原生 alert_dialog：权限与忙碌判定保持不变，仅确认后才执行动作。
     fn open_confirmation(self, action: MailAction) {
-        if !self.busy.get_untracked() && action.allowed(self) {
-            self.error.set(None);
-            self.notice.set(None);
-            self.dialog.set(Some(AggDialog::Confirm(action)));
+        if self.busy.get_untracked() || !action.allowed(self) {
+            return;
         }
+        self.drop_confirm();
+        let (title, target, scope) = match &action {
+            MailAction::DeleteAccount(_, name) => (
+                t("mailagg_ui.delete_account_title"),
+                nsh_core::t!("mailagg_ui.delete_account_desc", name = name.as_str()),
+                t("platform3_mailagg_delete_account_subtitle"),
+            ),
+            MailAction::DeleteMessage(_, subject) => (
+                t("mailagg_ui.delete_message"),
+                subject.clone(),
+                nsh_core::t!("platform5_mail_message_scope"),
+            ),
+            MailAction::DeleteDraft(_, subject) => (
+                t("mailagg_ui.delete_draft"),
+                subject.clone(),
+                nsh_core::t!("platform5_mail_draft_scope"),
+            ),
+            MailAction::CancelOutbox(_, subject) => (
+                t("mailagg_ui.cancel_send"),
+                subject.clone(),
+                nsh_core::t!("platform5_mail_cancel_scope"),
+            ),
+            MailAction::ResetDemo => (
+                t("mailagg_ui.reset_demo"),
+                String::new(),
+                nsh_core::t!("platform5_mail_demo_scope"),
+            ),
+        };
+        let description = if target.is_empty() {
+            scope
+        } else {
+            format!("{target}\n{scope}")
+        };
+        self.error.set(None);
+        self.notice.set(None);
+        let shown = alert_dialog()
+            .title(title.clone())
+            .description(description)
+            .cancel("cancel", nsh_core::t!("common.cancel"))
+            .destructive("confirm", title)
+            .close_on_escape(true)
+            .show();
+        let Some(closer) = shown.closer() else {
+            return;
+        };
+        let seq = self.confirm_seq.get_untracked() + 1;
+        self.confirm_seq.set(seq);
+        self.confirm.set(Some(closer));
+        spawn(async move {
+            let reply = shown.await;
+            if self.confirm_seq.get_untracked() != seq {
+                return;
+            }
+            self.confirm.set(None);
+            if reply.is_ok_and(|answer| answer.action.as_deref() == Some("confirm")) {
+                self.confirm(action);
+            }
+        });
     }
 
     fn confirm(self, action: MailAction) {
@@ -1227,10 +1299,6 @@ fn label(caption: String) -> View {
     )
 }
 
-fn col() -> View {
-    view().flex_1().min_w(px(0.0)).flex_col()
-}
-
 fn alerts(error: Message, notice: Message) -> impl IntoElement {
     dynamic(move || {
         if let Some(e) = error.get() {
@@ -1278,9 +1346,53 @@ fn subpage_shell(state: AggState, body: View) -> View {
             state.dialog.get().map(|dialog| match dialog {
                 AggDialog::Account(ed) => account_modal(state, ed).into_element(),
                 AggDialog::Compose(ed) => compose_modal(state, ed).into_element(),
-                AggDialog::Confirm(action) => confirm_modal(state, action).into_element(),
             })
         }))
+}
+
+/// 原生 tab：选中态、键盘行为与读屏语义由 `tab()` / `tabs()` 提供。
+fn account_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::TabElement {
+    tab()
+        .selected(selected)
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
 }
 
 fn account_switcher(state: AggState) -> View {
@@ -1303,14 +1415,20 @@ fn account_switcher(state: AggState) -> View {
                     move || crate::navigate("mail/accounts"),
                 ));
         }
-        chip_group().children(items.into_iter().map(|acc| {
-            let id = acc.id;
-            filter_chip(
-                acc.name.clone(),
-                move || state.account_id.get() == id,
-                move || state.select_account(id),
-            )
-        }))
+        view().child(
+            tabs()
+                .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+                .accessibility_label(t("mailagg_ui.accounts"))
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .children(items.into_iter().map(|acc| {
+                    let id = acc.id;
+                    let selected = move || state.account_id.get() == id;
+                    account_tab(acc.name.clone(), selected, move || state.select_account(id))
+                })),
+        )
     });
     let selected_actions = dynamic(move || {
         let id = state.account_id.get();
@@ -1370,11 +1488,11 @@ fn list_filters(state: AggState) -> View {
             state.page.set(1);
             state.refresh();
         }))
-        .child(filter_chip(
+        .child(toggle_chip(
             t("mailagg_ui.unread_only"),
             move || state.unread_only.get(),
-            move || {
-                state.unread_only.set(!state.unread_only.get_untracked());
+            move |next| {
+                state.unread_only.set(next);
                 state.page.set(1);
                 state.refresh();
             },
@@ -1989,16 +2107,18 @@ fn reader(state: AggState, compact: Memo<bool>) -> View {
                                             .flex_row()
                                             .flex_wrap()
                                             .items_center()
-                                            .child(col().child(truncated_line(
-                                                format!(
-                                                    "{} ({})",
-                                                    att.filename,
-                                                    fmt_bytes(att.size.max(0) as u64)
+                                            .child(view().flex_1().min_w(px(0.0)).child(
+                                                truncated_line(
+                                                    format!(
+                                                        "{} ({})",
+                                                        att.filename,
+                                                        fmt_bytes(att.size.max(0) as u64)
+                                                    ),
+                                                    12.0,
+                                                    FontWeight::NORMAL,
+                                                    false,
                                                 ),
-                                                12.0,
-                                                FontWeight::NORMAL,
-                                                false,
-                                            )))
+                                            ))
                                             .child(button_secondary(
                                                 t("mailagg_ui.attachment_download"),
                                                 move || open_url(&url),
@@ -2024,39 +2144,56 @@ fn drafts_body(state: AggState) -> View {
         ))
         .child(alerts(state.error, state.notice))
         .child(
-            table_panel()
-                .child(
-                    table_head()
-                        .child(col().child(th(t("mailagg_ui.subject"))))
-                        .child(col().child(th(t("mailagg_ui.to"))))
-                        .child(
-                            view()
-                                .min_w(px(0.0))
-                                .max_w(px(180.0))
-                                .child(th(nsh_core::t!("mail.actions"))),
+            table_panel().child(
+                table()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .accessibility_label(t("platform2_ui.mail_draft"))
+                    .child(
+                        table_header().child(
+                            head_row()
+                                .child(
+                                    table_head()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(th(t("mailagg_ui.subject"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(th(t("mailagg_ui.to"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .min_w(px(0.0))
+                                        .max_w(px(180.0))
+                                        .child(th(nsh_core::t!("mail.actions"))),
+                                ),
                         ),
-                )
-                .child(dynamic(move || {
-                    if state.loading.get() {
-                        return loading_state(t("mailagg_ui.loading"));
-                    }
-                    let items = state.drafts.get();
-                    if items.is_empty() {
-                        return empty_state(
-                            t("mailagg_ui.drafts_empty"),
-                            Some(nsh_core::t!("platform6_mail_drafts_empty_desc")),
-                            Some(compose_button(state).into_element()),
-                        );
-                    }
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .children(items.into_iter().map(|d| draft_row(state, d)))
-                })),
+                    )
+                    .child(dynamic(move || {
+                        if state.loading.get() {
+                            return loading_state(t("mailagg_ui.loading")).into_element();
+                        }
+                        let items = state.drafts.get();
+                        if items.is_empty() {
+                            return empty_state(
+                                t("mailagg_ui.drafts_empty"),
+                                Some(nsh_core::t!("platform6_mail_drafts_empty_desc")),
+                                Some(compose_button(state).into_element()),
+                            )
+                            .into_element();
+                        }
+                        table_body()
+                            .children(items.into_iter().map(|d| draft_row(state, d)))
+                            .into_element()
+                    })),
+            ),
         )
 }
 
-fn draft_row(state: AggState, d: Draft) -> View {
+fn draft_row(state: AggState, d: Draft) -> nsh_base::TableRowElement {
     let id = d.id;
     let subject = if d.subject.trim().is_empty() {
         nsh_core::t!("platform6_mail_no_subject")
@@ -2066,9 +2203,14 @@ fn draft_row(state: AggState, d: Draft) -> View {
     let to = d.to_addrs.clone();
     let delete_subject = subject.clone();
     let downloads = attachment_downloads(&d.attachments_json);
-    table_row()
+    data_row()
         .child(
-            col()
+            table_cell()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .items_start()
+                .gap(px(4.0))
                 .child(
                     view()
                         .w_full()
@@ -2089,27 +2231,30 @@ fn draft_row(state: AggState, d: Draft) -> View {
                 )
                 .child(downloads),
         )
-        .child(col().child(td_muted(to)))
+        .child(table_cell().flex_1().min_w(px(0.0)).child(td_muted(to)))
         .child(
-            action_group()
-                .min_w(px(0.0))
-                .max_w(px(180.0))
-                .justify_end()
-                .child(button_secondary_state(
-                    t("mailagg_ui.open_draft"),
-                    move || state.busy.get() || !can_compose(),
-                    move || {
-                        let ed = ComposeEditor::new(d.account_id, Some(&d), None);
-                        state.dialog.set(Some(AggDialog::Compose(ed)));
-                    },
-                ))
-                .child(button_danger_outline(
-                    t("mailagg_ui.delete_draft"),
-                    move || state.busy.get() || !can_write(),
-                    move || {
-                        state.open_confirmation(MailAction::DeleteDraft(id, delete_subject.clone()))
-                    },
-                )),
+            table_cell().min_w(px(0.0)).max_w(px(180.0)).child(
+                action_group()
+                    .justify_end()
+                    .child(button_secondary_state(
+                        t("mailagg_ui.open_draft"),
+                        move || state.busy.get() || !can_compose(),
+                        move || {
+                            let ed = ComposeEditor::new(d.account_id, Some(&d), None);
+                            state.dialog.set(Some(AggDialog::Compose(ed)));
+                        },
+                    ))
+                    .child(button_danger_outline(
+                        t("mailagg_ui.delete_draft"),
+                        move || state.busy.get() || !can_write(),
+                        move || {
+                            state.open_confirmation(MailAction::DeleteDraft(
+                                id,
+                                delete_subject.clone(),
+                            ))
+                        },
+                    )),
+            ),
         )
 }
 
@@ -2128,45 +2273,62 @@ fn outbox_body(state: AggState) -> View {
         .child(alerts(state.error, state.notice))
         .child(label(t("mailagg_ui.undo_window")))
         .child(
-            table_panel()
-                .child(
-                    table_head()
-                        .child(col().child(th(t("mailagg_ui.to"))))
-                        .child(col().child(th(t("mailagg_ui.subject"))))
-                        .child(
-                            view()
-                                .min_w(px(0.0))
-                                .max_w(px(120.0))
-                                .child(th(nsh_core::t!("mail.status"))),
-                        )
-                        .child(
-                            view()
-                                .min_w(px(0.0))
-                                .max_w(px(190.0))
-                                .child(th(nsh_core::t!("mail.actions"))),
+            table_panel().child(
+                table()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .accessibility_label(t("mailagg_ui.outbox"))
+                    .child(
+                        table_header().child(
+                            head_row()
+                                .child(
+                                    table_head()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(th(t("mailagg_ui.to"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(th(t("mailagg_ui.subject"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .min_w(px(0.0))
+                                        .max_w(px(120.0))
+                                        .child(th(nsh_core::t!("mail.status"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .min_w(px(0.0))
+                                        .max_w(px(190.0))
+                                        .child(th(nsh_core::t!("mail.actions"))),
+                                ),
                         ),
-                )
-                .child(dynamic(move || {
-                    if state.loading.get() {
-                        return loading_state(t("mailagg_ui.loading"));
-                    }
-                    let items = state.outbox.get();
-                    if items.is_empty() {
-                        return empty_state(
-                            t("mailagg_ui.outbox_empty"),
-                            Some(t("platform3_mailagg_outbox_empty_desc")),
-                            Some(compose_button(state).into_element()),
-                        );
-                    }
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .children(items.into_iter().map(|item| outbox_row(state, item)))
-                })),
+                    )
+                    .child(dynamic(move || {
+                        if state.loading.get() {
+                            return loading_state(t("mailagg_ui.loading")).into_element();
+                        }
+                        let items = state.outbox.get();
+                        if items.is_empty() {
+                            return empty_state(
+                                t("mailagg_ui.outbox_empty"),
+                                Some(t("platform3_mailagg_outbox_empty_desc")),
+                                Some(compose_button(state).into_element()),
+                            )
+                            .into_element();
+                        }
+                        table_body()
+                            .children(items.into_iter().map(|item| outbox_row(state, item)))
+                            .into_element()
+                    })),
+            ),
         )
 }
 
-fn outbox_row(state: AggState, item: OutboxItem) -> View {
+fn outbox_row(state: AggState, item: OutboxItem) -> nsh_base::TableRowElement {
     let id = item.id;
     let is_failed = item.status == "failed";
     let can_cancel = item.can_cancel;
@@ -2188,7 +2350,12 @@ fn outbox_row(state: AggState, item: OutboxItem) -> View {
     let cancel_subject = subject.clone();
     let last_error = item.last_error.clone();
     let downloads = attachment_downloads(&item.attachments_json);
-    let mut subject_cell = col()
+    let mut subject_cell = table_cell()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .items_start()
+        .gap(px(4.0))
         .child(
             text(subject.clone())
                 .max_w_full()
@@ -2201,35 +2368,37 @@ fn outbox_row(state: AggState, item: OutboxItem) -> View {
     if !last_error.is_empty() {
         subject_cell = subject_cell.child(label(last_error));
     }
-    table_row()
-        .child(col().child(td(to)))
+    data_row()
+        .child(table_cell().flex_1().min_w(px(0.0)).child(td(to)))
         .child(subject_cell)
         .child(
-            view()
+            table_cell()
                 .min_w(px(0.0))
                 .max_w(px(120.0))
                 .child(status_badge(status, move || tone)),
         )
         .child(
-            action_group()
-                .min_w(px(0.0))
-                .max_w(px(190.0))
-                .justify_end()
-                .child(button_secondary_state(
-                    working_label(t("mailagg_ui.retry_send"), move || {
-                        state.busy.get() && state.dialog.with(Option::is_none)
-                    }),
-                    move || state.busy.get() || !is_failed || !can_send(),
-                    move || state.retry_outbox(id),
-                ))
-                .child(button_danger_outline(
-                    t("mailagg_ui.cancel_send"),
-                    move || state.busy.get() || !can_cancel || !can_send(),
-                    move || {
-                        state
-                            .open_confirmation(MailAction::CancelOutbox(id, cancel_subject.clone()))
-                    },
-                )),
+            table_cell().min_w(px(0.0)).max_w(px(190.0)).child(
+                action_group()
+                    .justify_end()
+                    .child(button_secondary_state(
+                        working_label(t("mailagg_ui.retry_send"), move || {
+                            state.busy.get() && state.dialog.with(Option::is_none)
+                        }),
+                        move || state.busy.get() || !is_failed || !can_send(),
+                        move || state.retry_outbox(id),
+                    ))
+                    .child(button_danger_outline(
+                        t("mailagg_ui.cancel_send"),
+                        move || state.busy.get() || !can_cancel || !can_send(),
+                        move || {
+                            state.open_confirmation(MailAction::CancelOutbox(
+                                id,
+                                cancel_subject.clone(),
+                            ))
+                        },
+                    )),
+            ),
         )
 }
 
@@ -2270,44 +2439,56 @@ fn accounts_body(state: AggState) -> View {
         ))
         .child(alerts(state.error, state.notice))
         .child(
-            table_panel()
-                .child(
-                    table_head()
-                        .child(col().child(th(t("mailagg_ui.account_name"))))
-                        .child(
-                            view()
-                                .min_w(px(0.0))
-                                .max_w(px(260.0))
-                                .child(th(nsh_core::t!("platform6_mail_sync_status"))),
-                        )
-                        .child(
-                            view()
-                                .min_w(px(0.0))
-                                .max_w(px(300.0))
-                                .child(th(nsh_core::t!("mail.actions"))),
+            table_panel().child(
+                table()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .accessibility_label(t("mailagg_ui.accounts"))
+                    .child(
+                        table_header().child(
+                            head_row()
+                                .child(
+                                    table_head()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(th(t("mailagg_ui.account_name"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .min_w(px(0.0))
+                                        .max_w(px(260.0))
+                                        .child(th(nsh_core::t!("platform6_mail_sync_status"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .min_w(px(0.0))
+                                        .max_w(px(300.0))
+                                        .child(th(nsh_core::t!("mail.actions"))),
+                                ),
                         ),
-                )
-                .child(dynamic(move || {
-                    if state.loading.get() {
-                        return loading_state(t("mailagg_ui.loading"));
-                    }
-                    let items = state.accounts.get();
-                    if items.is_empty() {
-                        return empty_state(
-                            t("mailagg_ui.no_accounts"),
-                            Some(t("mailagg_ui.no_accounts_desc")),
-                            Some(add_account_button(state).into_element()),
-                        );
-                    }
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .children(items.into_iter().map(|acc| account_row(state, acc)))
-                })),
+                    )
+                    .child(dynamic(move || {
+                        if state.loading.get() {
+                            return loading_state(t("mailagg_ui.loading")).into_element();
+                        }
+                        let items = state.accounts.get();
+                        if items.is_empty() {
+                            return empty_state(
+                                t("mailagg_ui.no_accounts"),
+                                Some(t("mailagg_ui.no_accounts_desc")),
+                                Some(add_account_button(state).into_element()),
+                            )
+                            .into_element();
+                        }
+                        table_body()
+                            .children(items.into_iter().map(|acc| account_row(state, acc)))
+                            .into_element()
+                    })),
+            ),
         )
 }
 
-fn account_row(state: AggState, acc: Account) -> View {
+fn account_row(state: AggState, acc: Account) -> nsh_base::TableRowElement {
     let id = acc.id;
     let name = acc.name.clone();
     let email = acc.email.clone();
@@ -2336,9 +2517,14 @@ fn account_row(state: AggState, acc: Account) -> View {
         ));
     }
     let provider_empty = provider.is_empty();
-    table_row()
+    data_row()
         .child(
-            col()
+            table_cell()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .items_start()
+                .gap(px(4.0))
                 .child(
                     text(title.clone())
                         .max_w_full()
@@ -2366,45 +2552,53 @@ fn account_row(state: AggState, acc: Account) -> View {
                     },
                 )),
         )
-        .child(sync_cell.child(view().child(if enabled {
-            status_badge(t("mailagg_ui.enabled"), || Tone::Success)
-        } else {
-            status_badge(t("mailagg_ui.disabled"), || Tone::Danger)
-        })))
         .child(
-            action_group()
+            table_cell()
                 .min_w(px(0.0))
-                .max_w(px(300.0))
-                .justify_end()
-                .child(button_secondary_state(
-                    t("mailagg_ui.edit_account"),
-                    move || state.busy.get() || !can_manage(),
-                    move || {
-                        state.dialog.set(Some(AggDialog::Account(AccountEditor::new(
-                            Some(&edit_acc),
-                            &[],
-                        ))));
-                    },
-                ))
-                .child(button_secondary_state(
-                    working_label(t("mailagg_ui.sync_now"), move || {
-                        state.busy.get() && state.dialog.with(Option::is_none)
-                    }),
-                    move || state.busy.get() || !can_manage(),
-                    move || state.sync(id),
-                ))
-                .child(button_secondary_state(
-                    t("mailagg_ui.test_connection"),
-                    move || state.busy.get() || !can_manage(),
-                    move || state.test_connection(id),
-                ))
-                .child(button_danger_outline(
-                    nsh_core::t!("common.delete"),
-                    move || state.busy.get() || !can_manage(),
-                    move || {
-                        state.open_confirmation(MailAction::DeleteAccount(id, delete_name.clone()))
-                    },
-                )),
+                .max_w(px(260.0))
+                .child(sync_cell.child(view().child(if enabled {
+                    status_badge(t("mailagg_ui.enabled"), || Tone::Success)
+                } else {
+                    status_badge(t("mailagg_ui.disabled"), || Tone::Danger)
+                }))),
+        )
+        .child(
+            table_cell().min_w(px(0.0)).max_w(px(300.0)).child(
+                action_group()
+                    .justify_end()
+                    .child(button_secondary_state(
+                        t("mailagg_ui.edit_account"),
+                        move || state.busy.get() || !can_manage(),
+                        move || {
+                            state.dialog.set(Some(AggDialog::Account(AccountEditor::new(
+                                Some(&edit_acc),
+                                &[],
+                            ))));
+                        },
+                    ))
+                    .child(button_secondary_state(
+                        working_label(t("mailagg_ui.sync_now"), move || {
+                            state.busy.get() && state.dialog.with(Option::is_none)
+                        }),
+                        move || state.busy.get() || !can_manage(),
+                        move || state.sync(id),
+                    ))
+                    .child(button_secondary_state(
+                        t("mailagg_ui.test_connection"),
+                        move || state.busy.get() || !can_manage(),
+                        move || state.test_connection(id),
+                    ))
+                    .child(button_danger_outline(
+                        nsh_core::t!("common.delete"),
+                        move || state.busy.get() || !can_manage(),
+                        move || {
+                            state.open_confirmation(MailAction::DeleteAccount(
+                                id,
+                                delete_name.clone(),
+                            ))
+                        },
+                    )),
+            ),
         )
 }
 
@@ -2615,8 +2809,8 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
         .map(|a| nsh_base::SelectItem::new(a.id.to_string(), format!("{} <{}>", a.name, a.email)))
         .collect();
     let attach_list = dynamic(move || {
-        let items = ed.attachments.get();
-        if items.is_empty() {
+        let count = ed.attachments.with(Vec::len);
+        if count == 0 {
             return view();
         }
         view()
@@ -2624,27 +2818,47 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
             .flex_col()
             .gap(px(4.0))
             .child(label(t("mailagg_ui.attached")))
-            .children(items.into_iter().map(|att| {
-                let token = att.token.clone();
-                let remove_ed = ed;
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(truncated_line(
-                        format!("{} ({})", att.filename, fmt_bytes(att.size.max(0) as u64)),
-                        12.0,
-                        FontWeight::NORMAL,
-                        true,
-                    ))
-                    .child(button_secondary(t("mailagg_ui.remove"), move || {
-                        let mut current = remove_ed.attachments.get_untracked();
-                        current.retain(|a| a.token != token);
-                        remove_ed.attachments.set(current);
-                        remove_ed.schedule_autosave(state);
-                    }))
-            }))
+            .child(
+                nsh_core::element::list(
+                    move || ed.attachments.with(Vec::len),
+                    move |at| {
+                        let att = ed.attachments.with(|items| items.get(at.index()).cloned());
+                        let Some(att) = att else {
+                            return view();
+                        };
+                        let token = att.token.clone();
+                        let remove_ed = ed;
+                        view()
+                            .w_full()
+                            .h(px(30.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(truncated_line(
+                                format!("{} ({})", att.filename, fmt_bytes(att.size.max(0) as u64)),
+                                12.0,
+                                FontWeight::NORMAL,
+                                true,
+                            ))
+                            .child(button_secondary(t("mailagg_ui.remove"), move || {
+                                let mut current = remove_ed.attachments.get_untracked();
+                                current.retain(|a| a.token != token);
+                                remove_ed.attachments.set(current);
+                                remove_ed.schedule_autosave(state);
+                            }))
+                    },
+                )
+                .estimated_item_size(px(30.0))
+                .keys(move || {
+                    ed.attachments
+                        .get()
+                        .into_iter()
+                        .map(|a| a.token.clone())
+                        .collect::<Vec<_>>()
+                })
+                .h(px((count.min(5) as f32) * 30.0))
+                .flex_none(),
+            )
     });
     let body = view()
         .w_full()
@@ -2751,68 +2965,6 @@ fn attachment_downloads(raw: &str) -> View {
                 move || open_url(&url),
             )
         }))
-}
-
-fn confirm_modal(state: AggState, action: MailAction) -> impl IntoElement {
-    let (title, target, scope) = match &action {
-        MailAction::DeleteAccount(_, name) => (
-            t("mailagg_ui.delete_account_title"),
-            nsh_core::t!("mailagg_ui.delete_account_desc", name = name.as_str()),
-            t("platform3_mailagg_delete_account_subtitle"),
-        ),
-        MailAction::DeleteMessage(_, subject) => (
-            t("mailagg_ui.delete_message"),
-            subject.clone(),
-            nsh_core::t!("platform5_mail_message_scope"),
-        ),
-        MailAction::DeleteDraft(_, subject) => (
-            t("mailagg_ui.delete_draft"),
-            subject.clone(),
-            nsh_core::t!("platform5_mail_draft_scope"),
-        ),
-        MailAction::CancelOutbox(_, subject) => (
-            t("mailagg_ui.cancel_send"),
-            subject.clone(),
-            nsh_core::t!("platform5_mail_cancel_scope"),
-        ),
-        MailAction::ResetDemo => (
-            t("mailagg_ui.reset_demo"),
-            String::new(),
-            nsh_core::t!("platform5_mail_demo_scope"),
-        ),
-    };
-    let busy = move || state.busy.get();
-    let close = Rc::new(move || {
-        if !state.busy.get_untracked() {
-            state.error.set(None);
-            state.dialog.set(None);
-        }
-    });
-    let cancel = close.clone();
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(SECTION_GAP))
-        .when(!target.is_empty(), |v| {
-            v.child(truncated_line(target, 13.0, FontWeight::MEDIUM, false))
-        })
-        .child(inline_alert(scope, || Tone::Danger))
-        .child(dynamic(move || state.error.get().map(error_state)));
-    let footer = action_group()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            busy,
-            move || cancel(),
-        ))
-        .child(danger_confirmation(title.clone(), busy, move || {
-            state.confirm(action.clone())
-        }));
-    modal_frame(
-        ModalFrame::new(title, 440.0, close, body)
-            .badge(nsh_core::t!("chrome2_command_danger"), Tone::Danger)
-            .footer(footer),
-    )
 }
 
 fn form_cell(control: impl IntoElement) -> View {

@@ -1,19 +1,20 @@
 //! 面板内部 Webhook：仅允许当前个人会话触发已配置的巡检。
+use nsh_base::{
+    alert_dialog, number_input, switch, table, table_body, table_cell, table_row, theme,
+};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{BOTS, TRIGGERS, check_row, column, duration_label};
-use crate::hub_ui::{
-    copyable_value, danger_confirmation, muted_text, paragraph, pre_text, stamp, working_label,
-};
+use super::{BOTS, TRIGGERS, column, duration_label};
+use crate::hub_ui::{copyable_value, muted_text, paragraph, pre_text, stamp, working_label};
 use crate::ui::{
     Tone, button_danger_outline, button_primary_state, button_secondary_state, field_group,
     inline_alert, status_badge, text_field,
 };
 use crate::ui_layout::{
-    action_group, empty_state, form_cell, form_grid, loading_state, section, table_panel,
-    table_row, toolbar,
+    action_group, empty_state, form_cell, form_grid, loading_state, section, table_panel, td,
+    toolbar,
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -54,12 +55,13 @@ pub(super) struct Panel {
     pub(super) busy: Signal<bool>,
     message: Signal<Option<(String, bool)>>,
     editor: Signal<Option<Hook>>,
-    deleting: Signal<Option<i64>>,
+    confirm: Signal<Option<DialogCloser>>,
+    confirm_seq: Signal<u64>,
 }
 
 impl Panel {
     pub(super) fn new() -> Self {
-        Self {
+        let panel = Self {
             owner: Owner::current(),
             bot_id: signal(0),
             revision: signal(0),
@@ -71,8 +73,12 @@ impl Panel {
             busy: signal(false),
             message: signal(None),
             editor: signal(None),
-            deleting: signal(None),
-        }
+            confirm: signal_with(None, SignalEquals::Never),
+            confirm_seq: signal(0),
+        };
+        // 离开面板时收起原生确认框，之后到达的答复不再生效。
+        panel.owner.run(|| cleanup(move || panel.drop_confirm()));
+        panel
     }
 
     pub(super) fn switch_bot(self, bot_id: i64) {
@@ -86,11 +92,19 @@ impl Panel {
         self.busy.set(false);
         self.message.set(None);
         self.editor.set(None);
-        self.deleting.set(None);
+        self.drop_confirm();
     }
 
     pub(super) fn refresh(self) {
         self.request(self.load());
+    }
+
+    fn drop_confirm(self) {
+        if let Some(closer) = self.confirm.get_untracked() {
+            self.confirm.set(None);
+            self.confirm_seq.set(self.confirm_seq.get_untracked() + 1);
+            closer.close();
+        }
     }
 
     fn base(self) -> String {
@@ -157,7 +171,6 @@ impl Panel {
             }
             self.items
                 .update(|items| items.retain(|item| item.id != id));
-            self.deleting.set(None);
             self.message.set(Some((t!("platform5_hook_deleted"), true)));
             Ok(())
         });
@@ -188,8 +201,7 @@ fn endpoint(id: i64) -> String {
 }
 
 pub(super) fn panel(st: Panel, wide: Memo<bool>) -> View {
-    let locked =
-        move || st.busy.get() || st.editor.with(Option::is_some) || st.deleting.get().is_some();
+    let locked = move || st.busy.get() || st.editor.with(Option::is_some);
     let controls = action_group()
         .child(button_secondary_state(
             t!("common.refresh"),
@@ -242,16 +254,11 @@ pub(super) fn panel(st: Panel, wide: Memo<bool>) -> View {
             || inline_alert(t!("platform6_hook_panel_5"), || Tone::Warning),
         ))
         .child(when(
-            move || {
-                st.loaded.get()
-                    && st.busy.get()
-                    && st.editor.with(Option::is_none)
-                    && st.deleting.with(Option::is_none)
-            },
+            move || st.loaded.get() && st.busy.get() && st.editor.with(Option::is_none),
             || status_badge(t!("infra4_processing"), || Tone::Info),
         ))
         .child(dynamic(move || {
-            if st.editor.with(Option::is_some) || st.deleting.with(Option::is_some) {
+            if st.editor.with(Option::is_some) {
                 return None;
             }
             let (message, ok) = st.message.get()?;
@@ -281,11 +288,20 @@ pub(super) fn panel(st: Panel, wide: Memo<bool>) -> View {
         .child(when(
             move || st.items.with(|items| !items.is_empty()),
             move || {
-                table_panel().child(each(
-                    st.items,
-                    |hook: &Hook| hook.id,
-                    move |hook: ReadSignal<Hook>, _| dynamic(move || row(st, wide, hook.get())),
-                ))
+                table_panel().child(
+                    table()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .accessibility_label(t!("platform6_hook_panel_8"))
+                        .child(table_body().w_full().min_w(px(0.0)).flex_col().child(each(
+                            st.items,
+                            |hook: &Hook| hook.id,
+                            move |hook: ReadSignal<Hook>, _| {
+                                dynamic(move || row(st, wide, hook.get()))
+                            },
+                        ))),
+                )
             },
         ));
     section(
@@ -298,7 +314,7 @@ pub(super) fn panel(st: Panel, wide: Memo<bool>) -> View {
 fn validate_hook_input(
     name: &str,
     task: &str,
-    cooldown: &str,
+    cooldown: Option<f64>,
 ) -> Result<(String, String, i64), String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
@@ -309,10 +325,8 @@ fn validate_hook_input(
         return Err(nsh_core::t!("bot_ui.hook_task_invalid").to_string());
     }
     let seconds = cooldown
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|n| (60..=86400).contains(n))
+        .filter(|n| n.fract() == 0.0 && (60.0..=86400.0).contains(n))
+        .map(|n| n as i64)
         .ok_or_else(|| nsh_core::t!("bot_ui.hook_cooldown_invalid").to_string())?;
     Ok((name.to_string(), task.to_string(), seconds))
 }
@@ -321,7 +335,7 @@ fn editor(st: Panel, hook: Hook) -> View {
     let id = (hook.id != 0).then_some(hook.id);
     let name = signal(hook.name);
     let task = signal(hook.task);
-    let cooldown = signal(hook.cooldown_secs.to_string());
+    let cooldown = signal(Some(hook.cooldown_secs as f64));
     let enabled = signal(hook.enabled);
     let busy = move || st.busy.get();
     let submit = move || {
@@ -331,7 +345,7 @@ fn editor(st: Panel, hook: Hook) -> View {
         let input = validate_hook_input(
             &name.get_untracked(),
             &task.get_untracked(),
-            &cooldown.get_untracked(),
+            cooldown.get_untracked(),
         );
         let (name, task, seconds) = match input {
             Ok(value) => value,
@@ -359,7 +373,23 @@ fn editor(st: Panel, hook: Hook) -> View {
                 )))
                 .child(form_cell(field_group(
                     t!("platform6_hook_editor_4"),
-                    text_field("1800".into(), cooldown, move |s| cooldown.set(s)),
+                    number_input()
+                        .w_full()
+                        .h(px(32.0))
+                        .app_class(
+                            "flex-row items-center rounded-md border border-input bg-background disabled:opacity-50",
+                        )
+                        .input_class("flex-1 text-center text-foreground text-sm")
+                        .input_style(|s| s.h(px(30.0)))
+                        .accessibility_label(t!("platform6_hook_editor_4"))
+                        .step(60.0)
+                        .decrement_button(td("−"))
+                        .increment_button(td("+"))
+                        .decrement_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+                        .increment_button_style(|s| s.size(px(30.0)).items_center().justify_center())
+                        .disabled(busy)
+                        .value(move || cooldown.get())
+                        .on_change(move |value: &Option<f64>| cooldown.set(*value)),
                     Some(t!("platform6_hook_editor_5")),
                 ))),
         )
@@ -370,12 +400,25 @@ fn editor(st: Panel, hook: Hook) -> View {
                 .h(px(68.0)),
             Some(t!("platform6_hook_editor_8")),
         ))
-        .child(check_row(
-            t!("platform6_hook_editor_9"),
-            move || enabled.get(),
-            busy,
-            move |on| enabled.set(on),
-        ))
+        .child(
+            switch()
+                .checked(move || enabled.get())
+                .disabled(busy)
+                .accessibility_label(t!("platform6_hook_editor_9"))
+                .track_class("w-10 h-6 rounded-full bg-input checked:bg-primary transition-colors")
+                .thumb_class(
+                    "w-5 h-5 rounded-full bg-background checked:translate-x-4 transition-transform",
+                )
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .on_change(move |on: &bool| enabled.set(*on))
+                .child(
+                    text(t!("platform6_hook_editor_9"))
+                        .text_size(px(12.0))
+                        .text_color(move || theme().foreground),
+                ),
+        )
         .child(
             action_group()
                 .child(button_primary_state(
@@ -401,7 +444,7 @@ fn editor(st: Panel, hook: Hook) -> View {
         )
 }
 
-fn row(st: Panel, wide: Memo<bool>, hook: Hook) -> View {
+fn row(st: Panel, wide: Memo<bool>, hook: Hook) -> impl IntoElement {
     let id = hook.id;
     let enabled = hook.enabled;
     let last = match (hook.last_fired_at, hook.last_run_id) {
@@ -433,63 +476,83 @@ fn row(st: Panel, wide: Memo<bool>, hook: Hook) -> View {
         info = info.child(muted_text(t!("platform6_hook_row_4", task = hook.task)));
     }
     let busy = move || st.busy.get();
-    let locked = move || busy() || st.editor.with(Option::is_some) || st.deleting.get().is_some();
+    let locked = move || busy() || st.editor.with(Option::is_some);
     let mut actions = action_group().max_w_full().child(button_secondary_state(
         t!("platform6_hook_row_5"),
         move || locked() || !enabled || !st.can_run.get() || !st.bot_enabled.get(),
         move || st.run(id),
     ));
     if st.can_manage.get() {
-        if st.deleting.get() == Some(id) {
-            info = info
-                .child(inline_alert(
-                    t!("platform5_hook_delete_scope", name = hook.name.as_str()),
-                    || Tone::Danger,
-                ))
-                .child(dynamic(move || {
-                    st.message.get().and_then(|(message, ok)| {
-                        (!ok).then(|| inline_alert(message, || Tone::Danger))
-                    })
-                }));
-            actions = actions
-                .child(button_secondary_state(
-                    t!("common.cancel"),
-                    busy,
-                    move || {
-                        st.deleting.set(None);
-                        st.message.set(None);
-                    },
-                ))
-                .child(danger_confirmation(
-                    t!("intercept.delete_confirm"),
-                    busy,
-                    move || st.remove(id),
-                ));
-        } else {
-            actions = actions
-                .child(button_secondary_state(
-                    t!("platform6_hook_row_6"),
-                    locked,
-                    move || {
-                        st.message.set(None);
-                        st.editor.set(Some(hook.clone()));
-                    },
-                ))
-                .child(button_danger_outline(
-                    t!("common.delete"),
-                    locked,
-                    move || {
-                        st.message.set(None);
-                        st.deleting.set(Some(id));
-                    },
-                ));
-        }
+        let delete_hook = hook.clone();
+        actions = actions
+            .child(button_secondary_state(
+                t!("platform6_hook_row_6"),
+                locked,
+                move || {
+                    st.message.set(None);
+                    st.editor.set(Some(hook.clone()));
+                },
+            ))
+            .child(button_danger_outline(
+                t!("common.delete"),
+                locked,
+                move || {
+                    st.message.set(None);
+                    confirm_delete(st, delete_hook.clone());
+                },
+            ));
     }
-    if wide.get() {
-        table_row().child(toolbar(info, actions))
+    let mut row = table_row();
+    row = if wide.get() {
+        row.child(
+            table_cell()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(toolbar(info, actions)),
+        )
     } else {
-        table_row().child(column().gap(px(6.0)).child(info).child(actions))
+        row.child(
+            table_cell()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(column().gap(px(6.0)).child(info).child(actions)),
+        )
+    };
+    row
+}
+
+/// 删除 Webhook：原生确认框承接，只有明确选择删除才发请求。
+fn confirm_delete(st: Panel, hook: Hook) {
+    if st.busy.get_untracked() {
+        return;
     }
+    st.drop_confirm();
+    let revision = st.revision.get_untracked();
+    let id = hook.id;
+    let shown = alert_dialog()
+        .description(t!("platform5_hook_delete_scope", name = hook.name))
+        .cancel("cancel", t!("common.cancel"))
+        .destructive("delete", t!("intercept.delete_confirm"))
+        .close_on_escape(true)
+        .show();
+    let Some(closer) = shown.closer() else {
+        return;
+    };
+    let seq = st.confirm_seq.get_untracked() + 1;
+    st.confirm_seq.set(seq);
+    st.confirm.set(Some(closer));
+    crate::spawn_root(st.owner, async move {
+        let reply = shown.await;
+        if st.confirm_seq.get_untracked() != seq {
+            return;
+        }
+        st.confirm.set(None);
+        if revision == st.revision.get_untracked()
+            && reply.is_ok_and(|answer| answer.action.as_deref() == Some("delete"))
+        {
+            st.remove(id);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -500,22 +563,22 @@ mod tests {
     fn hook_form_validates_name_task_and_cooldown_against_backend_limits() {
         crate::with_page_owner(|| {
             assert_eq!(
-                validate_hook_input(" 部署后巡检 ", " 总结健康状态 ", " 1800 "),
+                validate_hook_input(" 部署后巡检 ", " 总结健康状态 ", Some(1800.0)),
                 Ok(("部署后巡检".into(), "总结健康状态".into(), 1800))
             );
             assert_eq!(
-                validate_hook_input("ok", "", "60"),
+                validate_hook_input("ok", "", Some(60.0)),
                 Ok(("ok".into(), String::new(), 60))
             );
             assert_eq!(
-                validate_hook_input("ok", "", "86400"),
+                validate_hook_input("ok", "", Some(86_400.0)),
                 Ok(("ok".into(), String::new(), 86400))
             );
-            assert!(validate_hook_input("", "", "60").is_err());
-            assert!(validate_hook_input(&"a".repeat(65), "", "60").is_err());
-            assert!(validate_hook_input("a\0b", "", "60").is_err());
-            assert!(validate_hook_input("ok", &"x".repeat(501), "60").is_err());
-            for bad in ["", "59", "86401", "-1", "1800.5", "1e3"] {
+            assert!(validate_hook_input("", "", Some(60.0)).is_err());
+            assert!(validate_hook_input(&"a".repeat(65), "", Some(60.0)).is_err());
+            assert!(validate_hook_input("a\0b", "", Some(60.0)).is_err());
+            assert!(validate_hook_input("ok", &"x".repeat(501), Some(60.0)).is_err());
+            for bad in [None, Some(59.0), Some(86_401.0), Some(-1.0), Some(1800.5)] {
                 assert!(validate_hook_input("ok", "", bad).is_err(), "{bad:?}");
             }
         });

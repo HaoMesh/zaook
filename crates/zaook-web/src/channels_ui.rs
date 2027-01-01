@@ -1,7 +1,7 @@
 //! Personal channels; only the final approval button can send a notification.
 use std::rc::Rc;
 
-use nsh_base::{SelectItem, theme};
+use nsh_base::{SelectItem, alert_dialog, table, table_body, table_cell, table_row, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::json;
@@ -20,7 +20,7 @@ use crate::{
     },
     ui_layout::{
         PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, loading_state, page_shell,
-        table_panel, table_row, td_muted, text_tooltip, toolbar,
+        table_panel, td_muted, text_tooltip, toolbar,
     },
 };
 
@@ -106,7 +106,6 @@ struct Tool {
 #[derive(Clone, PartialEq)]
 enum Dialog {
     Edit(Option<i64>),
-    Delete(i64),
     Choose(i64, Rc<Events>),
     Approve(i64, Rc<Preview>),
     Github(i64, Rc<Summary>),
@@ -121,6 +120,8 @@ struct State {
     busy: Signal<bool>,
     error: Signal<String>,
     notice: Signal<String>,
+    confirm: Signal<Option<DialogCloser>>,
+    confirm_seq: Signal<u64>,
 }
 
 impl State {
@@ -136,9 +137,19 @@ impl State {
 
     fn open(self, dialog: Option<Dialog>) {
         if !self.busy.get_untracked() {
+            self.drop_confirm();
             self.error.set(String::new());
             self.notice.set(String::new());
             self.dialog.set(dialog);
+        }
+    }
+
+    /// 收起原生确认框；之后到达的答复因序号不符而失效。
+    fn drop_confirm(self) {
+        if let Some(closer) = self.confirm.get_untracked() {
+            self.confirm.set(None);
+            self.confirm_seq.set(self.confirm_seq.get_untracked() + 1);
+            closer.close();
         }
     }
 
@@ -146,6 +157,7 @@ impl State {
         if !self.start() {
             return;
         }
+        self.drop_confirm();
         crate::spawn_root(self.owner, async move {
             match api_get_authed::<Data>(API).await {
                 Ok(data) => self.data.set(Some(Rc::new(data))),
@@ -289,7 +301,11 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         busy: signal(false),
         error: signal(String::new()),
         notice: signal(String::new()),
+        confirm: signal_with(None, SignalEquals::Never),
+        confirm_seq: signal(0),
     };
+    // 离开页面时收起原生确认框，之后到达的答复不再生效。
+    state.owner.run(|| cleanup(move || state.drop_confirm()));
     state.refresh();
     let actions = action_group()
         .child(
@@ -332,27 +348,37 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         .child(dynamic(move || {
             let data = state.data.get()?;
             let wide = wide.get();
-            let panel = if data.items.is_empty() {
-                let action = data.can_manage.then(|| {
-                    button_primary_state(
-                        t!("platform6_channels_page_2"),
-                        move || state.busy.get(),
-                        move || state.open(Some(Dialog::Edit(None))),
+            let panel =
+                if data.items.is_empty() {
+                    let action = data.can_manage.then(|| {
+                        button_primary_state(
+                            t!("platform6_channels_page_2"),
+                            move || state.busy.get(),
+                            move || state.open(Some(Dialog::Edit(None))),
+                        )
+                        .into_element()
+                    });
+                    table_panel().child(empty_state(
+                        t!("platform6_channels_page_5"),
+                        Some(if data.can_manage {
+                            t!("platform6_channels_page_6")
+                        } else {
+                            t!("platform6_channels_page_7")
+                        }),
+                        action,
+                    ))
+                } else {
+                    table_panel().child(
+                        table()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .accessibility_label(t!("platform6_channels_summary_badges"))
+                            .child(table_body().w_full().min_w(px(0.0)).flex_col().children(
+                                data.items.iter().map(|item| row(state, &data, item, wide)),
+                            )),
                     )
-                    .into_element()
-                });
-                table_panel().child(empty_state(
-                    t!("platform6_channels_page_5"),
-                    Some(if data.can_manage {
-                        t!("platform6_channels_page_6")
-                    } else {
-                        t!("platform6_channels_page_7")
-                    }),
-                    action,
-                ))
-            } else {
-                table_panel().children(data.items.iter().map(|item| row(state, &data, item, wide)))
-            };
+                };
             Some(panel.into_element())
         }));
     view()
@@ -368,40 +394,6 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
             let find = |id| data.items.iter().find(|c| c.id == id);
             Some(match dialog {
                 Dialog::Edit(id) => editor(state, id.and_then(find)),
-                Dialog::Delete(id) => {
-                    let channel = find(id)?;
-                    let provider = provider_label(&channel.kind);
-                    let tone = provider_tone(&channel.kind);
-                    frame(
-                        state,
-                        t!("platform6_channels_page_8"),
-                        Some(t!("platform6_channels_page_9")),
-                        Some((t!("dlginfra_badge_delete"), Tone::Danger)),
-                        stack()
-                            .child(
-                                view()
-                                    .w_full()
-                                    .min_w(px(0.0))
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(paragraph(channel.label()))
-                                    .child(status_badge(provider, move || tone)),
-                            )
-                            .child(inline_alert(t!("platform6_channels_page_10"), || {
-                                Tone::Danger
-                            })),
-                        Some(
-                            danger_confirmation(
-                                t!("intercept.delete_confirm"),
-                                move || state.busy.get(),
-                                move || state.remove(id),
-                            )
-                            .into_element(),
-                        ),
-                    )
-                }
                 Dialog::Choose(id, events) => choose(state, find(id)?, &events),
                 Dialog::Approve(id, preview) => approve(state, id, preview),
                 Dialog::Github(id, summary) => frame(
@@ -424,7 +416,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         }))
 }
 
-fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
+fn row(state: State, data: &Data, item: &Channel, wide: bool) -> impl IntoElement {
     let can_manage = data.can_manage;
     let id = item.id;
     let busy = move || state.busy.get();
@@ -520,6 +512,7 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
         _ => action_group().child(status_badge(fallback_label, move || fallback_tone)),
     };
     if data.can_manage {
+        let delete_label = item.label();
         actions = actions
             .child(button_secondary_state(
                 t!("platform6_channels_row_7"),
@@ -529,14 +522,62 @@ fn row(state: State, data: &Data, item: &Channel, wide: bool) -> View {
             .child(button_danger_outline(
                 t!("common.delete"),
                 busy,
-                move || state.open(Some(Dialog::Delete(id))),
+                move || confirm_delete(state, id, delete_label.clone()),
             ));
     }
-    if wide {
-        table_row().child(identity).child(actions)
+    let mut row = table_row();
+    row = if wide {
+        row.child(table_cell().flex_1().min_w(px(0.0)).child(identity))
+            .child(table_cell().flex_none().child(actions))
     } else {
-        table_row().child(stack().child(identity).child(actions))
+        row.child(
+            table_cell()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(stack().child(identity).child(actions)),
+        )
+    };
+    row
+}
+
+/// 删除渠道：原生确认框承接，只有明确选择删除才发请求。
+fn confirm_delete(state: State, id: i64, label: String) {
+    if state.busy.get_untracked() {
+        return;
     }
+    state.error.set(String::new());
+    state.notice.set(String::new());
+    state.drop_confirm();
+    let seq = state.confirm_seq.get_untracked() + 1;
+    let shown = alert_dialog()
+        .title(t!("platform6_channels_page_8"))
+        .description(
+            [
+                label,
+                t!("platform6_channels_page_9").to_string(),
+                t!("platform6_channels_page_10").to_string(),
+            ]
+            .join(" · "),
+        )
+        .cancel("cancel", t!("common.cancel"))
+        .destructive("delete", t!("intercept.delete_confirm"))
+        .close_on_escape(true)
+        .show();
+    let Some(closer) = shown.closer() else {
+        return;
+    };
+    state.confirm_seq.set(seq);
+    state.confirm.set(Some(closer));
+    crate::spawn_root(state.owner, async move {
+        let reply = shown.await;
+        if state.confirm_seq.get_untracked() != seq {
+            return;
+        }
+        state.confirm.set(None);
+        if reply.is_ok_and(|answer| answer.action.as_deref() == Some("delete")) {
+            state.remove(id);
+        }
+    });
 }
 
 fn frame(
@@ -862,34 +903,46 @@ fn github(channel: &Channel, summary: &Summary) -> View {
             None,
         ));
     }
-    body.child(table_panel().children(summary.repos.iter().map(|repo| {
-        let access_label = if repo.private {
-            t!("platform6_channels_github_5")
-        } else {
-            t!("platform6_channels_github_6")
-        };
-        let archived = repo.archived;
-        let mut badges = action_group().child(status_badge(access_label, || Tone::Info));
-        if archived {
-            badges = badges.child(status_badge(t!("platform6_channels_github_7"), || {
-                Tone::Muted
-            }));
-        }
-        table_row().child(
-            view()
+    body.child(
+        table_panel().child(
+            table()
                 .w_full()
                 .min_w(px(0.0))
                 .flex_col()
-                .gap(px(4.0))
-                .child(paragraph(repo.full_name.clone()))
-                .child(badges)
-                .child(muted_text(t!(
-                    "platform6_channels_github_8",
-                    stargazers_count = repo.stargazers_count,
-                    forks_count = repo.forks_count
-                ))),
-        )
-    })))
+                .accessibility_label(t!("platform6_channels_page_11"))
+                .child(table_body().w_full().min_w(px(0.0)).flex_col().children(
+                    summary.repos.iter().map(|repo| {
+                        let access_label = if repo.private {
+                            t!("platform6_channels_github_5")
+                        } else {
+                            t!("platform6_channels_github_6")
+                        };
+                        let archived = repo.archived;
+                        let mut badges =
+                            action_group().child(status_badge(access_label, || Tone::Info));
+                        if archived {
+                            badges = badges
+                                .child(status_badge(t!("platform6_channels_github_7"), || {
+                                    Tone::Muted
+                                }));
+                        }
+                        let details = view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(paragraph(repo.full_name.clone()))
+                            .child(badges)
+                            .child(muted_text(t!(
+                                "platform6_channels_github_8",
+                                stargazers_count = repo.stargazers_count,
+                                forks_count = repo.forks_count
+                            )));
+                        table_row().child(table_cell().flex_1().min_w(px(0.0)).child(details))
+                    }),
+                )),
+        ),
+    )
 }
 
 fn tools(channel: &Channel, catalog: &Catalog) -> View {
@@ -914,22 +967,33 @@ fn tools(channel: &Channel, catalog: &Catalog) -> View {
             None,
         ));
     }
-    body.child(table_panel().children(catalog.tools.iter().map(|tool| {
-        let mut info = stack().child(paragraph(tool.name.clone())).child(paragraph(
-            if tool.description.is_empty() {
-                t!("rbac.roles_no_desc")
-            } else {
-                tool.description.clone()
-            },
-        ));
-        if !tool.parameters.is_empty() {
-            info = info.child(muted_text(t!(
-                "platform6_channels_tools_7",
-                values = tool.parameters.join("、")
-            )));
-        }
-        table_row().child(info)
-    })))
+    body.child(
+        table_panel().child(
+            table()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .accessibility_label(t!("platform6_channels_page_13"))
+                .child(table_body().w_full().min_w(px(0.0)).flex_col().children(
+                    catalog.tools.iter().map(|tool| {
+                        let mut info = stack().child(paragraph(tool.name.clone())).child(
+                            paragraph(if tool.description.is_empty() {
+                                t!("rbac.roles_no_desc")
+                            } else {
+                                tool.description.clone()
+                            }),
+                        );
+                        if !tool.parameters.is_empty() {
+                            info = info.child(muted_text(t!(
+                                "platform6_channels_tools_7",
+                                values = tool.parameters.join("、")
+                            )));
+                        }
+                        table_row().child(table_cell().flex_1().min_w(px(0.0)).child(info))
+                    }),
+                )),
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -941,7 +1005,7 @@ mod tests {
         geometry::{Points, Size},
     };
 
-    fn github_row(can_manage: bool) -> View {
+    fn github_row(can_manage: bool) -> impl IntoElement {
         let state = State {
             owner: Owner::current(),
             data: signal(None),
@@ -949,6 +1013,8 @@ mod tests {
             busy: signal(false),
             error: signal(String::new()),
             notice: signal(String::new()),
+            confirm: signal_with(None, SignalEquals::Never),
+            confirm_seq: signal(0),
         };
         let data = Data {
             items: Vec::new(),
@@ -961,7 +1027,7 @@ mod tests {
             name: "ci".into(),
             updated_at: 0,
         };
-        row(state, &data, &item, true)
+        row(state, &data, &item, true).into_element()
     }
 
     #[component]

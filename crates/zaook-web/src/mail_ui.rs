@@ -4,23 +4,22 @@
 
 use std::rc::Rc;
 
-use nsh_base::theme;
+use nsh_base::{alert_dialog, table, table_body, table_cell, table_head, table_header, theme};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::hub_ui::{copyable_value, danger_confirmation};
+use crate::hub_ui::copyable_value;
 use crate::icons::Icon;
 use crate::ui::{
-    ModalFrame, Tone, button_primary_state, button_secondary_state, field_group, filter_chip,
-    icon_button, icon_button_danger, inline_alert, modal_frame, password_field, status_badge,
-    text_field,
+    ModalFrame, Tone, button_primary_state, button_secondary_state, field_group, icon_button,
+    icon_button_danger, inline_alert, modal_frame, password_field, status_badge, text_field,
 };
 use crate::ui_layout::{
-    SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
-    loading_state, page_shell, table_head, table_panel, table_row, td, td_muted, text_tooltip, th,
-    toolbar,
+    SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid, loading_state,
+    page_shell, table_panel, td, td_muted, text_tooltip, th, toolbar,
 };
+use crate::website_ui::feedback::{chip_group, data_row, head_row, pick_chip, toggle_chip};
 
 mod aggregator;
 mod attachment_picker;
@@ -252,7 +251,6 @@ enum DeleteTarget {
 enum Dialog {
     Domain(DomainEditor),
     Mailbox(MailboxEditor),
-    Confirm(DeleteTarget),
 }
 
 #[derive(Clone, Copy)]
@@ -265,6 +263,8 @@ struct MailState {
     error: Message,
     notice: Message,
     dialog: Signal<Option<Dialog>>,
+    confirm: Signal<Option<DialogCloser>>,
+    confirm_seq: Signal<u64>,
 }
 
 impl MailState {
@@ -278,6 +278,16 @@ impl MailState {
             error: signal(None),
             notice: signal(None),
             dialog: signal(None),
+            confirm: signal_with(None, SignalEquals::Never),
+            confirm_seq: signal(0),
+        }
+    }
+
+    fn drop_confirm(self) {
+        if let Some(closer) = self.confirm.get_untracked() {
+            self.confirm.set(None);
+            self.confirm_seq.set(self.confirm_seq.get_untracked() + 1);
+            closer.close();
         }
     }
 
@@ -414,6 +424,55 @@ impl MailState {
     }
 }
 
+/// 删除域名 / 邮箱的原生确认弹窗：只有明确选择删除才发请求。
+fn delete_confirmation(state: MailState, target: DeleteTarget) {
+    if state.busy.get_untracked() || read_only() {
+        return;
+    }
+    state.drop_confirm();
+    let (title, desc, kind_label) = match &target {
+        DeleteTarget::Domain(_, name) => (
+            nsh_core::t!("mail.delete_domain_title"),
+            nsh_core::t!("mail.delete_domain_desc", name = name.clone()),
+            nsh_core::t!("mail.domain"),
+        ),
+        DeleteTarget::Mailbox(_, name) => (
+            nsh_core::t!("mail.delete_mailbox_title"),
+            nsh_core::t!("mail.delete_mailbox_desc", name = name.clone()),
+            nsh_core::t!("mail.mailboxes_title"),
+        ),
+    };
+    let details = format!(
+        "{kind_label}\n{desc}\n{}",
+        nsh_core::t!("platform3_mail_delete_warning")
+    );
+    state.error.set(None);
+    state.notice.set(None);
+    let shown = alert_dialog()
+        .title(title)
+        .description(details)
+        .cancel("cancel", nsh_core::t!("common.cancel"))
+        .destructive("delete", nsh_core::t!("common.delete"))
+        .close_on_escape(true)
+        .show();
+    let Some(closer) = shown.closer() else {
+        return;
+    };
+    let seq = state.confirm_seq.get_untracked() + 1;
+    state.confirm_seq.set(seq);
+    state.confirm.set(Some(closer));
+    spawn(async move {
+        let reply = shown.await;
+        if state.confirm_seq.get_untracked() != seq {
+            return;
+        }
+        state.confirm.set(None);
+        if reply.is_ok_and(|answer| answer.action.as_deref() == Some("delete")) {
+            state.confirm_delete(target);
+        }
+    });
+}
+
 fn page_view(state: MailState) -> View {
     view()
         .flex_1()
@@ -427,7 +486,6 @@ fn page_view(state: MailState) -> View {
             state.dialog.get().map(|dialog| match dialog {
                 Dialog::Domain(ed) => domain_modal(state, ed).into_element(),
                 Dialog::Mailbox(ed) => mailbox_modal(state, ed).into_element(),
-                Dialog::Confirm(target) => delete_modal(state, target).into_element(),
             })
         }))
 }
@@ -457,14 +515,6 @@ fn component_badge(name: String, info: ComponentStatus) -> View {
             Tone::Danger
         })
     }
-}
-
-fn col() -> View {
-    view().flex_1().min_w(px(0.0)).flex_col()
-}
-
-fn actions() -> View {
-    action_group().w(px(110.0)).flex_none().justify_end()
 }
 
 fn section_label(label: String) -> View {
@@ -514,124 +564,169 @@ fn body_view(state: MailState) -> View {
                 || Tone::Info,
             ))
     });
-    let domains_table = table_panel()
-        .child(when(
-            move || wide.get(),
-            || {
-                table_head()
-                    .child(col().child(th(nsh_core::t!("mail.domain"))))
-                    .child(
-                        view()
-                            .w(px(84.0))
-                            .flex_none()
-                            .child(th(nsh_core::t!("mail.status"))),
-                    )
-                    .child(
-                        view()
-                            .w(px(84.0))
-                            .flex_none()
-                            .child(th(nsh_core::t!("mail.mailboxes_count"))),
-                    )
-                    .child(actions().child(th(nsh_core::t!("mail.actions"))))
-            },
-        ))
-        .child(dynamic(move || {
-            if state.loading.get() {
-                return loading_state(nsh_core::t!("mail.loading"));
-            }
-            state.domains.with(|items| {
-                if items.is_empty() {
-                    if state.error.get().is_some() {
-                        return view();
-                    }
-                    let action = (!read_only()).then(|| {
-                        button_secondary_state(
-                            nsh_core::t!("mail.create_domain"),
-                            move || state.loading.get() || state.busy.get() || read_only(),
-                            move || state.edit_domain(None),
+    let domains_table =
+        table_panel().child(
+            table()
+                .w_full()
+                .min_w(px(0.0))
+                .accessibility_label(nsh_core::t!("mail.domains_title"))
+                .child(when(
+                    move || wide.get(),
+                    || {
+                        table_header().child(
+                            head_row()
+                                .child(
+                                    table_head()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(th(nsh_core::t!("mail.domain"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .w(px(84.0))
+                                        .flex_none()
+                                        .child(th(nsh_core::t!("mail.status"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .w(px(84.0))
+                                        .flex_none()
+                                        .child(th(nsh_core::t!("mail.mailboxes_count"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .w(px(110.0))
+                                        .flex_none()
+                                        .justify_end()
+                                        .child(th(nsh_core::t!("mail.actions"))),
+                                ),
                         )
-                        .into_element()
-                    });
-                    return empty_state(
-                        nsh_core::t!("mail.empty_domains"),
-                        Some(nsh_core::t!("mail.empty_domains_desc")),
-                        action,
-                    );
-                }
-                let counts: Vec<i64> = items
-                    .iter()
-                    .map(|domain| {
-                        state.mailboxes.with(|boxes| {
-                            boxes.iter().filter(|m| m.domain_id == domain.id).count() as i64
-                        })
+                    },
+                ))
+                .child(dynamic(move || {
+                    if state.loading.get() {
+                        return loading_state(nsh_core::t!("mail.loading")).into_element();
+                    }
+                    state.domains.with(|items| {
+                        if items.is_empty() {
+                            if state.error.get().is_some() {
+                                return view().into_element();
+                            }
+                            let action = (!read_only()).then(|| {
+                                button_secondary_state(
+                                    nsh_core::t!("mail.create_domain"),
+                                    move || state.loading.get() || state.busy.get() || read_only(),
+                                    move || state.edit_domain(None),
+                                )
+                                .into_element()
+                            });
+                            return empty_state(
+                                nsh_core::t!("mail.empty_domains"),
+                                Some(nsh_core::t!("mail.empty_domains_desc")),
+                                action,
+                            )
+                            .into_element();
+                        }
+                        let counts: Vec<i64> = items
+                            .iter()
+                            .map(|domain| {
+                                state.mailboxes.with(|boxes| {
+                                    boxes.iter().filter(|m| m.domain_id == domain.id).count() as i64
+                                })
+                            })
+                            .collect();
+                        table_body()
+                            .children(items.iter().zip(counts).map(|(domain, count)| {
+                                domain_row(state, domain, count, wide.get())
+                            }))
+                            .into_element()
                     })
-                    .collect();
-                view().w_full().flex_col().children(
-                    items
-                        .iter()
-                        .zip(counts)
-                        .map(|(domain, count)| domain_row(state, domain, count, wide.get())),
-                )
-            })
-        }));
+                })),
+        );
 
-    let mailboxes_table = table_panel()
-        .child(when(
-            move || wide.get(),
-            || {
-                table_head()
-                    .child(col().child(th(nsh_core::t!("mail.address"))))
-                    .child(col().child(th(nsh_core::t!("mail.domain"))))
-                    .child(
-                        view()
-                            .w(px(110.0))
-                            .flex_none()
-                            .child(th(nsh_core::t!("mail.quota"))),
+    let mailboxes_table = table_panel().child(
+        table()
+            .w_full()
+            .min_w(px(0.0))
+            .accessibility_label(nsh_core::t!("mail.mailboxes_title"))
+            .child(when(
+                move || wide.get(),
+                || {
+                    table_header().child(
+                        head_row()
+                            .child(
+                                table_head()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(th(nsh_core::t!("mail.address"))),
+                            )
+                            .child(
+                                table_head()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(th(nsh_core::t!("mail.domain"))),
+                            )
+                            .child(
+                                table_head()
+                                    .w(px(110.0))
+                                    .flex_none()
+                                    .child(th(nsh_core::t!("mail.quota"))),
+                            )
+                            .child(
+                                table_head()
+                                    .w(px(84.0))
+                                    .flex_none()
+                                    .child(th(nsh_core::t!("mail.status"))),
+                            )
+                            .child(
+                                table_head()
+                                    .w(px(110.0))
+                                    .flex_none()
+                                    .justify_end()
+                                    .child(th(nsh_core::t!("mail.actions"))),
+                            ),
                     )
-                    .child(
-                        view()
-                            .w(px(84.0))
-                            .flex_none()
-                            .child(th(nsh_core::t!("mail.status"))),
-                    )
-                    .child(actions().child(th(nsh_core::t!("mail.actions"))))
-            },
-        ))
-        .child(dynamic(move || {
-            if state.loading.get() {
-                return loading_state(nsh_core::t!("mail.loading"));
-            }
-            state.mailboxes.with(|items| {
-                if items.is_empty() {
-                    if state.error.get().is_some() {
-                        return view();
+                },
+            ))
+            .child(dynamic(move || {
+                if state.loading.get() {
+                    return loading_state(nsh_core::t!("mail.loading")).into_element();
+                }
+                state.mailboxes.with(|items| {
+                    if items.is_empty() {
+                        if state.error.get().is_some() {
+                            return view().into_element();
+                        }
+                        let action = (!read_only()).then(|| {
+                            button_secondary_state(
+                                nsh_core::t!("mail.create_mailbox"),
+                                move || {
+                                    state.loading.get()
+                                        || state.busy.get()
+                                        || read_only()
+                                        || state.domains.with(Vec::is_empty)
+                                },
+                                move || state.edit_mailbox(None),
+                            )
+                            .into_element()
+                        });
+                        return empty_state(
+                            nsh_core::t!("mail.empty_mailboxes"),
+                            Some(nsh_core::t!("mail.empty_mailboxes_desc")),
+                            action,
+                        )
+                        .into_element();
                     }
-                    let action = (!read_only()).then(|| {
-                        button_secondary_state(
-                            nsh_core::t!("mail.create_mailbox"),
-                            move || {
-                                state.loading.get()
-                                    || state.busy.get()
-                                    || read_only()
-                                    || state.domains.with(Vec::is_empty)
-                            },
-                            move || state.edit_mailbox(None),
+                    table_body()
+                        .children(
+                            items
+                                .iter()
+                                .map(|item| mailbox_row(state, item, wide.get())),
                         )
                         .into_element()
-                    });
-                    return empty_state(
-                        nsh_core::t!("mail.empty_mailboxes"),
-                        Some(nsh_core::t!("mail.empty_mailboxes_desc")),
-                        action,
-                    );
-                }
-                view().w_full().flex_col().children(
-                    items
-                        .iter()
-                        .map(|item| mailbox_row(state, item, wide.get())),
-                )
-            })
-        }));
+                })
+            })),
+    );
 
     view()
         .w_full()
@@ -707,7 +802,12 @@ fn enabled_badge(enabled: bool) -> impl IntoElement {
     }
 }
 
-fn domain_row(state: MailState, item: &MailDomain, count: i64, wide: bool) -> View {
+fn domain_row(
+    state: MailState,
+    item: &MailDomain,
+    count: i64,
+    wide: bool,
+) -> nsh_base::TableRowElement {
     let id = item.id;
     let name = item.domain.clone();
     let data = Rc::new(item.clone());
@@ -731,12 +831,7 @@ fn domain_row(state: MailState, item: &MailDomain, count: i64, wide: bool) -> Vi
                 nsh_core::t!("mail.delete"),
                 disabled,
                 move || {
-                    state.notice.set(None);
-                    state.error.set(None);
-                    state.dialog.set(Some(Dialog::Confirm(DeleteTarget::Domain(
-                        id,
-                        name.clone(),
-                    ))));
+                    delete_confirmation(state, DeleteTarget::Domain(id, name.clone()));
                 },
             )
             .disabled(disabled)
@@ -744,34 +839,47 @@ fn domain_row(state: MailState, item: &MailDomain, count: i64, wide: bool) -> Vi
         );
     let domain = copyable_value(item.domain.clone(), &nsh_core::t!("mail.domain"));
     if wide {
-        table_row()
-            .child(col().child(domain))
+        data_row()
+            .child(table_cell().flex_1().min_w(px(0.0)).child(domain))
             .child(
-                view()
+                table_cell()
                     .w(px(84.0))
                     .flex_none()
                     .child(enabled_badge(item.enabled)),
             )
-            .child(view().w(px(84.0)).flex_none().child(td(count.to_string())))
-            .child(actions().child(row_actions))
+            .child(
+                table_cell()
+                    .w(px(84.0))
+                    .flex_none()
+                    .child(td(count.to_string())),
+            )
+            .child(
+                table_cell()
+                    .w(px(110.0))
+                    .flex_none()
+                    .justify_end()
+                    .child(row_actions),
+            )
     } else {
-        table_row()
+        data_row()
             .flex_col()
             .items_start()
-            .child(domain)
-            .child(toolbar(
-                action_group()
-                    .child(enabled_badge(item.enabled))
-                    .child(td_muted(nsh_core::t!(
-                        "platform6_mail_domain_mailbox_count",
-                        count = count
-                    ))),
-                row_actions,
-            ))
+            .child(table_cell().w_full().child(domain))
+            .child(
+                table_cell().w_full().child(toolbar(
+                    action_group()
+                        .child(enabled_badge(item.enabled))
+                        .child(td_muted(nsh_core::t!(
+                            "platform6_mail_domain_mailbox_count",
+                            count = count
+                        ))),
+                    row_actions,
+                )),
+            )
     }
 }
 
-fn mailbox_row(state: MailState, item: &Mailbox, wide: bool) -> View {
+fn mailbox_row(state: MailState, item: &Mailbox, wide: bool) -> nsh_base::TableRowElement {
     let id = item.id;
     let name = item.address();
     let data = Rc::new(item.clone());
@@ -795,12 +903,7 @@ fn mailbox_row(state: MailState, item: &Mailbox, wide: bool) -> View {
                 nsh_core::t!("mail.delete"),
                 disabled,
                 move || {
-                    state.notice.set(None);
-                    state.error.set(None);
-                    state.dialog.set(Some(Dialog::Confirm(DeleteTarget::Mailbox(
-                        id,
-                        name.clone(),
-                    ))));
+                    delete_confirmation(state, DeleteTarget::Mailbox(id, name.clone()));
                 },
             )
             .disabled(disabled)
@@ -809,51 +912,66 @@ fn mailbox_row(state: MailState, item: &Mailbox, wide: bool) -> View {
     let email = copyable_value(item.address(), &nsh_core::t!("platform5_email_address"));
     let quota = td(format!("{} MB", item.quota_mb));
     if wide {
-        table_row()
-            .child(col().child(email))
-            .child(col().child(td_muted(item.domain.clone())))
-            .child(view().w(px(110.0)).flex_none().child(quota))
+        data_row()
+            .child(table_cell().flex_1().min_w(px(0.0)).child(email))
             .child(
-                view()
+                table_cell()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(td_muted(item.domain.clone())),
+            )
+            .child(table_cell().w(px(110.0)).flex_none().child(quota))
+            .child(
+                table_cell()
                     .w(px(84.0))
                     .flex_none()
                     .child(enabled_badge(item.enabled)),
             )
-            .child(actions().child(row_actions))
+            .child(
+                table_cell()
+                    .w(px(110.0))
+                    .flex_none()
+                    .justify_end()
+                    .child(row_actions),
+            )
     } else {
-        table_row()
+        data_row()
             .flex_col()
             .items_start()
-            .child(email)
-            .child(toolbar(
-                action_group()
-                    .child(enabled_badge(item.enabled))
-                    .child(quota),
-                row_actions,
-            ))
+            .child(table_cell().w_full().child(email))
+            .child(
+                table_cell().w_full().child(toolbar(
+                    action_group()
+                        .child(enabled_badge(item.enabled))
+                        .child(quota),
+                    row_actions,
+                )),
+            )
     }
 }
 
 fn enabled_chips(enabled: Signal<bool>, state: MailState) -> View {
-    chip_group()
-        .child(filter_chip(
-            nsh_core::t!("mail.enabled"),
-            move || enabled.get(),
-            move || {
-                if !state.busy.get_untracked() {
-                    enabled.set(true);
-                }
-            },
-        ))
-        .child(filter_chip(
-            nsh_core::t!("mail.disabled"),
-            move || !enabled.get(),
-            move || {
-                if !state.busy.get_untracked() {
-                    enabled.set(false);
-                }
-            },
-        ))
+    view().child(
+        chip_group()
+            .child(toggle_chip(
+                nsh_core::t!("mail.enabled"),
+                move || enabled.get(),
+                move |next| {
+                    if next && !state.busy.get_untracked() {
+                        enabled.set(true);
+                    }
+                },
+            ))
+            .child(toggle_chip(
+                nsh_core::t!("mail.disabled"),
+                move || !enabled.get(),
+                move |next| {
+                    if next && !state.busy.get_untracked() {
+                        enabled.set(false);
+                    }
+                },
+            )),
+    )
 }
 
 fn domain_modal(state: MailState, ed: DomainEditor) -> impl IntoElement {
@@ -953,17 +1071,18 @@ fn mailbox_modal(state: MailState, ed: MailboxEditor) -> impl IntoElement {
         if items.is_empty() {
             return view().child(td_muted(nsh_core::t!("mail.no_domains_hint")));
         }
-        chip_group().children(items.into_iter().map(|domain| {
-            filter_chip(
+        view().child(chip_group().children(items.into_iter().map(|domain| {
+            let id = domain.id;
+            pick_chip(
                 domain.domain.clone(),
-                move || ed.domain_id.get() == domain.id,
+                move || ed.domain_id.get() == id,
                 move || {
                     if !state.busy.get_untracked() {
-                        ed.domain_id.set(domain.id);
+                        ed.domain_id.set(id);
                     }
                 },
             )
-        }))
+        })))
     });
     let password_hint = if ed.has_password {
         nsh_core::t!("mail.keep_password")
@@ -1043,63 +1162,6 @@ fn mailbox_modal(state: MailState, ed: MailboxEditor) -> impl IntoElement {
         ModalFrame::new(title, 600.0, on_close, body)
             .badge(badge_label, badge_tone)
             .subtitle(nsh_core::t!("platform3_mail_mailbox_dialog_desc"))
-            .footer(footer),
-    )
-}
-
-fn delete_modal(state: MailState, target: DeleteTarget) -> impl IntoElement {
-    let (title, desc, kind_label) = match &target {
-        DeleteTarget::Domain(_, name) => (
-            nsh_core::t!("mail.delete_domain_title"),
-            nsh_core::t!("mail.delete_domain_desc", name = name.clone()),
-            nsh_core::t!("mail.domain"),
-        ),
-        DeleteTarget::Mailbox(_, name) => (
-            nsh_core::t!("mail.delete_mailbox_title"),
-            nsh_core::t!("mail.delete_mailbox_desc", name = name.clone()),
-            nsh_core::t!("mail.mailboxes_title"),
-        ),
-    };
-    let on_close: Rc<dyn Fn()> = Rc::new(move || {
-        if !state.busy.get_untracked() {
-            state.error.set(None);
-            state.dialog.set(None);
-        }
-    });
-    let cancel = on_close.clone();
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(SECTION_GAP))
-        .child(status_badge(kind_label, || Tone::Danger))
-        .child(
-            text(SharedString::from(desc))
-                .text_size(px(13.0))
-                .text_color(move || theme().foreground),
-        )
-        .child(inline_alert(
-            nsh_core::t!("platform3_mail_delete_warning"),
-            || Tone::Danger,
-        ))
-        .child(dynamic(move || state.error.get().map(error_state)));
-    let footer = action_group()
-        .w_full()
-        .justify_end()
-        .child(button_secondary_state(
-            nsh_core::t!("common.cancel"),
-            move || state.busy.get(),
-            move || cancel(),
-        ))
-        .child(danger_confirmation(
-            title.clone(),
-            move || state.busy.get(),
-            move || state.confirm_delete(target.clone()),
-        ));
-    modal_frame(
-        ModalFrame::new(title, 440.0, on_close, body)
-            .badge(nsh_core::t!("dlginfra_badge_delete"), Tone::Danger)
-            .subtitle(nsh_core::t!("platform3_mail_delete_subtitle"))
             .footer(footer),
     )
 }
