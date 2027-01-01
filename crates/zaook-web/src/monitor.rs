@@ -3399,16 +3399,43 @@ fn history_stats(hist: Signal<Vec<HistoryPoint>>, cpu: bool) -> String {
 }
 
 fn history_card(title_key: &'static str, hist: Signal<Vec<HistoryPoint>>, cpu: bool) -> View {
+    let last_pct = move || {
+        hist.get()
+            .last()
+            .and_then(|p| history_value(p, cpu))
+            .unwrap_or(0.0)
+    };
     card()
         .w_full()
         .min_w(px(0.0))
         .overflow_hidden()
         .flex_1()
         .child(
-            text(t!(title_key))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(t!(title_key))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(status_badge(
+                    move || fmt_pct(Some(last_pct())),
+                    move || {
+                        if hist
+                            .get()
+                            .last()
+                            .is_some_and(|p| history_value(p, cpu).is_some())
+                        {
+                            usage_tone(last_pct())
+                        } else {
+                            Tone::Muted
+                        }
+                    },
+                )),
         )
         .child(history_bars(hist, cpu, usage_tone))
         .child(
@@ -3453,7 +3480,7 @@ fn history_frames(hist: Signal<Vec<HistoryPoint>>, pick: Signal<Option<usize>>) 
                 .child(
                     text(label)
                         .text_size(px(11.0))
-                        .text_color(move || theme().foreground),
+                        .text_color(move || tone_fg(usage_tone(point.cpu_percent))),
                 )
         },
     );
