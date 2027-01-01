@@ -2272,93 +2272,18 @@ fn header_row(
 const MAX_CORE_CELLS: usize = 64;
 
 fn cpu_card(latest: Signal<Option<Sample>>) -> View {
-    let mut core_cells: Vec<AnyElement> = Vec::new();
-    for idx in 0..MAX_CORE_CELLS {
-        let i = idx;
-        let cell_latest = latest;
-        core_cells.push(
-            when(
-                move || {
-                    cell_latest
-                        .get()
-                        .is_some_and(|s| i < s.cpu.per_core_pct.len())
-                },
-                move || {
-                    let pct = move || {
-                        cell_latest
-                            .get()
-                            .and_then(|s| s.cpu.per_core_pct.get(i).copied().flatten())
-                            .unwrap_or(0.0)
-                            .clamp(0.0, 100.0)
-                    };
-                    let tone = move || usage_tone(pct());
-                    view()
-                        .w(px(78.0))
-                        .flex_col()
-                        .gap(px(4.0))
-                        .rounded(px(6.0))
-                        .px(px(6.0))
-                        .py(px(5.0))
-                        .bg(move || theme().muted.opacity(0.45))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    text(format!("C{i}"))
-                                        .text_size(px(10.0))
-                                        .text_color(move || theme().muted_foreground),
-                                )
-                                .child(
-                                    text(move || fmt_pct(Some(pct())))
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || tone_fg(tone())),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .w_full()
-                                .h(px(4.0))
-                                .rounded(px(999.0))
-                                .bg(move || theme().muted)
-                                .child(
-                                    view()
-                                        .h(px(4.0))
-                                        .rounded(px(999.0))
-                                        .w(move || relative((pct() / 100.0) as f32))
-                                        .bg(move || tone_fg(tone())),
-                                ),
-                        )
-                },
-            )
-            .into_element(),
-        );
-    }
-    let more_latest = latest;
-    core_cells.push(
-        when(
-            move || {
-                more_latest
-                    .get()
-                    .is_some_and(|s| s.cpu.per_core_pct.len() > MAX_CORE_CELLS)
-            },
-            move || {
-                status_badge(
-                    move || {
-                        let extra = more_latest
-                            .get()
-                            .map(|s| s.cpu.per_core_pct.len() - MAX_CORE_CELLS)
-                            .unwrap_or(0);
-                        nsh_core::t!("monitor.cpu_more_cores", count = extra).to_string()
-                    },
-                    || Tone::Muted,
-                )
-            },
-        )
-        .into_element(),
-    );
+    let core_indexes: Signal<Vec<usize>> = signal(Vec::new());
+    let sync_indexes = core_indexes;
+    let source = latest;
+    effect(move || {
+        let len = source
+            .get()
+            .map(|s| s.cpu.per_core_pct.len().min(MAX_CORE_CELLS))
+            .unwrap_or(0);
+        if sync_indexes.with(|v| v.len()) != len {
+            sync_indexes.set((0..len).collect());
+        }
+    });
 
     card()
         .w_full()
@@ -2436,7 +2361,80 @@ fn cpu_card(latest: Signal<Option<Sample>>) -> View {
                 .flex_row()
                 .flex_wrap()
                 .gap(px(6.0))
-                .children(core_cells),
+                .child(each(
+                    core_indexes,
+                    |idx: &usize| *idx,
+                    move |idx: ReadSignal<usize>, _| {
+                        let cell_latest = latest;
+                        let pct = move || {
+                            let i = idx.get();
+                            cell_latest
+                                .get()
+                                .and_then(|s| s.cpu.per_core_pct.get(i).copied().flatten())
+                                .unwrap_or(0.0)
+                                .clamp(0.0, 100.0)
+                        };
+                        let tone = move || usage_tone(pct());
+                        view()
+                            .w(px(78.0))
+                            .flex_col()
+                            .gap(px(4.0))
+                            .rounded(px(6.0))
+                            .px(px(6.0))
+                            .py(px(5.0))
+                            .bg(move || theme().muted.opacity(0.45))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        text(move || format!("C{}", idx.get()))
+                                            .text_size(px(10.0))
+                                            .text_color(move || theme().muted_foreground),
+                                    )
+                                    .child(
+                                        text(move || fmt_pct(Some(pct())))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || tone_fg(tone())),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w_full()
+                                    .h(px(4.0))
+                                    .rounded(px(999.0))
+                                    .bg(move || theme().muted)
+                                    .child(
+                                        view()
+                                            .h(px(4.0))
+                                            .rounded(px(999.0))
+                                            .w(move || relative((pct() / 100.0) as f32))
+                                            .bg(move || tone_fg(tone())),
+                                    ),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || {
+                        latest
+                            .get()
+                            .is_some_and(|s| s.cpu.per_core_pct.len() > MAX_CORE_CELLS)
+                    },
+                    move || {
+                        status_badge(
+                            move || {
+                                let extra = latest
+                                    .get()
+                                    .map(|s| s.cpu.per_core_pct.len() - MAX_CORE_CELLS)
+                                    .unwrap_or(0);
+                                nsh_core::t!("monitor.cpu_more_cores", count = extra).to_string()
+                            },
+                            || Tone::Muted,
+                        )
+                    },
+                )),
         )
 }
 
