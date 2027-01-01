@@ -63,6 +63,7 @@ impl Source {
         lines: usize,
         since: Option<i64>,
         unit: &str,
+        cursor: Option<&str>,
     ) -> String {
         let source = match self {
             Self::Journal => "journald".into(),
@@ -77,6 +78,9 @@ impl Source {
         }
         if !unit.is_empty() {
             url.push_str(&format!("&unit={}", encode_segment(unit)));
+        }
+        if let Some(cursor) = cursor {
+            url.push_str(&format!("&cursor={}", encode_segment(cursor)));
         }
         url
     }
@@ -149,6 +153,10 @@ struct Logs {
     truncated: bool,
     #[serde(default)]
     bounded: bool,
+    #[serde(default)]
+    next_cursor: Option<String>,
+    #[serde(default)]
+    has_more: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -183,6 +191,7 @@ pub(crate) struct SyslogState {
     keyword: Signal<String>,
     range: Signal<Range>,
     unit: Signal<String>,
+    cursor: Signal<Option<String>>,
     results: Signal<Results>,
     dialog: Signal<Option<Dialog>>,
     generation: Signal<u64>,
@@ -201,6 +210,7 @@ impl SyslogState {
             keyword: signal(String::new()),
             range: signal(Range::All),
             unit: signal(String::new()),
+            cursor: signal(None),
             results: signal(Results::NoSources),
             dialog: signal(None),
             generation: signal(0),
@@ -246,20 +256,53 @@ impl SyslogState {
         {
             return;
         }
+        self.cursor.set(None);
         self.generation.update(|g| *g = g.wrapping_add(1));
         self.dialog.set(None);
         self.results.set(Results::Loading);
         // 选择来源或重试会卸载触发按钮，查询必须跟随页面而非按钮的生命周期。
         crate::spawn_root(self.owner, async move {
             let result = self
-                .fetch(refresh)
+                .fetch(refresh, None)
                 .await
                 .unwrap_or_else(|e| Results::Failed(e.into()));
+            if let Results::Ready(data) = &result {
+                self.cursor.set(data.next_cursor.clone());
+            }
             self.results.set(result);
         });
     }
 
-    async fn fetch(self, refresh: bool) -> Result<Results, String> {
+    pub(crate) fn load_older(self, cursor: String) {
+        if self
+            .results
+            .with_untracked(|result| matches!(result, Results::Loading))
+            || self.cursor.get_untracked().as_deref() != Some(cursor.as_str())
+        {
+            return;
+        }
+        let previous = self.results.with_untracked(|result| match result {
+            Results::Ready(data) => Some(data.clone()),
+            _ => None,
+        });
+        let Some(previous) = previous else { return };
+        self.results.set(Results::Loading);
+        crate::spawn_root(self.owner, async move {
+            let result = match self.fetch(false, Some(cursor)).await {
+                Ok(Results::Ready(mut older)) => {
+                    older.lines.extend(previous.lines);
+                    older.total = older.total.saturating_add(previous.total);
+                    self.cursor.set(older.next_cursor.clone());
+                    Results::Ready(older)
+                }
+                Ok(other) => other,
+                Err(e) => Results::Failed(e.into()),
+            };
+            self.results.set(result);
+        });
+    }
+
+    async fn fetch(self, refresh: bool, cursor: Option<String>) -> Result<Results, String> {
         if refresh {
             self.set_sources(api_get_authed("/api/v1/syslogs/sources").await?);
         }
@@ -272,6 +315,7 @@ impl SyslogState {
                     self.lines.get_untracked(),
                     self.range.get_untracked().since(),
                     &self.unit.get_untracked(),
+                    cursor.as_deref(),
                 )
             }))
         });
@@ -698,7 +742,13 @@ fn results_view(state: SyslogState, result: &Results, wide: bool) -> View {
         .gap(px(SECTION_GAP))
         .label(t!("syslog.results_label"))
         .element_ref(&state.results_ref);
-    if logs.truncated {
+    if let Some(next) = logs.next_cursor.clone().filter(|_| logs.has_more) {
+        body = body.child(button_secondary_state(
+            t!("syslog.load_older"),
+            || false,
+            move || state.load_older(next.clone()),
+        ));
+    } else if logs.truncated {
         body = body.child(inline_alert(
             t!("syslog.truncated", n = logs.lines.len()),
             || Tone::Warning,
@@ -887,11 +937,11 @@ mod tests {
     #[test]
     fn query_encodes_file_and_keyword_separately() {
         assert_eq!(
-            Source::File("a&b+ #.log".into()).url("err", "中&lines=1", 500, None, ""),
+            Source::File("a&b+ #.log".into()).url("err", "中&lines=1", 500, None, "", None),
             "/api/v1/syslogs/query?source=file&name=a%26b%2B%20%23.log&level=err&keyword=%E4%B8%AD%26lines%3D1&lines=500"
         );
         assert_eq!(
-            Source::Journal.url("all", "", 200, None, ""),
+            Source::Journal.url("all", "", 200, None, "", None),
             "/api/v1/syslogs/query?source=journald&level=all&keyword=&lines=200"
         );
     }
@@ -1239,6 +1289,8 @@ mod tests {
                     total: 0,
                     truncated: false,
                     bounded: false,
+                    next_cursor: None,
+                    has_more: false,
                 }));
             })
         });

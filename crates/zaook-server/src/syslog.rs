@@ -264,6 +264,7 @@ struct Params {
     since: Option<i64>,
     until: Option<i64>,
     unit: Option<String>,
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -272,6 +273,8 @@ struct LogLine {
     level: &'static str,
     unit: String,
     message: String,
+    #[serde(default)]
+    cursor: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -286,6 +289,10 @@ struct Logs {
     since: Option<i64>,
     until: Option<i64>,
     bounded: bool,
+    #[serde(default)]
+    next_cursor: Option<String>,
+    #[serde(default)]
+    has_more: bool,
 }
 
 struct Filter {
@@ -436,6 +443,8 @@ struct JournalEntry {
     unit: Value,
     #[serde(rename = "MESSAGE", default)]
     message: Value,
+    #[serde(rename = "__CURSOR", default)]
+    cursor: Value,
 }
 
 fn parse_journal(raw: &[u8]) -> Option<LogLine> {
@@ -452,6 +461,7 @@ fn parse_journal(raw: &[u8]) -> Option<LogLine> {
         level,
         unit: message_text(entry.unit),
         message: message_text(entry.message),
+        cursor: message_text(entry.cursor),
     })
 }
 
@@ -459,12 +469,35 @@ fn parse_journal(raw: &[u8]) -> Option<LogLine> {
 struct Matches {
     lines: VecDeque<LogLine>,
     total: usize,
+    next_cursor: Option<String>,
 }
 
-async fn journal_logs(bin: &Path, filter: &Filter) -> Result<Matches, AppError> {
+fn valid_cursor(cursor: &str) -> bool {
+    !cursor.is_empty()
+        && cursor.len() <= 512
+        && cursor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b';' | b'=' | b'-' | b'_' | b'#'))
+}
+
+async fn journal_logs(
+    bin: &Path,
+    filter: &Filter,
+    cursor: Option<&str>,
+) -> Result<Matches, AppError> {
     let fetch = (filter.limit * 5).min(2000);
     let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(["-o", "json", "--no-pager", "-n", &fetch.to_string()]);
+    cmd.args([
+        "-o",
+        "json",
+        "--no-pager",
+        "--reverse",
+        "-n",
+        &fetch.to_string(),
+    ]);
+    if let Some(cursor) = cursor {
+        cmd.args(["--cursor", cursor]);
+    }
     if let Some(since) = filter.since {
         cmd.args(["--since", &format!("@{since}")]);
     }
@@ -484,27 +517,43 @@ async fn journal_logs(bin: &Path, filter: &Filter) -> Result<Matches, AppError> 
     let mut reader = BufReader::new(child.stdout.take().ok_or_else(journal_error)?);
     let mut matches = Matches::default();
     let mut raw = Vec::new();
-    // 逐行解析，内存中只保留最后 limit 个匹配项。
+    let mut scanned = 0usize;
+    // 从最新向更早逐行扫描（受 -n 上限约束）；游标绑定真实日志条目，追加写入不会产生重复或跳行。
     while reader
         .read_until(b'\n', &mut raw)
         .await
         .map_err(|_| journal_error())?
         != 0
     {
-        if let Some(line) = parse_journal(&raw)
-            && filter.matches(line.level, &line.message, &line.unit)
-        {
-            matches.total += 1;
-            if matches.lines.len() == filter.limit {
-                matches.lines.pop_front();
+        scanned += 1;
+        if let Some(line) = parse_journal(&raw) {
+            if cursor.is_some_and(|c| !line.cursor.is_empty() && c == line.cursor) {
+                raw.clear();
+                continue;
             }
-            matches.lines.push_back(line);
+            if filter.matches(line.level, &line.message, &line.unit) {
+                matches.total += 1;
+                if matches.lines.len() < filter.limit {
+                    matches.lines.push_back(line);
+                }
+            }
         }
         raw.clear();
     }
     if !child.wait().await.map_err(|_| journal_error())?.success() {
         return Err(journal_error());
     }
+    // journalctl --reverse 输出新→旧；页面按旧→新展示。
+    matches.lines.make_contiguous().reverse();
+    matches.next_cursor = (matches.total > filter.limit || scanned >= fetch)
+        .then(|| {
+            matches
+                .lines
+                .front()
+                .map(|line| line.cursor.clone())
+                .filter(|c| !c.is_empty())
+        })
+        .flatten();
     Ok(matches)
 }
 
@@ -583,24 +632,38 @@ fn file_time(line: &str) -> &str {
     ""
 }
 
-fn file_logs(dir: &Path, name: &str, filter: &Filter) -> Result<Matches, AppError> {
+fn file_logs(
+    dir: &Path,
+    name: &str,
+    filter: &Filter,
+    cursor: Option<u64>,
+) -> Result<Matches, AppError> {
     let dir = LogDir::open(dir).map_err(|_| invalid_file())?;
     let (path, _) = dir.checked(name).ok_or_else(invalid_file)?;
     let (mut file, len) = open_log(&path)?;
-    let offset = len.saturating_sub(TAIL_BYTES);
-    file.seek(SeekFrom::Start(offset))
+    let end = cursor.unwrap_or(len).min(len);
+    let start = end.saturating_sub(TAIL_BYTES.min(end));
+    file.seek(SeekFrom::Start(start))
         .map_err(|_| read_error())?;
-    let mut bytes = vec![0; (len - offset) as usize];
+    let mut bytes = vec![0; (end - start) as usize];
     file.read_exact(&mut bytes).map_err(|_| read_error())?;
     let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<(u64, &str)> = Vec::new();
+    let mut pos = start;
+    for piece in text.split_inclusive('\n') {
+        let line = piece.trim_end_matches('\n').trim_end_matches('\r');
+        lines.push((pos, line));
+        pos += piece.len() as u64;
+    }
     // 非零偏移的首行可能不完整，不能把半行当作记录。
-    let tail = if offset == 0 {
-        text.as_ref()
-    } else {
-        text.split_once('\n').map_or("", |(_, rest)| rest)
-    };
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
     let mut matches = Matches::default();
-    for line in tail.lines().rev() {
+    for (line_offset, line) in lines.iter().rev() {
+        if line.is_empty() {
+            continue;
+        }
         let lower = line.to_lowercase();
         let level = file_level(&lower);
         if (filter.level != "all" && filter.level != level)
@@ -615,10 +678,26 @@ fn file_logs(dir: &Path, name: &str, filter: &Filter) -> Result<Matches, AppErro
                 time: Value::from(file_time(line)),
                 level,
                 unit: String::new(),
-                message: line.to_owned(),
+                message: (*line).to_owned(),
+                cursor: line_offset.to_string(),
             });
         }
     }
+    matches.next_cursor = (matches.total > filter.limit || start > 0)
+        .then(|| {
+            matches
+                .lines
+                .front()
+                .filter(|line| {
+                    line.cursor
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_digit)
+                })
+                .map(|line| line.cursor.clone())
+                .filter(|cursor| cursor.parse::<u64>().unwrap_or(0) > 0)
+        })
+        .flatten();
     Ok(matches)
 }
 
@@ -669,19 +748,40 @@ async fn run_query(paths: SyslogPaths, params: Params) -> Result<Logs, AppError>
         now_secs,
     };
     let bounded = since.is_some() || until.is_some();
+    let cursor = params
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    if let Some(cursor) = cursor
+        && !valid_cursor(cursor)
+    {
+        return Err(AppError::Validation("日志分页游标无效".into()));
+    }
+    let file_cursor = match params.source {
+        Source::Journald => None,
+        Source::File => match cursor {
+            None => None,
+            Some(raw) => Some(
+                raw.parse::<u64>()
+                    .map_err(|_| AppError::Validation("日志分页游标无效".into()))?,
+            ),
+        },
+    };
     let matches = match params.source {
         Source::Journald => tokio::time::timeout(
             Duration::from_secs(10),
-            journal_logs(&paths.journalctl, &filter),
+            journal_logs(&paths.journalctl, &filter, cursor),
         )
         .await
         .map_err(|_| journal_error())??,
-        Source::File => {
-            tokio::task::spawn_blocking(move || file_logs(&paths.dir, &params.name, &filter))
-                .await
-                .map_err(|_| read_error())??
-        }
+        Source::File => tokio::task::spawn_blocking(move || {
+            file_logs(&paths.dir, &params.name, &filter, file_cursor)
+        })
+        .await
+        .map_err(|_| read_error())??,
     };
+    let has_more = matches.next_cursor.is_some();
     Ok(Logs {
         source: params.source,
         available: true,
@@ -693,6 +793,8 @@ async fn run_query(paths: SyslogPaths, params: Params) -> Result<Logs, AppError>
         since,
         until,
         bounded,
+        next_cursor: matches.next_cursor,
+        has_more,
     })
 }
 
@@ -771,6 +873,64 @@ mod tests {
         };
         assert!(filter.matches_file_time(line));
         assert!(!filter.matches_file_time("no timestamp here"));
+    }
+
+    #[tokio::test]
+    async fn file_cursor_paging_keeps_order_without_duplicates_when_logs_append() {
+        use std::io::Write;
+        let tmp = Temp::new();
+        let log = tmp.paths().dir.join("app.log");
+        let mut content = String::new();
+        for i in 1..=8 {
+            content.push_str(&format!("2026-01-01T00:00:0{i}Z app line-{i}\n"));
+        }
+        fs::write(&log, &content).unwrap();
+        let first = run_query(
+            tmp.paths(),
+            Params {
+                source: Source::File,
+                name: "app.log".into(),
+                level: None,
+                keyword: String::new(),
+                lines: Some(3),
+                since: None,
+                until: None,
+                unit: None,
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.lines.len(), 3);
+        assert_eq!(first.lines[0].message, "2026-01-01T00:00:06Z app line-6");
+        assert_eq!(first.lines[2].message, "2026-01-01T00:00:08Z app line-8");
+        let cursor = first.next_cursor.clone().expect("older lines exist");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(b"2026-01-01T00:00:09Z app line-9\n")
+            .unwrap();
+        let older = run_query(
+            tmp.paths(),
+            Params {
+                source: Source::File,
+                name: "app.log".into(),
+                level: None,
+                keyword: String::new(),
+                lines: Some(3),
+                since: None,
+                until: None,
+                unit: None,
+                cursor: Some(cursor),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(older.lines.len(), 3);
+        assert_eq!(older.lines[0].message, "2026-01-01T00:00:03Z app line-3");
+        assert_eq!(older.lines[2].message, "2026-01-01T00:00:05Z app line-5");
+        assert!(older.next_cursor.is_some());
     }
 
     #[test]
@@ -913,14 +1073,14 @@ mod tests {
         tmp.script(
             r#"
 if [ "$*" = "--version" ]; then echo systemd; exit 0; fi
-[ "$#" = 5 ] && [ "$*" = "-o json --no-pager -n 10" ] || exit 42
+[ "$#" = 6 ] && [ "$*" = "-o json --no-pager --reverse -n 10" ] || exit 42
 cat <<'END'
-{"PRIORITY":3,"MESSAGE":"MATCH old"}
-garbage
-{"PRIORITY":2,"MESSAGE":"match critical"}
-{"PRIORITY":3,"MESSAGE":"ignored"}
-{"PRIORITY":3,"_SYSTEMD_UNIT":"Match.service","MESSAGE":"first"}
 {"PRIORITY":3,"MESSAGE":"last match"}
+{"PRIORITY":3,"_SYSTEMD_UNIT":"Match.service","MESSAGE":"first"}
+{"PRIORITY":3,"MESSAGE":"ignored"}
+{"PRIORITY":2,"MESSAGE":"match critical"}
+garbage
+{"PRIORITY":3,"MESSAGE":"MATCH old"}
 END"#,
         );
         assert!(discover(&tmp.paths()).journald.available);
@@ -940,7 +1100,7 @@ END"#,
     #[tokio::test]
     async fn empty_journal_is_available_and_fetch_is_capped() {
         let tmp = Temp::new();
-        tmp.script(r#"[ "$*" = "-o json --no-pager -n 2000" ]"#);
+        tmp.script(r#"[ "$*" = "-o json --no-pager --reverse -n 2000" ]"#);
         let data = run_query(tmp.paths(), params("source=journald&lines=500"))
             .await
             .unwrap();

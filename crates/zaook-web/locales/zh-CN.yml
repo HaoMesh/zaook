@@ -2743,6 +2743,7 @@ syslog:
   empty: "没有匹配的日志"
   empty_desc: "请尝试切换来源、选择全部级别或清空关键字后重新查询。"
   truncated: "结果已截断，仅显示最后 %{n} 行"
+  load_older: "加载更早的日志"
   time: "时间"
   level: "级别"
   unit: "单元名"
