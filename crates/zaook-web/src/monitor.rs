@@ -2547,35 +2547,46 @@ fn trend_card(
     title_key: &'static str,
     which_cpu: bool,
 ) -> View {
+    let current_pct = move || {
+        latest.get().and_then(|s| {
+            if which_cpu {
+                s.cpu.usage_pct
+            } else {
+                Some(mem_pct(&s))
+            }
+        })
+    };
     card()
         .w_full()
         .min_w(px(0.0))
         .overflow_hidden()
         .flex_1()
         .child(
-            text(nsh_core::t!(title_key))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(nsh_core::t!(title_key))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(status_badge(
+                    move || fmt_pct(current_pct()),
+                    move || current_pct().map(usage_tone).unwrap_or(Tone::Muted),
+                )),
         )
         .child(
-            text(move || {
-                latest
-                    .get()
-                    .map(|s| {
-                        if which_cpu {
-                            fmt_pct(s.cpu.usage_pct)
-                        } else {
-                            format!("{:.1}%", mem_pct(&s))
-                        }
-                    })
-                    .unwrap_or_else(dash)
-            })
-            .text_size(px(18.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(move || theme().foreground),
+            view()
+                .w_full()
+                .rounded(px(8.0))
+                .px(px(8.0))
+                .py(px(8.0))
+                .bg(move || theme().muted.opacity(0.3))
+                .child(sparkline(hist, usage_tone)),
         )
-        .child(sparkline(hist, usage_tone))
         .child(
             text(move || {
                 let v = hist.get();
@@ -2673,20 +2684,35 @@ fn gpu_meter(label: &'static str, value: String, pct: Option<f64>) -> View {
     }
 }
 
+fn gpu_temp_tone(temp_c: Option<u32>) -> Tone {
+    match temp_c {
+        Some(t) if t >= 85 => Tone::Danger,
+        Some(t) if t >= 75 => Tone::Warning,
+        Some(_) => Tone::Success,
+        None => Tone::Muted,
+    }
+}
+
 fn gpu_row(device: &GpuDevice, wide: bool) -> View {
     let temperature = device
         .temperature_c
         .map(|v| format!("{v} °C"))
         .unwrap_or_else(dash);
+    let temp_tone = gpu_temp_tone(device.temperature_c);
+    let power_tone = if device.power_w.is_some() {
+        Tone::Info
+    } else {
+        Tone::Muted
+    };
     let sensors = ui_layout::action_group()
-        .child(ui_layout::td_muted(t!(
-            "monitor.gpu.temperature",
-            value = temperature
-        )))
-        .child(ui_layout::td_muted(t!(
-            "monitor.gpu.power",
-            value = fmt_gpu_power(device.power_w)
-        )));
+        .child(status_badge(
+            t!("monitor.gpu.temperature", value = temperature),
+            move || temp_tone,
+        ))
+        .child(status_badge(
+            t!("monitor.gpu.power", value = fmt_gpu_power(device.power_w)),
+            move || power_tone,
+        ));
     let utilization = gpu_meter(
         "monitor.gpu.utilization",
         fmt_pct(device.utilization_pct.map(f64::from)),
@@ -2714,6 +2740,10 @@ fn gpu_row(device: &GpuDevice, wide: bool) -> View {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(8.0))
+        .rounded(px(8.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .bg(move || theme().muted.opacity(0.35))
         .child(ui_layout::toolbar(
             ui_layout::td(format!("#{} · {}", device.index, device.name)),
             sensors,
@@ -2972,23 +3002,50 @@ fn filesystems_card(latest: Signal<Option<Sample>>) -> View {
                                 })
                             }))
                             .child(
-                                text(move || {
-                                    latest
-                                        .get()
-                                        .and_then(|s| {
-                                            s.filesystems.get(i).map(|f| {
-                                                nsh_core::t!(
-                                                    "monitor.fs_usage",
-                                                    used = fmt_bytes(f.used_bytes),
-                                                    total = fmt_bytes(f.total_bytes),
-                                                    pct = format!("{:.1}", f.usage_pct)
-                                                )
-                                            })
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        text(move || {
+                                            latest
+                                                .get()
+                                                .and_then(|s| {
+                                                    s.filesystems.get(i).map(|f| {
+                                                        format!(
+                                                            "{} / {}",
+                                                            fmt_bytes(f.used_bytes),
+                                                            fmt_bytes(f.total_bytes)
+                                                        )
+                                                    })
+                                                })
+                                                .unwrap_or_else(dash)
                                         })
-                                        .unwrap_or_else(dash)
-                                })
-                                .text_size(px(12.0))
-                                .text_color(move || theme().muted_foreground),
+                                        .text_size(px(12.0))
+                                        .text_color(move || theme().muted_foreground),
+                                    )
+                                    .child(status_badge(
+                                        move || {
+                                            latest
+                                                .get()
+                                                .and_then(|s| {
+                                                    s.filesystems
+                                                        .get(i)
+                                                        .map(|f| format!("{:.1}%", f.usage_pct))
+                                                })
+                                                .unwrap_or_else(dash)
+                                        },
+                                        move || {
+                                            latest
+                                                .get()
+                                                .and_then(|s| {
+                                                    s.filesystems
+                                                        .get(i)
+                                                        .map(|f| usage_tone(f.usage_pct))
+                                                })
+                                                .unwrap_or(Tone::Muted)
+                                        },
+                                    )),
                             ),
                     )
                     .child(thin_bar(
