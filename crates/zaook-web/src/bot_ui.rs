@@ -2801,7 +2801,7 @@ fn run_row(st: Console, wide: Memo<bool>, run: &Run) -> nsh_base::TableRowElemen
         .child(copyable_value(id.to_string(), &t!("platform5_run_id")))
         .child(td_muted(time));
     let header = if wide.get() {
-        toolbar(badges, actions)
+        view().child(toolbar(badges, actions))
     } else {
         view()
             .w_full()

@@ -10,6 +10,7 @@ workspace_ui:
   close_tab: "关闭标签"
   split: "分屏"
   close_split: "关闭分屏"
+  split_divider: "调整分屏宽度"
 ns_chat_copy_code: "复制代码"
 ns_editor_toolbar: "编辑器工具栏"
 ns_editor_source: "源码"

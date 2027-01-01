@@ -212,9 +212,11 @@ pub(super) fn guard_view(state: State) -> View {
             status_badge(format!("{}/{protocol}", p.port), || Tone::Info)
         }));
         let sources = if status.allowlist.is_empty() {
-            chip_group().child(status_badge(t!("firewall.guard_block_all"), || {
-                Tone::Danger
-            }))
+            view().child(
+                chip_group().child(status_badge(t!("firewall.guard_block_all"), || {
+                    Tone::Danger
+                })),
+            )
         } else {
             let sources = status.allowlist.join(", ");
             copyable(

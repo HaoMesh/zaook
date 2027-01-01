@@ -6,7 +6,10 @@
 
 use std::cell::RefCell;
 
-use nsh_base::{TooltipElement, button, theme, tooltip};
+use nsh_base::{
+    ToolbarElement, ToolbarGroupElement, TooltipElement, button, theme, toolbar as native_toolbar,
+    toolbar_group as native_toolbar_group, tooltip,
+};
 use nsh_core::prelude::*;
 
 use crate::icons::Icon;
@@ -303,9 +306,9 @@ pub fn action_group() -> View {
         .gap(px(6.0))
 }
 
-/// 工具栏行：左侧搜索 / 筛选，右侧刷新 / 操作，窄屏自动换行。
-pub fn toolbar(left: impl IntoElement, right: impl IntoElement) -> View {
-    view()
+/// 工具栏行：原生 Toolbar 的键盘导航与语义，左侧搜索 / 筛选，右侧刷新 / 操作。
+pub fn toolbar(left: impl IntoElement, right: impl IntoElement) -> ToolbarElement {
+    native_toolbar()
         .w_full()
         .min_w(px(0.0))
         .flex_row()
@@ -317,9 +320,13 @@ pub fn toolbar(left: impl IntoElement, right: impl IntoElement) -> View {
         .child(right)
 }
 
-/// 横向排列的一组筛选芯片 / 按钮。
-pub fn chip_group() -> View {
-    view().flex_row().items_center().flex_wrap().gap(px(6.0))
+/// 横向排列的一组筛选芯片 / 按钮，原生 ToolbarGroup 语义。
+pub fn chip_group() -> ToolbarGroupElement {
+    native_toolbar_group()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
 }
 
 /// 表单栅格：横向排列、自动换行，字段自动分列、窄屏堆叠（字段请用 [`form_cell`] 包裹）。

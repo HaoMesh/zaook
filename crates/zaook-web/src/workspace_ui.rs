@@ -3,9 +3,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use nsh_base::{button, tab, tabs, theme};
-use nsh_core::element::ImageSrc;
+use nsh_base::{HandleEdge, button, resize_handle, tab, tabs, theme};
 use nsh_core::{Checked, prelude::*};
+use nsh_core::{element::ImageSrc, geometry::Axis};
 
 use crate::{
     Page,
@@ -26,11 +26,6 @@ const TAB_GAP: f32 = 6.0;
 pub(super) struct Tab {
     pub id: u64,
     pub page: Page,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DragKind {
-    Split,
 }
 
 thread_local! {
@@ -59,7 +54,6 @@ pub(super) struct WorkspaceState {
     split: Signal<bool>,
     secondary: Signal<Page>,
     ratio: Signal<f32>,
-    drag: Signal<Option<DragKind>>,
     seq: Signal<u64>,
     bounds: Signal<(f32, f32, f32, f32)>,
 }
@@ -84,7 +78,6 @@ impl WorkspaceState {
             split: signal(split),
             secondary: signal(secondary),
             ratio: signal(ratio),
-            drag: signal(None),
             seq: signal(1),
             bounds: signal((0.0, 0.0, 0.0, 0.0)),
         }
@@ -186,10 +179,6 @@ impl WorkspaceState {
         save_flag(SECONDARY_KEY, page.slug());
     }
 
-    fn start_drag(self, kind: DragKind) {
-        self.drag.set(Some(kind));
-    }
-
     pub(super) fn on_layout(self, bounds: &Bounds<Points>) {
         self.bounds.set((
             bounds.origin.x.0,
@@ -199,47 +188,38 @@ impl WorkspaceState {
         ));
     }
 
-    pub(super) fn on_mouse_move(self, event: &MouseEvent) {
-        let Some(kind) = self.drag.get_untracked() else {
-            return;
-        };
-        let (x, _y, w, _h) = self.bounds.get_untracked();
-        match kind {
-            DragKind::Split => {
-                if w > 100.0 {
-                    let ratio = ((event.page_position.x.0 - x) / w).clamp(0.25, 0.75);
-                    self.ratio.set(ratio);
-                    save_flag(RATIO_KEY, &ratio.to_string());
-                }
-            }
-        }
-    }
-
-    pub(super) fn on_mouse_up(self) {
-        if self.drag.get_untracked().is_some() {
-            self.drag.set(None);
-        }
-    }
-
     pub(super) fn is_split_terminal(self) -> bool {
         self.split.get() && self.secondary.get() == Page::Terminal
     }
 }
 
-fn divider(state: WorkspaceState) -> View {
+fn divider(state: WorkspaceState) -> impl IntoElement {
+    let from = nsh_core::element::stored(0.0_f32);
+    let st_drag = state;
     view()
+        .relative()
         .flex_none()
         .w(px(6.0))
         .h_full()
-        .bg(move || {
-            if state.drag.get() == Some(DragKind::Split) {
-                tone_fg(Tone::Info)
-            } else {
-                theme().border
-            }
-        })
-        .hover(|s| s.bg(move || tone_fg(Tone::Info)))
-        .on_press_down(move |_: &PressEvent| state.start_drag(DragKind::Split))
+        .bg(move || theme().border)
+        .child(
+            resize_handle()
+                .axis(Axis::Horizontal)
+                .edge(Some(HandleEdge::Leading))
+                .accessibility_label(SharedString::from(t!("workspace.split_divider")))
+                .on_drag_start(move || {
+                    from.replace(st_drag.ratio.get_untracked());
+                })
+                .on_drag_move(move |by: &Points| {
+                    let w = st_drag.bounds.get_untracked().2;
+                    if w > 100.0 {
+                        let ratio = (from.get() + by.0 / w).clamp(0.25, 0.75);
+                        st_drag.ratio.set(ratio);
+                        save_flag(RATIO_KEY, &ratio.to_string());
+                    }
+                })
+                .child(view().h_full().w(px(2.0)).bg(move || tone_fg(Tone::Info))),
+        )
 }
 
 const SECONDARY_CHOICES: [Page; 6] = [

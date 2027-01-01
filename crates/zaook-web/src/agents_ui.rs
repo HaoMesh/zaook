@@ -1557,7 +1557,7 @@ fn subpage_toolbar(state: AgentsState, sub: AgentSubpage) -> View {
         }
         AgentSubpage::Merges | AgentSubpage::Providers | AgentSubpage::Settings => {}
     }
-    toolbar(subpage_summary(state, sub), actions)
+    view().child(toolbar(subpage_summary(state, sub), actions))
 }
 
 fn subpage_body(state: AgentsState, sub: AgentSubpage) -> View {

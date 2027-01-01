@@ -719,21 +719,23 @@ impl ServerForm {
     fn interval_choices(self, busy: impl Fn() -> bool + Copy + 'static) -> View {
         let current = self.inspect_interval_secs.get_untracked();
         let custom = (!INSPECT_INTERVALS.contains(&current)).then_some(current);
-        chip_group().children(
-            INSPECT_INTERVALS
-                .into_iter()
-                .chain(custom)
-                .map(move |secs| {
-                    filter_chip(
-                        humanize_interval(secs),
-                        move || self.inspect_interval_secs.get() == secs,
-                        move || {
-                            if !busy() {
-                                self.inspect_interval_secs.set(secs);
-                            }
-                        },
-                    )
-                }),
+        view().child(
+            chip_group().children(
+                INSPECT_INTERVALS
+                    .into_iter()
+                    .chain(custom)
+                    .map(move |secs| {
+                        filter_chip(
+                            humanize_interval(secs),
+                            move || self.inspect_interval_secs.get() == secs,
+                            move || {
+                                if !busy() {
+                                    self.inspect_interval_secs.set(secs);
+                                }
+                            },
+                        )
+                    }),
+            ),
         )
     }
 }

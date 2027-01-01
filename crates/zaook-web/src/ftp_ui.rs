@@ -894,47 +894,51 @@ fn account_row(state: FtpState, item: &FtpAccount, narrow: bool) -> View {
 fn permission_chips(selected: Signal<String>, state: FtpState) -> View {
     let read_selected = move || selected.with(|v| v == "read");
     let write_selected = move || selected.with(|v| v == "write");
-    chip_group()
-        .child(filter_chip(
-            nsh_core::t!("ftp.read"),
-            read_selected,
-            move || {
-                if !state.busy.get_untracked() {
-                    selected.set("read".into());
-                }
-            },
-        ))
-        .child(filter_chip(
-            nsh_core::t!("ftp.write"),
-            write_selected,
-            move || {
-                if !state.busy.get_untracked() {
-                    selected.set("write".into());
-                }
-            },
-        ))
+    view().child(
+        chip_group()
+            .child(filter_chip(
+                nsh_core::t!("ftp.read"),
+                read_selected,
+                move || {
+                    if !state.busy.get_untracked() {
+                        selected.set("read".into());
+                    }
+                },
+            ))
+            .child(filter_chip(
+                nsh_core::t!("ftp.write"),
+                write_selected,
+                move || {
+                    if !state.busy.get_untracked() {
+                        selected.set("write".into());
+                    }
+                },
+            )),
+    )
 }
 
 fn enabled_chips(enabled: Signal<bool>, state: FtpState) -> View {
-    chip_group()
-        .child(filter_chip(
-            nsh_core::t!("ftp.enabled"),
-            move || enabled.get(),
-            move || {
-                if !state.busy.get_untracked() {
-                    enabled.set(true);
-                }
-            },
-        ))
-        .child(filter_chip(
-            nsh_core::t!("ftp.disabled"),
-            move || !enabled.get(),
-            move || {
-                if !state.busy.get_untracked() {
-                    enabled.set(false);
-                }
-            },
-        ))
+    view().child(
+        chip_group()
+            .child(filter_chip(
+                nsh_core::t!("ftp.enabled"),
+                move || enabled.get(),
+                move || {
+                    if !state.busy.get_untracked() {
+                        enabled.set(true);
+                    }
+                },
+            ))
+            .child(filter_chip(
+                nsh_core::t!("ftp.disabled"),
+                move || !enabled.get(),
+                move || {
+                    if !state.busy.get_untracked() {
+                        enabled.set(false);
+                    }
+                },
+            )),
+    )
 }
 
 fn editor_modal(state: FtpState, ed: AccountEditor) -> impl IntoElement {

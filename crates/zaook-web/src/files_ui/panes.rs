@@ -1,8 +1,10 @@
 use super::*;
 use crate::icons::{FileKind, Icon, file_icon, file_kind, ui_icon};
 use nsh_base::{
-    ContextMenuEvents, context_menu, dialog, menu_item, menu_separator, pagination, submenu,
+    ContextMenuEvents, HandleEdge, context_menu, dialog, menu_item, menu_separator, pagination,
+    resize_handle, submenu,
 };
+use nsh_core::geometry::Axis;
 
 const PAGE_SIZE: usize = 80;
 const PREVIEW_MONO: &str = "Consolas, 'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, 'Liberation Mono', 'Courier New', monospace";
@@ -903,37 +905,55 @@ pub(super) fn effective_columns(state: &Files, p: Pane) -> Vec<(u8, Option<f32>)
     }
 }
 
-fn resize_handle(state: &Files, kind: u8, width: Signal<f32>) -> AnyElement {
-    let st = state.clone();
-    let st_bg = state.clone();
+fn column_resize_handle(state: &Files, kind: u8, width: Signal<f32>) -> AnyElement {
+    let from = nsh_core::element::stored(0.0_f32);
+    let st_drag = state.clone();
+    let st_end = state.clone();
+    let label = SharedString::from(match kind {
+        1 => t!("files_ui.mtime"),
+        2 => t!("files_ui.type_col"),
+        _ => t!("files_ui.size"),
+    });
     view()
         .absolute()
         .right(px(-3.0))
         .top(px(0.0))
         .w(px(COL_HANDLE_W))
         .h(px(30.0))
-        .rounded(px(2.0))
-        .bg(move || {
-            if st_bg.resize_col.get() == kind {
-                theme().primary.opacity(0.45)
-            } else {
-                theme().primary.opacity(0.0)
-            }
-        })
-        .hover(|s| s.bg(move || theme().primary.opacity(0.35)))
-        .on_press_down(move |e: &PressEvent| {
-            st.resize_col.set(kind);
-            st.resize_x.set(e.page_position.x.0);
-            st.resize_w.set(width.get_untracked());
-        })
+        .child(
+            resize_handle()
+                .axis(Axis::Horizontal)
+                .edge(Some(HandleEdge::Trailing))
+                .accessibility_label(label)
+                .on_drag_start(move || {
+                    from.replace(width.get_untracked());
+                })
+                .on_drag_move(move |by: &Points| {
+                    let w = from.get() + by.0;
+                    match kind {
+                        1 => st_drag.w_mtime.set(w.clamp(64.0, 280.0)),
+                        2 => st_drag.w_type.set(w.clamp(56.0, 220.0)),
+                        _ => st_drag.w_size.set(w.clamp(48.0, 200.0)),
+                    }
+                })
+                .on_drag_end(move |_: &Points| {
+                    st_end.save_layout();
+                    st_end.save_column_widths();
+                })
+                .child(
+                    view()
+                        .w(px(2.0))
+                        .h(px(30.0))
+                        .rounded(px(2.0))
+                        .bg(move || theme().primary.opacity(0.35)),
+                ),
+        )
         .into_element()
 }
 
 fn header_cell(state: Files, p: Pane, kind: u8, cap: Option<f32>) -> AnyElement {
     let width = column_width(&state, kind);
     let shown_w = move || cap.map_or_else(|| width.get(), |max| width.get().min(max));
-    let st_down = state.clone();
-    let st_skip = state.clone();
     let sort_key: Option<&'static str> = match kind {
         1 => Some("mtime"),
         3 => Some("size"),
@@ -944,7 +964,6 @@ fn header_cell(state: Files, p: Pane, kind: u8, cap: Option<f32>) -> AnyElement 
         2 => nsh_core::t!("files_ui.type_col"),
         _ => nsh_core::t!("files_ui.size"),
     };
-    let st_s = st_skip.clone();
     let label_title = title.clone();
     let p_q = p;
     let label = view()
@@ -970,21 +989,7 @@ fn header_cell(state: Files, p: Pane, kind: u8, cap: Option<f32>) -> AnyElement 
             .font_weight(FontWeight::MEDIUM)
             .text_color(move || theme().muted_foreground),
         );
-    let label = if cap.is_none() {
-        let st_d = st_down.clone();
-        label.on_press_down(move |e: &PressEvent| {
-            st_d.col_drag.set(kind);
-            st_d.col_drag_x.set(e.page_position.x.0);
-            st_d.col_skip_sort.set(false);
-        })
-    } else {
-        label
-    };
     let label = label.on_press(move || {
-        if st_s.col_skip_sort.get_untracked() {
-            st_s.col_skip_sort.set(false);
-            return;
-        }
         if let Some(key) = sort_key {
             p.sort(key);
         } else {
@@ -1000,7 +1005,7 @@ fn header_cell(state: Files, p: Pane, kind: u8, cap: Option<f32>) -> AnyElement 
         .items_center()
         .child(label);
     if cap.is_none() {
-        cell.child(resize_handle(&state, kind, width))
+        cell.child(column_resize_handle(&state, kind, width))
     } else {
         cell
     }

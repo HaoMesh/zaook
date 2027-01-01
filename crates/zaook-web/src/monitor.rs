@@ -2186,7 +2186,7 @@ fn header_row(
             None => t!("monitor.connecting_first"),
         })
     };
-    ui_layout::toolbar(
+    view().child(ui_layout::toolbar(
         with_text_tooltip(ui_layout::td_muted(system_label), system_label)
             .flex_1()
             .min_w(px(160.0)),
@@ -2200,7 +2200,7 @@ fn header_row(
                     None => t!("monitor.updated_pending"),
                 })
             })),
-    )
+    ))
 }
 
 const MAX_CORE_CELLS: usize = 64;

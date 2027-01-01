@@ -539,23 +539,25 @@ fn summary_badges(fs: FindingsState) -> View {
         let fixed = data.items.iter().filter(|f| f.status == "fixed").count();
         (total, verified, open, fixed)
     });
-    chip_group()
-        .child(status_badge(
-            t!("firewall.finding_summary_total", count = total),
-            || Tone::Info,
-        ))
-        .child(status_badge(
-            t!("firewall.finding_summary_verified", count = verified),
-            || Tone::Danger,
-        ))
-        .child(status_badge(
-            t!("firewall.finding_summary_open", count = open),
-            || Tone::Warning,
-        ))
-        .child(status_badge(
-            t!("firewall.finding_summary_fixed", count = fixed),
-            || Tone::Success,
-        ))
+    view().child(
+        chip_group()
+            .child(status_badge(
+                t!("firewall.finding_summary_total", count = total),
+                || Tone::Info,
+            ))
+            .child(status_badge(
+                t!("firewall.finding_summary_verified", count = verified),
+                || Tone::Danger,
+            ))
+            .child(status_badge(
+                t!("firewall.finding_summary_open", count = open),
+                || Tone::Warning,
+            ))
+            .child(status_badge(
+                t!("firewall.finding_summary_fixed", count = fixed),
+                || Tone::Success,
+            )),
+    )
 }
 
 fn findings_header() -> AnyElement {

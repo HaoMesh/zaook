@@ -112,13 +112,7 @@ pub(super) struct FilesState {
     pub(super) col_type: Signal<bool>,
     pub(super) col_size: Signal<bool>,
     pub(super) col_order: Signal<[u8; 3]>,
-    pub(super) col_drag: Signal<u8>,
-    pub(super) col_drag_x: Signal<f32>,
-    pub(super) col_skip_sort: Signal<bool>,
     pub(super) folders: Signal<std::collections::HashMap<String, FolderPrefs>>,
-    pub(super) resize_col: Signal<u8>,
-    pub(super) resize_x: Signal<f32>,
-    pub(super) resize_w: Signal<f32>,
     pub(super) preview_text: Signal<Option<String>>,
     pub(super) preview_path: Signal<String>,
     pub(super) preview_error: Signal<Option<String>>,
@@ -223,13 +217,7 @@ impl FilesState {
             col_type: signal(prefs.col_type),
             col_size: signal(prefs.col_size),
             col_order: signal(order),
-            col_drag: signal(0_u8),
-            col_drag_x: signal(0.0_f32),
-            col_skip_sort: signal(false),
             folders: folder_signal,
-            resize_col: signal(0_u8),
-            resize_x: signal(0.0_f32),
-            resize_w: signal(0.0_f32),
             preview_text: signal(None),
             preview_path: signal(String::new()),
             preview_error: signal(None),
@@ -288,6 +276,22 @@ impl FilesState {
     pub(super) fn save_folders(&self) {
         #[cfg(target_arch = "wasm32")]
         browser::store_folders(&self.folders.get_untracked());
+    }
+
+    pub(super) fn save_column_widths(&self) {
+        let path = self.current().path();
+        let widths = (
+            self.w_mtime.get_untracked(),
+            self.w_type.get_untracked(),
+            self.w_size.get_untracked(),
+        );
+        self.folders.update(|m| {
+            let entry = m.entry(path).or_default();
+            entry.w_mtime = Some(widths.0);
+            entry.w_type = Some(widths.1);
+            entry.w_size = Some(widths.2);
+        });
+        self.save_folders();
     }
 
     pub(super) fn request_path(&self, path: String) {
@@ -591,49 +595,6 @@ pub(super) fn files_page(
         ))
         .child(panes::manager(panes, open_terminal))
         .on_mouse_move(move |e: &MouseEvent| {
-            let dragged = resize_move.col_drag.get_untracked();
-            if dragged != 0 {
-                let x = e.page_position.x.0;
-                let dx = x - resize_move.col_drag_x.get_untracked();
-                if dx.abs() > 6.0 {
-                    resize_move.col_skip_sort.set(true);
-                }
-                let order = resize_move.col_order.get_untracked();
-                if let Some(idx) = order.iter().position(|kind| *kind == dragged) {
-                    let width_of = |kind: u8| match kind {
-                        1 => resize_move.w_mtime.get_untracked(),
-                        2 => resize_move.w_type.get_untracked(),
-                        _ => resize_move.w_size.get_untracked(),
-                    };
-                    let current = width_of(dragged);
-                    if idx + 1 < 3 && dx > (current + width_of(order[idx + 1])) * 0.5 {
-                        let mut next = order;
-                        next.swap(idx, idx + 1);
-                        resize_move.col_order.set(next);
-                        resize_move.col_drag_x.set(x);
-                        resize_move.save_layout();
-                    } else if idx > 0 && dx < -(current + width_of(order[idx - 1])) * 0.5 {
-                        let mut next = order;
-                        next.swap(idx, idx - 1);
-                        resize_move.col_order.set(next);
-                        resize_move.col_drag_x.set(x);
-                        resize_move.save_layout();
-                    }
-                }
-                return;
-            }
-            let col = resize_move.resize_col.get_untracked();
-            if col != 0 {
-                let _ = e.pressed_button;
-                let dx = e.page_position.x.0 - resize_move.resize_x.get_untracked();
-                let width = resize_move.resize_w.get_untracked() + dx;
-                match col {
-                    1 => resize_move.w_mtime.set(width.clamp(64.0, 280.0)),
-                    2 => resize_move.w_type.set(width.clamp(56.0, 220.0)),
-                    _ => resize_move.w_size.set(width.clamp(48.0, 200.0)),
-                }
-                return;
-            }
             let seq = resize_move.hover_seq.get_untracked();
             let seen = resize_move.last_hover_seq.get_untracked();
             if seq != seen {
@@ -660,26 +621,6 @@ pub(super) fn files_page(
             }
         })
         .on_mouse_up(move |_: &MouseEvent| {
-            if resize_up.col_drag.get_untracked() != 0 {
-                resize_up.col_drag.set(0);
-            }
-            if resize_up.resize_col.get_untracked() != 0 {
-                resize_up.resize_col.set(0);
-                resize_up.save_layout();
-                let path = resize_up.current().path();
-                let (wm, wt, ws) = (
-                    resize_up.w_mtime.get_untracked(),
-                    resize_up.w_type.get_untracked(),
-                    resize_up.w_size.get_untracked(),
-                );
-                resize_up.folders.update(|m| {
-                    let entry = m.entry(path).or_default();
-                    entry.w_mtime = Some(wm);
-                    entry.w_type = Some(wt);
-                    entry.w_size = Some(ws);
-                });
-                resize_up.save_folders();
-            }
             if resize_up.drag_start.with_untracked(Option::is_some) {
                 let info = resize_up.drag.with_untracked(|d| d.clone());
                 let dest = resize_up.drop_target.with_untracked(|t| t.clone());

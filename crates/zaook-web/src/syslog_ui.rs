@@ -400,7 +400,7 @@ pub(crate) fn page_view(state: SyslogState, wide: Memo<bool>) -> View {
 }
 
 fn source_dialog(state: SyslogState) -> impl IntoElement {
-    let body = state.sources.with(|sources| {
+    let body = view().child(state.sources.with(|sources| {
         chip_group()
             .w_full()
             .children(sources.iter().enumerate().map(|(i, source)| {
@@ -420,7 +420,7 @@ fn source_dialog(state: SyslogState) -> impl IntoElement {
                     label,
                 )
             }))
-    });
+    }));
     let footer = action_group().child(button_secondary_state(
         t!("common.close"),
         || false,

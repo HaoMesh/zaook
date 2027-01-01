@@ -1811,8 +1811,6 @@ fn authed_shell(
                     .min_h(px(0.0))
                     .overflow_hidden()
                     .flex_row()
-                    .on_mouse_move(move |e: &MouseEvent| workspace.on_mouse_move(e))
-                    .on_mouse_up(move |_: &MouseEvent| workspace.on_mouse_up())
                     .child({
                         let mods = desktop_sidebar_modules.clone();
                         let select = on_sidebar_select.clone();

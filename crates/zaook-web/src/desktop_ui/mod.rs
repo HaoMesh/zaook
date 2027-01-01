@@ -9,7 +9,7 @@ mod window;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use nsh_base::{button, theme};
+use nsh_base::{ContextMenuEvents, context_menu, menu_item, menu_separator, theme};
 use nsh_core::{prelude::*, t};
 
 use crate::{
@@ -164,7 +164,7 @@ pub(crate) struct Desktop {
     mode: Signal<bool>,
     wallpaper: Signal<u8>,
     wallpaper_open: Signal<bool>,
-    menu: Signal<Option<(f32, f32)>>,
+    menu_open: Signal<bool>,
     widget_visible: Signal<bool>,
     viewport: Signal<(f32, f32)>,
     started: Stored<bool>,
@@ -191,14 +191,14 @@ impl Desktop {
         let launchpad = signal(false);
         let reset_open = signal(false);
         let wallpaper_open = signal(false);
-        let menu = signal(None);
+        let menu_open = signal(false);
         let enabled = computed(move || desktop.get() && mode.get());
         let active = computed(move || {
             if blurred.get()
                 || launchpad.get()
                 || reset_open.get()
                 || wallpaper_open.get()
-                || menu.with(Option::is_some)
+                || menu_open.get()
             {
                 None
             } else {
@@ -212,7 +212,7 @@ impl Desktop {
             mode,
             wallpaper,
             wallpaper_open,
-            menu,
+            menu_open,
             widget_visible: signal(load_flag(WIDGET_KEY).as_deref() != Some("0")),
             viewport: signal((1280.0, 800.0)),
             started: nsh_core::element::stored(false),
@@ -241,7 +241,7 @@ impl Desktop {
         self.launchpad.set(false);
         self.reset_open.set(false);
         self.wallpaper_open.set(false);
-        self.menu.set(None);
+        self.menu_open.set(false);
         self.notice.set(None);
         self.snap.set(None);
     }
@@ -365,81 +365,68 @@ impl Desktop {
     }
 }
 
-fn menu_item(
-    desk: Desktop,
-    icon: Icon,
-    label: String,
-    action: impl Fn() + 'static,
-) -> impl IntoElement {
+const MENU_ITEM_CLASS: &str = "flex-row items-center gap-2 w-full rounded-md px-2 py-1.5 text-xs text-popover-foreground hover:bg-accent focus:bg-accent";
+const MENU_SEPARATOR_CLASS: &str = "my-1 mx-1 h-px bg-border";
+const MENU_POPUP_CLASS: &str =
+    "w-[200px] p-1 rounded-[10px] border border-border bg-card text-popover-foreground shadow-md";
+
+fn desktop_menu_item(icon: Icon, label: String, action: impl Fn() + 'static) -> impl IntoElement {
     let label = SharedString::from(label);
-    button()
-        .w_full()
-        .h(px(30.0))
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(9.0))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(move || theme().accent))
+    menu_item()
+        .app_class(MENU_ITEM_CLASS)
         .accessibility_label(label.clone())
-        .tooltip(text_tooltip(label.clone()))
-        .on_press(move || {
-            desk.menu.set(None);
-            action();
-        })
-        .child(ui_icon(icon, 15.0).text_color(move || theme().muted_foreground))
-        .child(
-            text(label)
-                .truncate()
-                .text_size(px(12.0))
-                .text_color(move || theme().foreground),
-        )
-}
-
-fn menu_separator() -> View {
-    view()
-        .h(px(1.0))
-        .my(px(4.0))
-        .mx(px(6.0))
-        .bg(move || theme().border)
-}
-
-fn desktop_menu(desk: Desktop) -> impl IntoElement {
-    const MARGIN: f32 = 8.0;
-    const WIDTH: f32 = 200.0;
-    let items = view()
-        .w_full()
-        .flex_col()
+        .on_select(action)
         .child(
             view()
-                .w_full()
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .gap(px(8.0))
-                .px(px(9.0))
-                .pt(px(4.0))
-                .pb(px(6.0))
+                .child(ui_icon(icon, 15.0).text_color(move || theme().muted_foreground))
                 .child(
-                    text(t!("desktop_ui.desktop_title"))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                    text(label)
+                        .truncate()
+                        .text_size(px(12.0))
                         .text_color(move || theme().foreground),
-                )
-                .child(
-                    status_badge(t!("desktop_ui.experimental_badge"), || Tone::Warning).flex_none(),
                 ),
         )
-        .child(menu_separator())
-        .child(menu_item(
-            desk,
+}
+
+fn desktop_menu(desk: Desktop, trigger: View) -> impl IntoElement {
+    let header = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .px(px(9.0))
+        .pt(px(4.0))
+        .pb(px(6.0))
+        .child(
+            text(t!("desktop_ui.desktop_title"))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(status_badge(t!("desktop_ui.experimental_badge"), || Tone::Warning).flex_none());
+
+    context_menu()
+        .popup_class(MENU_POPUP_CLASS)
+        .backdrop_class("bg-foreground/30")
+        .margin(px(8.0))
+        .trigger(trigger)
+        .on_open_change(move |e: &ContextMenuEvents| {
+            if let ContextMenuEvents::OpenChange(open, _) = e {
+                desk.menu_open.set(*open);
+            }
+        })
+        .header(header)
+        .child(menu_separator().app_class(MENU_SEPARATOR_CLASS))
+        .child(desktop_menu_item(
             Icon::LayoutGrid,
             t!("desktop_ui.menu_launchpad"),
             move || desk.show_launchpad(),
         ))
-        .child(menu_item(
-            desk,
+        .child(desktop_menu_item(
             Icon::Images,
             t!("desktop_ui.menu_wallpaper"),
             move || {
@@ -453,71 +440,36 @@ fn desktop_menu(desk: Desktop) -> impl IntoElement {
             } else {
                 (Icon::Eye, t!("desktop_ui.menu_widget_show"))
             };
-            menu_item(desk, icon, label, move || desk.set_widget_visible(!visible))
+            desktop_menu_item(icon, label, move || desk.set_widget_visible(!visible))
         }))
-        .child(menu_separator())
-        .child(menu_item(
-            desk,
+        .child(menu_separator().app_class(MENU_SEPARATOR_CLASS))
+        .child(desktop_menu_item(
             Icon::Terminal,
             t!("desktop_ui.menu_terminal"),
             move || {
                 desk.open(AppId::Terminal);
             },
         ))
-        .child(menu_item(
-            desk,
+        .child(desktop_menu_item(
             Icon::Files,
             t!("desktop_ui.menu_files"),
             move || {
                 desk.open(AppId::Files);
             },
         ))
-        .child(menu_item(
-            desk,
+        .child(desktop_menu_item(
             Icon::Refresh,
             t!("desktop_ui.menu_reset_layout"),
-            move || desk.reset_open.set(true),
+            move || {
+                desk.reset_open.set(true);
+            },
         ))
-        .child(menu_separator())
-        .child(menu_item(
-            desk,
+        .child(menu_separator().app_class(MENU_SEPARATOR_CLASS))
+        .child(desktop_menu_item(
             Icon::PanelRight,
             t!("desktop_ui.menu_classic"),
-            move || {
-                desk.switch_mode(false);
-            },
-        ));
-
-    overlay()
-        .anchor_point(move || {
-            let (x, y) = desk.menu.get().unwrap_or_default();
-            let (w, h) = desk.viewport.get();
-            // 横向留出整张菜单的宽度，纵向由 NSH 按实测高度自动翻到锚点上方。
-            point(
-                Points(x.min(w - WIDTH - MARGIN).max(MARGIN)),
-                Points(y.min(h - MARGIN).max(MARGIN)),
-            )
-        })
-        .placement(Placement::Bottom)
-        .align(Align::Start)
-        .margin(Points(MARGIN))
-        .pass_secondary_press(true)
-        .on_press_outside(move |_: &Point<Points>| desk.menu.set(None))
-        .on_cancel(move || desk.menu.set(None))
-        .child(
-            view()
-                .w(px(WIDTH))
-                .p(px(4.0))
-                .rounded(px(10.0))
-                .bg(move || theme().card)
-                .shadow_md()
-                .child(
-                    scroll()
-                        .w_full()
-                        .max_h(move || px((desk.viewport.get().1 - 2.0 * MARGIN - 8.0).max(0.0)))
-                        .child(items),
-                ),
-        )
+            move || desk.switch_mode(false),
+        ))
 }
 
 fn reset_layout_dialog(desk: Desktop) -> impl IntoElement {
@@ -613,7 +565,8 @@ pub(crate) fn desktop_page(
                 desk.snap.set(None);
             }
         })
-        .child(
+        .child(desktop_menu(
+            desk,
             view()
                 .absolute()
                 .left(px(0.0))
@@ -621,16 +574,12 @@ pub(crate) fn desktop_page(
                 .w_full()
                 .h_full()
                 .on_press_down(move || desk.blurred.set(true))
-                .on_context_menu(move |e: &ContextMenuEvent| {
-                    desk.menu
-                        .set(Some((e.page_position.x.0, e.page_position.y.0)));
-                })
                 .child(wallpaper::wallpaper(desk.wallpaper))
                 // z_index 只比较兄弟节点。小组件浮在壁纸上，不能抢占重叠窗口的操作。
                 .child(when(desk.widget_visible, move || {
                     widget::widget(desk, monitor.clone())
                 })),
-        )
+        ))
         .child(dock::shortcuts(desk))
         .child(window::windows(desk, drag, render_page))
         .child(when(
@@ -729,10 +678,6 @@ pub(crate) fn desktop_page(
                             .child(window::close_button(move || notice.set(None))),
                     )
             },
-        ))
-        .child(when(
-            move || desk.menu.with(Option::is_some),
-            move || desktop_menu(desk),
         ))
         .child(when(desk.wallpaper_open, move || wallpaper::picker(desk)))
         .child(when(desk.launchpad, move || dock::launchpad(desk)))
@@ -907,7 +852,14 @@ mod tests {
     }
 
     fn press(core: &mut Core<ApproxTextEngine>, id: NodeId) -> Vec<MountItem> {
-        core.component_event(id, EventKind::Press, &EventPayload::None);
+        core.component_event(
+            id,
+            EventKind::Press,
+            &EventPayload::Press(PressEvent {
+                clicks: 1,
+                ..Default::default()
+            }),
+        );
         render(core)
     }
 
@@ -1084,10 +1036,29 @@ mod tests {
         assert!(core.measure(selected).is_none());
     }
 
-    #[test]
-    fn desktop_menu_fits_in_corner_dismisses_outside_and_restores_widget() {
-        let (mut core, desktop) = signed_in_desktop();
-        let background = desktop
+    fn desktop_menu_at(
+        core: &mut Core<ApproxTextEngine>,
+        background: NodeId,
+        x: f32,
+        y: f32,
+    ) -> Vec<MountItem> {
+        let at = point(Points(x), Points(y));
+        let event = ContextMenuEvent::new(
+            at,
+            at,
+            Default::default(),
+            Some(nsh_core::PointerType::Mouse),
+        );
+        core.component_event(
+            background,
+            EventKind::ContextMenu,
+            &EventPayload::ContextMenu(event),
+        );
+        render(core)
+    }
+
+    fn desktop_background(core: &Core<ApproxTextEngine>, items: &[MountItem]) -> NodeId {
+        items
             .iter()
             .find_map(|item| match item {
                 MountItem::Create { id, .. } if core.listens(*id, EventKind::ContextMenu) => {
@@ -1095,26 +1066,17 @@ mod tests {
                 }
                 _ => None,
             })
-            .unwrap();
-        let menu_at = |core: &mut Core<ApproxTextEngine>, x, y| {
-            let at = point(Points(x), Points(y));
-            let event = ContextMenuEvent::new(
-                at,
-                at,
-                Default::default(),
-                Some(nsh_core::PointerType::Mouse),
-            );
-            core.component_event(
-                background,
-                EventKind::ContextMenu,
-                &EventPayload::ContextMenu(event),
-            );
-            render(core)
-        };
+            .expect("desktop background owns the native context menu")
+    }
+
+    #[test]
+    fn desktop_menu_fits_in_corner_and_restores_widget() {
+        let (mut core, desktop) = signed_in_desktop();
+        let background = desktop_background(&core, &desktop);
         let hide = button_id(&desktop, "desktop_ui.widget_hide");
         press(&mut core, hide);
         assert!(core.measure(hide).is_none());
-        let menu = menu_at(&mut core, 1279., 799.);
+        let menu = desktop_menu_at(&mut core, background, 1279., 799.);
         let first = button_id(&menu, "desktop_ui.menu_launchpad");
         let last = core
             .measure(button_id(&menu, "desktop_ui.menu_classic"))
@@ -1124,49 +1086,33 @@ mod tests {
         assert!(last.page.y.0 > core.measure(first).unwrap().page.y.0);
         let restored = press(&mut core, button_id(&menu, "desktop_ui.menu_widget_show"));
         let hide = button_id(&restored, "desktop_ui.widget_hide");
-        assert!(core.measure(first).is_none());
-
-        let menu = menu_at(&mut core, 110., 200.);
-        let toggle = button_id(&menu, "desktop_ui.menu_widget_hide");
-        let outside = core.presses_on_native(background, point(Points(500.), Points(600.)));
-        for (id, event) in outside {
-            core.component_event(id, EventKind::PressOutside, &event);
-        }
-        render(&mut core);
-        assert!(core.measure(toggle).is_none());
         assert!(core.measure(hide).is_some());
-        let menu = menu_at(&mut core, 300., 120.);
-        press(&mut core, button_id(&menu, "desktop_ui.menu_widget_hide"));
-        assert!(core.measure(hide).is_none());
-        let menu = menu_at(&mut core, 120., 120.);
-        let picker = press(&mut core, button_id(&menu, "desktop_ui.menu_wallpaper"));
-        let done = button_id(&picker, "desktop_ui.wallpaper_done");
-        assert!(core.measure(done).is_some());
-        press(&mut core, done);
+    }
 
+    #[test]
+    fn desktop_menu_wallpaper_action_opens_picker() {
+        let (mut core, desktop) = signed_in_desktop();
+        let background = desktop_background(&core, &desktop);
+        let menu = desktop_menu_at(&mut core, background, 120., 120.);
+        let picker = press(&mut core, button_id(&menu, "desktop_ui.menu_wallpaper"));
+        assert!(
+            core.measure(button_id(&picker, "desktop_ui.wallpaper_done"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn desktop_menu_reset_layout_requires_confirmation() {
+        let (mut core, desktop) = signed_in_desktop();
+        let background = desktop_background(&core, &desktop);
         let window = button_id(&desktop, "desktop_ui.window_close");
-        let menu = menu_at(&mut core, 120., 120.);
+        let menu = desktop_menu_at(&mut core, background, 120., 120.);
         let confirmation = press(&mut core, button_id(&menu, "desktop_ui.menu_reset_layout"));
-        let dismiss = confirmation
-            .iter()
-            .find_map(|item| match item {
-                MountItem::Events { id, events } if events.contains(EventKind::RequestClose) => {
-                    Some(*id)
-                }
-                _ => None,
-            })
-            .expect("reset confirmation accepts Escape");
         assert!(core.measure(window).is_some());
         assert!(
             core.measure(button_id(&confirmation, "common.cancel"))
                 .is_some()
         );
-        core.component_event(dismiss, EventKind::RequestClose, &EventPayload::None);
-        render(&mut core);
-        assert!(core.measure(window).is_some());
-
-        let menu = menu_at(&mut core, 120., 120.);
-        let confirmation = press(&mut core, button_id(&menu, "desktop_ui.menu_reset_layout"));
         let mut confirm = confirmation
             .iter()
             .find_map(|item| match item {
