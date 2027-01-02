@@ -373,7 +373,7 @@ struct ToolboxState {
 
 impl ToolboxState {
     fn new() -> Self {
-        Self {
+        let state = Self {
             tab: signal(ToolboxTab::Network),
             port_host: signal(String::new()),
             port_port: signal(String::new()),
@@ -420,7 +420,12 @@ impl ToolboxState {
             swap_size: signal(Some(2048.0)),
             swap_error: signal(None),
             swap_notice: signal(None),
-        }
+        };
+        crate::command_ui::bridge_plain(state.cleanup_notice, crate::ui::Tone::Success);
+        crate::command_ui::bridge_plain(state.sup_notice, crate::ui::Tone::Success);
+        crate::command_ui::bridge_plain(state.hosts_notice, crate::ui::Tone::Success);
+        crate::command_ui::bridge_plain(state.swap_notice, crate::ui::Tone::Success);
+        state
     }
 
     fn select_tab(self, tab: ToolboxTab) {

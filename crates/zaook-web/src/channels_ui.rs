@@ -304,6 +304,16 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         confirm: signal_with(None, SignalEquals::Never),
         confirm_seq: signal(0),
     };
+    if let Some(toasts) = use_context::<crate::command_ui::ToastState>() {
+        let notice = state.notice;
+        effect(move || {
+            let message = notice.get();
+            if !message.is_empty() {
+                notice.set(String::new());
+                toasts.push(message, crate::ui::Tone::Success);
+            }
+        });
+    }
     // 离开页面时收起原生确认框，之后到达的答复不再生效。
     state.owner.run(|| cleanup(move || state.drop_confirm()));
     state.refresh();

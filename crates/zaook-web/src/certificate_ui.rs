@@ -285,7 +285,7 @@ fn parse_domains(primary: &str, san: &str) -> Result<Vec<String>, String> {
 impl State {
     fn new() -> Self {
         let role = crate::auth_signals().and_then(|auth| auth.role.get_untracked());
-        Self {
+        let state = Self {
             manage: matches!(role.as_deref(), Some("admin" | "operator")),
             items: signal(Vec::new()),
             sites: signal(Vec::new()),
@@ -322,7 +322,10 @@ impl State {
             acme_load_error: signal(None),
             acme_error: signal(None),
             acme_notice: signal(None),
-        }
+        };
+        crate::command_ui::bridge_plain(state.notice, Tone::Success);
+        crate::command_ui::bridge_plain(state.acme_notice, Tone::Success);
+        state
     }
     fn load(self) {
         if self.loading.get_untracked() {

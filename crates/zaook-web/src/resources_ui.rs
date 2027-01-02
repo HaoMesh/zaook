@@ -2110,6 +2110,7 @@ pub(crate) fn page(wide: Memo<bool>) -> View {
         dialog_error: signal(None),
         form: ServerForm::new(),
     };
+    crate::command_ui::bridge_message_tone(st.notice);
     st.load_inventory_or_report(Tab::Inventory, 0);
     let busy = move || st.pending.get();
     let tabs = chip_group()

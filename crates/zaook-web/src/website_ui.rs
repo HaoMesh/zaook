@@ -337,7 +337,7 @@ pub struct WebsiteState {
 
 impl WebsiteState {
     pub fn new() -> Self {
-        Self {
+        let state = Self {
             owner: Owner::current(),
             items: signal(Vec::new()),
             nginx: signal(NginxInfo::default()),
@@ -357,7 +357,9 @@ impl WebsiteState {
             search: signal(String::new()),
             seed_index: signal(true),
             editor_tab: signal(details::Tab::Basic),
-        }
+        };
+        crate::command_ui::bridge_plain(state.notice, Tone::Success);
+        state
     }
 
     fn page_busy(self) -> bool {

@@ -288,7 +288,7 @@ pub struct AppsState {
 
 impl AppsState {
     pub fn new(modules: ModulesState) -> Self {
-        Self {
+        let state = Self {
             inner: Rc::new(AppsInner {
                 owner: Owner::current(),
                 modules,
@@ -314,7 +314,9 @@ impl AppsState {
                 detail: signal(None),
                 plan_error: signal(None),
             }),
-        }
+        };
+        crate::command_ui::bridge_plain(state.inner.notice, Tone::Success);
+        state
     }
 
     pub fn reset(&self) {

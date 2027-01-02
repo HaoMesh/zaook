@@ -55,9 +55,30 @@ const TOAST_TIMEOUT_MS: u64 = 3200;
 const TOAST_TICK_MS: u64 = 50;
 
 #[derive(Clone)]
+struct ToastAction {
+    label: SharedString,
+    on_press: Rc<dyn Fn()>,
+}
+
+impl std::fmt::Debug for ToastAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToastAction")
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+impl PartialEq for ToastAction {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label && Rc::ptr_eq(&self.on_press, &other.on_press)
+    }
+}
+
+#[derive(Clone)]
 struct ToastContent {
     message: SharedString,
     tone: Tone,
+    action: Option<ToastAction>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +86,7 @@ struct ShownToast {
     id: u64,
     message: SharedString,
     tone: Tone,
+    action: Option<ToastAction>,
     status: ToastTransitionStatus,
 }
 
@@ -120,13 +142,36 @@ impl ToastState {
     }
 
     pub(super) fn push(self, message: impl Into<SharedString>, tone: Tone) {
+        self.push_content(message.into(), tone, None);
+    }
+
+    #[allow(dead_code)] // Ready for business undo/retry actions (e.g. draft delete).
+    pub(super) fn push_action(
+        self,
+        message: impl Into<SharedString>,
+        tone: Tone,
+        action: impl Into<SharedString>,
+        on_press: impl Fn() + 'static,
+    ) {
+        self.push_content(
+            message.into(),
+            tone,
+            Some(ToastAction {
+                label: action.into(),
+                on_press: Rc::new(on_press),
+            }),
+        );
+    }
+
+    fn push_content(self, message: SharedString, tone: Tone, action: Option<ToastAction>) {
         let id = self.next_id.with(|next| {
             *next = (*next).wrapping_add(1);
             *next
         });
         let content = ToastContent {
-            message: message.into(),
+            message,
             tone,
+            action,
         };
         let at = now();
         self.manager
@@ -206,12 +251,18 @@ fn push_toast(
     at: Instant,
 ) {
     dismiss_overflow(manager, at);
-    manager.push(
-        id,
-        content,
-        ToastOptions::timeout(Some(Duration::from_millis(TOAST_TIMEOUT_MS))),
-        at,
-    );
+    // Actionable and error toasts stay long enough to read and act on.
+    let timeout = if content.action.is_some() {
+        None
+    } else {
+        let ms = match content.tone {
+            Tone::Danger => 8000,
+            Tone::Warning => 6000,
+            _ => TOAST_TIMEOUT_MS,
+        };
+        Some(Duration::from_millis(ms))
+    };
+    manager.push(id, content, ToastOptions::timeout(timeout), at);
 }
 
 /// The newest `limit` mounted toasts, oldest first. Exiting toasts count
@@ -225,6 +276,7 @@ fn visible_toasts(manager: &ToastManager<u64, ToastContent>, limit: usize) -> Ve
             id: *id,
             message: content.message.clone(),
             tone: content.tone,
+            action: content.action.clone(),
             status,
         })
         .collect::<Vec<_>>();
@@ -481,6 +533,45 @@ pub(super) fn overlay(
     )
 }
 
+/// Routes a page-level notice signal into the global Toast stack and clears it
+/// so the same short feedback never renders twice (inline + toast). Safe to
+/// call from page states created outside an App owner (e.g. unit tests): no
+/// context means no bridge.
+pub(super) fn bridge_notice<T: Clone + 'static>(
+    signal: Signal<Option<T>>,
+    extract: impl Fn(T) -> (SharedString, Tone) + 'static,
+) {
+    let Some(toasts) = use_context::<ToastState>() else {
+        return;
+    };
+    effect(move || {
+        if let Some(value) = signal.get() {
+            let (message, tone) = extract(value);
+            signal.set(None);
+            toasts.push(message, tone);
+        }
+    });
+}
+
+pub(super) fn bridge_plain<T: Clone + Into<SharedString> + 'static>(
+    signal: Signal<Option<T>>,
+    tone: Tone,
+) {
+    bridge_notice(signal, move |value| (value.into(), tone));
+}
+
+pub(super) fn bridge_tone_message<T: Clone + Into<SharedString> + 'static>(
+    signal: Signal<Option<(Tone, T)>>,
+) {
+    bridge_notice(signal, |(tone, message)| (message.into(), tone));
+}
+
+pub(super) fn bridge_message_tone<T: Clone + Into<SharedString> + 'static>(
+    signal: Signal<Option<(T, Tone)>>,
+) {
+    bridge_notice(signal, |(message, tone)| (message.into(), tone));
+}
+
 pub(super) fn stack(state: ToastState) -> impl IntoElement {
     if state.take_auth(AuthSuccess::Login) {
         state.push(nsh_core::t!("chrome5_login_done"), Tone::Success);
@@ -518,6 +609,7 @@ pub(super) fn stack(state: ToastState) -> impl IntoElement {
                         let id = entry.id;
                         let tone = entry.tone;
                         let message = entry.message;
+                        let action = entry.action;
                         let label = message.clone();
                         toast()
                             .role(Some(if tone == Tone::Danger {
@@ -550,6 +642,33 @@ pub(super) fn stack(state: ToastState) -> impl IntoElement {
                                     .text_size(px(12.0))
                                     .text_color(move || tone_fg(tone)),
                             )
+                            .child(when(
+                                {
+                                    let has_action = action.is_some();
+                                    move || has_action
+                                },
+                                move || {
+                                    let action = action.clone().expect("action checked");
+                                    let dismiss_id = id;
+                                    button()
+                                        .flex_none()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(move || theme().accent)
+                                        .hover(|s| s.opacity(0.85))
+                                        .on_press(move || {
+                                            (action.on_press)();
+                                            state.dismiss(dismiss_id);
+                                        })
+                                        .child(
+                                            text(action.label.clone())
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().card_foreground),
+                                        )
+                                },
+                            ))
                             .child(
                                 button()
                                     .flex_none()
@@ -607,6 +726,7 @@ mod tests {
         ToastContent {
             message: text.into(),
             tone: Tone::Info,
+            action: None,
         }
     }
 
@@ -702,6 +822,45 @@ mod tests {
         let removed = manager.advance(ending_at + motion.exit_duration, false);
         assert_eq!(removed.removed.len(), 1);
         assert!(visible_toasts(&manager, MAX_TOASTS).is_empty());
+    }
+
+    #[test]
+    fn toast_timeout_scales_with_tone_and_action() {
+        crate::with_page_owner(|| {
+            let start = Instant::now();
+            let mut manager = ToastManager::<u64, ToastContent>::new(toast_motion());
+            push_toast(&mut manager, 1, toast_content("info"), start);
+            push_toast(
+                &mut manager,
+                2,
+                ToastContent {
+                    message: "error".into(),
+                    tone: Tone::Danger,
+                    action: None,
+                },
+                start,
+            );
+            let state = ToastState::new();
+            state.push_action("草稿已删除", Tone::Success, "撤销", || {});
+            state.manager.with(|m| {
+                let (id, content, _) = m.iter().next().expect("action toast");
+                push_toast(&mut manager, 3, content.clone(), start);
+                assert_eq!(
+                    content.action.as_ref().map(|a| a.label.clone()),
+                    Some(SharedString::from("撤销"))
+                );
+                assert_eq!(*id, 1);
+            });
+            assert_eq!(state.shown.get_untracked().len(), 1);
+
+            let motion = toast_motion();
+            manager.advance(start + motion.duration, false);
+            let at = start + motion.duration + Duration::from_millis(TOAST_TIMEOUT_MS + 1000);
+            let advanced = manager.advance(at, false);
+            assert!(advanced.ending.contains(&1));
+            assert!(!advanced.ending.contains(&2));
+            assert!(!advanced.ending.contains(&3));
+        });
     }
 
     fn toast_state_tick_syncs_and_honors_pause_body() {

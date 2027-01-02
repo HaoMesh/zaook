@@ -218,7 +218,7 @@ pub(super) struct FindingsState {
 
 impl FindingsState {
     pub(super) fn new() -> Self {
-        Self {
+        let state = Self {
             items: signal(None),
             status_filter: signal("".into()),
             severity_filter: signal("".into()),
@@ -231,7 +231,9 @@ impl FindingsState {
             edit_status: signal("".into()),
             edit_notes: signal(String::new()),
             detail_error: signal(None),
-        }
+        };
+        crate::command_ui::bridge_plain(state.notice, Tone::Success);
+        state
     }
 
     pub(super) fn load(self) {

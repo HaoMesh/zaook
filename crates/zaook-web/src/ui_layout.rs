@@ -128,6 +128,25 @@ impl CopyAction {
     }
 
     pub(crate) fn feedback(self) -> impl IntoElement {
+        if let Some(toasts) = use_context::<crate::command_ui::ToastState>() {
+            let status = self.status;
+            effect(move || {
+                let (message, tone) = match status.get() {
+                    CopyStatus::Done(ClipboardWrite::Written) => {
+                        (nsh_core::t!("chrome5_copied"), Tone::Success)
+                    }
+                    CopyStatus::Done(ClipboardWrite::Requested) => {
+                        (nsh_core::t!("chrome5_copy_requested"), Tone::Success)
+                    }
+                    CopyStatus::Done(ClipboardWrite::Failed) => {
+                        (nsh_core::t!("chrome5_copy_failed"), Tone::Danger)
+                    }
+                    _ => return,
+                };
+                status.set(CopyStatus::Idle);
+                toasts.push(message, tone);
+            });
+        }
         when(
             move || self.status.get() != CopyStatus::Idle,
             move || {

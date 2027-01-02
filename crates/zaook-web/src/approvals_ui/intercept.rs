@@ -123,7 +123,7 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn new() -> Self {
-        Self {
+        let state = Self {
             owner: Owner::current(),
             rules: signal(None),
             history: signal(None),
@@ -132,7 +132,9 @@ impl State {
             error: signal(None),
             notice: signal(None),
             saving: signal(false),
-        }
+        };
+        crate::command_ui::bridge_plain(state.notice, Tone::Success);
+        state
     }
 
     pub(super) fn refresh(self) {

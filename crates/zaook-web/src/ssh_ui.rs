@@ -175,7 +175,7 @@ struct SshState {
 
 impl SshState {
     fn new() -> Self {
-        Self {
+        let state = Self {
             info: signal(None),
             form: Form::new(),
             failures: signal(None),
@@ -192,7 +192,10 @@ impl SshState {
             dialog: signal(None),
             draft: signal(String::new()),
             dialog_error: signal(None),
-        }
+        };
+        crate::command_ui::bridge_plain(state.login_notice, Tone::Success);
+        crate::command_ui::bridge_plain(state.keys_notice, Tone::Success);
+        state
     }
 
     fn disabled(self) -> bool {

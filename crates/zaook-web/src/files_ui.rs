@@ -201,7 +201,7 @@ impl FilesState {
         for pane in panes {
             pane.view.set(view.clone());
         }
-        Rc::new(Self {
+        let state = Rc::new(Self {
             owner,
             analysis: signal(false),
             focus,
@@ -250,7 +250,9 @@ impl FilesState {
             batch_rename: signal(None),
             search: search::SearchState::new(),
             columns: columns::ColumnsState::new(),
-        })
+        });
+        crate::command_ui::bridge_tone_message(state.notice);
+        state
     }
 
     pub(super) fn save_layout(&self) {
@@ -364,6 +366,7 @@ pub(super) fn copy_button(
 }
 
 pub(super) fn inline_feedback(notice: Signal<Option<(Tone, String)>>) -> impl IntoElement {
+    crate::command_ui::bridge_tone_message(notice);
     when(
         move || notice.with(Option::is_some),
         move || {

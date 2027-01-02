@@ -411,7 +411,7 @@ enum Destination {
 
 impl TerminalState {
     pub(super) fn new() -> State {
-        Rc::new(Self {
+        let state = Rc::new(Self {
             owner: Owner::current(),
             epoch: Cell::new(0),
             tabs: RefCell::default(),
@@ -432,7 +432,9 @@ impl TerminalState {
             recordings_revision: signal(0),
             pending: signal(0),
             prefs: signal(browser::prefs().unwrap_or_default().clamped()),
-        })
+        });
+        crate::command_ui::bridge_tone_message(state.notice);
+        state
     }
 
     pub(super) fn set_font_size(&self, size: f32) {

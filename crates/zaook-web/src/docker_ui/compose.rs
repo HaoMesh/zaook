@@ -372,7 +372,7 @@ pub(super) struct ComposeEditorState {
 
 impl ComposeEditorState {
     pub(super) fn new(owner: Owner) -> Self {
-        Self {
+        let state = Self {
             inner: Rc::new(EditorInner {
                 owner,
                 generation: Cell::new(0),
@@ -400,7 +400,9 @@ impl ComposeEditorState {
                 discard_confirm: signal(false),
                 pending_switch_path: signal(None),
             }),
-        }
+        };
+        crate::command_ui::bridge_plain(state.inner.notice, Tone::Success);
+        state
     }
 
     pub(super) fn is_open(&self) -> bool {

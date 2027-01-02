@@ -1675,6 +1675,7 @@ fn logs_tab(ed: WebsiteEditor) -> View {
     let ban_busy = signal(false);
     let ban_error = signal(None::<String>);
     let ban_notice = signal(None::<SharedString>);
+    crate::command_ui::bridge_plain(ban_notice, crate::ui::Tone::Success);
     let ban_preview = signal(None::<(String, String)>);
     let clear_busy = signal(false);
     let clear_error = signal(None::<String>);

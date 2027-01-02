@@ -424,7 +424,7 @@ impl ProcessState {
             let (ports, query) = (ports, port_filter);
             move || PortTableSnapshot::from_items(&ports.get(), &query.get())
         });
-        Self {
+        let state = Self {
             inner: Rc::new(ProcessInner {
                 owner: Owner::current(),
                 tab: signal(ProcessTab::Processes),
@@ -472,7 +472,11 @@ impl ProcessState {
                 poll_gen: signal(0u64),
                 started: Rc::new(Cell::new(false)),
             }),
-        }
+        };
+        crate::command_ui::bridge_tone_message(state.notice);
+        crate::command_ui::bridge_plain(state.detail_notice, Tone::Success);
+        crate::command_ui::bridge_plain(state.conn_notice, Tone::Success);
+        state
     }
 
     /// 页面挂载时加载首屏并启动 5 秒轮询；重复调用只生效一次。

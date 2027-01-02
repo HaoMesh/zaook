@@ -502,6 +502,7 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         checks_request: signal(0),
         confirming: signal(false),
     };
+    crate::command_ui::bridge_plain(state.notice, Tone::Success);
     state.refresh();
     let filters = dynamic(move || {
         let count = |kind: &'static str| {

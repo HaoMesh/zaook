@@ -528,6 +528,7 @@ fn session_tabs(state: State) -> impl IntoElement {
 }
 
 fn notices(notice: Signal<Option<(Tone, String)>>) -> impl IntoElement {
+    crate::command_ui::bridge_tone_message(notice);
     when(
         move || notice.with(Option::is_some),
         move || {

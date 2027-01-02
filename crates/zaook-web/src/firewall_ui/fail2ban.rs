@@ -203,6 +203,7 @@ pub(super) fn fail2ban_tab(can_manage: impl Fn() -> bool + Copy + 'static) -> Vi
         jail: signal(String::new()),
         ip: signal(String::new()),
     };
+    crate::command_ui::bridge_plain(st.notice, crate::ui::Tone::Success);
     st.load();
     cleanup(move || st.drop_confirm());
     let disabled = move || st.busy.get() || !can_manage() || read_only();

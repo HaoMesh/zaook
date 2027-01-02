@@ -683,7 +683,7 @@ impl Deref for DockerState {
 impl DockerState {
     pub(crate) fn new() -> Self {
         let owner = Owner::current();
-        Self {
+        let state = Self {
             inner: Rc::new(DockerInner {
                 owner,
                 alive: Rc::new(Cell::new(false)),
@@ -728,7 +728,9 @@ impl DockerState {
                 pull_error: signal(None),
                 pull_busy: signal(false),
             }),
-        }
+        };
+        crate::command_ui::bridge_plain(state.notice, Tone::Success);
+        state
     }
 
     pub(crate) fn ensure_started(&self) {

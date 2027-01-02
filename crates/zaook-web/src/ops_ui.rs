@@ -289,6 +289,7 @@ impl OpsState {
                 toast: signal(None),
             }),
         };
+        crate::command_ui::bridge_plain(state.unit_notice, Tone::Success);
         // 页面卸载时收回仍挂在屏幕上的系统确认框，避免答案落到已离开的页面。
         state.owner.run(|| {
             let st = state.clone();

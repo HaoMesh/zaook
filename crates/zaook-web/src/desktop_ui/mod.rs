@@ -205,7 +205,7 @@ impl Desktop {
                 state.with(|st| st.active_window().map(|w| w.app))
             }
         });
-        Self {
+        let state = Self {
             state,
             enabled,
             active,
@@ -221,7 +221,9 @@ impl Desktop {
             reset_open,
             notice: signal(None),
             snap: signal(None),
-        }
+        };
+        crate::command_ui::bridge_message_tone(state.notice);
+        state
     }
 
     pub fn reset(self) {

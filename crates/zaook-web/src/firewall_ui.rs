@@ -578,7 +578,7 @@ fn read_only() -> bool {
 
 impl State {
     fn new() -> Self {
-        Self {
+        let state = Self {
             tab: signal(Tab::Rules),
             status: signal(None),
             bans: signal(None),
@@ -599,7 +599,9 @@ impl State {
             dialog_error: signal(None),
             confirm: signal(None),
             confirm_seq: signal(0),
-        }
+        };
+        crate::command_ui::bridge_plain(state.notice, Tone::Success);
+        state
     }
 
     fn disabled(self) -> bool {

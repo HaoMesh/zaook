@@ -148,6 +148,7 @@ impl Inbox {
             error: signal(None),
             notice: signal(None),
         };
+        crate::command_ui::bridge_plain(state.notice, Tone::Success);
         if crate::hub_ui::permitted("bots.read") {
             state.poll();
             set_interval(Duration::from_secs(30), move || state.poll());

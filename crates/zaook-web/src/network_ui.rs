@@ -311,7 +311,7 @@ impl Deref for NetState {
 impl NetState {
     pub(crate) fn new() -> Self {
         let owner = Owner::current();
-        Self {
+        let state = Self {
             inner: Rc::new(NetInner {
                 owner,
                 alive: Rc::new(Cell::new(false)),
@@ -351,7 +351,9 @@ impl NetState {
                 confirm: signal(None),
                 confirm_seq: Cell::new(0),
             }),
-        }
+        };
+        crate::command_ui::bridge_plain(state.notice, Tone::Success);
+        state
     }
 
     pub(crate) fn ensure_started(&self) {

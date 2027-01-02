@@ -282,6 +282,7 @@ pub(super) fn geoip_tab(can_manage: impl Fn() -> bool + Copy + 'static) -> View 
         imp_country: signal(String::new()),
         imp_cidrs: signal(String::new()),
     };
+    crate::command_ui::bridge_plain(st.notice, crate::ui::Tone::Success);
     st.load();
     let disabled = move || st.busy.get() || !can_manage() || read_only();
     view()

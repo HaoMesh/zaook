@@ -103,7 +103,7 @@ pub(super) struct LogModalState {
 
 impl LogModalState {
     pub(super) fn new(owner: Owner) -> Self {
-        Self {
+        let state = Self {
             inner: Rc::new(LogsInner {
                 owner,
                 generation: Cell::new(0),
@@ -125,7 +125,9 @@ impl LogModalState {
                 #[cfg(target_arch = "wasm32")]
                 socket: RefCell::new(None),
             }),
-        }
+        };
+        crate::command_ui::bridge_notice(state.inner.copy_notice, |(tone, msg)| (msg, tone));
+        state
     }
 
     pub(super) fn is_open(&self) -> bool {

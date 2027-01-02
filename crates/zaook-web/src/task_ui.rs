@@ -167,7 +167,7 @@ pub struct TaskCenterState {
 impl TaskCenterState {
     pub fn new() -> Self {
         let owner = Owner::current();
-        Self {
+        let state = Self {
             open: signal(false),
             items: signal(Vec::new()),
             running_count: signal(0),
@@ -181,7 +181,9 @@ impl TaskCenterState {
             loading: signal(false),
             poll_gen: signal(0),
             owner,
-        }
+        };
+        crate::command_ui::bridge_plain(state.notice, Tone::Success);
+        state
     }
 
     pub fn stop(self) {

@@ -523,6 +523,7 @@ impl Console {
             confirm_seq: signal(0),
             tick: signal(now_secs()),
         };
+        crate::command_ui::bridge_plain(st.notice, Tone::Success);
         // Leaving the page takes its native confirmation with it.
         st.owner.run(|| {
             cleanup(move || st.drop_confirm());
