@@ -514,7 +514,7 @@ pub fn overview_page(
     monitor: MonitorState,
     monitor_enabled: impl Fn() -> bool + 'static,
     on_refresh: impl Fn() + Copy + 'static,
-    setup: crate::setup_ui::SetupChecklist,
+    setup: impl IntoElement,
 ) -> impl IntoElement {
     page_shell(
         view()
@@ -526,7 +526,7 @@ pub fn overview_page(
                 move || load_error.get().is_some(),
                 move || error_card(load_error),
             ))
-            .child(setup.view())
+            .child(setup)
             .child(
                 when(monitor_enabled, move || live_monitor_card(monitor.clone()))
                     .otherwise(monitor_disabled_hint),
@@ -539,21 +539,13 @@ pub fn overview_page(
                         .min_w(px(0.0))
                         .flex_row()
                         .gap(px(12.0))
-                        .items_start()
+                        .items_stretch()
                         .child(
-                            view()
+                            health_card(health, last_updated, on_refresh)
                                 .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .child(health_card(health, last_updated, on_refresh)),
+                                .overflow_hidden(),
                         )
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .child(system_card(sysinfo)),
-                        )
+                        .child(system_card(sysinfo).flex_1().overflow_hidden())
                 },
             ))
             .child(when(
@@ -1211,6 +1203,7 @@ pub fn settings_page(
     save_is_error: Signal<bool>,
     sysinfo: Signal<Option<SystemInfoData>>,
     wide: Memo<bool>,
+    requested_section: Signal<Option<usize>>,
     on_save_theme: impl Fn(ThemeMode) + Copy + 'static,
     on_refresh_info: impl Fn() + Copy + 'static,
     password: PasswordCardState,
@@ -1223,6 +1216,15 @@ pub fn settings_page(
     load_backups(maint.clone(), false);
     let section = signal(0_usize);
     let permissions = rbac.permissions;
+    let can_manage_settings = can(permissions, "settings.manage");
+    effect(move || {
+        if let Some(next) = requested_section.get() {
+            requested_section.set(None);
+            if untracked(can_manage_settings) {
+                section.set(next);
+            }
+        }
+    });
     let roles_state = rbac.roles.clone();
     let api_keys_state = rbac.api_keys.clone();
     let login_logs_state = rbac.login_logs.clone();

@@ -1715,6 +1715,34 @@ fn authed_shell(
     set_goto_page(on_sidebar_select.clone());
     let files = files_ui::FilesState::new();
     let setup = setup_ui::SetupChecklist::new();
+    let setup_settings_section = signal(None::<usize>);
+    let setup_monitor = monitor_state.clone();
+    let on_setup_jump = move |jump| {
+        use setup_ui::SetupJump;
+
+        let target = match jump {
+            SetupJump::Access => Page::Settings,
+            SetupJump::Backups => Page::Backups,
+            SetupJump::Notifications => Page::Monitor,
+            SetupJump::Apps => Page::Apps,
+        };
+        crate::navigate(target.slug());
+        if desk.enabled.get_untracked()
+            && !desk
+                .state
+                .with_untracked(|state| state.is_focused(AppId::from_page(target)))
+        {
+            return;
+        }
+        match jump {
+            SetupJump::Access => setup_settings_section.set(Some(10)),
+            SetupJump::Notifications => batch(|| {
+                setup_monitor.set_tab("alerts");
+                setup_monitor.set_alert_center_tab("settings");
+            }),
+            SetupJump::Backups | SetupJump::Apps => {}
+        }
+    };
     let files_request = signal(0_u64);
     let workspace = workspace_ui::WorkspaceState::new(active.get_untracked());
     workspace_ui::set_nav_state(Some(workspace));
@@ -1787,7 +1815,7 @@ fn authed_shell(
                 monitor_for_overview.clone(),
                 move || overview_monitor.is_page_enabled("monitor"),
                 refresh_all,
-                setup,
+                setup.view(wide, on_setup_jump.clone()),
             )
             .into_element(),
             Page::Apps => apps_page(apps_state.clone()).into_element(),
@@ -1846,6 +1874,7 @@ fn authed_shell(
                     save_is_error,
                     sysinfo,
                     wide,
+                    setup_settings_section,
                     save_theme,
                     refresh_sysinfo,
                     password_card.clone(),

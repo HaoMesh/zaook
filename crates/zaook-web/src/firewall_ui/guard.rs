@@ -186,9 +186,7 @@ pub(super) fn guard_view(state: State) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            action_group()
-                .child(status_badge(t!("firewall.guard_title"), || Tone::Info))
-                .child(status_badge(label, move || tone)),
+            action_group().child(status_badge(label, move || tone)),
             actions,
         ))
         .child(inline_alert(t!("firewall.guard_hint"), || Tone::Info));

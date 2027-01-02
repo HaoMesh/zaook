@@ -2030,7 +2030,6 @@ fn bans_view(state: State) -> View {
                         })
                 });
                 action_group()
-                    .child(status_badge(t!("firewall.tab_bans"), || Tone::Info))
                     .child(status_badge(
                         format!("{} {active}", t!("firewall.ban_status_active")),
                         move || {
@@ -2059,7 +2058,15 @@ fn bans_view(state: State) -> View {
             )),
         ))
         .child(inline_alert(t!("firewall.bans_hint"), || Tone::Info))
-        .child(table_panel().child(dynamic(move || bans_table(state))))
+        .child(
+            table_panel().child(
+                scroll()
+                    .horizontal()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(dynamic(move || bans_table(state))),
+            ),
+        )
 }
 
 fn ban_header() -> AnyElement {
@@ -2153,7 +2160,7 @@ fn bans_table(state: State) -> AnyElement {
     table()
         .accessibility_label(t!("firewall.tab_bans"))
         .w_full()
-        .min_w(px(0.0))
+        .min_w(px(760.0))
         .flex_col()
         .child(when(move || !narrow, ban_header))
         .child(
@@ -2316,7 +2323,6 @@ fn forwards_view(state: State) -> View {
                         })
                 });
                 action_group()
-                    .child(status_badge(t!("firewall.tab_forwards"), || Tone::Info))
                     .child(status_badge(
                         format!("{} {applied}", t!("firewall.fwd_applied")),
                         move || {
@@ -2639,7 +2645,25 @@ fn security_report_view(state: State) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            action_group().child(status_badge(t!("firewall.scan_title"), || Tone::Info)),
+            action_group().child(dynamic(move || {
+                if state.scan_busy.get() {
+                    return td_muted(t!("firewall.scan_running")).into_element();
+                }
+                match state.scans.get() {
+                    None => td_muted(t!("firewall.loading")).into_element(),
+                    Some(Err(_)) => td_muted(t!("firewall.scan_no_report")).into_element(),
+                    Some(Ok(data)) => match data.items.first() {
+                        Some(scan) => td_muted(format!(
+                            "{} · {} {}",
+                            t!("firewall.scan_score", score = scan.score),
+                            t!("firewall.scan_time"),
+                            format_time(scan.finished_at)
+                        ))
+                        .into_element(),
+                        None => td_muted(t!("firewall.scan_no_report")).into_element(),
+                    },
+                }
+            })),
             action_group().child(button_primary_state(
                 move || {
                     if state.scan_busy.get() {
@@ -3672,9 +3696,7 @@ fn crowdsec_view(state: State) -> View {
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            action_group()
-                .child(status_badge(t!("firewall.crowdsec_title"), || Tone::Info))
-                .child(status_badge(cscli_badge, move || cscli_tone)),
+            action_group().child(status_badge(cscli_badge, move || cscli_tone)),
             action_group().child(button_secondary_state(
                 move || {
                     if state.crowdsec_loading.get() {
@@ -3765,19 +3787,21 @@ fn crowdsec_view(state: State) -> View {
         } else {
             table_panel()
                 .child(
-                    table()
-                        .accessibility_label(t!("firewall.crowdsec_decisions_title"))
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .child(when(move || !narrow, crowdsec_decision_header))
-                        .child(
-                            table_body().w_full().min_w(px(0.0)).flex_col().children(
-                                decisions
-                                    .iter()
-                                    .map(|decision| crowdsec_decision_row(decision, narrow)),
+                    scroll().horizontal().w_full().min_w(px(0.0)).child(
+                        table()
+                            .accessibility_label(t!("firewall.crowdsec_decisions_title"))
+                            .w_full()
+                            .min_w(px(720.0))
+                            .flex_col()
+                            .child(when(move || !narrow, crowdsec_decision_header))
+                            .child(
+                                table_body().w_full().min_w(px(0.0)).flex_col().children(
+                                    decisions
+                                        .iter()
+                                        .map(|decision| crowdsec_decision_row(decision, narrow)),
+                                ),
                             ),
-                        ),
+                    ),
                 )
                 .into_element()
         });

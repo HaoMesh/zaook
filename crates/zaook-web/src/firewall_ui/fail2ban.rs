@@ -268,9 +268,7 @@ fn f2b_body(st: F2b, data: Rc<F2bStatus>, disabled: impl Fn() -> bool + Copy + '
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
-            action_group()
-                .child(status_badge(t!("firewall.f2b_title"), || Tone::Info))
-                .child(status_badge(label, move || tone)),
+            action_group().child(status_badge(label, move || tone)),
             actions,
         ))
         .child(inline_alert(t!("firewall.f2b_hint"), || Tone::Info));

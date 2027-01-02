@@ -527,7 +527,15 @@ pub(super) fn findings_view(
                 .child(status_chips)
                 .child(severity_chips),
         )
-        .child(table_panel().child(dynamic(move || findings_table(fs, write_disabled))))
+        .child(
+            table_panel().child(
+                scroll()
+                    .horizontal()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(dynamic(move || findings_table(fs, write_disabled))),
+            ),
+        )
 }
 
 fn summary_badges(fs: FindingsState) -> View {
@@ -677,7 +685,7 @@ fn findings_table(
     table()
         .accessibility_label(t!("firewall.security_subtab_findings"))
         .w_full()
-        .min_w(px(0.0))
+        .min_w(px(740.0))
         .flex_col()
         .child(when(move || !narrow, findings_header))
         .child(

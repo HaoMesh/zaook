@@ -305,7 +305,7 @@ fn param_row(param: &Param) -> View {
     } else {
         Tone::Muted
     };
-    let mut badges = action_group();
+    let mut badges = action_group().flex_none();
     if !kind.is_empty() {
         badges = badges.child(status_badge(kind, || Tone::Info));
     }
@@ -394,21 +394,49 @@ fn tool_row(st: State, tool_key: String, tool: Tool) -> View {
     let params_open = st
         .expanded_params
         .with(|keys| keys.iter().any(|value| value == &tool_key));
-    let toggle_key = tool_key;
+    let toggle_key = tool_key.clone();
+    let icon_key = tool_key;
     let params_label = if params_open {
         t!("platform6_connectors_params_hide")
     } else {
         t!("platform6_connectors_params_show", count = params_count)
     };
+    let params_icon_open = move || {
+        st.expanded_params
+            .with(|keys| keys.iter().any(|value| value == &icon_key))
+    };
     let params_control = if params_count == 0 {
         td_muted(t!("platform6_connectors_params_empty")).into_element()
     } else {
-        button_secondary_state(
-            params_label,
-            || false,
-            move || st.toggle_param(toggle_key.clone()),
-        )
-        .into_element()
+        button()
+            .h(px(30.0))
+            .px(px(10.0))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .rounded(px(6.0))
+            .bg(move || theme().background)
+            .border_1()
+            .border_color(move || theme().border)
+            .hover(move |s| s.bg(move || theme().accent))
+            .active(|s| s.opacity(0.85))
+            .on_press(move || st.toggle_param(toggle_key.clone()))
+            .child(dynamic(move || {
+                let icon = if params_icon_open() {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                };
+                ui_icon(icon, 13.0).text_color(move || theme().muted_foreground)
+            }))
+            .child(
+                text(params_label)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().foreground),
+            )
+            .into_element()
     };
 
     let mut tool_cell = view()
@@ -468,7 +496,7 @@ fn tool_row(st: State, tool_key: String, tool: Tool) -> View {
     let main_row = data_row()
         .items_start()
         .py(px(10.0))
-        .child(table_cell().flex_1().min_w(px(240.0)).child(tool_cell))
+        .child(table_cell().flex_1().min_w(px(196.0)).child(tool_cell))
         .child(
             table_cell()
                 .w(px(92.0))
@@ -518,18 +546,36 @@ fn tool_row(st: State, tool_key: String, tool: Tool) -> View {
                 .py(px(10.0))
                 .border_b_1()
                 .border_color(move || theme().border)
-                .bg(move || theme().background)
+                .bg(move || theme().muted.opacity(0.25))
                 .child(
                     table_cell()
                         .w_full()
                         .min_w(px(0.0))
                         .flex_col()
                         .gap(px(6.0))
+                        .pl(px(12.0))
+                        .border_l(px(2.0))
+                        .border_color(move || theme().primary.opacity(0.45))
                         .child(
-                            text(t!("platform6_connectors_tool_row_2", count = params_count))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().muted_foreground),
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    ui_icon(Icon::ChevronDown, 12.0)
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(
+                                    text(t!(
+                                        "platform6_connectors_tool_row_2",
+                                        count = params_count
+                                    ))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().muted_foreground),
+                                ),
                         )
                         .children(tool.parameters.iter().map(param_row)),
                 ),
@@ -661,56 +707,57 @@ fn connector_card(st: State, connector: Connector) -> impl IntoElement {
                 .border_t_1()
                 .border_color(move || theme().border)
                 .child(
-                    table()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .accessibility_label(t!(
-                            "platform6_connectors_connector_card",
-                            count = count
-                        ))
-                        .child(
-                            table_header().child(
-                                head_row()
-                                    .child(
-                                        table_head()
-                                            .flex_1()
-                                            .min_w(px(240.0))
-                                            .child(th(t!("platform6_connectors_col_tool"))),
-                                    )
-                                    .child(
-                                        table_head()
-                                            .w(px(92.0))
-                                            .flex_none()
-                                            .child(th(t!("platform6_connectors_col_risk"))),
-                                    )
-                                    .child(
-                                        table_head()
-                                            .w(px(100.0))
-                                            .flex_none()
-                                            .child(th(t!("platform6_connectors_col_approval"))),
-                                    )
-                                    .child(
-                                        table_head()
-                                            .w(px(150.0))
-                                            .flex_none()
-                                            .child(th(t!("platform6_connectors_col_permission"))),
-                                    )
-                                    .child(
-                                        table_head()
-                                            .w(px(110.0))
-                                            .flex_none()
-                                            .justify_end()
-                                            .child(th(t!("platform6_connectors_col_params"))),
-                                    ),
-                            ),
-                        )
-                        .child(table_body().w_full().min_w(px(0.0)).flex_col().children(
-                            tools.into_iter().map(move |tool| {
-                                let key = format!("{row_id}::{}", tool.id);
-                                tool_row(st, key, tool)
-                            }),
-                        )),
+                    scroll().horizontal().w_full().min_w(px(0.0)).child(
+                        table()
+                            .w_full()
+                            .min_w(px(720.0))
+                            .flex_col()
+                            .accessibility_label(t!(
+                                "platform6_connectors_connector_card",
+                                count = count
+                            ))
+                            .child(
+                                table_header().child(
+                                    head_row()
+                                        .child(
+                                            table_head()
+                                                .flex_1()
+                                                .min_w(px(196.0))
+                                                .child(th(t!("platform6_connectors_col_tool"))),
+                                        )
+                                        .child(
+                                            table_head()
+                                                .w(px(92.0))
+                                                .flex_none()
+                                                .child(th(t!("platform6_connectors_col_risk"))),
+                                        )
+                                        .child(
+                                            table_head()
+                                                .w(px(100.0))
+                                                .flex_none()
+                                                .child(th(t!("platform6_connectors_col_approval"))),
+                                        )
+                                        .child(
+                                            table_head().w(px(150.0)).flex_none().child(th(t!(
+                                                "platform6_connectors_col_permission"
+                                            ))),
+                                        )
+                                        .child(
+                                            table_head()
+                                                .w(px(110.0))
+                                                .flex_none()
+                                                .justify_end()
+                                                .child(th(t!("platform6_connectors_col_params"))),
+                                        ),
+                                ),
+                            )
+                            .child(table_body().w_full().min_w(px(0.0)).flex_col().children(
+                                tools.into_iter().map(move |tool| {
+                                    let key = format!("{row_id}::{}", tool.id);
+                                    tool_row(st, key, tool)
+                                }),
+                            )),
+                    ),
                 ),
         );
     }
@@ -775,6 +822,23 @@ fn summary_badges(st: State) -> AnyElement {
     })
 }
 
+fn filter_group(label: String, chips: impl IntoElement) -> View {
+    view()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            text(label)
+                .flex_none()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(chips)
+}
+
 fn filter_bar(st: State) -> View {
     let clear_disabled = move || {
         st.query.with(|value| value.trim().is_empty())
@@ -813,6 +877,7 @@ fn filter_bar(st: State) -> View {
                 .w_full()
                 .min_w(px(0.0))
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(view().flex_1().min_w(px(180.0)).child(text_field(
@@ -837,8 +902,13 @@ fn filter_bar(st: State) -> View {
                 .flex_wrap()
                 .items_center()
                 .gap(px(10.0))
-                .child(category_chips)
-                .child(status_chips),
+                .child(filter_group(t!("terminal_ui.category"), category_chips))
+                .child(
+                    filter_group(t!("network_ui.filter_state"), status_chips)
+                        .pl(px(10.0))
+                        .border_l(px(1.0))
+                        .border_color(move || theme().border),
+                ),
         )
 }
 

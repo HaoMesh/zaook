@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use nsh_base::{alert_dialog, table, table_body, table_cell, table_head, table_header, theme};
+use nsh_base::{alert_dialog, table, table_body, table_cell, table_head, table_header};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
