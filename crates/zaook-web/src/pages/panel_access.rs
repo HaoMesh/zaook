@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use nsh_base::{tab, tabs, theme};
+use nsh_base::theme;
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,6 +13,7 @@ use crate::{
         inline_alert, modal_frame, password_field, status_badge, text_field,
     },
     ui_layout::{action_group, form_cell, form_grid, loading_state},
+    website_ui::feedback::{chip_group, pick_chip},
 };
 
 const API: &str = "/api/v1/settings/access";
@@ -147,50 +148,6 @@ impl Form {
     }
 }
 
-/// 入口模式选择条：原生 tabs()，选中态用主题主色。
-fn mode_tab(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::TabElement {
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-}
-
 fn confirm_access(form: Form) -> impl IntoElement {
     let busy = move || form.busy.get();
     let close = move || {
@@ -319,24 +276,21 @@ pub(super) fn access_card() -> View {
                         move || {
                             if form.enabled.get() {
                                 Tone::Success
+                            } else if form.allowlist.with(|list| list.trim().is_empty()) {
+                                Tone::Warning
                             } else {
-                                Tone::Danger
+                                Tone::Muted
                             }
                         },
                     ))
                     .child({
-                        let mut choices = tabs()
-                            .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-                            .flex_row()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(6.0));
+                        let mut choices = chip_group();
                         for (mode, key) in [
                             (Entry::Keep, "settings.access_keep"),
                             (Entry::Set, "settings.access_set"),
                             (Entry::Clear, "settings.access_clear"),
                         ] {
-                            choices = choices.child(mode_tab(
+                            choices = choices.child(pick_chip(
                                 t!(key),
                                 move || form.mode.get() == mode,
                                 move || form.select(mode),

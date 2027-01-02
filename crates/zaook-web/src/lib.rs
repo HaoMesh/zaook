@@ -2093,8 +2093,7 @@ fn authed_shell(
                                                 })
                                                 .on_press(move || mobile_open.set(true))
                                                 .child(
-                                                    text("≡")
-                                                        .text_size(px(16.0))
+                                                    icons::ui_icon(icons::Icon::Menu, 16.0)
                                                         .text_color(move || theme().foreground),
                                                 )
                                         },

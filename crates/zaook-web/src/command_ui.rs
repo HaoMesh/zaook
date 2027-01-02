@@ -10,6 +10,7 @@ use nsh_base::{
 use nsh_core::prelude::*;
 use nsh_core::time::{Instant, now};
 
+use crate::sidebar_ui::section_key_for_slug;
 use crate::ui::{ModalFrame, Tone, button_secondary, modal_frame, status_badge, tone_fg};
 #[cfg(target_arch = "wasm32")]
 use crate::ui_layout::CopyAction;
@@ -356,21 +357,6 @@ fn build_items_for_size(
     items
 }
 
-/// 结果项来源分组的文案 key；来源 / 类型标签统一使用信息色。
-fn command_section(slug: &str) -> &'static str {
-    match slug {
-        "overview" | "website" | "database" | "docker" | "files" | "terminal" | "monitor"
-        | "cron" => "nav.section_ops",
-        "firewall" | "ssh" | "certificate" | "services" | "processes" | "logs" | "backups"
-        | "ftp" => "nav.section_system",
-        "health" | "resources" | "events" => "nav.section_insights",
-        "apps" | "toolbox" | "connectors" | "channels" | "settings" => "nav.section_platform",
-        "connections" | "bots" | "approvals" => "nav.section_workspace",
-        slug if slug.starts_with("agents/") || slug.starts_with("mail/") => "nav.section_workspace",
-        _ => "nav.section_ops",
-    }
-}
-
 /// 高风险命令的风险级别标签（Danger）。
 fn command_risk(slug: &str) -> Option<(&'static str, Tone)> {
     match slug {
@@ -392,7 +378,7 @@ fn action_tag(id: &str) -> (&'static str, Tone) {
 fn command_row(entry: &CommandEntry) -> View {
     let id = entry.id.as_ref();
     let (tag_key, tag_tone, risk) = if let Some(slug) = id.strip_prefix("page:") {
-        (command_section(slug), Tone::Info, command_risk(slug))
+        (section_key_for_slug(slug), Tone::Info, command_risk(slug))
     } else {
         let (key, tone) = action_tag(id);
         (key, tone, None)

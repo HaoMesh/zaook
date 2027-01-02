@@ -12,6 +12,7 @@ use serde::Deserialize;
 use super::{feedback::busy_label, status_row::status_row};
 use crate::{
     command_ui::bridge_message_tone,
+    icons::{Icon, ui_icon},
     rbac_ui::{ApiKeyListData, can},
     ui::{Tone, button_secondary_state, card, inline_alert},
     ui_layout::{ModuleTab, action_group, loading_state, module_tabs},
@@ -113,11 +114,14 @@ fn accordion_block(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || theme().foreground),
                     )
-                    .child(
-                        text(move || if opened() { "−" } else { "+" })
-                            .text_size(px(14.0))
-                            .text_color(move || theme().muted_foreground),
-                    ),
+                    .child(dynamic(move || {
+                        let chevron = if opened() {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        };
+                        ui_icon(chevron, 14.0).text_color(move || theme().muted_foreground)
+                    })),
             ),
         )
         .child(
@@ -211,41 +215,39 @@ pub(super) fn entry_card(section: Signal<usize>, permissions: Signal<Vec<String>
             .min_w(px(0.0))
             .flex_col()
             .gap(px(4.0))
-            .child(inline_alert(t!("panel_entry.pending_desc"), || {
-                Tone::Warning
-            }))
+            .child(inline_alert(t!("panel_entry.pending_desc"), || Tone::Info))
             .child(status_row(
                 t!("panel_entry.port"),
                 t!("panel_entry.unsupported_badge"),
-                Tone::Warning,
+                Tone::Muted,
                 t!("panel_entry.port_desc"),
                 None,
             ))
             .child(status_row(
                 t!("panel_entry.domain"),
                 t!("panel_entry.unsupported_badge"),
-                Tone::Warning,
+                Tone::Muted,
                 t!("panel_entry.domain_desc"),
                 None,
             ))
             .child(status_row(
                 t!("panel_entry.ssl"),
                 t!("panel_entry.unsupported_badge"),
-                Tone::Warning,
+                Tone::Muted,
                 t!("panel_entry.ssl_desc"),
                 None,
             ))
             .child(status_row(
                 t!("panel_entry.menu_hide"),
                 t!("panel_entry.unsupported_badge"),
-                Tone::Warning,
+                Tone::Muted,
                 t!("panel_entry.menu_hide_desc"),
                 None,
             ))
             .child(status_row(
                 t!("panel_entry.developer"),
                 t!("panel_entry.unsupported_badge"),
-                Tone::Warning,
+                Tone::Muted,
                 t!("panel_entry.developer_desc"),
                 None,
             ))

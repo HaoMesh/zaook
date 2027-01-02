@@ -1424,27 +1424,16 @@ fn runtime_card(
                     info_field(|s| s.panel_version.clone())
                 })),
         )
-        .child(
-            view()
-                .flex_col()
-                .child(kv_row(nsh_core::t!("settings.config_path"), move || {
-                    info_field(|s| s.config_path.clone())
-                })),
-        )
-        .child(
-            view()
-                .flex_col()
-                .child(kv_row(nsh_core::t!("settings.db_path"), move || {
-                    info_field(|s| s.db_path.clone())
-                })),
-        )
-        .child(
-            view()
-                .flex_col()
-                .child(kv_row(nsh_core::t!("settings.log_dir"), move || {
-                    info_field(|s| s.log_dir.clone())
-                })),
-        )
+        .child(copyable_row(
+            nsh_core::t!("settings.config_path"),
+            move || info_field(|s| s.config_path.clone()),
+        ))
+        .child(copyable_row(nsh_core::t!("settings.db_path"), move || {
+            info_field(|s| s.db_path.clone())
+        }))
+        .child(copyable_row(nsh_core::t!("settings.log_dir"), move || {
+            info_field(|s| s.log_dir.clone())
+        }))
 }
 
 fn password_card(state: &PasswordCardState) -> View {

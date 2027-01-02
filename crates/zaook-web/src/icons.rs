@@ -45,6 +45,9 @@ pub enum Icon {
     FilePdf,
     Link,
     // UI chrome icons
+    X,
+    Menu,
+    Star,
     ChevronRight,
     ArrowLeft,
     ArrowRight,
@@ -172,6 +175,15 @@ const FILE_PDF_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24"
 
 // Lucide `link-2`
 const LINK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 1 1 0 10h-2"/><line x1="8" x2="16" y1="12" y2="12"/></svg>"#;
+
+// Lucide `x`
+const X_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 6-12 12M6 6l12 12"/></svg>"#;
+
+// Lucide `menu`
+const MENU_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>"#;
+
+// Lucide `star`
+const STAR_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>"#;
 
 // Lucide `chevron-right`
 const CHEVRON_RIGHT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"#;
@@ -316,6 +328,9 @@ impl Icon {
             Icon::FileAudio => FILE_AUDIO_SVG,
             Icon::FilePdf => FILE_PDF_SVG,
             Icon::Link => LINK_SVG,
+            Icon::X => X_SVG,
+            Icon::Menu => MENU_SVG,
+            Icon::Star => STAR_SVG,
             Icon::ChevronRight => CHEVRON_RIGHT_SVG,
             Icon::ArrowLeft => ARROW_LEFT_SVG,
             Icon::ArrowRight => ARROW_RIGHT_SVG,

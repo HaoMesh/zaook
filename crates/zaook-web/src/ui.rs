@@ -911,11 +911,7 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
                 .hover(|s| s.bg(move || theme().accent))
                 .accessibility_label(close_label.clone())
                 .on_press(move || header_close())
-                .child(
-                    text("✕")
-                        .text_size(px(14.0))
-                        .text_color(move || theme().muted_foreground),
-                )
+                .child(ui_icon(Icon::X, 16.0).text_color(move || theme().muted_foreground))
                 // 隐藏的无障碍文案：供读屏与现有测试定位同一关闭入口。
                 .child(text(close_label).hidden()),
         );

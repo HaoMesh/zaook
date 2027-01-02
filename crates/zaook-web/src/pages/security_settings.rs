@@ -15,6 +15,7 @@ use serde::Deserialize;
 use super::{feedback::busy_label, status_row::status_row};
 use crate::{
     command_ui::bridge_message_tone,
+    icons::{Icon, ui_icon},
     rbac_ui::can,
     ui::{Tone, button_secondary_state, card, inline_alert},
     ui_layout::{ModuleTab, action_group, loading_state, module_tabs},
@@ -116,11 +117,14 @@ fn accordion_block(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || theme().foreground),
                     )
-                    .child(
-                        text(move || if opened() { "−" } else { "+" })
-                            .text_size(px(14.0))
-                            .text_color(move || theme().muted_foreground),
-                    ),
+                    .child(dynamic(move || {
+                        let chevron = if opened() {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        };
+                        ui_icon(chevron, 14.0).text_color(move || theme().muted_foreground)
+                    })),
             ),
         )
         .child(
@@ -251,21 +255,21 @@ pub(super) fn security_card(section: Signal<usize>, permissions: Signal<Vec<Stri
                     .child(status_row(
                         t!("security.passkey"),
                         t!("security.unsupported"),
-                        Tone::Warning,
+                        Tone::Muted,
                         t!("security.passkey_desc"),
                         None,
                     ))
                     .child(status_row(
                         t!("security.wechat"),
                         t!("security.unsupported"),
-                        Tone::Warning,
+                        Tone::Muted,
                         t!("security.wechat_desc"),
                         jump(t!("security.ext_auth_manage"), section, 12),
                     ))
                     .child(status_row(
                         t!("security.mtls"),
                         t!("security.unsupported"),
-                        Tone::Warning,
+                        Tone::Muted,
                         t!("security.mtls_desc"),
                         None,
                     )),
@@ -279,28 +283,28 @@ pub(super) fn security_card(section: Signal<usize>, permissions: Signal<Vec<Stri
                     .child(status_row(
                         t!("security.basic_auth"),
                         t!("security.unsupported"),
-                        Tone::Warning,
+                        Tone::Muted,
                         t!("security.basic_auth_desc"),
                         None,
                     ))
                     .child(status_row(
                         t!("security.no_port"),
                         t!("security.unsupported"),
-                        Tone::Warning,
+                        Tone::Muted,
                         t!("security.no_port_desc"),
                         None,
                     ))
                     .child(status_row(
                         t!("security.ssl"),
                         t!("security.unsupported"),
-                        Tone::Warning,
+                        Tone::Muted,
                         t!("security.ssl_desc"),
                         None,
                     ))
                     .child(status_row(
                         t!("security.security_alerts"),
                         t!("security.unsupported"),
-                        Tone::Warning,
+                        Tone::Muted,
                         t!("security.security_alerts_desc"),
                         None,
                     )),
@@ -311,39 +315,39 @@ pub(super) fn security_card(section: Signal<usize>, permissions: Signal<Vec<Stri
             .min_w(px(0.0))
             .flex_col()
             .gap(px(4.0))
-            .child(inline_alert(t!("security.pending_desc"), || Tone::Warning))
+            .child(inline_alert(t!("security.pending_desc"), || Tone::Info))
             .child(status_row(
                 t!("security.password_complexity"),
                 t!("security.unsupported"),
-                Tone::Warning,
+                Tone::Muted,
                 t!("security.password_complexity_desc"),
                 None,
             ))
             .child(status_row(
                 t!("security.password_expiry"),
                 t!("security.unsupported"),
-                Tone::Warning,
+                Tone::Muted,
                 t!("security.password_expiry_desc"),
                 None,
             ))
             .child(status_row(
                 t!("security.temp_access"),
                 t!("security.unsupported"),
-                Tone::Warning,
+                Tone::Muted,
                 t!("security.temp_access_desc"),
                 None,
             ))
             .child(status_row(
                 t!("security.unauth_status"),
                 t!("security.unsupported"),
-                Tone::Warning,
+                Tone::Muted,
                 t!("security.unauth_status_desc"),
                 None,
             ))
             .child(status_row(
                 t!("security.panel_alerts"),
                 t!("security.unsupported"),
-                Tone::Warning,
+                Tone::Muted,
                 t!("security.panel_alerts_desc"),
                 None,
             ))

@@ -14,7 +14,7 @@ use nsh_base::{
 use nsh_core::{AccessibilityCurrent, prelude::*};
 
 use crate::Page;
-use crate::icons::{Icon, icon, icon_sized};
+use crate::icons::{Icon, icon, icon_sized, ui_icon};
 use crate::modules_ui::ModulesState;
 use crate::ui::{CHROME_BOTTOM_H, CHROME_TOP_H, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
 use crate::ui_layout::{CopyAction, text_tooltip};
@@ -152,6 +152,20 @@ pub(crate) const NAV_LAYOUT: [NavSection; 5] = [
         ],
     },
 ];
+
+/// 返回 `NAV_LAYOUT` 中页面所属的顶层分区标签键。
+pub(crate) fn section_key_for_slug(slug: &str) -> &'static str {
+    NAV_LAYOUT
+        .iter()
+        .find(|section| {
+            section.entries.iter().any(|entry| match entry {
+                NavEntry::Leaf(page) => page.slug() == slug,
+                NavEntry::Group(group) => group.children.iter().any(|page| page.slug() == slug),
+            })
+        })
+        .expect("command page slug must come from NAV_LAYOUT")
+        .label_key
+}
 
 /// 从 `NAV_LAYOUT` 直接推导页面所属的折叠分组；叶子页返回 `None`。
 pub(crate) fn group_for_page(page: Page) -> Option<NavGroupId> {
@@ -644,8 +658,7 @@ fn brand_header(
                                 .accessibility_label(nsh_core::t!("nav.close_drawer"))
                                 .on_press(move || close())
                                 .child(
-                                    text("×")
-                                        .text_size(px(18.0))
+                                    ui_icon(Icon::X, 16.0)
                                         .text_color(move || theme().sidebar_foreground),
                                 )
                                 .into_element(),
