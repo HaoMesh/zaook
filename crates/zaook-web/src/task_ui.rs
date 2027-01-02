@@ -1,10 +1,6 @@
 //! 消息盒子与后台任务中心：任务列表 / 消息列表 / 执行日志三页签，
 //! 轮询 `/api/v1/tasks` 进度，支持取消、清空、队列异常恢复与实时日志查看。
 
-mod deploy;
-
-#[allow(unused_imports)]
-pub use deploy::{deploy_dialog, deploy_page};
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -18,11 +14,11 @@ use serde_json::json;
 use crate::icons::{Icon, icon, ui_icon};
 use crate::pages::feedback::{busy_label, copy_button, with_text_tooltip};
 use crate::ui::{
-    ModalFrame, Tone, button_danger_outline, button_secondary_state, card, inline_alert,
-    modal_frame, status_badge, tone_fg,
+    ModalTabsFrame, Tone, button_danger_outline, button_secondary_state, card, inline_alert,
+    modal_tabs_frame, status_badge, tone_fg,
 };
 use crate::ui_layout::{
-    ModuleTab, action_group, empty_state, error_state, loading_state, module_tabs, text_tooltip,
+    ModuleTab, action_group, empty_state, error_state, loading_state, text_tooltip,
 };
 
 /// 轮询间隔：4 秒
@@ -845,16 +841,27 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
                 .accessibility_label(t!("task_ui.message_box_title"))
                 .tooltip(text_tooltip(t!("task_ui.message_box_title")))
                 .on_press(move || {
+                    let unread = if crate::hub_ui::permitted("bots.read") {
+                        st_btn.messages.unread.get_untracked()
+                    } else {
+                        0
+                    };
+                    let target = if st_btn.running_count.get_untracked() == 0 && unread > 0 {
+                        BoxTab::Messages
+                    } else {
+                        BoxTab::Tasks
+                    };
                     st_btn.open.set(true);
-                    st_btn.active_tab.set(BoxTab::Tasks);
+                    st_btn.active_tab.set(target);
                     st_btn.fetch_tasks(false);
+                    st_btn.messages.refresh();
                 })
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(icon(Icon::Refresh).text_color(move || theme().foreground))
+                        .child(icon(Icon::Bell).text_color(move || theme().foreground))
                         .child(when(
                             move || !compact_text(),
                             move || {
@@ -865,17 +872,40 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
                             },
                         ))
                         .child(when(
-                            move || st_btn.running_count.get() > 0,
+                            move || {
+                                let unread = if crate::hub_ui::permitted("bots.read") {
+                                    st_btn.messages.unread.get() as usize
+                                } else {
+                                    0
+                                };
+                                st_btn.running_count.get() + unread > 0
+                            },
                             move || {
                                 let running = st_btn.running_count;
+                                let unread_sig = st_btn.messages.unread;
+                                let total = move || {
+                                    let unread = if crate::hub_ui::permitted("bots.read") {
+                                        unread_sig.get() as usize
+                                    } else {
+                                        0
+                                    };
+                                    running.get() + unread
+                                };
+                                let tone = move || {
+                                    if running.get() > 0 {
+                                        Tone::Success
+                                    } else {
+                                        Tone::Warning
+                                    }
+                                };
                                 view()
                                     .px(px(6.0))
                                     .py(px(1.0))
                                     .rounded(px(999.0))
-                                    .bg(move || tone_fg(Tone::Success).opacity(0.14))
+                                    .bg(move || tone_fg(tone()).opacity(0.14))
                                     .child(
-                                        text(move || running.get().to_string())
-                                            .text_color(move || tone_fg(Tone::Success))
+                                        text(move || total().to_string())
+                                            .text_color(move || tone_fg(tone()))
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::SEMIBOLD),
                                     )
@@ -887,7 +917,7 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
             move || st_panel.open.get(),
             move || {
                 dynamic(move || {
-                    let close = Rc::new(move || st_panel.open.set(false));
+                    let close: Rc<dyn Fn()> = Rc::new(move || st_panel.open.set(false));
                     let footer = action_group().child(button_secondary_state(
                         busy_label(
                             nsh_core::t!("common.refresh"),
@@ -901,29 +931,20 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
                             BoxTab::Logs => st_panel.refresh_logs(),
                         },
                     ));
-                    modal_frame(
-                        ModalFrame::new(
-                            t!("task_ui.message_box_title"),
-                            620.0,
-                            close,
-                            render_message_box(st_panel),
-                        )
-                        .subtitle(nsh_core::t!("task_ui.message_box_subtitle"))
-                        .footer(footer),
-                    )
-                    .into_element()
+                    modal_tabs_frame(render_message_box(st_panel, close, footer)).into_element()
                 })
             },
         ))
 }
 
-/// 消息盒子主体：三个原生页签切换任务列表 / 消息列表 / 执行日志。
-fn render_message_box(st: TaskCenterState) -> View {
-    let panel_ref = element_ref();
-    let tab_bar = module_tabs(
-        t!("task_ui.message_box_title"),
-        panel_ref,
-        [
+/// 消息盒子主体：固定 760×540 垂直标签弹窗，切换任务列表 / 消息列表 / 执行日志。
+fn render_message_box(
+    st: TaskCenterState,
+    on_close: Rc<dyn Fn()>,
+    footer: View,
+) -> ModalTabsFrame<BoxTab> {
+    let tabs = move || {
+        vec![
             ModuleTab::new(BoxTab::Tasks, t!("task_ui.tab_tasks"))
                 .badge(move || st.running_count.get())
                 .badge_tone(Tone::Warning),
@@ -937,38 +958,38 @@ fn render_message_box(st: TaskCenterState) -> View {
                 })
                 .badge_tone(Tone::Warning),
             ModuleTab::new(BoxTab::Logs, t!("task_ui.tab_logs")),
-        ],
-        move || Some(st.active_tab.get()),
-        move |next| st.select_tab(next),
-    );
-
-    view()
+        ]
+    };
+    let panel = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(10.0))
-        .child(tab_bar)
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(10.0))
-                .role(AccessibilityRole::TabPanel)
-                .element_ref(&panel_ref)
-                .child(when(
-                    move || st.active_tab.get() == BoxTab::Tasks,
-                    move || render_task_panel_content(st),
-                ))
-                .child(when(
-                    move || st.active_tab.get() == BoxTab::Messages,
-                    move || render_messages(st.messages),
-                ))
-                .child(when(
-                    move || st.active_tab.get() == BoxTab::Logs,
-                    move || render_task_logs(st),
-                )),
-        )
+        .child(when(
+            move || st.active_tab.get() == BoxTab::Tasks,
+            move || render_task_panel_content(st),
+        ))
+        .child(when(
+            move || st.active_tab.get() == BoxTab::Messages,
+            move || render_messages(st.messages),
+        ))
+        .child(when(
+            move || st.active_tab.get() == BoxTab::Logs,
+            move || render_task_logs(st),
+        ));
+
+    ModalTabsFrame::new(
+        t!("task_ui.message_box_title"),
+        760.0,
+        540.0,
+        on_close,
+        tabs,
+        move || Some(st.active_tab.get()),
+        move |next| st.select_tab(next),
+        panel,
+    )
+    .subtitle(nsh_core::t!("task_ui.message_box_subtitle"))
+    .footer(footer)
 }
 
 /// 渲染「任务列表」内容：队列健康态、失败提示、进度与取消/查看日志动作。

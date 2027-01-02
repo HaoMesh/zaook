@@ -11,9 +11,11 @@ use serde_json::json;
 use super::*;
 use crate::monitor::fmt_bytes;
 use crate::ui::{
-    Tone, button_danger, button_primary_state, button_secondary, button_secondary_state, card,
-    field_group, filter_chip, inline_alert, status_badge, text_field,
+    ModalTabsFrame, Tone, button_danger, button_primary_state, button_secondary,
+    button_secondary_state, card, field_group, filter_chip, inline_alert, modal_tabs_frame,
+    status_badge, text_field,
 };
+use crate::ui_layout::ModuleTab;
 
 // ---------------------------------------------------------------------------
 // Compose 文件 / Diff / 备份 API 数据结构
@@ -1436,6 +1438,13 @@ fn backups_panel(state: DockerState, ed: ComposeEditorState) -> AnyElement {
     .into_element()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorTab {
+    Edit,
+    Diff,
+    Backups,
+}
+
 pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
     let ed = state.editor.clone();
     let opened = ed.inner.opened;
@@ -1465,57 +1474,25 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
             let ed_close_esc = ed.clone();
             let ed_close_btn = ed.clone();
             let ed_discard = ed.clone();
-            let ed_diff_btn = ed.clone();
-            let ed_bak_btn = ed.clone();
             let ed_save_btn = ed.clone();
             let ed_change = ed.clone();
+            let ed_tabs = ed.clone();
+            let backups = i.backups;
 
-            let panel = card()
+            let title = t!("docker_ui.editor_title", project = project.get().to_string());
+
+            let panel_header = view()
                 .w_full()
                 .min_w(px(0.0))
-                .overflow_hidden()
-                .h(move || px((window().height.0 - 32.0).clamp(360.0, 820.0)))
-                .gap(px(10.0))
-                // 标题与文件切换芯片
+                .flex_col()
+                .gap(px(6.0))
                 .child(
                     view()
                         .w_full()
-                        .flex_col()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
                         .gap(px(6.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .flex_wrap()
-                                .gap(px(8.0))
-                                .child(
-                                    text(move || {
-                                        t!(
-                                            "docker_ui.editor_title",
-                                            project = project.get().to_string()
-                                        )
-                                    })
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_size(px(15.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().card_foreground)
-                                    .tooltip(text_tooltip(
-                                        move || {
-                                            SharedString::from(t!(
-                                                "docker_ui.editor_title",
-                                                project = project.get().to_string()
-                                            ))
-                                        },
-                                    )),
-                                )
-                                .child(when(
-                                    move || ed_dirty.is_dirty(),
-                                    || status_badge(t!("docker_ui.editor_dirty"), || Tone::Warning),
-                                )),
-                        )
                         .child(dynamic(move || {
                             let files = config_files.get();
                             let mut row = view()
@@ -1540,49 +1517,52 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
                             }
                             row.into_element()
                         }))
+                        .child(when(
+                            move || ed_dirty.is_dirty(),
+                            || status_badge(t!("docker_ui.editor_dirty"), || Tone::Warning),
+                        )),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.0))
                         .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .flex_wrap()
-                                .gap(px(8.0))
-                                .child(
-                                    text(move || current_path.get())
-                                        .text_size(px(11.0))
-                                        .font_family(mono_font)
-                                        .max_w_full()
-                                        .truncate()
-                                        .text_color(move || theme().muted_foreground)
-                                        .tooltip(text_tooltip(move || current_path.get())),
+                            text(move || current_path.get())
+                                .text_size(px(11.0))
+                                .font_family(mono_font)
+                                .max_w_full()
+                                .truncate()
+                                .text_color(move || theme().muted_foreground)
+                                .tooltip(text_tooltip(move || current_path.get())),
+                        )
+                        .child(
+                            text(move || {
+                                let hash: String =
+                                    sha256.with(|s| s.chars().take(12).collect());
+                                let hash_disp = if hash.is_empty() {
+                                    t!("common.unknown")
+                                } else {
+                                    hash
+                                };
+                                let lines = draft.with(|d| {
+                                    if d.is_empty() { 0 } else { d.lines().count() }
+                                });
+                                t!(
+                                    "docker_ui.editor_meta",
+                                    hash = hash_disp,
+                                    size = fmt_bytes(size.get()),
+                                    lines = lines
                                 )
-                                .child(
-                                    text(move || {
-                                        let hash: String =
-                                            sha256.with(|s| s.chars().take(12).collect());
-                                        let hash_disp = if hash.is_empty() {
-                                            t!("common.unknown")
-                                        } else {
-                                            hash
-                                        };
-                                        let lines = draft.with(|d| {
-                                            if d.is_empty() { 0 } else { d.lines().count() }
-                                        });
-                                        t!(
-                                            "docker_ui.editor_meta",
-                                            hash = hash_disp,
-                                            size = fmt_bytes(size.get()),
-                                            lines = lines
-                                        )
-                                    })
-                                    .text_size(px(11.0))
-                                    .font_family(mono_font)
-                                    .text_color(move || theme().muted_foreground),
-                                ),
+                            })
+                            .text_size(px(11.0))
+                            .font_family(mono_font)
+                            .text_color(move || theme().muted_foreground),
                         ),
                 )
-                // 错误 / 冲突条（编辑区上方）
                 .child(when(
                     move || error.with(Option::is_some),
                     move || {
@@ -1612,39 +1592,52 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
                                 },
                             ))
                     },
+                ));
+
+            let panel = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(10.0))
+                // YAML 编辑区（固定高度，切换标签时整窗不跳变）
+                .child(when(
+                    move || !diff_open.get() && !backups_open.get(),
+                    move || {
+                        let ed_change = ed_change.clone();
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .h(px(360.0))
+                            .overflow_hidden()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .child(
+                                editor()
+                                    .w_full()
+                                    .h_full()
+                                    .language("yaml")
+                                    .auto_focus(false)
+                                    .line_numbers(true)
+                                    .soft_wrap(false)
+                                    .read_only(move || {
+                                        loading.get() || saving.get() || discard_confirm.get()
+                                    })
+                                    .value(move || draft.get())
+                                    .on_change(move |c: &nsh_base::EditorChange| {
+                                        draft.set(c.value.clone());
+                                        ed_change.invalidate_diff();
+                                    }),
+                            )
+                    },
                 ))
-                // YAML 编辑区
-                .child(
-                    view()
-                        .w_full()
-                        .flex_1()
-                        .min_h(px(180.0))
-                        .overflow_hidden()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .child(
-                            editor()
-                                .w_full()
-                                .h_full()
-                                .language("yaml")
-                                .auto_focus(false)
-                                .line_numbers(true)
-                                .soft_wrap(false)
-                                .read_only(move || {
-                                    loading.get() || saving.get() || discard_confirm.get()
-                                })
-                                .value(move || draft.get())
-                                .on_change(move |c: &nsh_base::EditorChange| {
-                                    draft.set(c.value.clone());
-                                    ed_change.invalidate_diff();
-                                }),
-                        ),
-                )
                 // 差异预览 & 历史备份面板
                 .child(diff_panel(ed.clone()))
-                .child(backups_panel(state.clone(), ed.clone()))
-                // 底部按钮栏
+                .child(backups_panel(state.clone(), ed.clone()));
+
+            let footer = view()
+                .w_full()
+                .min_w(px(0.0))
                 .child(
                     when(
                         move || discard_confirm.get(),
@@ -1680,72 +1673,85 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
                     )
                     .otherwise(move || {
                         let ed_c = ed_close_btn.clone();
-                        let ed_df = ed_diff_btn.clone();
-                        let ed_bk = ed_bak_btn.clone();
                         let ed_sv = ed_save_btn.clone();
                         view()
                             .w_full()
                             .flex_row()
                             .items_center()
-                            .justify_between()
+                            .justify_end()
                             .flex_wrap()
                             .gap(px(8.0))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap(px(8.0))
-                                    .child(button_secondary_state(
-                                        move || {
-                                            if diff_open.get() {
-                                                t!("docker_ui.editor_hide_diff")
-                                            } else {
-                                                t!("docker_ui.editor_diff")
-                                            }
-                                        },
-                                        move || loading.get() || saving.get(),
-                                        move || ed_df.toggle_diff(),
-                                    ))
-                                    .child(button_secondary_state(
-                                        move || {
-                                            if backups_open.get() {
-                                                t!("docker_ui.editor_hide_backups")
-                                            } else {
-                                                t!("docker_ui.editor_backups")
-                                            }
-                                        },
-                                        move || loading.get() || saving.get(),
-                                        move || ed_bk.toggle_backups(),
-                                    )),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap(px(8.0))
-                                    .child(button_secondary_state(
-                                        t!("docker_ui.editor_back"),
-                                        move || saving.get(),
-                                        move || ed_c.request_close(),
-                                    ))
-                                    .child(button_primary_state(
-                                        move || {
-                                            if saving.get() {
-                                                t!("docker_ui.editor_saving")
-                                            } else {
-                                                t!("docker_ui.editor_save")
-                                            }
-                                        },
-                                        move || loading.get() || saving.get(),
-                                        move || ed_sv.save(),
-                                    )),
-                            )
+                            .child(button_secondary_state(
+                                t!("docker_ui.editor_back"),
+                                move || saving.get(),
+                                move || ed_c.request_close(),
+                            ))
+                            .child(button_primary_state(
+                                move || {
+                                    if saving.get() {
+                                        t!("docker_ui.editor_saving")
+                                    } else {
+                                        t!("docker_ui.editor_save")
+                                    }
+                                },
+                                move || loading.get() || saving.get(),
+                                move || ed_sv.save(),
+                            ))
                     }),
                 );
 
-            modal(860.0, panel, move || ed_close_esc.request_close())
+            let tabs = move || {
+                vec![
+                    ModuleTab::new(EditorTab::Edit, t!("common.edit")),
+                    ModuleTab::new(EditorTab::Diff, t!("docker_ui.editor_diff")),
+                    ModuleTab::new(EditorTab::Backups, t!("docker_ui.editor_backups"))
+                        .badge(move || backups.with(Vec::len)),
+                ]
+            };
+            let selected = move || {
+                Some(if diff_open.get() {
+                    EditorTab::Diff
+                } else if backups_open.get() {
+                    EditorTab::Backups
+                } else {
+                    EditorTab::Edit
+                })
+            };
+            let on_select = move |next: EditorTab| match next {
+                EditorTab::Edit => {
+                    if diff_open.get_untracked() {
+                        ed_tabs.toggle_diff();
+                    } else if backups_open.get_untracked() {
+                        ed_tabs.toggle_backups();
+                    }
+                }
+                EditorTab::Diff => {
+                    if !diff_open.get_untracked() {
+                        ed_tabs.toggle_diff();
+                    }
+                }
+                EditorTab::Backups => {
+                    if !backups_open.get_untracked() {
+                        ed_tabs.toggle_backups();
+                    }
+                }
+            };
+
+            let on_close: Rc<dyn Fn()> = Rc::new(move || ed_close_esc.request_close());
+            let frame = ModalTabsFrame::new(
+                title,
+                900.0,
+                640.0,
+                on_close,
+                tabs,
+                selected,
+                on_select,
+                panel,
+            )
+            .nav_width(164.0)
+            .panel_header(panel_header)
+            .footer(footer);
+            modal_tabs_frame(frame)
         },
     )
     .into_element()

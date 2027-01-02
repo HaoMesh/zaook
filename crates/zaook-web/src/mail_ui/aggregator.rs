@@ -19,8 +19,9 @@ use crate::ui::{
     status_badge, text_field,
 };
 use crate::ui_layout::{
-    SECTION_GAP, action_group, empty_state, error_state, loading_state, page_shell, table_panel,
-    td, td_muted, text_tooltip, th, toolbar,
+    PAGE_GAP, PAGE_PAD_X, PAGE_PAD_Y, SECTION_GAP, SUBTITLE_SIZE, TITLE_SIZE, action_group,
+    empty_state, error_state, loading_state, page_shell, table_panel, td, td_muted, text_tooltip,
+    th, toolbar,
 };
 use crate::website_ui::feedback::{data_row, head_row, toggle_chip};
 
@@ -1352,7 +1353,12 @@ fn alerts(error: Message, notice: Message) -> impl IntoElement {
 pub fn mailbox_page(special_use: &'static str) -> View {
     let state = AggState::new(AggScope::Mail, special_use);
     state.load();
-    subpage_shell(state, mailbox_body(state, AggScope::Mail))
+    let title = match special_use {
+        "sent" => nsh_core::t!("nav.mail_sent"),
+        "trash" => nsh_core::t!("nav.mail_trash"),
+        _ => nsh_core::t!("nav.mail_inbox"),
+    };
+    mailbox_shell(state, title, mailbox_body(state, AggScope::Mail))
 }
 
 pub fn drafts_page() -> View {
@@ -1382,6 +1388,51 @@ fn subpage_shell(state: AggState, body: View) -> View {
         .overflow_hidden()
         .flex_col()
         .child(page_shell(body))
+        .child(dynamic(move || {
+            state.dialog.get().map(|dialog| match dialog {
+                AggDialog::Account(ed) => account_modal(state, ed).into_element(),
+                AggDialog::Compose(ed) => compose_modal(state, ed).into_element(),
+            })
+        }))
+}
+
+fn mailbox_shell(state: AggState, title: String, body: View) -> View {
+    let heading = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            text(title)
+                .text_size(px(TITLE_SIZE))
+                .font_weight(FontWeight::BOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(nsh_core::t!("pages.mail.subtitle"))
+                .text_size(px(SUBTITLE_SIZE))
+                .text_color(move || theme().muted_foreground),
+        );
+    view()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .flex_col()
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_1()
+                .min_h(px(0.0))
+                .flex_col()
+                .gap(px(PAGE_GAP))
+                .px(px(PAGE_PAD_X))
+                .py(px(PAGE_PAD_Y))
+                .child(heading)
+                .child(body),
+        )
         .child(dynamic(move || {
             state.dialog.get().map(|dialog| match dialog {
                 AggDialog::Account(ed) => account_modal(state, ed).into_element(),
@@ -1509,48 +1560,72 @@ fn list_filters(state: AggState) -> View {
     view()
         .w_full()
         .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
+        .flex_col()
         .gap(px(6.0))
         .child(
-            view().flex_1().min_w(px(180.0)).child(
-                input(&t("mailagg_ui.search_hint"), state.search, move |v| {
-                    state.search.set(v)
-                })
-                .on_submit(move |_: &str| {
-                    state.page.set(1);
-                    state.refresh();
-                }),
-            ),
-        )
-        .child(button_secondary(t("common.search"), move || {
-            state.page.set(1);
-            state.refresh();
-        }))
-        .child(toggle_chip(
-            t("mailagg_ui.unread_only"),
-            move || state.unread_only.get(),
-            move |next| {
-                state.unread_only.set(next);
-                state.page.set(1);
-                state.refresh();
-            },
-        ))
-        .child(dynamic(move || {
-            let page = state.page.get().max(1);
-            let total = state.total.get().max(0);
-            let pages = ((total + 29) / 30).max(1);
-            status_badge(
-                nsh_core::t!(
-                    "platform3_mailagg_page_summary",
-                    page = page,
-                    pages = pages,
-                    total = total
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    view().flex_1().min_w(px(0.0)).child(
+                        input(&t("mailagg_ui.search_hint"), state.search, move |v| {
+                            state.search.set(v)
+                        })
+                        .on_submit(move |_: &str| {
+                            state.page.set(1);
+                            state.refresh();
+                        }),
+                    ),
+                )
+                .child(
+                    icon_button(
+                        Icon::Search,
+                        t("common.search"),
+                        || false,
+                        || false,
+                        move || {
+                            state.page.set(1);
+                            state.refresh();
+                        },
+                    )
+                    .tooltip(text_tooltip(t("common.search"))),
                 ),
-                || Tone::Info,
-            )
-        }))
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(toggle_chip(
+                    t("mailagg_ui.unread_only"),
+                    move || state.unread_only.get(),
+                    move |next| {
+                        state.unread_only.set(next);
+                        state.page.set(1);
+                        state.refresh();
+                    },
+                ))
+                .child(dynamic(move || {
+                    let page = state.page.get().max(1);
+                    let total = state.total.get().max(0);
+                    let pages = ((total + 29) / 30).max(1);
+                    status_badge(
+                        nsh_core::t!(
+                            "platform3_mailagg_page_summary",
+                            page = page,
+                            pages = pages,
+                            total = total
+                        ),
+                        || Tone::Info,
+                    )
+                })),
+        )
 }
 
 fn refresh_button(state: AggState) -> nsh_base::ButtonElement {
@@ -1669,10 +1744,10 @@ fn summary_badges(state: AggState, scope: AggScope) -> AnyElement {
 
 fn toolbar_left(state: AggState, scope: AggScope) -> View {
     view()
-        .w_full()
+        .flex_1()
         .min_w(px(0.0))
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(4.0))
         .child(account_switcher(state))
         .child(summary_badges(state, scope))
 }
@@ -1682,11 +1757,14 @@ fn mailbox_body(state: AggState, scope: AggScope) -> View {
     view()
         .w_full()
         .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_1()
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(toolbar(
             toolbar_left(state, scope),
             action_group()
+                .flex_none()
                 .child(refresh_button(state))
                 .child(compose_button(state)),
         ))
@@ -1695,7 +1773,8 @@ fn mailbox_body(state: AggState, scope: AggScope) -> View {
             view()
                 .w_full()
                 .min_w(px(0.0))
-                .h(move || px((window().height.0 - 230.0).clamp(420.0, 760.0)))
+                .min_h(px(0.0))
+                .flex_1()
                 .flex_col()
                 .overflow_hidden()
                 .rounded(px(8.0))
@@ -1870,7 +1949,7 @@ fn message_list(state: AggState, compact: Memo<bool>) -> View {
                                 }
                                 marks.push_str(&t("mailagg_ui.read_message"));
                             }
-                            nsh_base::button()
+                            let mut row = nsh_base::button()
                                 .w_full()
                                 .min_w(px(0.0))
                                 .flex_col()
@@ -1895,15 +1974,20 @@ fn message_list(state: AggState, compact: Memo<bool>) -> View {
                                         .flex_row()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .child(dynamic(move || {
-                                            if unread {
-                                                status_badge(t("platform2_ui.mail_unread"), || {
-                                                    Tone::Info
-                                                })
-                                            } else {
-                                                view()
-                                            }
-                                        }))
+                                        .child(
+                                            view()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .flex_none()
+                                                .rounded(px(999.0))
+                                                .bg(move || {
+                                                    if unread {
+                                                        theme().primary
+                                                    } else {
+                                                        theme().primary.opacity(0.0)
+                                                    }
+                                                }),
+                                        )
                                         .child(view().flex_1().min_w(px(0.0)).child(
                                             truncated_line(
                                                 m.from_addr.clone(),
@@ -1914,6 +1998,7 @@ fn message_list(state: AggState, compact: Memo<bool>) -> View {
                                         ))
                                         .child(
                                             text(SharedString::from(format_mail_time(m.date_ts)))
+                                                .flex_none()
                                                 .text_size(px(11.0))
                                                 .text_color(move || theme().muted_foreground),
                                         ),
@@ -1924,9 +2009,16 @@ fn message_list(state: AggState, compact: Memo<bool>) -> View {
                                     12.0,
                                     FontWeight::NORMAL,
                                     true,
-                                ))
-                                .child(truncated_line(marks, 11.0, FontWeight::NORMAL, true))
-                                .on_press(move || state.open_message(id))
+                                ));
+                            if !marks.is_empty() {
+                                row = row.child(truncated_line(
+                                    marks,
+                                    11.0,
+                                    FontWeight::NORMAL,
+                                    true,
+                                ));
+                            }
+                            row.on_press(move || state.open_message(id))
                         }))
                 })),
         )
@@ -2028,26 +2120,79 @@ fn reader(state: AggState, compact: Memo<bool>) -> View {
                                 .w_full()
                                 .min_w(px(0.0))
                                 .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
+                                .items_start()
+                                .gap(px(12.0))
                                 .child(
                                     view()
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .flex_col()
-                                        .gap(px(2.0))
-                                        .child(truncated_line(
-                                            format!("{}: {}", t("mailagg_ui.account_email"), from),
-                                            12.0,
-                                            FontWeight::SEMIBOLD,
-                                            false,
-                                        ))
-                                        .child(truncated_line(to, 12.0, FontWeight::NORMAL, true)),
+                                        .gap(px(4.0))
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .min_w(px(0.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    text(t("mailagg_ui.from"))
+                                                        .flex_none()
+                                                        .text_size(px(11.0))
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        }),
+                                                )
+                                                .child(view().flex_1().min_w(px(0.0)).child(
+                                                    truncated_line(
+                                                        from,
+                                                        12.0,
+                                                        FontWeight::SEMIBOLD,
+                                                        false,
+                                                    ),
+                                                )),
+                                        )
+                                        .child(
+                                            view()
+                                                .w_full()
+                                                .min_w(px(0.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    text(t("mailagg_ui.to"))
+                                                        .flex_none()
+                                                        .text_size(px(11.0))
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        }),
+                                                )
+                                                .child(view().flex_1().min_w(px(0.0)).child(
+                                                    truncated_line(
+                                                        to,
+                                                        12.0,
+                                                        FontWeight::NORMAL,
+                                                        true,
+                                                    ),
+                                                )),
+                                        ),
                                 )
                                 .child(
-                                    text(SharedString::from(sent_at))
-                                        .text_size(px(11.0))
-                                        .text_color(move || theme().muted_foreground),
+                                    view()
+                                        .flex_none()
+                                        .flex_col()
+                                        .items_end()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text(t("mailagg_ui.time"))
+                                                .text_size(px(11.0))
+                                                .text_color(move || theme().muted_foreground),
+                                        )
+                                        .child(
+                                            text(SharedString::from(sent_at))
+                                                .text_size(px(11.0))
+                                                .text_color(move || theme().muted_foreground),
+                                        ),
                                 ),
                         )
                         .child(
@@ -2123,7 +2268,9 @@ fn reader(state: AggState, compact: Memo<bool>) -> View {
                             .child(
                                 text(SharedString::from(body))
                                     .w_full()
+                                    .max_w(px(760.0))
                                     .text_size(px(13.0))
+                                    .line_height(px(21.0))
                                     .text_color(move || theme().foreground),
                             )
                             .child(dynamic(move || {
@@ -2179,6 +2326,7 @@ fn drafts_body(state: AggState) -> View {
         .child(toolbar(
             toolbar_left(state, AggScope::Drafts),
             action_group()
+                .flex_none()
                 .child(refresh_button(state))
                 .child(compose_button(state)),
         ))
@@ -2195,19 +2343,26 @@ fn drafts_body(state: AggState) -> View {
                                 .child(
                                     table_head()
                                         .flex_1()
-                                        .min_w(px(0.0))
+                                        .min_w(px(200.0))
                                         .child(th(t("mailagg_ui.subject"))),
                                 )
                                 .child(
                                     table_head()
-                                        .flex_1()
-                                        .min_w(px(0.0))
+                                        .w(px(240.0))
+                                        .flex_none()
                                         .child(th(t("mailagg_ui.to"))),
                                 )
                                 .child(
                                     table_head()
-                                        .min_w(px(0.0))
-                                        .max_w(px(180.0))
+                                        .w(px(148.0))
+                                        .flex_none()
+                                        .child(th(t("mailagg_ui.updated_at"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .w(px(168.0))
+                                        .flex_none()
+                                        .justify_end()
                                         .child(th(nsh_core::t!("mail.actions"))),
                                 ),
                         ),
@@ -2247,7 +2402,7 @@ fn draft_row(state: AggState, d: Draft) -> nsh_base::TableRowElement {
         .child(
             table_cell()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(200.0))
                 .flex_col()
                 .items_start()
                 .gap(px(4.0))
@@ -2271,9 +2426,20 @@ fn draft_row(state: AggState, d: Draft) -> nsh_base::TableRowElement {
                 )
                 .child(downloads),
         )
-        .child(table_cell().flex_1().min_w(px(0.0)).child(td_muted(to)))
         .child(
-            table_cell().min_w(px(0.0)).max_w(px(180.0)).child(
+            table_cell()
+                .w(px(240.0))
+                .flex_none()
+                .child(td_muted(to)),
+        )
+        .child(
+            table_cell()
+                .w(px(148.0))
+                .flex_none()
+                .child(td_muted(format_mail_time(d.updated_at))),
+        )
+        .child(
+            table_cell().w(px(168.0)).flex_none().justify_end().child(
                 action_group()
                     .justify_end()
                     .child(button_secondary_state(
@@ -2307,6 +2473,7 @@ fn outbox_body(state: AggState) -> View {
         .child(toolbar(
             toolbar_left(state, AggScope::Outbox),
             action_group()
+                .flex_none()
                 .child(refresh_button(state))
                 .child(compose_button(state)),
         ))
@@ -2323,26 +2490,27 @@ fn outbox_body(state: AggState) -> View {
                             head_row()
                                 .child(
                                     table_head()
-                                        .flex_1()
-                                        .min_w(px(0.0))
+                                        .w(px(220.0))
+                                        .flex_none()
                                         .child(th(t("mailagg_ui.to"))),
                                 )
                                 .child(
                                     table_head()
                                         .flex_1()
-                                        .min_w(px(0.0))
+                                        .min_w(px(220.0))
                                         .child(th(t("mailagg_ui.subject"))),
                                 )
                                 .child(
                                     table_head()
-                                        .min_w(px(0.0))
-                                        .max_w(px(120.0))
+                                        .w(px(108.0))
+                                        .flex_none()
                                         .child(th(nsh_core::t!("mail.status"))),
                                 )
                                 .child(
                                     table_head()
-                                        .min_w(px(0.0))
-                                        .max_w(px(190.0))
+                                        .w(px(176.0))
+                                        .flex_none()
+                                        .justify_end()
                                         .child(th(nsh_core::t!("mail.actions"))),
                                 ),
                         ),
@@ -2392,7 +2560,7 @@ fn outbox_row(state: AggState, item: OutboxItem) -> nsh_base::TableRowElement {
     let downloads = attachment_downloads(&item.attachments_json);
     let mut subject_cell = table_cell()
         .flex_1()
-        .min_w(px(0.0))
+        .min_w(px(220.0))
         .flex_col()
         .items_start()
         .gap(px(4.0))
@@ -2409,16 +2577,21 @@ fn outbox_row(state: AggState, item: OutboxItem) -> nsh_base::TableRowElement {
         subject_cell = subject_cell.child(label(last_error));
     }
     data_row()
-        .child(table_cell().flex_1().min_w(px(0.0)).child(td(to)))
+        .child(
+            table_cell()
+                .w(px(220.0))
+                .flex_none()
+                .child(td(to)),
+        )
         .child(subject_cell)
         .child(
             table_cell()
-                .min_w(px(0.0))
-                .max_w(px(120.0))
+                .w(px(108.0))
+                .flex_none()
                 .child(status_badge(status, move || tone)),
         )
         .child(
-            table_cell().min_w(px(0.0)).max_w(px(190.0)).child(
+            table_cell().w(px(176.0)).flex_none().justify_end().child(
                 action_group()
                     .justify_end()
                     .child(button_secondary_state(
@@ -2464,6 +2637,7 @@ fn accounts_body(state: AggState) -> View {
         .child(toolbar(
             toolbar_left(state, AggScope::Accounts),
             action_group()
+                .flex_none()
                 .child(refresh_button(state))
                 .child(add_account_button(state))
                 .child(dynamic(move || {
@@ -2490,19 +2664,26 @@ fn accounts_body(state: AggState) -> View {
                                 .child(
                                     table_head()
                                         .flex_1()
-                                        .min_w(px(0.0))
+                                        .min_w(px(240.0))
                                         .child(th(t("mailagg_ui.account_name"))),
                                 )
                                 .child(
                                     table_head()
-                                        .min_w(px(0.0))
-                                        .max_w(px(260.0))
+                                        .w(px(110.0))
+                                        .flex_none()
+                                        .child(th(t("mailagg_ui.provider"))),
+                                )
+                                .child(
+                                    table_head()
+                                        .w(px(220.0))
+                                        .flex_none()
                                         .child(th(nsh_core::t!("platform6_mail_sync_status"))),
                                 )
                                 .child(
                                     table_head()
-                                        .min_w(px(0.0))
-                                        .max_w(px(300.0))
+                                        .w(px(260.0))
+                                        .flex_none()
+                                        .justify_end()
                                         .child(th(nsh_core::t!("mail.actions"))),
                                 ),
                         ),
@@ -2540,8 +2721,8 @@ fn account_row(state: AggState, acc: Account) -> nsh_base::TableRowElement {
     let delete_name = acc.name.clone();
     let title = name;
     let mut sync_cell = view()
+        .w_full()
         .min_w(px(0.0))
-        .max_w(px(260.0))
         .flex_col()
         .gap(px(3.0));
     if !last_error.is_empty() {
@@ -2561,7 +2742,7 @@ fn account_row(state: AggState, acc: Account) -> nsh_base::TableRowElement {
         .child(
             table_cell()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(240.0))
                 .flex_col()
                 .items_start()
                 .gap(px(4.0))
@@ -2576,26 +2757,28 @@ fn account_row(state: AggState, acc: Account) -> nsh_base::TableRowElement {
                 .child(copyable_value(
                     email,
                     &nsh_core::t!("platform5_email_address"),
-                ))
-                .child(status_badge(
-                    if provider_empty {
-                        "-".to_string()
-                    } else {
-                        provider
-                    },
-                    move || {
-                        if provider_empty {
-                            Tone::Muted
-                        } else {
-                            Tone::Info
-                        }
-                    },
                 )),
         )
         .child(
+            table_cell().w(px(110.0)).flex_none().child(status_badge(
+                if provider_empty {
+                    "-".to_string()
+                } else {
+                    provider
+                },
+                move || {
+                    if provider_empty {
+                        Tone::Muted
+                    } else {
+                        Tone::Info
+                    }
+                },
+            )),
+        )
+        .child(
             table_cell()
-                .min_w(px(0.0))
-                .max_w(px(260.0))
+                .w(px(220.0))
+                .flex_none()
                 .child(sync_cell.child(view().child(if enabled {
                     status_badge(t("mailagg_ui.enabled"), || Tone::Success)
                 } else {
@@ -2603,7 +2786,7 @@ fn account_row(state: AggState, acc: Account) -> nsh_base::TableRowElement {
                 }))),
         )
         .child(
-            table_cell().min_w(px(0.0)).max_w(px(300.0)).child(
+            table_cell().w(px(260.0)).flex_none().justify_end().child(
                 action_group()
                     .justify_end()
                     .child(button_secondary_state(
@@ -2698,16 +2881,12 @@ fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
         .child(dynamic(move || {
             ed.error.get().map(|msg| inline_alert(msg, || Tone::Danger))
         }))
-        .child(field_group(
+        .child(crate::ui::choice_field(
             t("mailagg_ui.provider"),
-            crate::ui::choice_field(
-                t("mailagg_ui.provider"),
-                ed.provider,
-                items,
-                move || state.busy.get(),
-                move |id| ed.apply_provider(&id, &providers),
-            ),
-            None,
+            ed.provider,
+            items,
+            move || state.busy.get(),
+            move |id| ed.apply_provider(&id, &providers),
         ))
         .child(provider_note)
         .child(
@@ -2770,20 +2949,16 @@ fn account_modal(state: AggState, ed: AccountEditor) -> impl IntoElement {
         )
         .child(
             crate::ui_layout::form_grid()
-                .child(form_cell(field_group(
+                .child(form_cell(crate::ui::choice_field(
                     t("mailagg_ui.tls_mode"),
-                    crate::ui::choice_field(
-                        t("mailagg_ui.tls_mode"),
-                        ed.tls,
-                        vec![
-                            nsh_base::SelectItem::new("tls", t("mailagg_ui.tls_tls")),
-                            nsh_base::SelectItem::new("starttls", t("mailagg_ui.tls_starttls")),
-                            nsh_base::SelectItem::new("none", t("mailagg_ui.tls_none")),
-                        ],
-                        move || state.busy.get(),
-                        move |v| ed.tls.set(v),
-                    ),
-                    None,
+                    ed.tls,
+                    vec![
+                        nsh_base::SelectItem::new("tls", t("mailagg_ui.tls_tls")),
+                        nsh_base::SelectItem::new("starttls", t("mailagg_ui.tls_starttls")),
+                        nsh_base::SelectItem::new("none", t("mailagg_ui.tls_none")),
+                    ],
+                    move || state.busy.get(),
+                    move |v| ed.tls.set(v),
                 )))
                 .child(form_cell(field_group(
                     t("mailagg_ui.sync_interval"),
@@ -2908,20 +3083,16 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
         .child(dynamic(move || {
             ed.error.get().map(|msg| inline_alert(msg, || Tone::Danger))
         }))
-        .child(field_group(
+        .child(crate::ui::choice_field(
             t("mailagg_ui.accounts"),
-            crate::ui::choice_field(
-                t("mailagg_ui.accounts"),
-                ed.account_key,
-                account_items,
-                move || false,
-                move |v| {
-                    if let Ok(id) = v.parse::<i64>() {
-                        ed.set_account(state, id);
-                    }
-                },
-            ),
-            None,
+            ed.account_key,
+            account_items,
+            move || false,
+            move |v| {
+                if let Ok(id) = v.parse::<i64>() {
+                    ed.set_account(state, id);
+                }
+            },
         ))
         .child(field_group(
             t("mailagg_ui.to"),
@@ -2946,9 +3117,11 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
         ))
         .child(field_group(
             t("mailagg_ui.body_plain"),
-            input(&t("mailagg_ui.plain_only_hint"), ed.body_text, move |v| {
+            text_field(t("mailagg_ui.plain_only_hint"), ed.body_text, move |v| {
                 ed.edit(state, move |e| e.body_text.set(v));
-            }),
+            })
+            .multiline(true)
+            .h(px(200.0)),
             Some(t("mailagg_ui.autosave_hint")),
         ))
         .child(attach_list)
@@ -2975,7 +3148,7 @@ fn compose_modal(state: AggState, ed: ComposeEditor) -> impl IntoElement {
             move || state.send(ed),
         ));
     modal_frame(
-        ModalFrame::new(t("mailagg_ui.compose"), 600.0, on_close, body)
+        ModalFrame::new(t("mailagg_ui.compose"), 680.0, on_close, body)
             .subtitle(t("platform3_mailagg_compose_desc"))
             .footer(footer),
     )

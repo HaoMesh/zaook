@@ -1234,40 +1234,23 @@ enum TopbarTier {
 }
 
 impl TopbarTier {
-    fn shows_status(self) -> bool {
-        matches!(self, Self::L | Self::Xl)
-    }
-
-    fn shows_full_metrics(self) -> bool {
-        matches!(self, Self::Xl)
-    }
-
     fn shows_username(self) -> bool {
         matches!(self, Self::L | Self::Xl)
-    }
-
-    fn shows_deploy(self) -> bool {
-        !matches!(self, Self::S)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn topbar(
     desktop: Memo<bool>,
-    inbox: events_ui::Inbox,
     desk: Desktop,
     collapsed: Signal<bool>,
     theme_mode: Signal<ThemeMode>,
-    health: Signal<Option<HealthData>>,
-    monitor: MonitorState,
     auth_username: Signal<Option<SharedString>>,
     logout_busy: Signal<bool>,
     on_cycle_theme: impl Fn() + 'static,
     on_logout: impl Fn() + 'static,
     on_open_palette: Rc<dyn Fn()>,
-    deploy_open: Signal<bool>,
 ) -> View {
-    monitor.ensure_connected();
     let content_width = computed(move || {
         let sidebar_w = if desktop.get() {
             if collapsed.get() {
@@ -1285,11 +1268,11 @@ fn topbar(
             return TopbarTier::S;
         }
         let width = content_width.get();
-        if width >= 1160.0 {
+        if width >= 1040.0 {
             TopbarTier::Xl
-        } else if width >= 900.0 {
+        } else if width >= 820.0 {
             TopbarTier::L
-        } else if width >= 680.0 {
+        } else if width >= 640.0 {
             TopbarTier::M
         } else {
             TopbarTier::S
@@ -1304,62 +1287,7 @@ fn topbar(
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        // 1. 实时指标胶囊
-        .child(when(
-            move || tier.get().shows_status(),
-            move || {
-                desktop_ui::topbar::metrics_badge(&monitor, move || {
-                    !tier.get().shows_full_metrics()
-                })
-                .into_element()
-            },
-        ))
-        // 2. 系统健康胶囊
-        .child(when(
-            move || tier.get().shows_status(),
-            move || {
-                ui_layout::info_hover(
-                    status_badge(
-                        move || health.with(|h| health_label(h.as_ref())),
-                        move || health.with(|h| health_tone(h.as_ref())),
-                    ),
-                    dynamic(move || {
-                        let Some(h) = health.get() else {
-                            return view().child(text(nsh_core::t!("app.checking")));
-                        };
-                        view()
-                            .w_full()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(ui::kv_row(nsh_core::t!("overview.version"), h.version))
-                            .child(ui::kv_row(
-                                nsh_core::t!("overview.uptime"),
-                                pages::format_uptime(h.uptime_seconds),
-                            ))
-                            .child(ui::kv_row(
-                                nsh_core::t!("overview.database"),
-                                if h.database == "ok" {
-                                    nsh_core::t!("overview.db_ok")
-                                } else {
-                                    nsh_core::t!("overview.db_error")
-                                },
-                            ))
-                    }),
-                )
-            },
-        ))
-        // 视觉分隔线：只读态势区与可点击操作区
-        .child(when(
-            move || tier.get().shows_status(),
-            move || {
-                view()
-                    .w(px(1.0))
-                    .h(px(16.0))
-                    .flex_none()
-                    .bg(move || theme().border)
-            },
-        ))
-        // 3. 命令面板：XL 显示搜索触发胶囊，其余档位折叠为图标按钮
+        // 1. 命令面板：XL 显示搜索触发胶囊，其余档位折叠为图标按钮
         .child(when(
             move || tier.get() == TopbarTier::Xl,
             move || {
@@ -1368,7 +1296,7 @@ fn topbar(
                 let tooltip_label = SharedString::from(label.clone());
                 button()
                     .h(px(30.0))
-                    .w(px(160.0))
+                    .w(px(176.0))
                     .flex_none()
                     .flex_row()
                     .items_center()
@@ -1431,26 +1359,9 @@ fn topbar(
                 )
             },
         ))
-        // 4. 快捷部署（S 档收进命令面板/账户菜单）
-        .child(when(
-            move || tier.get().shows_deploy(),
-            move || {
-                topbar_action(
-                    nsh_core::t!("deploy.title"),
-                    move || deploy_open.set(true),
-                    icons::icon(icons::Icon::Plus)
-                        .w(px(15.0))
-                        .h(px(15.0))
-                        .text_color(move || theme().foreground)
-                        .into_element(),
-                )
-            },
-        ))
-        // 5. 后台任务中心
+        // 2. 统一消息与后台任务中心（方案 B：聚合未读通知与运行中任务）
         .child(task_ui::task_center(|| true))
-        // 6. 站内通知
-        .child(inbox.button())
-        // 7. 账户菜单
+        // 3. 账户菜单
         .child(topbar_account_menu(
             account_compact,
             desktop,
@@ -1460,6 +1371,77 @@ fn topbar(
             logout_busy,
             on_cycle_theme,
             on_logout,
+        ))
+}
+
+/// 经典面板主内容区底部固定状态栏：承接实时监控与系统健康，与左侧边栏版本栏顶线严格对齐。
+fn bottom_status_bar(
+    desktop: Memo<bool>,
+    collapsed: Signal<bool>,
+    health: Signal<Option<HealthData>>,
+    monitor: MonitorState,
+) -> View {
+    monitor.ensure_connected();
+    let compact = computed(move || {
+        let sidebar_w = if desktop.get() {
+            if collapsed.get() {
+                SIDEBAR_COLLAPSED_WIDTH
+            } else {
+                SIDEBAR_WIDTH
+            }
+        } else {
+            0.0
+        };
+        (window().width.0 - sidebar_w) < 820.0
+    });
+    view()
+        .h(px(ui::CHROME_BOTTOM_H))
+        .flex_none()
+        .w_full()
+        .px(px(12.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .border_t_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().sidebar)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .child(desktop_ui::topbar::metrics_badge(&monitor, move || compact.get())),
+        )
+        .child(ui_layout::info_hover(
+            status_badge(
+                move || health.with(|h| health_label(h.as_ref())),
+                move || health.with(|h| health_tone(h.as_ref())),
+            ),
+            dynamic(move || {
+                let Some(h) = health.get() else {
+                    return view().child(text(nsh_core::t!("app.checking")));
+                };
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(ui::kv_row(nsh_core::t!("overview.version"), h.version))
+                    .child(ui::kv_row(
+                        nsh_core::t!("overview.uptime"),
+                        pages::format_uptime(h.uptime_seconds),
+                    ))
+                    .child(ui::kv_row(
+                        nsh_core::t!("overview.database"),
+                        if h.database == "ok" {
+                            nsh_core::t!("overview.db_ok")
+                        } else {
+                            nsh_core::t!("overview.db_error")
+                        },
+                    ))
+            }),
         ))
 }
 
@@ -1713,7 +1695,6 @@ fn authed_shell(
     toasts: command_ui::ToastState,
     on_open_palette: Rc<dyn Fn()>,
 ) -> View {
-    let deploy_open = signal(false);
     let NavSignals {
         page: active,
         mobile_open,
@@ -2046,7 +2027,7 @@ fn authed_shell(
                             .flex_col()
                             .child(
                                 view()
-                                    .h(px(44.0))
+                                    .h(px(ui::CHROME_TOP_H))
                                     .flex_none()
                                     .flex_row()
                                     .items_center()
@@ -2135,18 +2116,14 @@ fn authed_shell(
                                     ))
                                     .child(topbar(
                                         desktop,
-                                        inbox,
                                         desk,
                                         collapsed,
                                         theme_mode,
-                                        health,
-                                        monitor_for_bar.clone(),
                                         auth_username,
                                         logout_busy,
                                         on_cycle_theme,
                                         on_logout,
                                         topbar_palette,
-                                        deploy_open,
                                     )),
                             )
                             .child(workspace_ui::page_area(
@@ -2160,6 +2137,12 @@ fn authed_shell(
                                         files_request.update(|seq| *seq = seq.wrapping_add(1));
                                     }
                                 }),
+                            ))
+                            .child(bottom_status_bar(
+                                desktop,
+                                collapsed,
+                                health,
+                                monitor_for_bar.clone(),
                             )),
                     )
                     .child({
@@ -2219,10 +2202,6 @@ fn authed_shell(
                 desk.switch_mode(true);
                 toasts.push(nsh_core::t!("command_palette.toast_desktop"), Tone::Info);
             },
-        ))
-        .child(when(
-            move || deploy_open.get(),
-            move || task_ui::deploy_dialog(Rc::new(move || deploy_open.set(false))),
         ))
         .child(command_ui::stack(toasts))
 }

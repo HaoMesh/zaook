@@ -21,9 +21,9 @@ use self::feedback::{
     chip_group, copyable, danger_confirm, data_row, head_row, pick_chip, toggle_chip, with_tip,
 };
 use crate::ui::{
-    ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
-    button_secondary_state, field_group, inline_alert, modal_frame, password_field, status_badge,
-    text_field,
+    ModalFrame, ModalTabsFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
+    button_secondary_state, field_group, inline_alert, modal_frame, modal_tabs_frame,
+    password_field, status_badge, text_field,
 };
 use crate::ui_layout::{
     ModuleTab, action_group, empty_state, error_state, form_cell, form_grid, info_hover,
@@ -1874,17 +1874,17 @@ fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
                     move || state.submit(ed),
                 )),
         );
-    modal_frame(
-        ModalFrame::new(
-            title,
-            820.0,
-            on_close,
-            details::editor_tabs(state, ed, state.editor_tab.get_untracked()),
-        )
-        .badge(badge_label, badge_tone)
-        .subtitle(t!("website.editor_hint"))
-        .footer(footer),
+    let frame = details::editor_tabs(
+        state,
+        ed,
+        state.editor_tab.get_untracked(),
+        SharedString::from(title),
+        on_close,
     )
+    .badge(badge_label, badge_tone)
+    .subtitle(t!("website.editor_hint"))
+    .footer(footer);
+    modal_tabs_frame(frame)
 }
 
 fn creation_tab(
@@ -1942,19 +1942,21 @@ fn root_dir_field(state: WebsiteState, ed: WebsiteEditor, label: String) -> View
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .child(dynamic(move || {
-                if batch() {
-                    text_field("/var/www/{name}".into(), ed.batch_root, move |v| {
-                        ed.batch_root.set(v)
-                    })
-                } else {
-                    text_field(
-                        t!("website.field_root_placeholder"),
-                        ed.root_dir,
-                        move |v| ed.root_dir.set(v),
-                    )
-                }
-            }))
+            .child(
+                view().flex_1().min_w(px(0.0)).child(dynamic(move || {
+                    if batch() {
+                        text_field("/var/www/{name}".into(), ed.batch_root, move |v| {
+                            ed.batch_root.set(v)
+                        })
+                    } else {
+                        text_field(
+                            t!("website.field_root_placeholder"),
+                            ed.root_dir,
+                            move |v| ed.root_dir.set(v),
+                        )
+                    }
+                })),
+            )
             .child(button_secondary_state(
                 t!("website.dir_picker"),
                 move || ed.busy.get(),

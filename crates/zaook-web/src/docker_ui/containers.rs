@@ -417,6 +417,7 @@ pub(super) fn tab_view(state: DockerState) -> View {
     let busy = state.busy;
     let filter = state.container_filter;
     let st_refresh = state.clone();
+    let st_prune = state.clone();
     let st_list = state.clone();
 
     view()
@@ -474,17 +475,27 @@ pub(super) fn tab_view(state: DockerState) -> View {
                         }
                     },
                 )),
-            button_secondary_state(
-                move || {
-                    if loading.get() {
-                        t!("docker_ui.refreshing")
-                    } else {
-                        t!("docker_ui.refresh")
-                    }
-                },
-                move || loading.get() || busy.get(),
-                move || st_refresh.load_tab(DockerTab::Containers, false),
-            ),
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(button_secondary_state(
+                    move || {
+                        if loading.get() {
+                            t!("docker_ui.refreshing")
+                        } else {
+                            t!("docker_ui.refresh")
+                        }
+                    },
+                    move || loading.get() || busy.get(),
+                    move || st_refresh.load_tab(DockerTab::Containers, false),
+                ))
+                .child(small_danger_btn(
+                    t!("docker_ui.btn_prune_containers"),
+                    move || busy.get(),
+                    move || st_prune.open_confirm(ConfirmModal::PruneContainers),
+                )),
         ))
         .child(dynamic(move || {
             let list = containers.get();

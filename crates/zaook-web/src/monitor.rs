@@ -5,7 +5,7 @@
 //! - 之后每秒推送 `sample`；
 //! - 断线后 3 秒自动重连。
 
-use std::{cell::Cell, ops::Deref, rc::Rc};
+use std::{cell::Cell, collections::BTreeMap, ops::Deref, rc::Rc};
 
 use nsh_base::{
     SelectItem, button, number_input, select, switch, tab, table, table_body, table_cell,
@@ -17,12 +17,14 @@ use serde::Deserialize;
 use crate::icons::{Icon, ui_icon};
 use crate::pages::feedback::{busy_label, copy_button, danger_confirm_button, with_text_tooltip};
 use crate::ui::{
-    ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state, card,
-    field_group, inline_alert, modal_frame, password_field, status_badge, text_field, tone_fg,
+    ModalFrame, ModalTabsFrame, Tone, button_danger_outline, button_primary_state,
+    button_secondary_state, card, field_group, inline_alert, modal_frame, modal_tabs_frame,
+    password_field, status_badge, text_field, tone_fg,
 };
 use crate::ui_layout::{
     self, ModuleTab, action_group, empty_state, loading_state, module_tabs, page_shell,
 };
+use crate::website_ui::feedback::{data_row, head_row};
 use serde_json::json;
 
 pub(crate) mod charts;
@@ -461,6 +463,13 @@ fn fmt_rate(v: Option<f64>) -> String {
     }
 }
 
+fn fmt_iops(v: Option<f64>) -> String {
+    match v {
+        Some(n) if n.is_finite() => format!("{n:.0}"),
+        _ => dash(),
+    }
+}
+
 fn fmt_pct(v: Option<f64>) -> String {
     match v {
         Some(p) => format!("{p:.1}%"),
@@ -510,7 +519,6 @@ pub struct Inner {
     pub history_visible: Signal<Vec<HistoryPoint>>,
     pub history_loading: Signal<bool>,
     pub history_error: Signal<Option<SharedString>>,
-    pub history_pick: Signal<Option<usize>>,
     pub history_config: Signal<HistoryConfigData>,
     pub history_cfg_open: Signal<bool>,
     pub history_cfg_saving: Signal<bool>,
@@ -654,7 +662,6 @@ impl MonitorState {
                     history_visible: signal::<Vec<HistoryPoint>>(Vec::new()),
                     history_loading: signal::<bool>(false),
                     history_error: signal::<Option<SharedString>>(None),
-                    history_pick: signal::<Option<usize>>(None),
                     history_config: signal::<HistoryConfigData>(HistoryConfigData::default()),
                     history_cfg_open: signal::<bool>(false),
                     history_cfg_saving: signal::<bool>(false),
@@ -1142,7 +1149,6 @@ impl MonitorState {
         );
         self.history_preset.set(SharedString::from(preset));
         self.history_range.set(SharedString::from(range));
-        self.history_pick.set(None);
         self.refresh_history();
     }
 
@@ -1158,7 +1164,6 @@ impl MonitorState {
         );
         self.history_preset.set(SharedString::from("custom"));
         self.history_range.set(SharedString::from(range));
-        self.history_pick.set(None);
         self.refresh_history();
     }
 
@@ -1624,6 +1629,11 @@ impl MonitorState {
         }
         self.tab.set(SharedString::from(tab));
         match tab {
+            "history" => {
+                self.refresh_history_data();
+                self.refresh_events();
+                self.refresh_snapshots();
+            }
             "daily" | "alerts" => {
                 self.refresh_history_data();
                 self.refresh_events();
@@ -2903,13 +2913,35 @@ fn section_title(key: &'static str) -> impl IntoElement {
 fn head_cell(width: f32, label: String) -> impl IntoElement {
     table_head()
         .w(px(width))
+        .flex_none()
         .overflow_hidden()
         .child(ui_layout::th(label))
 }
 
 /// 原生数据单元格，内容由调用方给出（`td` / `td_muted`）。
 fn body_cell(width: f32, content: impl IntoElement) -> impl IntoElement {
-    table_cell().w(px(width)).overflow_hidden().child(content)
+    table_cell()
+        .w(px(width))
+        .flex_none()
+        .overflow_hidden()
+        .child(content)
+}
+
+/// 占据剩余宽度的表头列，用于让表格铺满卡片而不在右侧留空洞。
+fn head_cell_flex(min_w: f32, label: String) -> impl IntoElement {
+    table_head()
+        .flex_1()
+        .min_w(px(min_w))
+        .overflow_hidden()
+        .child(ui_layout::th(label))
+}
+
+fn body_cell_flex(min_w: f32, content: impl IntoElement) -> impl IntoElement {
+    table_cell()
+        .flex_1()
+        .min_w(px(min_w))
+        .overflow_hidden()
+        .child(content)
 }
 
 /// 原生开关 + 文案，用于告警、通知与规则表单里的布尔设置。
@@ -3116,8 +3148,8 @@ fn disks_card(latest: Signal<Option<Sample>>) -> View {
                         .py(px(6.0))
                         .border_b_1()
                         .border_color(move || theme().border)
-                        .child(body_cell(
-                            110.0,
+                        .child(body_cell_flex(
+                            140.0,
                             ui_layout::td(move || {
                                 latest
                                     .get()
@@ -3143,6 +3175,40 @@ fn disks_card(latest: Signal<Option<Sample>>) -> View {
                                     .get()
                                     .and_then(|s| {
                                         s.disks.get(i).map(|d| fmt_rate(d.write_bytes_per_sec))
+                                    })
+                                    .unwrap_or_else(dash)
+                            }),
+                        ))
+                        .child(body_cell(
+                            140.0,
+                            ui_layout::td_muted(move || {
+                                latest
+                                    .get()
+                                    .and_then(|s| {
+                                        s.disks.get(i).map(|d| {
+                                            format!(
+                                                "{} / {}",
+                                                fmt_iops(d.read_iops),
+                                                fmt_iops(d.write_iops)
+                                            )
+                                        })
+                                    })
+                                    .unwrap_or_else(dash)
+                            }),
+                        ))
+                        .child(body_cell(
+                            180.0,
+                            ui_layout::td_muted(move || {
+                                latest
+                                    .get()
+                                    .and_then(|s| {
+                                        s.disks.get(i).map(|d| {
+                                            format!(
+                                                "{} / {}",
+                                                fmt_bytes(d.total_read_bytes),
+                                                fmt_bytes(d.total_write_bytes)
+                                            )
+                                        })
                                     })
                                     .unwrap_or_else(dash)
                             }),
@@ -3176,17 +3242,20 @@ fn disks_card(latest: Signal<Option<Sample>>) -> View {
             scroll().horizontal().w_full().min_w(px(0.0)).child(
                 table()
                     .accessibility_label(t!("monitor.disks_title"))
-                    .min_w(px(390.0))
+                    .min_w(px(760.0))
                     .w_full()
                     .flex_col()
                     .child(
                         table_header().w_full().child(
                             table_row()
                                 .w_full()
+                                .items_center()
                                 .gap(px(12.0))
-                                .child(head_cell(110.0, t!("monitor.th_device")))
+                                .child(head_cell_flex(140.0, t!("monitor.th_device")))
                                 .child(head_cell(120.0, t!("monitor.th_read")))
-                                .child(head_cell(120.0, t!("monitor.th_write"))),
+                                .child(head_cell(120.0, t!("monitor.th_write")))
+                                .child(head_cell(140.0, t!("monitor.th_iops")))
+                                .child(head_cell(180.0, t!("monitor.th_total_rw"))),
                         ),
                     )
                     .child(table_body().w_full().flex_col().children(rows)),
@@ -3384,8 +3453,8 @@ fn networks_card(latest: Signal<Option<Sample>>) -> View {
                         .py(px(6.0))
                         .border_b_1()
                         .border_color(move || theme().border)
-                        .child(body_cell(
-                            150.0,
+                        .child(body_cell_flex(
+                            180.0,
                             view()
                                 .w_full()
                                 .min_w(px(0.0))
@@ -3458,6 +3527,17 @@ fn networks_card(latest: Signal<Option<Sample>>) -> View {
                                     .unwrap_or_else(dash)
                             }),
                         ))
+                        .child(body_cell(
+                            120.0,
+                            ui_layout::td_muted(move || {
+                                latest
+                                    .get()
+                                    .and_then(|s| {
+                                        s.networks.get(i).map(|n| fmt_bytes(n.total_tx_bytes))
+                                    })
+                                    .unwrap_or_else(dash)
+                            }),
+                        ))
                 },
             )
             .into_element(),
@@ -3487,7 +3567,7 @@ fn networks_card(latest: Signal<Option<Sample>>) -> View {
             scroll().horizontal().w_full().min_w(px(0.0)).child(
                 table()
                     .accessibility_label(t!("monitor.nets_title"))
-                    .min_w(px(550.0))
+                    .min_w(px(740.0))
                     .w_full()
                     .flex_col()
                     .child(
@@ -3496,10 +3576,11 @@ fn networks_card(latest: Signal<Option<Sample>>) -> View {
                                 .w_full()
                                 .items_center()
                                 .gap(px(12.0))
-                                .child(head_cell(150.0, t!("core4_monitor_th_interface")))
+                                .child(head_cell_flex(180.0, t!("core4_monitor_th_interface")))
                                 .child(head_cell(120.0, t!("core4_monitor_th_rx")))
                                 .child(head_cell(120.0, t!("core4_monitor_th_tx")))
-                                .child(head_cell(120.0, t!("core4_monitor_th_total_rx"))),
+                                .child(head_cell(120.0, t!("core4_monitor_th_total_rx")))
+                                .child(head_cell(120.0, t!("monitor.th_total_tx"))),
                         ),
                     )
                     .child(table_body().w_full().flex_col().children(rows)),
@@ -3842,97 +3923,6 @@ fn history_card(title_key: &'static str, hist: Signal<Vec<HistoryPoint>>, cpu: b
         )
 }
 
-fn history_frames(hist: Signal<Vec<HistoryPoint>>, pick: Signal<Option<usize>>) -> View {
-    let cards = each(
-        move || {
-            hist.get()
-                .into_iter()
-                .enumerate()
-                .rev()
-                .take(8)
-                .collect::<Vec<(usize, HistoryPoint)>>()
-        },
-        |item: &(usize, HistoryPoint)| item.0,
-        move |item, _| {
-            let (index, point) = item.get_untracked();
-            let label = format!(
-                "{} · {:.1}%",
-                crate::pages::format_datetime_utc8(point.ts.max(0) as u64 * 1000),
-                point.cpu_percent
-            );
-            button()
-                .h(px(26.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(move || {
-                    if pick.get() == Some(index) {
-                        theme().primary
-                    } else {
-                        theme().border
-                    }
-                })
-                .bg(move || theme().background)
-                .on_press(move || pick.set(Some(index)))
-                .child(
-                    text(label)
-                        .text_size(px(11.0))
-                        .text_color(move || tone_fg(usage_tone(point.cpu_percent))),
-                )
-        },
-    );
-    card()
-        .w_full()
-        .child(
-            text(nsh_core::t!("monitor.history_frames_title"))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
-        )
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(cards),
-        )
-        .child(
-            text(move || {
-                let Some(index) = pick.get() else {
-                    return nsh_core::t!("monitor.history_pick_hint").to_string();
-                };
-                hist.with(|points| {
-                    let Some(point) = points.get(index) else {
-                        return t!("monitor.history_pick_hint");
-                    };
-                    let time = crate::pages::format_datetime_utc8(point.ts.max(0) as u64 * 1000);
-                    if point.top_procs.is_empty() {
-                        return t!("monitor.history_frame_empty", time = time);
-                    }
-                    let procs = point
-                        .top_procs
-                        .iter()
-                        .map(|proc_info| {
-                            t!(
-                                "core6_monitor_history_process",
-                                name = proc_info.name,
-                                pid = proc_info.pid,
-                                cpu = format!("{:.1}", proc_info.cpu_pct)
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" / ");
-                    t!("monitor.history_frame_top", time = time, procs = procs)
-                })
-            })
-            .text_size(px(12.0))
-            .line_height(px(18.0))
-            .text_color(move || theme().muted_foreground),
-        )
-}
-
 fn history_export_url(range: &str, format: &str) -> String {
     format!(
         "{}/api/v1/system/metrics/history/export?range={range}&format={format}",
@@ -4020,9 +4010,8 @@ fn history_range_bar(state: MonitorState) -> View {
         ))
 }
 
-fn history_section(state: MonitorState) -> View {
+fn history_section(state: MonitorState, wide: Memo<bool>) -> View {
     let hist = state.history_visible;
-    let pick = state.history_pick;
     let range = state.history_range;
     let loading = state.history_loading;
     let herror = state.history_error;
@@ -4111,9 +4100,31 @@ fn history_section(state: MonitorState) -> View {
                     .flex_col()
                     .gap(px(12.0))
                     .child(inline_alert(t!("monitor.history_unit_hint"), || Tone::Info))
-                    .child(history_card("monitor.history_cpu_title", hist, true))
-                    .child(history_card("monitor.history_mem_title", hist, false))
-                    .child(history_frames(hist, pick))
+                    .child(when(
+                        move || wide.get(),
+                        move || {
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .gap(px(12.0))
+                                .items_stretch()
+                                .child(history_card("monitor.history_cpu_title", hist, true))
+                                .child(history_card("monitor.history_mem_title", hist, false))
+                        },
+                    ))
+                    .child(when(
+                        move || !wide.get(),
+                        move || {
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(12.0))
+                                .child(history_card("monitor.history_cpu_title", hist, true))
+                                .child(history_card("monitor.history_mem_title", hist, false))
+                        },
+                    ))
             },
         ))
 }
@@ -4368,17 +4379,6 @@ fn history_cfg_modal(state: MonitorState) -> impl IntoElement {
             None,
         ))
         .child(
-            action_group()
-                .child(status_badge(t!("monitor.setting_log_size"), || Tone::Info))
-                .child(status_badge(t!("monitor.setting_clear_history"), || {
-                    Tone::Info
-                }))
-                .child(status_badge(t!("monitor.need_backend"), || Tone::Warning)),
-        )
-        .child(inline_alert(t!("monitor.setting_unsupported_hint"), || {
-            Tone::Info
-        }))
-        .child(
             text(t!("monitor.history_cfg_hint"))
                 .text_size(px(11.0))
                 .line_height(px(16.0))
@@ -4433,6 +4433,13 @@ fn parse_hhmm(raw: &str) -> Option<u16> {
     (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotifyTab {
+    Policy,
+    Channels,
+    Events,
+}
+
 fn notify_modal(state: MonitorState) -> impl IntoElement {
     let open_state = state.clone();
     let save_form_state = state.clone();
@@ -4467,32 +4474,23 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
     let channels = state.notify_channels;
 
     let channel_rows_state = state.clone();
-
-    let kind_items: Vec<SelectItem> = NOTIFY_KINDS
-        .into_iter()
-        .map(|kind| SelectItem::new(kind, notify_kind_label(kind)))
-        .collect();
+    let tab = signal(NotifyTab::Policy);
 
     let on_close: Rc<dyn Fn()> = Rc::new(move || open_state.close_notify_modal());
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(switch_row(
+    let policy_panel = move || {
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(switch_row(
                             t!("monitor.notify_recovery").to_string(),
                             recovery,
                             || false,
@@ -4596,47 +4594,64 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                         .text_size(px(11.0))
                         .text_color(move || theme().muted_foreground),
                 )
-                .child(
-                    text(t!("monitor.notify_channels_title"))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().card_foreground),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(when(
-                            move || channels.get().is_empty(),
-                            move || {
-                                empty_state(
-                                    t!("monitor.notify_channels_empty"),
-                                    Some(t!("core3_monitor_notify_channels_empty_desc")),
-                                    None,
-                                )
-                            },
-                        ))
-                        .child(dynamic(move || {
+    };
+
+    let channels_panel = move || {
+        let save_form_state = save_form_state.clone();
+        let draft_test_state = draft_test_state.clone();
+        let reset_state = reset_state.clone();
+        let kind_items: Vec<SelectItem> = NOTIFY_KINDS
+            .into_iter()
+            .map(|kind| SelectItem::new(kind, notify_kind_label(kind)))
+            .collect();
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(when(
+                        move || channels.get().is_empty(),
+                        move || {
+                            empty_state(
+                                t!("monitor.notify_channels_empty"),
+                                Some(t!("core3_monitor_notify_channels_empty_desc")),
+                                None,
+                            )
+                        },
+                    ))
+                    .child(dynamic({
+                        let rows_state = channel_rows_state.clone();
+                        move || {
                             let list = channels.get();
                             let mut col = view().w_full().flex_col().gap(px(6.0));
                             for index in 0..list.len() {
-                                col = col.child(channel_row(channel_rows_state.clone(), index));
+                                col = col.child(channel_row(rows_state.clone(), index));
                             }
                             col
-                        })),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(8.0))
-                        .px(px(12.0))
-                        .py(px(12.0))
-                        .rounded(px(10.0))
-                        .border_1()
-                        .border_color(move || theme().border)
+                        }
+                    })),
+            )
+            .child(dynamic(move || {
+                draft_notice
+                    .get()
+                    .map(|msg| inline_alert(msg, || Tone::Warning))
+            }))
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(12.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(move || theme().border)
                         .child(
                             view()
                                 .w_full()
@@ -4726,8 +4741,71 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                                     move || reset_state.notify_reset_form(),
                                 )),
                         ),
-                ),
-        )
+                )
+    };
+
+    let events_panel = move || {
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                text(t!("monitor.notify_events_title"))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || theme().card_foreground),
+            )
+            .child(when(
+                move || loaded.get() && events.with(Vec::is_empty),
+                move || {
+                    empty_state(
+                        t!("monitor.notify_events_empty"),
+                        Some(t!("core3_monitor_notify_events_empty_desc")),
+                        None,
+                    )
+                },
+            ))
+            .child(dynamic(move || {
+                let list = events.get();
+                let mut col = view().w_full().flex_col().gap(px(4.0));
+                for event in list.iter().take(8) {
+                    col = col.child(event_row(event.clone()));
+                }
+                col
+            }))
+    };
+
+    let panel = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .child(dynamic(move || match tab.get() {
+            NotifyTab::Policy => policy_panel().into_element(),
+            NotifyTab::Channels => channels_panel().into_element(),
+            NotifyTab::Events => events_panel().into_element(),
+        }));
+
+    let panel_header = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(when(
+            move || loading.get(),
+            || loading_state(t!("core5_monitor_notify_loading")),
+        ))
+        .child(when(
+            move || !loading.get() && !loaded.get() && error.with(Option::is_some),
+            move || {
+                let retry = retry.clone();
+                button_secondary_state(
+                    t!("common.retry"),
+                    move || loading.get(),
+                    move || retry.refresh_notify(),
+                )
+            },
+        ))
         .child(when(
             move || error.get().is_some(),
             move || {
@@ -4751,51 +4829,7 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                     },
                 )
             },
-        ))
-        .child(
-            text(t!("monitor.notify_events_title"))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
-        )
-        .child(dynamic(move || {
-            draft_notice
-                .get()
-                .map(|msg| inline_alert(msg, || Tone::Warning))
-        }))
-        .child(when(
-            move || loading.get(),
-            || loading_state(t!("core5_monitor_notify_loading")),
-        ))
-        .child(when(
-            move || !loading.get() && !loaded.get() && error.with(Option::is_some),
-            move || {
-                let retry = retry.clone();
-                button_secondary_state(
-                    t!("common.retry"),
-                    move || loading.get(),
-                    move || retry.refresh_notify(),
-                )
-            },
-        ))
-        .child(when(
-            move || loaded.get() && events.with(Vec::is_empty),
-            move || {
-                empty_state(
-                    t!("monitor.notify_events_empty"),
-                    Some(t!("core3_monitor_notify_events_empty_desc")),
-                    None,
-                )
-            },
-        ))
-        .child(dynamic(move || {
-            let list = events.get();
-            let mut col = view().w_full().flex_col().gap(px(4.0));
-            for event in list.iter().take(8) {
-                col = col.child(event_row(event.clone()));
-            }
-            col
-        }));
+        ));
     let footer = view()
         .w_full()
         .flex_row()
@@ -4815,7 +4849,27 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
             blocked,
             move || final_save_state.notify_save(),
         ));
-    modal_frame(ModalFrame::new(t!("monitor.notify_title"), 620.0, on_close, body).footer(footer))
+    let tabs = move || {
+        vec![
+            ModuleTab::new(NotifyTab::Policy, t!("monitor.tab_rules")),
+            ModuleTab::new(NotifyTab::Channels, t!("monitor.tab_channels")),
+            ModuleTab::new(NotifyTab::Events, t!("monitor.tab_events")),
+        ]
+    };
+    modal_tabs_frame(
+        ModalTabsFrame::new(
+            t!("monitor.notify_title"),
+            780.0,
+            560.0,
+            on_close,
+            tabs,
+            move || Some(tab.get()),
+            move |next| tab.set(next),
+            panel,
+        )
+        .panel_header(panel_header)
+        .footer(footer),
+    )
 }
 
 const NOTIFY_KINDS: [&str; 9] = [
@@ -5056,10 +5110,11 @@ fn delivery_badges(sent: i64, failed: i64) -> View {
         ))
 }
 
-const MONITOR_TABS: [(&str, &str); 3] = [
+const MONITOR_TABS: [(&str, &str); 4] = [
     ("live", "monitor.tab_live"),
-    ("daily", "monitor.tab_daily"),
-    ("alerts", "monitor.tab_alerts"),
+    ("history", "monitor.tab_history"),
+    ("daily", "monitor.tab_run_daily"),
+    ("alerts", "monitor.tab_alert_center"),
 ];
 
 const ALERT_CENTER_TABS: [(&str, &str); 3] = [
@@ -5834,15 +5889,326 @@ fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
         )
 }
 
+const SNAPSHOT_COL_NAME: f32 = 160.0;
+const SNAPSHOT_COL_PID: f32 = 96.0;
+const SNAPSHOT_COL_PCT: f32 = 120.0;
+const SNAPSHOT_COL_COMMAND_MIN: f32 = 200.0;
+const SNAPSHOT_TABLE_H: f32 = 352.0;
+const MAX_SNAPSHOT_POINTS: usize = 20;
+
+#[derive(Clone, Debug, PartialEq)]
+struct SnapshotProcRow {
+    pid: i64,
+    name: String,
+    cpu: f64,
+    mem: f64,
+    cmd: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SnapshotTimePoint {
+    ts: i64,
+    peak_cpu: f64,
+    procs: Vec<SnapshotProcRow>,
+    from_history: bool,
+}
+
+/// 合并定时快照（含完整命令行）与所选历史区间内的采样帧，按时间倒序去重。
+fn build_snapshot_points(
+    history: &[HistoryPoint],
+    snapshots: &[SnapshotGroup],
+) -> Vec<SnapshotTimePoint> {
+    let mut by_ts: BTreeMap<i64, SnapshotTimePoint> = BTreeMap::new();
+    for point in history
+        .iter()
+        .rev()
+        .filter(|point| !point.top_procs.is_empty())
+        .take(8)
+    {
+        let peak_cpu = point
+            .top_procs
+            .iter()
+            .map(|proc_info| proc_info.cpu_pct)
+            .fold(0.0_f64, f64::max);
+        by_ts.insert(
+            point.ts,
+            SnapshotTimePoint {
+                ts: point.ts,
+                peak_cpu,
+                procs: point
+                    .top_procs
+                    .iter()
+                    .map(|proc_info| SnapshotProcRow {
+                        pid: proc_info.pid as i64,
+                        name: proc_info.name.clone(),
+                        cpu: proc_info.cpu_pct,
+                        mem: proc_info.mem_pct,
+                        cmd: String::new(),
+                    })
+                    .collect(),
+                from_history: true,
+            },
+        );
+    }
+    for group in snapshots.iter().filter(|group| !group.procs.is_empty()) {
+        let peak_cpu = group
+            .procs
+            .iter()
+            .map(|proc_info| proc_info.cpu)
+            .fold(0.0_f64, f64::max);
+        by_ts.insert(
+            group.ts,
+            SnapshotTimePoint {
+                ts: group.ts,
+                peak_cpu,
+                procs: group
+                    .procs
+                    .iter()
+                    .map(|proc_info| SnapshotProcRow {
+                        pid: proc_info.pid,
+                        name: proc_info.name.clone(),
+                        cpu: proc_info.cpu,
+                        mem: proc_info.mem,
+                        cmd: proc_info.cmd.clone(),
+                    })
+                    .collect(),
+                from_history: false,
+            },
+        );
+    }
+    let mut points: Vec<SnapshotTimePoint> = by_ts.into_values().collect();
+    points.sort_by(|a, b| b.ts.cmp(&a.ts));
+    points.truncate(MAX_SNAPSHOT_POINTS);
+    points
+}
+
+fn snapshot_clock(ts: i64) -> String {
+    let full = crate::pages::format_datetime_utc8(ts.max(0) as u64 * 1000);
+    full.rsplit(' ').next().unwrap_or(full.as_str()).to_string()
+}
+
+fn snapshot_time_chip(
+    item: ReadSignal<SnapshotTimePoint>,
+    selected: Signal<Option<i64>>,
+    active: impl Fn() -> Option<i64> + Copy + 'static,
+) -> impl IntoElement {
+    button()
+        .flex_none()
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if active() == Some(item.get().ts) {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if active() == Some(item.get().ts) {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .on_press(move || {
+            let ts = item.get_untracked().ts;
+            selected.set(Some(ts));
+        })
+        .child(
+            text(move || {
+                let point = item.get();
+                let clock = snapshot_clock(point.ts);
+                let cpu = format!("{:.1}%", point.peak_cpu);
+                if point.from_history {
+                    t!("monitor.snapshots_chip_history", time = clock, cpu = cpu).to_string()
+                } else {
+                    t!("monitor.snapshots_chip_snapshot", time = clock, cpu = cpu).to_string()
+                }
+            })
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || {
+                if active() == Some(item.get().ts) {
+                    theme().primary_foreground
+                } else {
+                    theme().foreground
+                }
+            }),
+        )
+}
+
+fn snapshot_pct_cell(width: f32, label_key: &'static str, value: f64) -> impl IntoElement {
+    let tone = usage_tone(value);
+    table_cell()
+        .w(px(width))
+        .flex_none()
+        .overflow_hidden()
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(charts::meter(
+                            t!(label_key),
+                            move || value.clamp(0.0, 100.0),
+                            5.0,
+                        )),
+                )
+                .child(
+                    view()
+                        .w(px(44.0))
+                        .flex_none()
+                        .flex_row()
+                        .justify_end()
+                        .child(
+                            text(format!("{value:.1}%"))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || tone_fg(tone)),
+                        ),
+                ),
+        )
+}
+
+fn snapshot_proc_row(proc_info: SnapshotProcRow) -> impl IntoElement {
+    let SnapshotProcRow {
+        pid,
+        name,
+        cpu,
+        mem,
+        cmd,
+    } = proc_info;
+    let pid_text = pid.to_string();
+    let cmd_copy = cmd.clone();
+    let has_cmd = !cmd_copy.is_empty();
+    let cmd_display = if cmd.is_empty() {
+        "-".to_string()
+    } else {
+        cmd.clone()
+    };
+    let cmd_tip = if cmd.is_empty() {
+        cmd_display.clone()
+    } else {
+        cmd.clone()
+    };
+    data_row()
+        .child(
+            table_cell()
+                .w(px(SNAPSHOT_COL_NAME))
+                .flex_none()
+                .overflow_hidden()
+                .child(with_text_tooltip(
+                    text(name.clone())
+                        .min_w(px(0.0))
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                    name,
+                )),
+        )
+        .child(
+            table_cell()
+                .w(px(SNAPSHOT_COL_PID))
+                .flex_none()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(ui_layout::td_mono(pid_text.clone())),
+                        )
+                        .child(copy_button(
+                            t!("monitor.snapshots_copy_pid"),
+                            move || SharedString::from(pid_text.clone()),
+                        )),
+                ),
+        )
+        .child(snapshot_pct_cell(
+            SNAPSHOT_COL_PCT,
+            "monitor.snapshots_th_cpu",
+            cpu,
+        ))
+        .child(snapshot_pct_cell(
+            SNAPSHOT_COL_PCT,
+            "monitor.snapshots_th_mem",
+            mem,
+        ))
+        .child(
+            table_cell()
+                .flex_1()
+                .min_w(px(SNAPSHOT_COL_COMMAND_MIN))
+                .overflow_hidden()
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            with_text_tooltip(ui_layout::td_mono(cmd_display), cmd_tip).flex_1(),
+                        )
+                        .child(when(
+                            move || has_cmd,
+                            move || {
+                                let value = cmd_copy.clone();
+                                copy_button(
+                                    t!("monitor.snapshots_copy_command"),
+                                    move || SharedString::from(value.clone()),
+                                )
+                            },
+                        )),
+                ),
+        )
+}
+
 fn snapshots_card(state: MonitorState) -> View {
     let snapshots = state.snapshots;
+    let history_points = state.history_visible;
     let loading = state.snapshots_loading;
+    let history_loading = state.history_loading;
     let error = state.snapshots_error;
     let refresh_state = state.clone();
     let empty_refresh_state = state.clone();
+    let points = computed(move || {
+        history_points
+            .with(|history| snapshots.with(|groups| build_snapshot_points(history, groups)))
+    });
+    let selected = signal::<Option<i64>>(None);
+    let sort_cpu = signal(true);
+    let selected_point = computed(move || {
+        let list = points.get();
+        if list.is_empty() {
+            return None;
+        }
+        let wanted = selected.get();
+        wanted
+            .and_then(|ts| list.iter().find(|point| point.ts == ts).cloned())
+            .or_else(|| list.first().cloned())
+    });
+    let active_ts = computed(move || selected_point.get().map(|point| point.ts));
     card()
         .w_full()
         .min_w(px(0.0))
+        .overflow_hidden()
         .flex_col()
         .gap(px(8.0))
         .child(
@@ -5855,18 +6221,46 @@ fn snapshots_card(state: MonitorState) -> View {
                 .justify_between()
                 .gap(px(8.0))
                 .child(section_title("monitor.snapshots_title"))
-                .child(button_secondary_state(
-                    busy_label(
-                        t!("monitor.snapshots_refresh"),
-                        t!("core5_refreshing"),
-                        move || loading.get(),
-                    ),
-                    move || loading.get(),
-                    move || refresh_state.refresh_snapshots(),
-                )),
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            tabs()
+                                .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+                                .accessibility_label(t!("monitor.snapshots_sort_label"))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(page_tab(
+                                    t!("monitor.snapshots_sort_cpu"),
+                                    move || sort_cpu.get(),
+                                    move || sort_cpu.set(true),
+                                ))
+                                .child(page_tab(
+                                    t!("monitor.snapshots_sort_mem"),
+                                    move || !sort_cpu.get(),
+                                    move || sort_cpu.set(false),
+                                )),
+                        )
+                        .child(button_secondary_state(
+                            busy_label(
+                                t!("monitor.snapshots_refresh"),
+                                t!("core5_refreshing"),
+                                move || loading.get() || history_loading.get(),
+                            ),
+                            move || loading.get() || history_loading.get(),
+                            move || {
+                                refresh_state.refresh_snapshots();
+                                refresh_state.refresh_history();
+                            },
+                        )),
+                ),
         )
         .child(
-            text(t!("monitor.snapshots_hint"))
+            text(t!("monitor.snapshots_hint_merged"))
                 .text_size(px(11.0))
                 .text_color(move || theme().muted_foreground),
         )
@@ -5880,11 +6274,20 @@ fn snapshots_card(state: MonitorState) -> View {
             },
         ))
         .child(when(
-            move || loading.get() && snapshots.get().is_empty() && error.get().is_none(),
+            move || {
+                (loading.get() || history_loading.get())
+                    && points.with(Vec::is_empty)
+                    && error.with(Option::is_none)
+            },
             move || loading_state(t!("core3_monitor_snapshots_loading")),
         ))
         .child(when(
-            move || !loading.get() && snapshots.with(Vec::is_empty) && error.with(Option::is_none),
+            move || {
+                !loading.get()
+                    && !history_loading.get()
+                    && points.with(Vec::is_empty)
+                    && error.with(Option::is_none)
+            },
             move || {
                 let refresh = empty_refresh_state.clone();
                 empty_state(
@@ -5893,65 +6296,184 @@ fn snapshots_card(state: MonitorState) -> View {
                     Some(
                         button_secondary_state(
                             t!("monitor.snapshots_refresh"),
-                            move || loading.get(),
-                            move || refresh.refresh_snapshots(),
+                            move || loading.get() || history_loading.get(),
+                            move || {
+                                refresh.refresh_snapshots();
+                                refresh.refresh_history();
+                            },
                         )
                         .into_element(),
                     ),
                 )
             },
         ))
-        .child(dynamic(move || {
-            let list = snapshots.get();
-            let mut col = view().w_full().min_w(px(0.0)).flex_col().gap(px(8.0));
-            for group in list.iter().take(8) {
-                let time = crate::pages::format_datetime_utc8(group.ts.max(0) as u64 * 1000);
-                let mut procs = view().w_full().min_w(px(0.0)).flex_col().gap(px(2.0));
-                for proc_info in &group.procs {
-                    let line = SharedString::from(t!(
-                        "core6_monitor_snapshot_process",
-                        name = proc_info.name,
-                        pid = proc_info.pid,
-                        cpu = format!("{:.1}", proc_info.cpu),
-                        memory = format!("{:.1}", proc_info.mem),
-                        command = if proc_info.cmd.is_empty() {
-                            "-"
-                        } else {
-                            proc_info.cmd.as_str()
-                        },
-                    ));
-                    procs = procs.child(with_text_tooltip(
-                        text(line.clone())
-                            .max_w_full()
-                            .truncate()
-                            .text_size(px(11.0))
-                            .line_height(px(16.0))
-                            .text_color(move || theme().muted_foreground),
-                        line,
-                    ));
-                }
-                col = col.child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(4.0))
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(move || theme().border)
-                        .child(
-                            text(time)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(move || theme().foreground),
-                        )
-                        .child(procs),
+        .child(when(
+            move || !points.with(Vec::is_empty),
+            move || {
+                let active = move || active_ts.get();
+                let chips = each(
+                    move || points.get(),
+                    |point: &SnapshotTimePoint| point.ts,
+                    move |item, _| snapshot_time_chip(item, selected, active),
                 );
-            }
-            col
-        }))
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        scroll().horizontal().w_full().min_w(px(0.0)).child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(chips),
+                        ),
+                    )
+                    .child(dynamic(move || {
+                        let point = selected_point.get()?;
+                        let time =
+                            crate::pages::format_datetime_utc8(point.ts.max(0) as u64 * 1000);
+                        let (source_key, tone) = if point.from_history {
+                            ("monitor.snapshots_source_history", Tone::Muted)
+                        } else {
+                            ("monitor.snapshots_source_snapshot", Tone::Info)
+                        };
+                        Some(
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    text(time)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(status_badge(t!(source_key), move || tone))
+                                .child(ui_layout::td_muted(t!(
+                                    "monitor.snapshots_proc_count",
+                                    count = point.procs.len()
+                                ))),
+                        )
+                    }))
+                    .child(
+                        ui_layout::table_panel().child(
+                            scroll().horizontal().w_full().min_w(px(0.0)).child(
+                                table()
+                                    .w_full()
+                                    .min_w(px(720.0))
+                                    .flex_col()
+                                    .accessibility_label(t!("monitor.snapshots_table_label"))
+                                    .child(
+                                        table_header().w_full().child(
+                                            head_row()
+                                                .child(
+                                                    table_head()
+                                                        .w(px(SNAPSHOT_COL_NAME))
+                                                        .flex_none()
+                                                        .overflow_hidden()
+                                                        .child(ui_layout::th(t!(
+                                                            "monitor.snapshots_th_name"
+                                                        ))),
+                                                )
+                                                .child(
+                                                    table_head()
+                                                        .w(px(SNAPSHOT_COL_PID))
+                                                        .flex_none()
+                                                        .overflow_hidden()
+                                                        .child(ui_layout::th(t!(
+                                                            "monitor.snapshots_th_pid"
+                                                        ))),
+                                                )
+                                                .child(
+                                                    table_head()
+                                                        .w(px(SNAPSHOT_COL_PCT))
+                                                        .flex_none()
+                                                        .overflow_hidden()
+                                                        .child(ui_layout::th(t!(
+                                                            "monitor.snapshots_th_cpu"
+                                                        ))),
+                                                )
+                                                .child(
+                                                    table_head()
+                                                        .w(px(SNAPSHOT_COL_PCT))
+                                                        .flex_none()
+                                                        .overflow_hidden()
+                                                        .child(ui_layout::th(t!(
+                                                            "monitor.snapshots_th_mem"
+                                                        ))),
+                                                )
+                                                .child(
+                                                    table_head()
+                                                        .flex_1()
+                                                        .min_w(px(SNAPSHOT_COL_COMMAND_MIN))
+                                                        .overflow_hidden()
+                                                        .child(ui_layout::th(t!(
+                                                            "monitor.snapshots_th_command"
+                                                        ))),
+                                                ),
+                                        ),
+                                    )
+                                    .child(
+                                        scroll()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .h(px(SNAPSHOT_TABLE_H))
+                                            .child(dynamic(move || {
+                                                let mut body = table_body()
+                                                    .w_full()
+                                                    .min_w(px(0.0))
+                                                    .flex_col();
+                                                let Some(point) = selected_point.get() else {
+                                                    return view()
+                                                        .w_full()
+                                                        .min_w(px(0.0))
+                                                        .child(body);
+                                                };
+                                                let mut procs = point.procs;
+                                                if sort_cpu.get() {
+                                                    procs.sort_by(|a, b| {
+                                                        b.cpu.total_cmp(&a.cpu)
+                                                    });
+                                                } else {
+                                                    procs.sort_by(|a, b| {
+                                                        b.mem.total_cmp(&a.mem)
+                                                    });
+                                                }
+                                                if procs.is_empty() {
+                                                    body = body.child(
+                                                        view()
+                                                            .w_full()
+                                                            .min_w(px(0.0))
+                                                            .px(px(12.0))
+                                                            .py(px(16.0))
+                                                            .child(
+                                                                text(t!(
+                                                                    "monitor.snapshots_point_empty"
+                                                                ))
+                                                                .text_size(px(12.0))
+                                                                .text_color(move || {
+                                                                    theme().muted_foreground
+                                                                }),
+                                                            ),
+                                                    );
+                                                } else {
+                                                    body = body.children(
+                                                        procs.into_iter().map(snapshot_proc_row),
+                                                    );
+                                                }
+                                                view().w_full().min_w(px(0.0)).child(body)
+                                            })),
+                                    ),
+                            ),
+                        ),
+                    )
+            },
+        ))
 }
 
 fn rule_modal(state: MonitorState) -> impl IntoElement {
@@ -6407,7 +6929,171 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
     )
 }
 
-/// 面板日报：汇总峰值、均值、告警次数与运行时长，数据全部来自现有历史/告警接口。
+fn daily_io_row(
+    kind: String,
+    kind_tone: Tone,
+    target: String,
+    read: String,
+    write: String,
+    total: String,
+) -> impl IntoElement {
+    data_row()
+        .child(
+            table_cell()
+                .flex_1()
+                .min_w(px(180.0))
+                .overflow_hidden()
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(status_badge(kind, move || kind_tone))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(with_text_tooltip(ui_layout::td(target.clone()), target)),
+                        ),
+                ),
+        )
+        .child(
+            table_cell()
+                .w(px(120.0))
+                .flex_none()
+                .overflow_hidden()
+                .child(ui_layout::td_mono(read)),
+        )
+        .child(
+            table_cell()
+                .w(px(120.0))
+                .flex_none()
+                .overflow_hidden()
+                .child(ui_layout::td_mono(write)),
+        )
+        .child(
+            table_cell()
+                .w(px(180.0))
+                .flex_none()
+                .overflow_hidden()
+                .child(ui_layout::td_mono(total)),
+        )
+}
+
+fn daily_io_table(latest: Signal<Option<Sample>>) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(section_title("monitor.daily_io_table_title"))
+        .child(
+            ui_layout::table_panel().child(
+                scroll().horizontal().w_full().min_w(px(0.0)).child(
+                    table()
+                        .w_full()
+                        .min_w(px(680.0))
+                        .flex_col()
+                        .accessibility_label(t!("monitor.daily_io_table_title"))
+                        .child(
+                            table_header().w_full().child(
+                                head_row()
+                                    .child(
+                                        table_head()
+                                            .flex_1()
+                                            .min_w(px(180.0))
+                                            .overflow_hidden()
+                                            .child(ui_layout::th(t!(
+                                                "monitor.daily_io_col_target"
+                                            ))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(120.0))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .child(ui_layout::th(t!(
+                                                "monitor.daily_io_col_read"
+                                            ))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(120.0))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .child(ui_layout::th(t!(
+                                                "monitor.daily_io_col_write"
+                                            ))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(180.0))
+                                            .flex_none()
+                                            .overflow_hidden()
+                                            .child(ui_layout::th(t!(
+                                                "monitor.daily_io_col_total"
+                                            ))),
+                                    ),
+                            ),
+                        )
+                        .child(dynamic(move || {
+                            let mut body =
+                                table_body().w_full().min_w(px(0.0)).flex_col();
+                            let mut count = 0_usize;
+                            if let Some(sample) = latest.get() {
+                                for disk in sample.disks {
+                                    count += 1;
+                                    body = body.child(daily_io_row(
+                                        t!("monitor.daily_io_kind_disk").to_string(),
+                                        Tone::Info,
+                                        disk.device,
+                                        fmt_kb_per_sec(disk.read_bytes_per_sec),
+                                        fmt_kb_per_sec(disk.write_bytes_per_sec),
+                                        format!(
+                                            "{} / {}",
+                                            fmt_bytes(disk.total_read_bytes),
+                                            fmt_bytes(disk.total_write_bytes)
+                                        ),
+                                    ));
+                                }
+                                for net in sample.networks {
+                                    count += 1;
+                                    body = body.child(daily_io_row(
+                                        t!("monitor.daily_io_kind_net").to_string(),
+                                        Tone::Success,
+                                        net.interface,
+                                        fmt_kb_per_sec(net.rx_bytes_per_sec),
+                                        fmt_kb_per_sec(net.tx_bytes_per_sec),
+                                        format!(
+                                            "{} / {}",
+                                            fmt_bytes(net.total_rx_bytes),
+                                            fmt_bytes(net.total_tx_bytes)
+                                        ),
+                                    ));
+                                }
+                            }
+                            if count == 0 {
+                                body = body.child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .px(px(12.0))
+                                        .py(px(16.0))
+                                        .child(ui_layout::td_muted(t!(
+                                            "monitor.daily_io_empty"
+                                        ))),
+                                );
+                            }
+                            view().w_full().min_w(px(0.0)).child(body)
+                        })),
+                ),
+            ),
+        )
+}
+
+/// 运行日报：汇总峰值、均值、告警次数与运行时长，数据全部来自现有历史/告警接口。
 fn daily_report_view(state: MonitorState, wide: Memo<bool>) -> View {
     let hist = state.history_visible;
     let cfg_state = state.clone();
@@ -6466,31 +7152,6 @@ fn daily_report_view(state: MonitorState, wide: Memo<bool>) -> View {
             .child(ui_layout::td_muted(label))
             .child(status_badge(value, move || tone))
     }
-    let io_rows = state.latest.with(|latest| match latest {
-        Some(sample) => {
-            let mut rows = Vec::new();
-            for disk in &sample.disks {
-                rows.push(format!(
-                    "{} · R {} / W {}",
-                    disk.device,
-                    fmt_kb_per_sec(disk.read_bytes_per_sec),
-                    fmt_kb_per_sec(disk.write_bytes_per_sec)
-                ));
-            }
-            for net in &sample.networks {
-                rows.push(format!(
-                    "{} · RX {} / TX {}",
-                    net.interface,
-                    fmt_kb_per_sec(net.rx_bytes_per_sec),
-                    fmt_kb_per_sec(net.tx_bytes_per_sec)
-                ));
-            }
-            rows
-        }
-        None => Vec::new(),
-    });
-    let retention_days = state.history_config.with(|cfg| cfg.retention_days);
-    let monitoring_on = state.history_owner.get().is_some();
     view()
         .w_full()
         .min_w(px(0.0))
@@ -6504,7 +7165,7 @@ fn daily_report_view(state: MonitorState, wide: Memo<bool>) -> View {
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .child(section_title("monitor.tab_daily"))
+                .child(section_title("monitor.tab_run_daily"))
                 .child(
                     ui_layout::action_group()
                         .child(button_secondary_state(
@@ -6563,53 +7224,8 @@ fn daily_report_view(state: MonitorState, wide: Memo<bool>) -> View {
                     Tone::Success,
                 )),
         )
-        .child(
-            action_group()
-                .child(status_badge(t!("monitor.setting_monitor_enabled"), || {
-                    Tone::Info
-                }))
-                .child(status_badge(
-                    if monitoring_on {
-                        t!("monitor.alerts_state_on")
-                    } else {
-                        t!("monitor.alerts_state_off")
-                    },
-                    move || {
-                        if monitoring_on {
-                            Tone::Success
-                        } else {
-                            Tone::Danger
-                        }
-                    },
-                ))
-                .child(status_badge(
-                    t!("monitor.setting_retention_days", days = retention_days),
-                    || Tone::Info,
-                ))
-                .child(status_badge(t!("monitor.setting_log_size"), || Tone::Info))
-                .child(status_badge(t!("monitor.setting_clear_history"), || {
-                    Tone::Info
-                }))
-                .child(status_badge(t!("monitor.need_backend"), || Tone::Warning)),
-        )
         .child(inline_alert(t!("monitor.daily_rate_hint"), || Tone::Info))
-        .child(
-            card()
-                .w_full()
-                .flex_col()
-                .gap(px(6.0))
-                .child(ui_layout::td_muted(t!("monitor.daily_io_title")))
-                .child(if io_rows.is_empty() {
-                    ui_layout::td_muted(t!("monitor.daily_io_empty")).into_element()
-                } else {
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .children(io_rows.into_iter().map(ui_layout::td_mono))
-                        .into_element()
-                }),
-        )
+        .child(daily_io_table(state.latest))
         .child(when(
             move || wide.get(),
             move || {
@@ -6617,7 +7233,7 @@ fn daily_report_view(state: MonitorState, wide: Memo<bool>) -> View {
                     .w_full()
                     .flex_row()
                     .gap(px(12.0))
-                    .items_start()
+                    .items_stretch()
                     .child(history_card("monitor.history_cpu_title", hist, true))
                     .child(history_card("monitor.history_mem_title", hist, false))
             },
@@ -6804,27 +7420,6 @@ fn alert_settings_view(state: MonitorState, wide: Memo<bool>) -> View {
                 .child(inline_alert(t!("monitor.notify_rules_hint"), || Tone::Info)),
         )
         .child(channels_tab(state.clone(), wide))
-        .child(
-            card()
-                .w_full()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    action_group()
-                        .child(status_badge(t!("monitor.alert_task_ssl_expiry"), || {
-                            Tone::Info
-                        }))
-                        .child(status_badge(t!("monitor.need_backend"), || Tone::Warning)),
-                )
-                .child(inline_alert(t!("monitor.alert_task_ssl_hint"), || {
-                    Tone::Info
-                }))
-                .child(action_group().child(button_secondary_state(
-                    t!("monitor.alert_task_open_certs"),
-                    || false,
-                    || crate::navigate("certificate"),
-                ))),
-        )
 }
 
 fn alert_logs_view(state: MonitorState) -> View {
@@ -6984,6 +7579,7 @@ pub fn monitor_page_with_history(
     let delete_confirm_open = state.clone();
     let tab_state = state.clone();
     let live_state = state.clone();
+    let history_state = state.clone();
     let daily_state = state.clone();
     let alert_center_state = state.clone();
 
@@ -7059,8 +7655,6 @@ pub fn monitor_page_with_history(
                             move || tab.get().as_ref() == "live",
                             move || {
                                 let open_state = live_state.clone();
-                                let history_panel = live_state.clone();
-                                let snapshots_state = live_state.clone();
                                 view()
                                     .w_full()
                                     .min_w(px(0.0))
@@ -7078,7 +7672,7 @@ pub fn monitor_page_with_history(
                                                         .min_w(px(0.0))
                                                         .flex_row()
                                                         .gap(px(12.0))
-                                                        .items_start()
+                                                        .items_stretch()
                                                         .child(cpu_card(latest))
                                                         .child(memory_card(latest)),
                                                 )
@@ -7088,7 +7682,7 @@ pub fn monitor_page_with_history(
                                                         .min_w(px(0.0))
                                                         .flex_row()
                                                         .gap(px(12.0))
-                                                        .items_start()
+                                                        .items_stretch()
                                                         .child(trend_card(
                                                             latest,
                                                             cpu_hist,
@@ -7133,9 +7727,12 @@ pub fn monitor_page_with_history(
                                             view()
                                                 .w_full()
                                                 .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
                                                 .justify_end()
+                                                .gap(px(8.0))
                                                 .child(button_secondary_state(
-                                                    t!("monitor.tab_alerts"),
+                                                    t!("monitor.tab_alert_center"),
                                                     || false,
                                                     {
                                                         let os = open_state.clone();
@@ -7150,8 +7747,40 @@ pub fn monitor_page_with_history(
                                         },
                                     ))
                                     .child(when(
+                                        move || !history_enabled.get(),
+                                        move || {
+                                            inline_alert(
+                                                t!("monitor.monitor_disabled_hint"),
+                                                || Tone::Warning,
+                                            )
+                                        },
+                                    ))
+                                    .child(gpu_card(wide))
+                                    .child(disks_card(latest))
+                                    .child(filesystems_card(latest))
+                                    .child(networks_card(latest))
+                            },
+                        ))
+                        .child(when(
+                            move || tab.get().as_ref() == "history",
+                            move || {
+                                let history_state = history_state.clone();
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex_col()
+                                    .gap(px(12.0))
+                                    .child(when(
                                         move || history_enabled.get(),
-                                        move || history_section(history_panel.clone()),
+                                        move || {
+                                            view()
+                                                .w_full()
+                                                .min_w(px(0.0))
+                                                .flex_col()
+                                                .gap(px(12.0))
+                                                .child(history_section(history_state.clone(), wide))
+                                                .child(snapshots_card(history_state.clone()))
+                                        },
                                     ))
                                     .child(when(
                                         move || !history_enabled.get(),
@@ -7162,14 +7791,6 @@ pub fn monitor_page_with_history(
                                             )
                                         },
                                     ))
-                                    .child(when(
-                                        move || history_enabled.get(),
-                                        move || snapshots_card(snapshots_state.clone()),
-                                    ))
-                                    .child(gpu_card(wide))
-                                    .child(disks_card(latest))
-                                    .child(filesystems_card(latest))
-                                    .child(networks_card(latest))
                             },
                         ))
                         .child(when(

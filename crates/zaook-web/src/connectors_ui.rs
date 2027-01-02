@@ -1,6 +1,8 @@
 //! 连接器目录：按权限展示可用工具、风险分类、审批策略与参数说明。
 
-use nsh_base::{collapsible, table, table_body, table_cell, table_row, theme};
+use nsh_base::{
+    button, collapsible, table, table_body, table_cell, table_head, table_header, table_row, theme,
+};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 
@@ -9,12 +11,13 @@ use crate::{
     hub_ui::{
         Connector, Param, Tool, classification_view, copyable_value, muted_text, working_label,
     },
-    icons::Icon,
-    ui::{Tone, button_secondary_state, icon_button, mono_font, status_badge},
+    icons::{Icon, ui_icon},
+    ui::{Tone, button_secondary_state, icon_button, mono_font, status_badge, text_field},
     ui_layout::{
         SECTION_GAP, action_group, empty_state, error_state, loading_state, page_shell, td_muted,
-        text_tooltip, toolbar,
+        text_tooltip, th, toolbar,
     },
+    website_ui::feedback::{chip_group, data_row, head_row, pick_chip},
 };
 
 const API: &str = "/api/v1/connectors";
@@ -25,6 +28,20 @@ struct Catalog {
     items: Vec<Connector>,
 }
 
+const CATEGORY_FILTERS: [(&str, &str); 6] = [
+    ("ops", "platform6_connectors_cat_ops"),
+    ("backup", "platform6_connectors_cat_data"),
+    ("apps", "platform6_connectors_cat_apps"),
+    ("accounts", "platform6_connectors_cat_accounts"),
+    ("mail", "platform6_connectors_cat_comm"),
+    ("agents", "platform6_connectors_cat_collab"),
+];
+const STATUS_FILTERS: [(&str, &str); 3] = [
+    ("approval", "platform6_connectors_filter_approval"),
+    ("missing", "platform6_connectors_filter_missing"),
+    ("write", "platform6_connectors_filter_write"),
+];
+
 #[derive(Clone, Copy)]
 struct State {
     owner: Owner,
@@ -33,6 +50,10 @@ struct State {
     loaded: Signal<bool>,
     error: Signal<Option<SharedString>>,
     expanded: Signal<Vec<String>>,
+    expanded_params: Signal<Vec<String>>,
+    query: Signal<String>,
+    category: Signal<String>,
+    tool_filter: Signal<String>,
     request_id: Signal<u64>,
 }
 
@@ -45,6 +66,10 @@ impl State {
             loaded: signal(false),
             error: signal(None),
             expanded: signal(Vec::new()),
+            expanded_params: signal(Vec::new()),
+            query: signal(String::new()),
+            category: signal(String::new()),
+            tool_filter: signal(String::new()),
             request_id: signal(0),
         }
     }
@@ -62,6 +87,10 @@ impl State {
                 Ok(catalog) => {
                     self.items.set(catalog.items);
                     self.error.set(None);
+                    let query = self.query.get_untracked();
+                    if !query.trim().is_empty() {
+                        self.expand_query_matches(&query);
+                    }
                 }
                 Err(message) => self.error.set(Some(SharedString::from(message))),
             }
@@ -79,6 +108,146 @@ impl State {
             }
         });
     }
+
+    fn toggle_param(self, key: String) {
+        self.expanded_params.update(|keys| {
+            if let Some(index) = keys.iter().position(|value| value == &key) {
+                keys.remove(index);
+            } else {
+                keys.push(key);
+            }
+        });
+    }
+
+    fn expand_all(self) {
+        let ids: Vec<String> = self
+            .items
+            .with(|items| items.iter().map(|connector| connector.id.clone()).collect());
+        self.expanded.set(ids);
+    }
+
+    fn collapse_all(self) {
+        self.expanded.set(Vec::new());
+        self.expanded_params.set(Vec::new());
+    }
+
+    fn clear_filters(self) {
+        self.query.set(String::new());
+        self.category.set(String::new());
+        self.tool_filter.set(String::new());
+        self.expanded.set(Vec::new());
+        self.expanded_params.set(Vec::new());
+    }
+
+    fn expand_query_matches(self, query: &str) {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            self.expanded.set(Vec::new());
+            return;
+        }
+        let ids: Vec<String> = self.items.with(|items| {
+            items
+                .iter()
+                .filter(|connector| {
+                    connector
+                        .tools
+                        .iter()
+                        .any(|tool| tool_matches_query(tool, &needle))
+                })
+                .map(|connector| connector.id.clone())
+                .collect()
+        });
+        self.expanded.set(ids);
+    }
+}
+
+fn connector_category_key(category: &str, id: &str) -> &'static str {
+    let raw = category.trim().to_lowercase();
+    let id = id.to_lowercase();
+    let has = |needles: &[&str]| {
+        needles
+            .iter()
+            .any(|needle| raw.contains(*needle) || id.contains(*needle))
+    };
+    if has(&["ops", "operation", "运维"]) {
+        "ops"
+    } else if has(&["backup", "data_protection", "data-protection", "data", "数据", "备份"]) {
+        "backup"
+    } else if has(&["app", "应用"]) {
+        "apps"
+    } else if has(&["account", "账号"]) {
+        "accounts"
+    } else if has(&["mail", "comm", "邮箱", "通信"]) {
+        "mail"
+    } else if has(&["agent", "room", "collab", "协作"]) {
+        "agents"
+    } else {
+        ""
+    }
+}
+
+fn connector_category_label(category: &str, id: &str) -> String {
+    match connector_category_key(category, id) {
+        "ops" => t!("platform6_connectors_cat_ops"),
+        "backup" => t!("platform6_connectors_cat_data"),
+        "apps" => t!("platform6_connectors_cat_apps"),
+        "accounts" => t!("platform6_connectors_cat_accounts"),
+        "mail" => t!("platform6_connectors_cat_comm"),
+        "agents" => t!("platform6_connectors_cat_collab"),
+        _ => category.trim().to_string(),
+    }
+}
+
+fn tool_matches_query(tool: &Tool, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    tool.title.to_lowercase().contains(needle)
+        || tool.id.to_lowercase().contains(needle)
+        || tool.description.to_lowercase().contains(needle)
+}
+
+fn tool_matches_status(tool: &Tool, filter: &str) -> bool {
+    match filter {
+        "approval" => tool.approval != "never",
+        "missing" => !tool.available,
+        "write" => matches!(tool.classification.as_str(), "write" | "sensitive_write"),
+        _ => true,
+    }
+}
+
+fn filtered_connectors(st: State) -> Vec<Connector> {
+    let query = st.query.with(|value| value.trim().to_lowercase());
+    let category = st.category.get();
+    let status = st.tool_filter.get();
+    let has_tool_filter = !query.is_empty() || !status.is_empty();
+    st.items.with(|items| {
+        items
+            .iter()
+            .filter_map(|connector| {
+                if !category.is_empty()
+                    && connector_category_key(&connector.category, &connector.id)
+                        != category.as_str()
+                {
+                    return None;
+                }
+                let tools: Vec<Tool> = connector
+                    .tools
+                    .iter()
+                    .filter(|tool| {
+                        tool_matches_query(tool, &query) && tool_matches_status(tool, &status)
+                    })
+                    .cloned()
+                    .collect();
+                if has_tool_filter && tools.is_empty() {
+                    return None;
+                }
+                let mut filtered = connector.clone();
+                filtered.tools = tools;
+                Some(filtered)
+            })
+            .collect()
+    })
 }
 
 fn approval_view(approval: &str) -> (String, Tone) {
@@ -182,196 +351,294 @@ fn param_row(param: &Param) -> View {
     body
 }
 
-fn tool_row(tool: &Tool) -> impl IntoElement {
+fn availability_dot(available: bool) -> View {
+    let label = if available {
+        t!("platform6_status_available")
+    } else {
+        t!("platform6_permission_missing")
+    };
+    view()
+        .w(px(6.0))
+        .h(px(6.0))
+        .flex_none()
+        .rounded(px(999.0))
+        .bg(move || {
+            if available {
+                theme().color("success").unwrap_or(theme().primary)
+            } else {
+                theme().destructive
+            }
+        })
+        .tooltip(text_tooltip(label))
+}
+
+fn tool_row(st: State, tool_key: String, tool: Tool) -> View {
     let (risk_label, risk_tone) = classification_view(&tool.classification);
     let (approval_label, approval_tone) = approval_view(&tool.approval);
-    let badges = action_group()
-        .child(status_badge(risk_label, move || risk_tone))
-        .child(status_badge(approval_label, move || approval_tone))
-        .child(availability_badge(tool.available));
     let title = if tool.title.trim().is_empty() {
         tool.id.clone()
     } else {
         tool.title.clone()
     };
-    let mut body = view()
+    let description = tool.description.trim().to_string();
+    let permission = tool.permission.trim().to_string();
+    let available = tool.available;
+    let params_count = tool.parameters.len();
+    let params_open = st
+        .expanded_params
+        .with(|keys| keys.iter().any(|value| value == &tool_key));
+    let toggle_key = tool_key;
+    let params_label = if params_open {
+        t!("platform6_connectors_params_hide")
+    } else {
+        t!("platform6_connectors_params_show", count = params_count)
+    };
+    let params_control = if params_count == 0 {
+        td_muted(t!("platform6_connectors_params_empty")).into_element()
+    } else {
+        button_secondary_state(params_label, || false, move || {
+            st.toggle_param(toggle_key.clone())
+        })
+        .into_element()
+    };
+
+    let mut tool_cell = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(4.0))
         .child(
-            view()
+            text(SharedString::from(title.clone()))
                 .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    text(title.clone())
-                        .max_w_full()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground)
-                        .tooltip(text(title)),
-                )
-                .child(copyable_value(tool.id.clone(), &t!("platform5_tool_id"))),
+                .truncate()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground)
+                .tooltip(text_tooltip(title)),
         )
-        .child(badges);
-    if !tool.description.trim().is_empty() {
-        body = body.child(
-            text(tool.description.clone())
-                .w_full()
-                .min_w(px(0.0))
-                .text_size(px(12.0))
-                .line_height(px(18.0))
-                .text_color(move || theme().foreground),
-        );
-    }
-    if !tool.permission.trim().is_empty() {
-        body = body.child(
+        .child(copyable_value(tool.id.clone(), &t!("platform5_tool_id")));
+    if !description.is_empty() {
+        tool_cell = tool_cell.child(
             view()
                 .w_full()
                 .min_w(px(0.0))
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
+                .overflow_hidden()
                 .child(
-                    text(t!("platform6_connectors_tool_row"))
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                )
-                .child(
-                    status_badge(tool.permission.clone(), || Tone::Info)
-                        .max_w_full()
-                        .tooltip(text_tooltip(tool.permission.clone())),
+                    text(SharedString::from(description.clone()))
+                        .w_full()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(move || theme().muted_foreground)
+                        .tooltip(text_tooltip(description)),
                 ),
         );
     }
-    if !tool.parameters.is_empty() {
-        body = body.child(
-            view()
+
+    let permission_label = if permission.is_empty() {
+        t!("platform6_connectors_params_empty")
+    } else {
+        permission.clone()
+    };
+    let mut permission_chip = view()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().muted.opacity(0.35))
+        .child(
+            text(SharedString::from(permission_label))
+                .w_full()
+                .truncate()
+                .font_family(mono_font)
+                .text_size(px(10.5))
+                .text_color(move || theme().foreground),
+        );
+    if !permission.is_empty() {
+        permission_chip = permission_chip.tooltip(text_tooltip(permission.clone()));
+    }
+
+    let main_row = data_row()
+        .items_start()
+        .py(px(10.0))
+        .child(table_cell().flex_1().min_w(px(240.0)).child(tool_cell))
+        .child(
+            table_cell()
+                .w(px(92.0))
+                .flex_none()
+                .child(status_badge(risk_label, move || risk_tone)),
+        )
+        .child(
+            table_cell()
+                .w(px(100.0))
+                .flex_none()
+                .child(status_badge(approval_label, move || approval_tone)),
+        )
+        .child(
+            table_cell()
+                .w(px(150.0))
+                .flex_none()
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .child(permission_chip),
+                        )
+                        .child(availability_dot(available)),
+                ),
+        )
+        .child(
+            table_cell()
+                .w(px(110.0))
+                .flex_none()
+                .justify_end()
+                .child(params_control),
+        );
+
+    let mut rows = view().w_full().min_w(px(0.0)).flex_col().child(main_row);
+    if params_open && params_count > 0 {
+        rows = rows.child(
+            table_row()
                 .w_full()
                 .min_w(px(0.0))
-                .flex_col()
-                .gap(px(4.0))
+                .items_start()
+                .px(px(12.0))
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
                 .child(
-                    text(t!(
-                        "platform6_connectors_tool_row_2",
-                        count = tool.parameters.len()
-                    ))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().muted_foreground),
-                )
-                .children(tool.parameters.iter().map(param_row)),
+                    table_cell()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text(t!(
+                                "platform6_connectors_tool_row_2",
+                                count = params_count
+                            ))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme().muted_foreground),
+                        )
+                        .children(tool.parameters.iter().map(param_row)),
+                ),
         );
     }
-    table_row()
-        .py(px(10.0))
-        .child(table_cell().flex_1().min_w(px(0.0)).child(body))
+    rows
 }
 
-fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> impl IntoElement {
+fn connector_card(st: State, connector: Connector) -> impl IntoElement {
+    let connector_id = connector.id.clone();
+    let open_id = connector_id.clone();
+    let open = move || {
+        st.expanded
+            .with(|ids| ids.iter().any(|value| value == &open_id))
+    };
+    let icon_id = connector_id.clone();
+    let header_open = move || {
+        st.expanded
+            .with(|ids| ids.iter().any(|value| value == &icon_id))
+    };
+    let toggle_id = connector_id.clone();
+    let row_id = connector_id;
     let tools = connector.tools;
     let count = tools.len();
-    let toggle_label_id = connector.id.clone();
-    let toggle_press_id = connector.id.clone();
-    let open_id = connector.id.clone();
-    let open = move || {
-        wide.get()
-            || st
-                .expanded
-                .with(|ids| ids.iter().any(|value| value == &open_id))
-    };
+    let available_tools = tools.iter().filter(|tool| tool.available).count();
     let name = if connector.name.trim().is_empty() {
         connector.id.clone()
     } else {
         connector.name.clone()
     };
-    let category = connector.category.clone();
+    let category_label = connector_category_label(&connector.category, &connector.id);
     let description = connector.description.clone();
     let available = connector.available;
 
     let mut title_row = view()
+        .flex_1()
         .min_w(px(0.0))
         .flex_row()
         .flex_wrap()
         .items_center()
         .gap(px(6.0))
         .child(
-            text(name.clone())
+            text(SharedString::from(name.clone()))
                 .max_w_full()
                 .truncate()
                 .text_size(px(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground)
-                .tooltip(text(name)),
+                .tooltip(text_tooltip(name)),
         );
-    if !category.trim().is_empty() {
-        title_row = title_row.child(status_badge(category, || Tone::Info));
+    if !category_label.trim().is_empty() {
+        title_row = title_row.child(status_badge(category_label, || Tone::Info));
     }
     title_row = title_row.child(availability_badge(available));
 
-    let mut header = view()
+    let mut header = button()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
+        .items_start()
         .gap(px(6.0))
         .px(px(12.0))
         .py(px(10.0))
+        .bg(move || theme().card)
+        .hover(move |s| s.bg(move || theme().accent.opacity(0.35)))
+        .on_press(move || st.toggle(toggle_id.clone()))
         .child(
             view()
                 .w_full()
                 .min_w(px(0.0))
                 .flex_row()
-                .flex_wrap()
                 .items_center()
-                .justify_between()
                 .gap(px(8.0))
+                .child(dynamic(move || {
+                    let icon = if header_open() {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    };
+                    ui_icon(icon, 16.0).text_color(move || theme().muted_foreground)
+                }))
                 .child(title_row)
                 .child(
                     action_group()
-                        .child(td_muted(t!(
-                            "platform6_connectors_connector_card",
-                            count = count
-                        )))
-                        .child(when(
-                            move || !wide.get(),
-                            move || {
-                                let label_id = toggle_label_id.clone();
-                                let press_id = toggle_press_id.clone();
-                                button_secondary_state(
-                                    move || {
-                                        if st
-                                            .expanded
-                                            .with(|ids| ids.iter().any(|value| value == &label_id))
-                                        {
-                                            t!("platform6_connectors_connector_card_2")
-                                        } else {
-                                            t!(
-                                                "platform6_connectors_connector_card_3",
-                                                count = count
-                                            )
-                                        }
-                                    },
-                                    || false,
-                                    move || st.toggle(press_id.clone()),
-                                )
-                            },
+                        .flex_none()
+                        .child(status_badge(
+                            t!("platform6_connectors_tools_count", count = count),
+                            || Tone::Info,
+                        ))
+                        .child(status_badge(
+                            t!(
+                                "platform6_agents_subpage_summary_7",
+                                available = available_tools
+                            ),
+                            || Tone::Success,
                         )),
                 ),
         );
     if !description.trim().is_empty() {
         header = header.child(
-            text(description)
+            text(SharedString::from(description.clone()))
                 .w_full()
-                .min_w(px(0.0))
+                .max_w_full()
+                .truncate()
                 .text_size(px(12.0))
                 .line_height(px(18.0))
-                .text_color(move || theme().muted_foreground),
+                .text_color(move || theme().muted_foreground)
+                .tooltip(text_tooltip(description)),
         );
     }
 
@@ -404,11 +671,52 @@ fn connector_card(st: State, connector: Connector, wide: Memo<bool>) -> impl Int
                             count = count
                         ))
                         .child(
+                            table_header().child(
+                                head_row()
+                                    .child(
+                                        table_head()
+                                            .flex_1()
+                                            .min_w(px(240.0))
+                                            .child(th(t!("platform6_connectors_col_tool"))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(92.0))
+                                            .flex_none()
+                                            .child(th(t!("platform6_connectors_col_risk"))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(100.0))
+                                            .flex_none()
+                                            .child(th(t!("platform6_connectors_col_approval"))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(150.0))
+                                            .flex_none()
+                                            .child(th(t!(
+                                                "platform6_connectors_col_permission"
+                                            ))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(110.0))
+                                            .flex_none()
+                                            .justify_end()
+                                            .child(th(t!("platform6_connectors_col_params"))),
+                                    ),
+                            ),
+                        )
+                        .child(
                             table_body()
                                 .w_full()
                                 .min_w(px(0.0))
                                 .flex_col()
-                                .children(tools.iter().map(tool_row)),
+                                .children(tools.into_iter().map(move |tool| {
+                                    let key = format!("{row_id}::{}", tool.id);
+                                    tool_row(st, key, tool)
+                                })),
                         ),
                 ),
         );
@@ -440,7 +748,6 @@ fn summary_badges(st: State) -> AnyElement {
             )
         });
         view()
-            .w_full()
             .min_w(px(0.0))
             .flex_row()
             .flex_wrap()
@@ -475,15 +782,83 @@ fn summary_badges(st: State) -> AnyElement {
     })
 }
 
-fn content(st: State, wide: Memo<bool>) -> AnyElement {
+fn filter_bar(st: State) -> View {
+    let clear_disabled = move || {
+        st.query.with(|value| value.trim().is_empty())
+            && st.category.with(String::is_empty)
+            && st.tool_filter.with(String::is_empty)
+    };
+    let category_chips = chip_group().children(
+        std::iter::once(("", "platform6_connectors_filter_all"))
+            .chain(CATEGORY_FILTERS)
+            .map(|(value, key)| {
+                pick_chip(
+                    t!(key),
+                    move || st.category.with(|current| current.as_str() == value),
+                    move || st.category.set(value.to_string()),
+                )
+            }),
+    );
+    let status_chips = chip_group().children(
+        std::iter::once(("", "platform6_connectors_filter_all"))
+            .chain(STATUS_FILTERS)
+            .map(|(value, key)| {
+                pick_chip(
+                    t!(key),
+                    move || st.tool_filter.with(|current| current.as_str() == value),
+                    move || st.tool_filter.set(value.to_string()),
+                )
+            }),
+    );
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    view().flex_1().min_w(px(180.0)).child(text_field(
+                        t!("platform6_connectors_filter_search"),
+                        st.query,
+                        move |value| {
+                            st.query.set(value.clone());
+                            st.expand_query_matches(&value);
+                        },
+                    )),
+                )
+                .child(button_secondary_state(
+                    t!("platform6_connectors_clear_filters"),
+                    clear_disabled,
+                    move || st.clear_filters(),
+                )),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0))
+                .child(category_chips)
+                .child(status_chips),
+        )
+}
+
+fn content(st: State) -> AnyElement {
     if !st.loaded.get() {
         return loading_state(t!("platform6_connectors_summary_badges")).into_element();
     }
-    let items = st.items.get();
-    if items.is_empty() && st.error.get().is_some() {
-        return view().into_element();
-    }
-    if items.is_empty() {
+    if st.items.with(Vec::is_empty) {
+        if st.error.get().is_some() {
+            return view().into_element();
+        }
         return empty_state(
             t!("platform6_connectors_content"),
             Some(t!("platform6_connectors_content_2")),
@@ -500,6 +875,22 @@ fn content(st: State, wide: Memo<bool>) -> AnyElement {
         )
         .into_element();
     }
+    let items = filtered_connectors(st);
+    if items.is_empty() {
+        return empty_state(
+            t!("platform6_connectors_filter_empty"),
+            Some(t!("platform6_connectors_filter_empty_desc")),
+            Some(
+                button_secondary_state(
+                    t!("platform6_connectors_clear_filters"),
+                    || false,
+                    move || st.clear_filters(),
+                )
+                .into_element(),
+            ),
+        )
+        .into_element();
+    }
     view()
         .w_full()
         .min_w(px(0.0))
@@ -508,12 +899,12 @@ fn content(st: State, wide: Memo<bool>) -> AnyElement {
         .children(
             items
                 .into_iter()
-                .map(|connector| connector_card(st, connector, wide)),
+                .map(|connector| connector_card(st, connector)),
         )
         .into_element()
 }
 
-pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
+pub(crate) fn page(_wide: Memo<bool>) -> impl IntoElement {
     let st = State::new();
     st.refresh();
     let body = view()
@@ -523,24 +914,42 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         .gap(px(SECTION_GAP))
         .child(toolbar(
             summary_badges(st),
-            action_group().child(
-                icon_button(
-                    Icon::Refresh,
-                    t!("platform6_connectors_page"),
-                    || false,
-                    move || st.loading.get(),
-                    move || st.refresh(),
-                )
-                .disabled(move || st.loading.get())
-                .tooltip(text_tooltip(t!("platform6_connectors_page"))),
-            ),
+            action_group()
+                .flex_none()
+                .child(button_secondary_state(
+                    t!("platform6_connectors_expand_all"),
+                    move || st.loading.get() || st.items.with(Vec::is_empty),
+                    move || st.expand_all(),
+                ))
+                .child(button_secondary_state(
+                    t!("platform6_connectors_collapse_all"),
+                    move || {
+                        st.loading.get()
+                            || st.items.with(Vec::is_empty)
+                            || (st.expanded.with(Vec::is_empty)
+                                && st.expanded_params.with(Vec::is_empty))
+                    },
+                    move || st.collapse_all(),
+                ))
+                .child(
+                    icon_button(
+                        Icon::Refresh,
+                        t!("platform6_connectors_page"),
+                        || false,
+                        move || st.loading.get(),
+                        move || st.refresh(),
+                    )
+                    .disabled(move || st.loading.get())
+                    .tooltip(text_tooltip(t!("platform6_connectors_page"))),
+                ),
         ))
+        .child(filter_bar(st))
         .child(muted_text(t!("platform6_connectors_page_2")))
         .child(dynamic(move || st.error.get().map(error_state)))
         .child(when(
             move || st.loaded.get() && st.loading.get(),
             || loading_state(t!("platform6_connectors_summary_badges")),
         ))
-        .child(dynamic(move || content(st, wide)));
+        .child(dynamic(move || content(st)));
     page_shell(body)
 }

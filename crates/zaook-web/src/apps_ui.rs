@@ -17,11 +17,11 @@ use crate::hub_ui::{copyable_value, danger_confirmation, permitted as allowed, w
 use crate::icons::{Icon, ui_icon};
 use crate::modules_ui::ModulesState;
 use crate::ui::{
-    ModalFrame, Tone, button_primary_state, button_secondary, button_secondary_state, field_group,
-    filter_chip, inline_alert, kv_row, modal_frame, password_field, status_badge, text_field,
-    tone_fg,
+    ModalFrame, ModalTabsFrame, Tone, button_primary_state, button_secondary, button_secondary_state,
+    field_group, filter_chip, inline_alert, kv_row, modal_frame, modal_tabs_frame, password_field,
+    status_badge, text_field, tone_fg,
 };
-use crate::ui_layout::{empty_state, loading_state};
+use crate::ui_layout::{ModuleTab, empty_state, loading_state};
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct AppHealth {
@@ -2322,70 +2322,64 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
     let version = (!app.version.is_empty()).then(|| format_version(&app.version));
     let app_id = app.id.clone();
 
-    let header = view()
-        .w_full()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0))
-        .child(app_icon(&app.id, &app.name, &app.category, 28.0))
-        .child(status_badge(category_text, || Tone::Info))
-        .child(status_badge(SharedString::from(status_text), move || {
-            status_tone
-        }))
-        .child(status_badge(delivery_text, || Tone::Info));
-
-    let mut tabs: Vec<(&'static str, String)> = vec![
-        ("overview", t!("apps_ui.tab_overview").to_string()),
-        ("config", t!("apps_ui.tab_config").to_string()),
-        ("versions", t!("apps_ui.tab_versions").to_string()),
-    ];
-    if detail.plugin_ui.is_some() {
-        tabs.push(("plugin", t!("apps_ui.tab_plugin").to_string()));
-    }
-    let mut sidebar = view()
-        .w_full()
-        .flex_none()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(2.0))
-        .p(px(6.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().background);
-    for (key, label) in tabs {
-        sidebar = sidebar.child(
-            button()
-                .h(px(30.0))
-                .px(px(10.0))
-                .flex_row()
-                .items_center()
-                .rounded(px(6.0))
-                .bg(move || {
-                    if detail_tab.get() == key {
-                        theme().primary.opacity(0.14)
-                    } else {
-                        theme().background
-                    }
-                })
-                .hover(|s| s.opacity(0.9))
-                .on_press(move || detail_tab.set(key))
+    let nav_header = {
+        let app_id = app.id.clone();
+        let app_name = app.name.clone();
+        let category = app.category.clone();
+        let category_text = category_text.clone();
+        let status_text = status_text.clone();
+        let delivery_text = delivery_text.clone();
+        move || {
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(6.0))
                 .child(
-                    text(SharedString::from(label))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if detail_tab.get() == key {
-                                theme().primary
-                            } else {
-                                theme().muted_foreground
-                            }
-                        }),
-                ),
-        );
-    }
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(app_icon(&app_id, &app_name, &category, 28.0))
+                        .child(status_badge(
+                            SharedString::from(status_text.clone()),
+                            move || status_tone,
+                        )),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .child(status_badge(
+                            SharedString::from(category_text.clone()),
+                            || Tone::Info,
+                        ))
+                        .child(status_badge(
+                            SharedString::from(delivery_text.clone()),
+                            || Tone::Info,
+                        )),
+                )
+        }
+    };
+
+    let detail_for_tabs = Rc::clone(&detail);
+    let tabs = move || {
+        let mut entries = vec![
+            ModuleTab::new("overview", t!("apps_ui.tab_overview")),
+            ModuleTab::new("config", t!("apps_ui.tab_config")),
+            ModuleTab::new("versions", t!("apps_ui.tab_versions")),
+        ];
+        if detail_for_tabs.plugin_ui.is_some() {
+            entries.push(ModuleTab::new("plugin", t!("apps_ui.tab_plugin")));
+        }
+        entries
+    };
 
     let mut modes = install_modes(app);
     let driver = state.inner.driver.get_untracked();
@@ -2395,35 +2389,34 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
     let install = VersionPicker::new(modes, false);
     let update = VersionPicker::new(update_modes(&detail), true);
     let plan_error = state.inner.plan_error;
-    let content = dynamic(move || {
-        let app = &detail.app;
-        let tab = detail_tab.get();
-        match tab {
-            "config" => detail_config_tab(&detail),
-            "versions" => {
-                let picker = if is_installed_system(app) {
-                    &update
-                } else {
-                    &install
-                };
-                detail_versions_tab(&state, app, picker)
+    let panel = view().w_full().min_w(px(0.0)).flex_col().child(dynamic(
+        move || {
+            let app = &detail.app;
+            let tab = detail_tab.get();
+            match tab {
+                "config" => detail_config_tab(&detail),
+                "versions" => {
+                    let picker = if is_installed_system(app) {
+                        &update
+                    } else {
+                        &install
+                    };
+                    detail_versions_tab(&state, app, picker)
+                }
+                "plugin" => detail.plugin_ui.as_ref().map_or_else(view, |ui| {
+                    plugin_ui_panel(app.id.strip_prefix("plugin.").unwrap_or_default(), ui)
+                }),
+                _ => detail_overview_tab(&state, &detail, &install),
             }
-            "plugin" => detail.plugin_ui.as_ref().map_or_else(view, |ui| {
-                plugin_ui_panel(app.id.strip_prefix("plugin.").unwrap_or_default(), ui)
-            }),
-            _ => detail_overview_tab(&state, &detail, &install),
-        }
-    });
+        },
+    ));
 
-    let body = view()
+    let panel_header = view()
         .w_full()
-        .flex_1()
-        .min_h(px(0.0))
+        .min_w(px(0.0))
         .flex_col()
-        .gap(px(10.0))
-        .child(header)
+        .gap(px(8.0))
         .child(copyable_value(app_id, &t!("platform5_id")))
-        .child(sidebar)
         .child(when(
             move || busy.get(),
             || loading_state(t!("infra4_processing")),
@@ -2436,17 +2429,21 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
                     || Tone::Danger,
                 )
             },
-        ))
-        .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.))
-                .w_full()
-                .child(view().w_full().min_w(px(0.)).flex_col().child(content)),
-        );
+        ));
 
-    let frame = ModalFrame::new(title, 800.0, on_close, body).height(540.0);
-    modal_frame(match version {
+    let frame = ModalTabsFrame::new(
+        title,
+        820.0,
+        560.0,
+        on_close,
+        tabs,
+        move || Some(detail_tab.get()),
+        move |next| detail_tab.set(next),
+        panel,
+    )
+    .nav_header(nav_header)
+    .panel_header(panel_header);
+    modal_tabs_frame(match version {
         Some(version) => frame.subtitle(version),
         None => frame,
     })
@@ -3736,7 +3733,8 @@ mod tests {
         });
         core.mount_root(&Root::new::<DialogSurface>(|| ()));
         let init = core.commit().unwrap().items;
-        let card_size = Size::new(Points(800.), Points(540.));
+        let card_size = Size::new(Points(820.), Points(560.));
+        let plan_size = Size::new(Points(800.), Points(540.));
         let card = init
             .iter()
             .find_map(|item| match item {
@@ -3785,7 +3783,7 @@ mod tests {
             .unwrap();
         assert!(
             plan.iter().any(
-                |item| matches!(item, MountItem::Frame {frame, ..} if frame.size == card_size)
+                |item| matches!(item, MountItem::Frame {frame, ..} if frame.size == plan_size)
             )
         );
         let cancel = node_for(&plan, "apps_ui.cancel");

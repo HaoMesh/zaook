@@ -16,7 +16,7 @@ use nsh_core::{AccessibilityCurrent, prelude::*};
 use crate::Page;
 use crate::icons::{Icon, icon, icon_sized};
 use crate::modules_ui::ModulesState;
-use crate::ui::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
+use crate::ui::{CHROME_BOTTOM_H, CHROME_TOP_H, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
 use crate::ui_layout::{CopyAction, text_tooltip};
 
 // ---------------------------------------------------------------------------
@@ -577,14 +577,17 @@ fn brand_header(
     on_close: Option<Rc<dyn Fn()>>,
 ) -> View {
     view()
-        .h(px(56.0))
+        .h(px(CHROME_TOP_H))
+        .flex_none()
         .px(px(10.0))
+        .border_b_1()
+        .border_color(move || theme().border)
         .flex_row()
         .items_center()
         .child(when(is_rail, move || {
             button()
                 .w_full()
-                .h(px(40.0))
+                .h(px(36.0))
                 .flex_row()
                 .items_center()
                 .justify_center()
@@ -602,7 +605,7 @@ fn brand_header(
                 let content = view()
                     .flex_1()
                     .min_w(px(0.0))
-                    .h(px(40.0))
+                    .h(px(36.0))
                     .px(px(4.0))
                     .flex_row()
                     .items_center()
@@ -658,7 +661,7 @@ fn brand_header(
                 } else {
                     button()
                         .w_full()
-                        .h(px(40.0))
+                        .h(px(36.0))
                         .rounded(px(8.0))
                         .hover(move |s| s.bg(move || theme().sidebar_accent))
                         .active(|s| s.opacity(0.85))
@@ -836,19 +839,26 @@ pub(crate) fn sidebar_panel(
         })
         .child(brand_header(state, drawer_mode, is_rail, on_close))
         .child(scroll().smooth_wheel(true).flex_1().child(nav_body))
-        .child(when(
-            move || !is_rail(),
-            move || {
-                let copy = CopyAction::new();
-                let version = env!("CARGO_PKG_VERSION");
-                let label = SharedString::from(nsh_core::t!("nav.footer", version = version));
-                view()
-                    .px(px(16.0))
-                    .py(px(8.0))
-                    .border_t_1()
-                    .border_color(move || theme().sidebar_border)
-                    .child(
+        .child(
+            view()
+                .h(px(CHROME_BOTTOM_H))
+                .flex_none()
+                .w_full()
+                .border_t_1()
+                .border_color(move || theme().border)
+                .flex_row()
+                .items_center()
+                .child(when(
+                    move || !is_rail(),
+                    move || {
+                        let copy = CopyAction::new();
+                        let version = env!("CARGO_PKG_VERSION");
+                        let label =
+                            SharedString::from(nsh_core::t!("nav.footer", version = version));
                         view()
+                            .w_full()
+                            .h_full()
+                            .px(px(12.0))
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
@@ -863,11 +873,25 @@ pub(crate) fn sidebar_panel(
                             )
                             .child(copy.button(nsh_core::t!("chrome5_copy_version"), move || {
                                 Some(version.to_owned())
-                            })),
-                    )
-                    .child(copy.feedback())
-            },
-        ))
+                            }))
+                            .child(copy.feedback())
+                    },
+                ))
+                .child(when(is_rail, move || {
+                    let copy = CopyAction::new();
+                    let version = env!("CARGO_PKG_VERSION");
+                    view()
+                        .w_full()
+                        .h_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(copy.button(nsh_core::t!("chrome5_copy_version"), move || {
+                            Some(version.to_owned())
+                        }))
+                        .child(copy.feedback())
+                })),
+        )
 }
 
 #[cfg(test)]

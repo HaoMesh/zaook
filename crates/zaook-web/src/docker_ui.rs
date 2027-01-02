@@ -62,7 +62,6 @@ pub(super) struct CountSummary {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[allow(dead_code)]
 pub(super) struct DiskUsageItem {
     #[serde(rename = "type", default)]
     pub kind: String,
@@ -104,7 +103,6 @@ pub(super) struct DockerSummary {
     #[serde(default)]
     pub networks: CountSummary,
     #[serde(default)]
-    #[allow(dead_code)]
     pub disk_usage: Vec<DiskUsageItem>,
 }
 
@@ -310,6 +308,16 @@ pub(super) async fn api_req<T: DeserializeOwned>(
             message: crate::decode_api_error(status, &raw),
         })
     }
+}
+
+/// 资源清理：`POST /api/v1/docker/prune`，scope 由后端白名单校验。
+async fn prune_scope(scope: &str) -> Result<ActionMessageData, DockerApiError> {
+    api_req::<ActionMessageData>(
+        "POST",
+        "prune",
+        Some(&json!({ "scope": scope, "confirm": true })),
+    )
+    .await
 }
 
 pub(super) fn dark_bg() -> AdaptiveColor {
@@ -537,6 +545,7 @@ pub(super) enum ConfirmModal {
         label: String,
     },
     PruneImages,
+    PruneContainers,
     NetworkRemove {
         id: String,
         name: String,
@@ -544,7 +553,9 @@ pub(super) enum ConfirmModal {
     VolumeRemove {
         name: String,
     },
+    PruneNetworks,
     PruneVolumes,
+    PruneBuildCache,
     ComposeDown {
         project: String,
     },
@@ -563,9 +574,12 @@ impl ConfirmModal {
             }
             Self::ImageRemove { .. } => t!("docker_ui.confirm_image_remove_title"),
             Self::PruneImages => t!("docker_ui.confirm_prune_images_title"),
+            Self::PruneContainers => t!("docker_ui.confirm_prune_containers_title"),
             Self::NetworkRemove { .. } => t!("docker_ui.confirm_network_remove_title"),
             Self::VolumeRemove { .. } => t!("docker_ui.confirm_volume_remove_title"),
+            Self::PruneNetworks => t!("docker_ui.confirm_prune_networks_title"),
             Self::PruneVolumes => t!("docker_ui.confirm_prune_volumes_title"),
+            Self::PruneBuildCache => t!("docker_ui.confirm_prune_build_cache_title"),
             Self::ComposeDown { .. } => t!("docker_ui.confirm_compose_down_title"),
             Self::ComposeRollback { .. } => t!("docker_ui.confirm_compose_rollback_title"),
         }
@@ -585,13 +599,16 @@ impl ConfirmModal {
                 t!("docker_ui.confirm_image_remove_body", name = label.clone())
             }
             Self::PruneImages => t!("docker_ui.confirm_prune_images_body"),
+            Self::PruneContainers => t!("docker_ui.confirm_prune_containers_body"),
             Self::NetworkRemove { name, .. } => {
                 t!("system5_docker_remove_network_impact", name = name)
             }
             Self::VolumeRemove { name } => {
                 t!("docker_ui.confirm_volume_remove_body", name = name.clone())
             }
+            Self::PruneNetworks => t!("docker_ui.confirm_prune_networks_body"),
             Self::PruneVolumes => t!("docker_ui.confirm_prune_volumes_body"),
+            Self::PruneBuildCache => t!("docker_ui.confirm_prune_build_cache_body"),
             Self::ComposeDown { project } => {
                 t!(
                     "docker_ui.confirm_compose_down_body",
@@ -607,6 +624,17 @@ impl ConfirmModal {
         }
     }
 
+    fn is_prune(&self) -> bool {
+        matches!(
+            self,
+            Self::PruneImages
+                | Self::PruneContainers
+                | Self::PruneNetworks
+                | Self::PruneVolumes
+                | Self::PruneBuildCache
+        )
+    }
+
     fn confirm_label(&self) -> String {
         match self {
             Self::ContainerRemove { .. }
@@ -616,6 +644,11 @@ impl ConfirmModal {
             Self::ContainerDisruption { action, .. } | Self::ComposeDisruption { action, .. } => {
                 action.label()
             }
+            Self::PruneImages
+            | Self::PruneContainers
+            | Self::PruneNetworks
+            | Self::PruneVolumes
+            | Self::PruneBuildCache => t!("docker_ui.btn_prune"),
             _ => t!("docker_ui.confirm"),
         }
     }
@@ -1246,6 +1279,7 @@ impl DockerState {
             return;
         };
         self.confirm_error.set(None);
+        let is_prune = action.is_prune();
         if let ConfirmModal::ComposeRollback { path, backup } = action {
             self.editor.execute_rollback(self.clone(), path, backup);
             return;
@@ -1291,14 +1325,8 @@ impl DockerState {
                     )
                     .await
                 }
-                ConfirmModal::PruneImages => {
-                    api_req::<ActionMessageData>(
-                        "POST",
-                        "prune",
-                        Some(&json!({ "scope": "images", "confirm": true })),
-                    )
-                    .await
-                }
+                ConfirmModal::PruneImages => prune_scope("images").await,
+                ConfirmModal::PruneContainers => prune_scope("containers").await,
                 ConfirmModal::NetworkRemove { id, .. } => {
                     let ep = format!("networks/{}/remove", encode_segment(&id));
                     api_req::<ActionMessageData>("POST", &ep, Some(&json!({ "confirm": true })))
@@ -1309,14 +1337,9 @@ impl DockerState {
                     api_req::<ActionMessageData>("POST", &ep, Some(&json!({ "confirm": true })))
                         .await
                 }
-                ConfirmModal::PruneVolumes => {
-                    api_req::<ActionMessageData>(
-                        "POST",
-                        "volumes/prune",
-                        Some(&json!({ "confirm": true })),
-                    )
-                    .await
-                }
+                ConfirmModal::PruneNetworks => prune_scope("networks").await,
+                ConfirmModal::PruneVolumes => prune_scope("volumes").await,
+                ConfirmModal::PruneBuildCache => prune_scope("build_cache").await,
                 ConfirmModal::ComposeDown { project } => {
                     let ep = format!("compose/{}/action", encode_segment(&project));
                     api_req::<ActionMessageData>(
@@ -1342,6 +1365,9 @@ impl DockerState {
                     };
                     st.set_notice(msg);
                     st.refresh_all(true);
+                    if is_prune && st.tab.get_untracked() == DockerTab::Overview {
+                        st.load_tab(DockerTab::Overview, true);
+                    }
                 }
                 Err(e) => {
                     st.confirm.set(None);

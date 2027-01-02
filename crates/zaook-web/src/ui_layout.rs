@@ -664,6 +664,163 @@ where
         )
 }
 
+/// 垂直标签栏（弹窗左侧导航）。
+///
+/// 与 [`module_tabs`] 共享同一 [`ModuleTab`] 项模型与样式 Token：基于原生
+/// `tabs()` 竖排方向，支持上下方向键、Home / End 与 `accessibility_controls`
+/// 面板绑定。选中项左侧为主色指示条 + `accent` 底色 + 主色 Semibold 文本；
+/// 容器自身是唯一滚动区，高度由父级 `flex_1().min_h(0)` 约束。
+pub fn vertical_tabs<T>(
+    accessibility_label: impl IntoReactive<SharedString> + 'static,
+    panel: ElementRef,
+    items: impl IntoIterator<Item = ModuleTab<T>>,
+    selected: impl Fn() -> Option<T> + 'static,
+    on_select: impl Fn(T) + 'static,
+) -> View
+where
+    T: Clone + PartialEq + 'static,
+{
+    let accessibility_label = accessibility_label.into_reactive();
+    let selected: Rc<dyn Fn() -> Option<T>> = Rc::new(selected);
+    let on_select: Rc<dyn Fn(T)> = Rc::new(on_select);
+
+    let mut list = tabs()
+        .orientation(Some(Axis::Vertical))
+        .accessibility_label(move || Some(accessibility_label.get()))
+        .relative()
+        .flex_col()
+        .items_center()
+        .w_full()
+        .min_w(px(0.0))
+        .gap(px(2.0))
+        .indicator_style(|s| {
+            s.left(px(0.0))
+                .w(px(3.0))
+                .rounded(px(999.0))
+                .bg(move || theme().primary)
+        });
+
+    for item in items {
+        let ModuleTab {
+            value,
+            label,
+            badge,
+            badge_tone,
+        } = item;
+        let is_selected = {
+            let selected = Rc::clone(&selected);
+            let value = value.clone();
+            Rc::new(move || selected().as_ref() == Some(&value))
+        };
+        let state = Rc::clone(&is_selected);
+        let weight = Rc::clone(&is_selected);
+        let color = Rc::clone(&is_selected);
+        let bg = Rc::clone(&is_selected);
+        let on_press = Rc::clone(&on_select);
+
+        let mut tab_item = tab()
+            .selected(move || state())
+            .accessibility_controls(Some(panel))
+            .on_press(move |_: &()| on_press(value.clone()))
+            .w_full()
+            .min_w(px(0.0))
+            .h(px(34.0))
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .bg(move || {
+                if bg() {
+                    theme().accent
+                } else {
+                    theme().accent.opacity(0.0)
+                }
+            })
+            .hover(move |s| s.bg(move || theme().accent.opacity(0.6)))
+            .child(
+                text(label)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .whitespace_nowrap()
+                    .text_size(px(12.5))
+                    .style_with(move |s| {
+                        s.font_weight(if weight() {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                    })
+                    .text_color(move || {
+                        if color() {
+                            theme().primary
+                        } else {
+                            theme().muted_foreground
+                        }
+                    })
+                    .hover(move |s| s.text_color(move || theme().foreground)),
+            );
+
+        if let Some(badge) = badge {
+            let badge_check = badge.clone();
+            tab_item = tab_item.child(when(
+                move || badge_check.get() > 0,
+                move || {
+                    let count = badge.clone();
+                    let dot = matches!(badge_tone, Tone::Warning | Tone::Danger);
+                    view()
+                        .flex_none()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(when(dot, move || {
+                            view()
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded(px(999.0))
+                                .bg(move || tone_fg(badge_tone))
+                        }))
+                        .child(
+                            text(move || count.get().to_string())
+                                .font_family(crate::ui::mono_font)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().muted_foreground),
+                        )
+                },
+            ));
+        }
+        list = list.child(tab_item);
+    }
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_1()
+        .flex_col()
+        .bg(move || theme().background)
+        .border_r_1()
+        .border_color(move || theme().border)
+        .child(
+            scroll()
+                .smooth_wheel(true)
+                .w_full()
+                .min_w(px(0.0))
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .p(px(8.0))
+                        .child(list),
+                ),
+        )
+}
+
 /// 分组侧栏项（配合 [`grouped_side_nav`] 使用）。
 pub struct SideNavEntry<T> {
     value: T,

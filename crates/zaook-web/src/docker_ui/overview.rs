@@ -6,8 +6,10 @@ use nsh_base::theme;
 use nsh_core::{prelude::*, t};
 
 use super::*;
-use crate::ui::{Tone, button_secondary_state, card, inline_alert, kv_row, status_badge};
-use crate::ui_layout::{empty_state, loading_state};
+use crate::ui::{Tone, button_secondary_state, card, inline_alert, kv_row, status_badge, tone_fg};
+use crate::ui_layout::{
+    empty_state, loading_state, table_head, table_panel, table_row, td, td_muted, th,
+};
 
 fn stat_card(label: String, value: impl IntoReactive<SharedString> + 'static, tone: Tone) -> View {
     card()
@@ -21,6 +23,152 @@ fn stat_card(label: String, value: impl IntoReactive<SharedString> + 'static, to
                 .text_color(move || theme().muted_foreground),
         )
         .child(status_badge(value, move || tone))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskKind {
+    Images,
+    Containers,
+    Volumes,
+    BuildCache,
+}
+
+impl DiskKind {
+    fn parse(kind: &str) -> Option<Self> {
+        let kind = kind.trim().to_ascii_lowercase();
+        if kind.contains("image") {
+            Some(Self::Images)
+        } else if kind.contains("container") {
+            Some(Self::Containers)
+        } else if kind.contains("volume") {
+            Some(Self::Volumes)
+        } else if kind.contains("cache") || kind.contains("build") {
+            Some(Self::BuildCache)
+        } else {
+            None
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Images => t!("docker_ui.disk_type_images"),
+            Self::Containers => t!("docker_ui.disk_type_containers"),
+            Self::Volumes => t!("docker_ui.disk_type_volumes"),
+            Self::BuildCache => t!("docker_ui.disk_type_build_cache"),
+        }
+    }
+
+    fn action(self) -> ConfirmModal {
+        match self {
+            Self::Images => ConfirmModal::PruneImages,
+            Self::Containers => ConfirmModal::PruneContainers,
+            Self::Volumes => ConfirmModal::PruneVolumes,
+            Self::BuildCache => ConfirmModal::PruneBuildCache,
+        }
+    }
+
+    fn action_label(self) -> String {
+        match self {
+            Self::Images => t!("docker_ui.btn_prune_images"),
+            Self::Containers => t!("docker_ui.btn_prune_containers"),
+            Self::Volumes => t!("docker_ui.btn_prune_volumes"),
+            Self::BuildCache => t!("docker_ui.btn_prune_build_cache"),
+        }
+    }
+}
+
+fn disk_usage_header() -> View {
+    table_head()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(120.0))
+                .child(th(t!("docker_ui.disk_col_type"))),
+        )
+        .child(
+            view()
+                .w(px(120.0))
+                .flex_none()
+                .child(th(t!("docker_ui.disk_col_count"))),
+        )
+        .child(
+            view()
+                .w(px(120.0))
+                .flex_none()
+                .child(th(t!("docker_ui.disk_col_size"))),
+        )
+        .child(
+            view()
+                .w(px(140.0))
+                .flex_none()
+                .child(th(t!("docker_ui.disk_col_reclaimable"))),
+        )
+        .child(
+            view()
+                .w(px(170.0))
+                .flex_none()
+                .child(th(t!("docker_ui.col_actions"))),
+        )
+}
+
+fn disk_usage_row(state: DockerState, item: DiskUsageItem) -> View {
+    let kind = DiskKind::parse(&item.kind);
+    let type_label = kind.map(DiskKind::label).unwrap_or(item.kind);
+    let count = format!("{} / {}", item.total_count, item.active);
+    let size = if item.size.trim().is_empty() {
+        t!("common.unknown")
+    } else {
+        item.size
+    };
+    let reclaimable = item.reclaimable;
+    let reclaimable_missing = reclaimable.trim().is_empty();
+    let reclaimable_text = if reclaimable_missing {
+        "—".to_string()
+    } else {
+        reclaimable
+    };
+    let reclaimable_empty = reclaimable_missing || reclaimable_text.trim() == "0B";
+
+    let mut action_cell = view().w(px(170.0)).flex_none().flex_row().items_center();
+    if let Some(kind) = kind {
+        let st_action = state.clone();
+        let busy = state.busy;
+        action_cell = action_cell.child(small_danger_btn(
+            kind.action_label(),
+            move || busy.get(),
+            move || st_action.open_confirm(kind.action()),
+        ));
+    }
+
+    table_row()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(120.0))
+                .child(td(type_label)),
+        )
+        .child(view().w(px(120.0)).flex_none().child(td_muted(count)))
+        .child(view().w(px(120.0)).flex_none().child(td_muted(size)))
+        .child(
+            view()
+                .w(px(140.0))
+                .flex_none()
+                .child(
+                    text(reclaimable_text)
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if reclaimable_empty {
+                                theme().muted_foreground
+                            } else {
+                                tone_fg(Tone::Warning)
+                            }
+                        }),
+                ),
+        )
+        .child(action_cell)
 }
 
 fn overview_container_row(state: DockerState, c: ContainerView) -> View {
@@ -148,6 +296,7 @@ pub(super) fn overview_view(state: DockerState) -> View {
     let loading = state.tab_loading;
     let busy = state.busy;
     let st_refresh = state.clone();
+    let st_disk = state.clone();
     let st_containers_tab = state.clone();
     let st_compose_tab = state.clone();
 
@@ -269,6 +418,54 @@ pub(super) fn overview_view(state: DockerState) -> View {
                         )
                     },
                 )),
+        )
+        .child(
+            card()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .pt(px(10.0))
+                        .child(
+                            text(t!("docker_ui.disk_usage_title"))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().card_foreground),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let Some(summary) = summary.get() else {
+                        return loading_state(t!("docker_ui.loading")).into_element();
+                    };
+                    if summary.disk_usage.is_empty() {
+                        return view()
+                            .w_full()
+                            .px(px(12.0))
+                            .pb(px(12.0))
+                            .child(empty_state(t!("docker_ui.disk_usage_empty"), None, None))
+                            .into_element();
+                    }
+                    let mut table = table_panel().child(disk_usage_header());
+                    for item in summary.disk_usage {
+                        table = table.child(disk_usage_row(st_disk.clone(), item));
+                    }
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .px(px(12.0))
+                        .pb(px(12.0))
+                        .child(table)
+                        .into_element()
+                })),
         )
         .child(
             card()

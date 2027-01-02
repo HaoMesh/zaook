@@ -8,9 +8,14 @@ use nsh_core::element::input;
 use nsh_core::prelude::*;
 
 use crate::icons::{Icon, ui_icon};
+use crate::ui_layout::{ModuleTab, module_tabs, vertical_tabs};
 
 pub const SIDEBAR_WIDTH: f32 = 232.0;
 pub const SIDEBAR_COLLAPSED_WIDTH: f32 = 60.0;
+/// 经典面板顶部栏与左侧边栏 Brand 头部统一高度（含底部 1px 分隔线）。
+pub const CHROME_TOP_H: f32 = 48.0;
+/// 经典面板底部固定状态栏与左侧边栏底部版本栏统一高度（含顶部 1px 分隔线）。
+pub const CHROME_BOTTOM_H: f32 = 36.0;
 
 const FALLBACK_MONO: &str = "Consolas, 'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, 'Liberation Mono', 'Courier New', monospace";
 
@@ -775,6 +780,8 @@ pub struct ModalFrame {
     pub badge: Option<(SharedString, Tone)>,
     pub width: f32,
     pub height: Option<f32>,
+    /// 正文区去掉默认内边距、行间距与自身滚动，由调用方自行安排滚动。
+    pub flush_body: bool,
     pub on_close: Rc<dyn Fn()>,
     pub body: View,
     pub footer: Option<View>,
@@ -793,10 +800,17 @@ impl ModalFrame {
             badge: None,
             width,
             height: None,
+            flush_body: false,
             on_close,
             body,
             footer: None,
         }
+    }
+
+    /// 正文区去掉默认内边距与滚动，由 [`modal_tabs_frame`] 等复合弹窗自行安排。
+    pub fn flush_body(mut self) -> Self {
+        self.flush_body = true;
+        self
     }
 
     /// 固定卡片高度，正文由调用方自行安排滚动区域。
@@ -834,6 +848,7 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
         badge,
         width,
         height,
+        flush_body,
         on_close,
         body,
         footer,
@@ -905,14 +920,25 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
                 .child(text(close_label).hidden()),
         );
 
-    let content = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(10.0))
-        .px(px(20.0))
-        .py(px(14.0))
-        .child(body);
+    let content = if flush_body {
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex_1()
+            .flex_col()
+            .overflow_hidden()
+            .child(body)
+    } else {
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(10.0))
+            .px(px(20.0))
+            .py(px(14.0))
+            .child(body)
+    };
     let card = view()
         .w(move || px(modal_width(width)))
         .max_w_full()
@@ -976,6 +1002,290 @@ pub fn modal_frame(frame: ModalFrame) -> impl IntoElement {
             )
             .child(card),
     )
+}
+
+/// 固定宽高 + 左侧垂直标签栏的通用弹窗配置。
+///
+/// 用于多页签弹窗（站点编辑、应用详情、任务中心、告警通知、Compose 编辑等）：
+/// 切换标签时整窗宽高严格锁定，只有右侧内容区独立滚动；视口宽度 < 640px 时
+/// 由 [`modal_tabs_frame`] 自动降级为顶部横向标签（高度仍锁定）。
+pub struct ModalTabsFrame<T: 'static> {
+    pub title: SharedString,
+    pub subtitle: Option<SharedString>,
+    pub badge: Option<(SharedString, Tone)>,
+    pub width: f32,
+    pub height: f32,
+    pub nav_width: f32,
+    pub on_close: Rc<dyn Fn()>,
+    pub tabs: Rc<dyn Fn() -> Vec<ModuleTab<T>>>,
+    pub selected: Rc<dyn Fn() -> Option<T>>,
+    pub on_select: Rc<dyn Fn(T)>,
+    pub panel: View,
+    pub nav_header: Option<Rc<dyn Fn() -> View>>,
+    pub panel_header: Option<View>,
+    pub footer: Option<View>,
+}
+
+impl<T: Clone + PartialEq + 'static> ModalTabsFrame<T> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        title: impl Into<SharedString>,
+        width: f32,
+        height: f32,
+        on_close: Rc<dyn Fn()>,
+        tabs: impl Fn() -> Vec<ModuleTab<T>> + 'static,
+        selected: impl Fn() -> Option<T> + 'static,
+        on_select: impl Fn(T) + 'static,
+        panel: View,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            subtitle: None,
+            badge: None,
+            width,
+            height,
+            nav_width: 164.0,
+            on_close,
+            tabs: Rc::new(tabs),
+            selected: Rc::new(selected),
+            on_select: Rc::new(on_select),
+            panel,
+            nav_header: None,
+            panel_header: None,
+            footer: None,
+        }
+    }
+
+    /// 左侧垂直标签栏宽度（默认 164px）。
+    pub fn nav_width(mut self, width: f32) -> Self {
+        self.nav_width = width;
+        self
+    }
+
+    pub fn subtitle(mut self, subtitle: impl Into<SharedString>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    pub fn badge(mut self, label: impl Into<SharedString>, tone: Tone) -> Self {
+        self.badge = Some((label.into(), tone));
+        self
+    }
+
+    /// 左侧标签栏顶部的标识区（如应用图标与状态徽章）；窄屏降级时显示在横向标签上方。
+    pub fn nav_header(mut self, header: impl Fn() -> View + 'static) -> Self {
+        self.nav_header = Some(Rc::new(header));
+        self
+    }
+
+    /// 右侧面板顶部的固定区（不随面板滚动），如文件切换条与操作反馈。
+    pub fn panel_header(mut self, header: View) -> Self {
+        self.panel_header = Some(header);
+        self
+    }
+
+    pub fn footer(mut self, footer: View) -> Self {
+        self.footer = Some(footer);
+        self
+    }
+}
+
+/// 固定宽高垂直标签弹窗：复用 [`ModalFrame`] 的遮罩、头部、底部与关闭语义，
+/// 正文固定为「左侧垂直标签 + 右侧唯一滚动面板」；<640px 时自动降级为
+/// 「顶部横向标签 + 下方固定剩余高度滚动面板」。
+pub fn modal_tabs_frame<T>(frame: ModalTabsFrame<T>) -> impl IntoElement
+where
+    T: Clone + PartialEq + 'static,
+{
+    let ModalTabsFrame {
+        title,
+        subtitle,
+        badge,
+        width,
+        height,
+        nav_width,
+        on_close,
+        tabs,
+        selected,
+        on_select,
+        panel,
+        nav_header,
+        panel_header,
+        footer,
+    } = frame;
+
+    let panel_ref = element_ref();
+    let label = title.clone();
+
+    let make_narrow_bar = {
+        let tabs = Rc::clone(&tabs);
+        let selected = Rc::clone(&selected);
+        let on_select = Rc::clone(&on_select);
+        let label = label.clone();
+        Rc::new(move || {
+            let tabs = Rc::clone(&tabs);
+            let selected = Rc::clone(&selected);
+            let on_select = Rc::clone(&on_select);
+            let label = label.clone();
+            dynamic(move || {
+                let sel = Rc::clone(&selected);
+                let on_sel = Rc::clone(&on_select);
+                module_tabs(
+                    label.clone(),
+                    panel_ref,
+                    tabs(),
+                    move || sel(),
+                    move |next| on_sel(next),
+                )
+            })
+        })
+    };
+
+    let make_wide_nav = {
+        let tabs = Rc::clone(&tabs);
+        let selected = Rc::clone(&selected);
+        let on_select = Rc::clone(&on_select);
+        let label = label.clone();
+        let nav_header = nav_header.clone();
+        Rc::new(move || {
+            let bar = {
+                let tabs = Rc::clone(&tabs);
+                let selected = Rc::clone(&selected);
+                let on_select = Rc::clone(&on_select);
+                let label = label.clone();
+                dynamic(move || {
+                    let sel = Rc::clone(&selected);
+                    let on_sel = Rc::clone(&on_select);
+                    vertical_tabs(
+                        label.clone(),
+                        panel_ref,
+                        tabs(),
+                        move || sel(),
+                        move |next| on_sel(next),
+                    )
+                })
+            };
+            let mut col = view()
+                .w(px(nav_width))
+                .flex_none()
+                .h_full()
+                .min_h(px(0.0))
+                .flex_col();
+            if let Some(header) = nav_header.clone() {
+                col = col.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_none()
+                        .bg(move || theme().background)
+                        .border_r_1()
+                        .border_color(move || theme().border)
+                        .px(px(10.0))
+                        .py(px(10.0))
+                        .child(header()),
+                );
+            }
+            col.child(bar)
+        })
+    };
+
+    let make_narrow_top = {
+        let nav_header = nav_header.clone();
+        let make_narrow_bar = Rc::clone(&make_narrow_bar);
+        Rc::new(move || {
+            let mut col = view().w_full().min_w(px(0.0)).flex_none().flex_col();
+            if let Some(header) = nav_header.clone() {
+                col = col.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_none()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(move || theme().border)
+                        .child(header()),
+                );
+            }
+            col.child(make_narrow_bar())
+        })
+    };
+
+    let mut right = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_col()
+        .overflow_hidden()
+        .role(AccessibilityRole::TabPanel)
+        .element_ref(&panel_ref);
+    if let Some(header) = panel_header {
+        right = right.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_none()
+                .px(px(20.0))
+                .py(px(12.0))
+                .border_b_1()
+                .border_color(move || theme().border)
+                .child(header),
+        );
+    }
+    right = right.child(
+        scroll()
+            .smooth_wheel(true)
+            .w_full()
+            .min_w(px(0.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px(px(20.0))
+                    .py(px(16.0))
+                    .child(panel),
+            ),
+    );
+
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .flex_1()
+        .flex_col()
+        .child(when(
+            move || window().width.0 < 640.0,
+            move || make_narrow_top(),
+        ))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .flex_1()
+                .flex_row()
+                .child(when(
+                    move || window().width.0 >= 640.0,
+                    move || make_wide_nav(),
+                ))
+                .child(right),
+        );
+
+    let mut frame = ModalFrame::new(title, width, on_close, body)
+        .height(height)
+        .flush_body();
+    if let Some(subtitle) = subtitle {
+        frame = frame.subtitle(subtitle);
+    }
+    if let Some((label, tone)) = badge {
+        frame = frame.badge(label, tone);
+    }
+    if let Some(footer) = footer {
+        frame = frame.footer(footer);
+    }
+    modal_frame(frame)
 }
 
 /// Semantic tone for the topbar load badge; high CPU/memory pressure surfaces a colored warning.
