@@ -5,6 +5,7 @@ use guard::{GuardEditor, GuardStatus, guard_view};
 mod fail2ban;
 mod findings;
 mod geoip;
+mod system;
 use std::{net::IpAddr, rc::Rc};
 
 use nsh_base::{
@@ -33,6 +34,52 @@ use crate::website_ui::feedback::{copyable, danger_confirm, tip, with_tip};
 const API: &str = "/api/v1/firewalls";
 const SECURITY: &str = "/api/v1";
 const BULK_MAX_LINES: usize = 200;
+const MAX_PORT_TOKENS: usize = 64;
+
+/// 浏览器端导出规则文本；非 wasm 预览构建下明确返回错误，不伪造下载成功。
+#[cfg(target_arch = "wasm32")]
+fn download_text(name: &str, text: &str) -> Result<(), String> {
+    use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
+
+    #[wasm_bindgen]
+    extern "C" {
+        type Blob;
+        #[wasm_bindgen(constructor, catch)]
+        fn new(parts: &js_sys::Array) -> Result<Blob, JsValue>;
+        #[wasm_bindgen(js_name = HTMLAnchorElement)]
+        type Anchor;
+        #[wasm_bindgen(js_namespace = document, js_name = createElement, catch)]
+        fn create_element(tag: &str) -> Result<Anchor, JsValue>;
+        #[wasm_bindgen(method, setter = href)]
+        fn set_href(this: &Anchor, value: &str);
+        #[wasm_bindgen(method, setter = download)]
+        fn set_download(this: &Anchor, value: &str);
+        #[wasm_bindgen(method, catch)]
+        fn click(this: &Anchor) -> Result<(), JsValue>;
+        #[wasm_bindgen(js_namespace = URL, js_name = createObjectURL, catch)]
+        fn object_url(blob: &Blob) -> Result<String, JsValue>;
+        #[wasm_bindgen(js_namespace = URL, js_name = revokeObjectURL)]
+        fn revoke(url: &str);
+    }
+
+    (|| -> Result<(), JsValue> {
+        let parts = js_sys::Array::of1(&JsValue::from_str(text));
+        let link = create_element("a")?;
+        let blob = Blob::new(&parts)?;
+        let url = object_url(&blob)?;
+        link.set_href(&url);
+        link.set_download(name);
+        let result = link.click();
+        nsh_core::prelude::set_timeout(std::time::Duration::from_secs(1), move || revoke(&url));
+        result
+    })()
+    .map_err(|_| t!("firewall.export_failed").to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn download_text(_name: &str, _text: &str) -> Result<(), String> {
+    Err(t!("firewall.export_failed").to_string())
+}
 
 type Resource<T> = Signal<Option<Result<Rc<T>, SharedString>>>;
 
@@ -277,13 +324,148 @@ fn port_number(s: &str) -> Option<u16> {
         .filter(|&n| n > 0 && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn valid_port(value: &str) -> bool {
-    match value.split_once(':') {
-        Some((start, end)) => {
-            matches!((port_number(start), port_number(end)), (Some(a), Some(b)) if a <= b)
+/// 将单个端口、闭区间（`a-b` 或 `a:b`）规范化为后端接受的 `a:b` 形式。
+fn normalize_port_token(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let (start, end) = match raw.split_once('-').or_else(|| raw.split_once(':')) {
+        Some((a, b)) => (a.trim(), Some(b.trim())),
+        None => (raw, None),
+    };
+    let a = port_number(start)?;
+    match end {
+        Some(end) => {
+            let b = port_number(end)?;
+            (a <= b).then(|| format!("{a}:{b}"))
         }
-        None => port_number(value).is_some(),
+        None => Some(a.to_string()),
     }
+}
+
+/// 解析多端口与范围输入（`80,88`、`90-99,110-120`、`8000:9000`）。
+/// 返回逐条规范化后的后端端口表达式；后端单条规则只接受单端口或区间，
+/// 因此多个 token 会拆成多条规则分别提交，不伪装成单次请求。
+fn parse_port_list(raw: &str) -> Result<Vec<String>, String> {
+    let tokens: Vec<&str> = raw
+        .split([',', '，', ' ', '\t', '\n'])
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Err(t!("firewall.invalid_port").to_string());
+    }
+    if tokens.len() > MAX_PORT_TOKENS {
+        return Err(t!("firewall.port_too_many", max = MAX_PORT_TOKENS).to_string());
+    }
+    tokens
+        .into_iter()
+        .map(|token| {
+            normalize_port_token(token).ok_or_else(|| t!("firewall.invalid_port").to_string())
+        })
+        .collect()
+}
+
+fn port_feedback(raw: String) -> View {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return inline_alert(t!("firewall.port_hint_multi"), || Tone::Info);
+    }
+    match parse_port_list(trimmed) {
+        Ok(ports) => inline_alert(
+            t!(
+                "firewall.port_valid_preview",
+                count = ports.len(),
+                ports = ports.join(", ")
+            ),
+            || Tone::Success,
+        ),
+        Err(reason) => inline_alert(reason, || Tone::Danger),
+    }
+}
+
+/// 当前规则集中的去重端口列表，用于重载/批量变更确认展示影响范围。
+fn rule_ports(status: &Status) -> String {
+    let mut ports = Vec::new();
+    for rule in &status.rules {
+        let port = rule.port.trim();
+        if port.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = parse_port_list(port) {
+            for token in parsed {
+                if !ports.contains(&token) {
+                    ports.push(token);
+                }
+            }
+        } else if !ports.contains(&port.to_string()) {
+            ports.push(port.to_string());
+        }
+    }
+    join_affected_ports(&ports)
+}
+
+fn affected_ports(accepted: &[BulkAccepted]) -> String {
+    let mut ports = Vec::new();
+    for item in accepted {
+        let port = item.port.trim();
+        if port.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = parse_port_list(port) {
+            for token in parsed {
+                if !ports.contains(&token) {
+                    ports.push(token);
+                }
+            }
+        } else if !ports.contains(&port.to_string()) {
+            ports.push(port.to_string());
+        }
+    }
+    join_affected_ports(&ports)
+}
+
+fn join_affected_ports(ports: &[String]) -> String {
+    if ports.is_empty() {
+        return t!("common.unknown").to_string();
+    }
+    const MAX_SHOWN: usize = 24;
+    let shown = ports
+        .iter()
+        .take(MAX_SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if ports.len() > MAX_SHOWN {
+        format!("{shown} … (+{})", ports.len() - MAX_SHOWN)
+    } else {
+        shown
+    }
+}
+
+/// 以批量导入格式导出当前已加载的规则，可再次经「导入规则」回填。
+fn rules_export_text(status: &Status) -> String {
+    let mut lines = vec!["# zaook 防火墙规则导出".to_string()];
+    for rule in &status.rules {
+        let mut line = format!(
+            "{} {} {} {}",
+            rule.action,
+            rule.protocol,
+            if rule.port.is_empty() {
+                "-"
+            } else {
+                rule.port.as_str()
+            },
+            if rule.source.is_empty() {
+                "any"
+            } else {
+                rule.source.as_str()
+            }
+        );
+        if !rule.comment.trim().is_empty() {
+            line.push_str(&format!(" # {}", rule.comment.trim()));
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 fn valid_source(value: &str) -> bool {
@@ -326,13 +508,11 @@ impl Editor {
         }
     }
 
-    fn payload(self) -> Result<Value, String> {
-        let port = self.port.get_untracked();
+    /// 端口输入拆分为逐条后端规则载荷；多条端口对应多条规则。
+    fn payloads(self) -> Result<Vec<Value>, String> {
+        let ports = parse_port_list(&self.port.get_untracked())?;
         let source = self.source.get_untracked();
         let comment = self.comment.get_untracked();
-        if !valid_port(port.trim()) {
-            return Err(t!("firewall.invalid_port"));
-        }
         if !valid_source(source.trim()) {
             return Err(t!("firewall.invalid_source"));
         }
@@ -342,13 +522,22 @@ impl Editor {
         if self.nftables && comment.trim().len() > 121 {
             return Err(t!("firewall.nft_comment"));
         }
-        Ok(json!({
-            "action": self.action.get_untracked().as_ref(),
-            "protocol": self.protocol.get_untracked().as_ref(),
-            "port": port.trim(),
-            "source": source.trim(),
-            "comment": comment.trim(),
-        }))
+        let action = self.action.get_untracked().to_string();
+        let protocol = self.protocol.get_untracked().to_string();
+        let source = source.trim().to_string();
+        let comment = comment.trim().to_string();
+        Ok(ports
+            .into_iter()
+            .map(|port| {
+                json!({
+                    "action": action,
+                    "protocol": protocol,
+                    "port": port,
+                    "source": source,
+                    "comment": comment,
+                })
+            })
+            .collect())
     }
 }
 
@@ -520,6 +709,7 @@ enum Tab {
     Crowdsec,
     GeoIp,
     Security,
+    System,
 }
 
 /// 仍在 modal_frame 里的弹窗：需要输入的编辑表单。
@@ -701,7 +891,7 @@ impl State {
         }
     }
 
-    /// 表单弹窗提交：只有需要输入的表单还会进 dialog。
+    /// 表单弹窗提交：多端口/范围输入拆分为多条真实规则，提交前明确展示影响范围与风险。
     fn submit(self) {
         if self.disabled() {
             return;
@@ -709,39 +899,95 @@ impl State {
         let Some(Dialog::Add(ed)) = self.dialog.get_untracked() else {
             return;
         };
-        let body = match ed.payload() {
+        let bodies = match ed.payloads() {
             Ok(data) => data,
             Err(e) => {
                 self.dialog_error.set(Some(e.into()));
                 return;
             }
         };
+        if bodies.len() > 1 {
+            let ports = bodies
+                .iter()
+                .filter_map(|body| body["port"].as_str().map(str::to_string))
+                .collect::<Vec<_>>();
+            let detail = format!(
+                "{}\n{}\n{}\n{}",
+                t!("firewall.add_ports_warning", count = bodies.len()),
+                t!("firewall.docker_iptables_hint"),
+                t!("firewall.reload_ports_label"),
+                join_affected_ports(&ports)
+            );
+            self.confirm_dialog(t!("firewall.add"), detail, t!("firewall.save"), move || {
+                self.submit_add_rules(bodies)
+            });
+            return;
+        }
+        self.submit_add_rules(bodies);
+    }
+
+    /// 逐条提交规则；任一端口失败即保留真实错误与已生效状态，不伪造整体成功。
+    fn submit_add_rules(self, bodies: Vec<Value>) {
+        if self.disabled() || bodies.is_empty() {
+            return;
+        }
         self.busy.set(true);
         self.dialog_error.set(None);
         spawn(async move {
             let path = format!("{API}/rules");
-            let result = crate::api_request::<Status>(
-                "POST",
-                &path,
-                Some(&body),
-                crate::session_token().as_deref(),
-                crate::session_csrf().as_deref(),
-            )
-            .await;
-            self.busy.set(false);
-            match result {
-                Ok(data) if data.available => {
-                    self.notice.set(Some(t!("firewall.added").into()));
-                    self.status.set(Some(Rc::new(data)));
-                    self.close();
+            let mut latest: Option<Status> = None;
+            for (index, body) in bodies.iter().enumerate() {
+                let result = crate::api_request::<Status>(
+                    "POST",
+                    &path,
+                    Some(body),
+                    crate::session_token().as_deref(),
+                    crate::session_csrf().as_deref(),
+                )
+                .await;
+                match result {
+                    Ok(data) => {
+                        if !data.available {
+                            self.busy.set(false);
+                            self.status.set(Some(Rc::new(data)));
+                            self.dialog_error
+                                .set(Some(t!("firewall.no_backend").into()));
+                            return;
+                        }
+                        latest = Some(data);
+                    }
+                    Err(e) => {
+                        self.busy.set(false);
+                        if let Some(data) = latest {
+                            self.status.set(Some(Rc::new(data)));
+                        }
+                        self.dialog_error.set(Some(
+                            t!(
+                                "firewall.add_ports_failed",
+                                port = body["port"].as_str().unwrap_or(""),
+                                index = index + 1,
+                                reason = e
+                            )
+                            .into(),
+                        ));
+                        return;
+                    }
                 }
-                Ok(data) => {
-                    self.status.set(Some(Rc::new(data)));
-                    self.dialog_error
-                        .set(Some(t!("firewall.no_backend").into()));
-                }
-                Err(e) => self.dialog_error.set(Some(e.into())),
             }
+            self.busy.set(false);
+            let count = bodies.len();
+            if let Some(data) = latest {
+                self.status.set(Some(Rc::new(data)));
+            }
+            self.notice.set(Some(
+                if count == 1 {
+                    t!("firewall.added")
+                } else {
+                    t!("firewall.added_ports", count = count)
+                }
+                .into(),
+            ));
+            self.close();
         });
     }
 
@@ -815,6 +1061,47 @@ impl State {
             None,
             t!("firewall.reloaded").into(),
         );
+    }
+
+    /// 重载确认：明确展示 Docker 与未持久化 iptables 风险，以及当前受影响端口。
+    fn confirm_reload(self) {
+        if self.nftables() {
+            return;
+        }
+        let ports = self
+            .status
+            .with(|status| status.as_ref().map(|s| rule_ports(s)).unwrap_or_default());
+        let detail = format!(
+            "{}\n{}\n{}\n{}",
+            t!("firewall.reload_warning"),
+            t!("firewall.docker_iptables_hint"),
+            t!("firewall.reload_ports_label"),
+            ports
+        );
+        self.confirm_dialog(
+            t!("firewall.reload"),
+            detail,
+            t!("firewall.reload"),
+            move || self.reload_rules(),
+        );
+    }
+
+    /// 从服务端重新同步防火墙状态与关联资源（只读刷新，不改动系统规则）。
+    fn sync_rules(self) {
+        self.load();
+        self.notice.set(Some(t!("firewall.synced").into()));
+    }
+
+    /// 将当前规则导出为批量导入格式的文本文件。
+    fn export_rules(self) {
+        let Some(status) = self.status.get() else {
+            return;
+        };
+        let text = rules_export_text(&status);
+        match download_text("zaook-firewall-rules.txt", &text) {
+            Ok(()) => self.notice.set(Some(t!("firewall.exported").into())),
+            Err(e) => self.error.set(Some(e.into())),
+        }
     }
 
     /// 失败提示：表单弹窗开着进弹窗，否则进页面提示（确认框已关掉）。
@@ -1301,6 +1588,11 @@ fn page_view(state: State) -> View {
             t!("firewall.tab_security"),
             move || state.tab.get() == Tab::Security,
             move || state.tab.set(Tab::Security),
+        ))
+        .child(section_tab(
+            t!("firewall.tab_system"),
+            move || state.tab.get() == Tab::System,
+            move || state.tab.set(Tab::System),
         ));
     let body = view()
         .w_full()
@@ -1357,6 +1649,7 @@ fn page_view(state: State) -> View {
             Tab::Crowdsec => crowdsec_view(state),
             Tab::GeoIp => geoip::geoip_tab(|| !read_only()),
             Tab::Security => security_view(state),
+            Tab::System => system::system_view(state),
         }));
     view()
         .flex_1()
@@ -1478,14 +1771,7 @@ fn rules_view(state: State) -> View {
                             .child(button_secondary_state(
                                 t!("firewall.reload"),
                                 move || state.disabled() || !active(state),
-                                move || {
-                                    state.confirm_dialog(
-                                        t!("firewall.reload"),
-                                        t!("firewall.reload_warning"),
-                                        t!("firewall.reload"),
-                                        move || state.reload_rules(),
-                                    )
-                                },
+                                move || state.confirm_reload(),
                             ))
                             .child(button_secondary_state(
                                 move || {
@@ -1521,6 +1807,16 @@ fn rules_view(state: State) -> View {
                     },
                 ))
                 .child(button_secondary_state(
+                    t!("firewall.sync_rules"),
+                    move || state.loading.get() || state.busy.get(),
+                    move || state.sync_rules(),
+                ))
+                .child(button_secondary_state(
+                    t!("firewall.export_rules"),
+                    move || state.disabled(),
+                    move || state.export_rules(),
+                ))
+                .child(button_secondary_state(
                     t!("firewall.bulk_import"),
                     move || state.write_disabled(),
                     move || state.open(Dialog::Bulk(BulkEditor::new())),
@@ -1535,6 +1831,9 @@ fn rules_view(state: State) -> View {
             move || state.nftables(),
             || inline_alert(t!("firewall.nft_hint"), || Tone::Info),
         ))
+        .child(inline_alert(t!("firewall.docker_iptables_hint"), || {
+            Tone::Warning
+        }))
         .child(table_panel().child(dynamic(move || rules_table(state))))
 }
 
@@ -2653,7 +2952,7 @@ fn editor(state: State, ed: Editor) -> View {
                 .child(form_cell(field_group(
                     t!("firewall.port"),
                     input(t!("firewall.port_example"), ed.port),
-                    Some(t!("firewall.port_hint")),
+                    Some(t!("firewall.port_hint_multi")),
                 )))
                 .child(form_cell(field_group(
                     t!("firewall.source"),
@@ -2661,6 +2960,7 @@ fn editor(state: State, ed: Editor) -> View {
                     Some(t!("firewall.source_hint")),
                 ))),
         )
+        .child(dynamic(move || port_feedback(ed.port.get())))
         .child(field_group(
             t!("firewall.comment"),
             input(t!("firewall.comment_example"), ed.comment),
@@ -3039,6 +3339,9 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
                 .child(editor(state, ed))
                 .child(inline_alert(t!("infra5_firewall_rule_scope"), || {
                     Tone::Warning
+                }))
+                .child(inline_alert(t!("firewall.docker_iptables_hint"), || {
+                    Tone::Warning
                 }));
             (t!("firewall.add"), t!("firewall.save"), 600.0, true)
         }
@@ -3082,13 +3385,23 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
             let accepted = ed
                 .preview
                 .with(|p| p.as_ref().map(|r| r.accepted.len()).unwrap_or(0));
+            let ports = ed.preview.with(|p| {
+                p.as_ref()
+                    .map(|r| affected_ports(&r.accepted))
+                    .unwrap_or_default()
+            });
             body = body
                 .child(inline_alert(t!("firewall.bulk_confirm_warning"), || {
                     Tone::Warning
                 }))
-                .child(td_muted(t!(
-                    "firewall.bulk_confirm_count",
-                    count = accepted
+                .child(inline_alert(t!("firewall.docker_iptables_hint"), || {
+                    Tone::Warning
+                }))
+                .child(td_muted(format!(
+                    "{}\n{}\n{}",
+                    t!("firewall.bulk_confirm_count", count = accepted),
+                    t!("firewall.reload_ports_label"),
+                    ports
                 )));
             (
                 t!("firewall.bulk_confirm_title"),
@@ -3637,18 +3950,47 @@ mod tests {
         crate::with_page_owner(|| {
             let ed = Editor::new(false);
             for port in [
-                "", "0", "+1", "65536", "1:0", "2:1", "1:65536", "1:2:3", "22,80",
+                "",
+                "0",
+                "+1",
+                "65536",
+                "1:0",
+                "2:1",
+                "1:65536",
+                "1:2:3",
+                "22,65536",
+                "80,abc",
+                "90-99,110-120,0",
             ] {
                 ed.port.set(port.into());
-                assert!(ed.payload().is_err());
+                assert!(ed.payloads().is_err(), "port {port:?}");
             }
             for port in ["1", "65535", "80:80", " 8000:9000 "] {
                 ed.port.set(port.into());
-                assert!(ed.payload().is_ok());
+                assert_eq!(ed.payloads().unwrap().len(), 1);
             }
+            ed.port.set("80,88".into());
+            assert_eq!(
+                ed.payloads()
+                    .unwrap()
+                    .iter()
+                    .map(|body| body["port"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                vec!["80", "88"]
+            );
+            ed.port.set("90-99,110-120,8080".into());
+            assert_eq!(
+                ed.payloads()
+                    .unwrap()
+                    .iter()
+                    .map(|body| body["port"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                vec!["90:99", "110:120", "8080"]
+            );
+            ed.port.set("8000:9000".into());
             for source in ["host", "127.0.0.1/33", "::/129", "10.0.0.1/+1", "*/0"] {
                 ed.source.set(source.into());
-                assert!(ed.payload().is_err());
+                assert!(ed.payloads().is_err());
             }
             for source in [
                 "*",
@@ -3658,30 +4000,32 @@ mod tests {
                 " 2001:db8::/64 ",
             ] {
                 ed.source.set(source.into());
-                assert!(ed.payload().is_ok());
+                assert_eq!(ed.payloads().unwrap().len(), 1);
             }
             ed.action.set("deny".into());
             ed.protocol.set("udp".into());
             ed.comment.set(" 测试 ".into());
             assert_eq!(
-                ed.payload().unwrap(),
-                json!({"action":"deny","protocol":"udp","port":"8000:9000","source":"2001:db8::/64","comment":"测试"})
+                ed.payloads().unwrap(),
+                vec![
+                    json!({"action":"deny","protocol":"udp","port":"8000:9000","source":"2001:db8::/64","comment":"测试"})
+                ]
             );
             ed.comment.set("界".repeat(64));
-            assert!(ed.payload().is_ok());
+            assert!(ed.payloads().is_ok());
             let nft = Editor {
                 nftables: true,
                 ..ed
             };
-            assert!(nft.payload().is_err());
+            assert!(nft.payloads().is_err());
             nft.comment.set(format!("{}a", "界".repeat(40)));
-            assert!(nft.payload().is_ok());
+            assert!(nft.payloads().is_ok());
             nft.comment.set(format!("{}ab", "界".repeat(40)));
-            assert!(nft.payload().is_err());
+            assert!(nft.payloads().is_err());
             ed.comment.set("界".repeat(65));
-            assert!(ed.payload().is_err());
+            assert!(ed.payloads().is_err());
             ed.comment.set("test\n".into());
-            assert!(ed.payload().is_err());
+            assert!(ed.payloads().is_err());
 
             let ban = BanEditor::new(" 198.51.100.7 ".into());
             assert_eq!(ban.payload().unwrap()["ip"], "198.51.100.7");
@@ -4151,6 +4495,46 @@ mod tests {
             }
             assert!(!has("firewall.fwd_add"), "crowdsec tab is read-only");
         }
+    }
+
+    #[test]
+    fn port_list_export_and_affected_ports_are_consistent() {
+        crate::with_page_owner(|| {
+            assert_eq!(
+                parse_port_list("80,88").unwrap(),
+                vec!["80".to_string(), "88".to_string()]
+            );
+            assert_eq!(
+                parse_port_list("90-99,110-120，8080").unwrap(),
+                vec!["90:99", "110:120", "8080"]
+            );
+            assert!(parse_port_list(&format!("{},1", "80,".repeat(MAX_PORT_TOKENS))).is_err());
+            let status = Status {
+                backend: "ufw".into(),
+                available: true,
+                active: true,
+                rules: vec![Rule {
+                    id: "1".into(),
+                    action: "allow".into(),
+                    protocol: "tcp".into(),
+                    port: "80,443".into(),
+                    source: "Anywhere".into(),
+                    comment: "web".into(),
+                }],
+            };
+            assert_eq!(rule_ports(&status), "80, 443");
+            let exported = rules_export_text(&status);
+            assert!(exported.contains("allow tcp 80,443 Anywhere # web"));
+            let accepted = vec![BulkAccepted {
+                line: 1,
+                action: "allow".into(),
+                protocol: "tcp".into(),
+                port: "90-99,110-120".into(),
+                source: "0.0.0.0/0".into(),
+                comment: "range".into(),
+            }];
+            assert_eq!(affected_ports(&accepted), "90:99, 110:120");
+        });
     }
 
     #[test]

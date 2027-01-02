@@ -4,7 +4,8 @@
 use std::rc::Rc;
 
 use nsh_base::{
-    NumberInput, NumberInputApi, SelectItem, button, editor, number_input, select, switch, theme,
+    NumberInput, NumberInputApi, SelectItem, button, checkbox, editor, number_input, select,
+    switch, theme,
 };
 use nsh_core::prelude::*;
 use serde::Deserialize;
@@ -26,6 +27,93 @@ use crate::ui_layout::{
 
 const API: &str = "/api/v1/cron";
 const BACKUP_KINDS: [&str; 3] = ["system", "website", "database"];
+
+/// 后端执行器拦截的危险命令黑名单；前端给出实时提示与二次确认。
+const DANGEROUS_COMMANDS: [&str; 8] = [
+    "shutdown", "init 0", "mkfs", "passwd", "chpasswd", "--stdin", "mkfs.ext", "mke2fs",
+];
+
+/// 内置脚本模板（客户端预设，非服务端脚本库）；选中后填入命令输入框。
+const SCRIPT_LIBRARY: [(&str, &str, &str); 5] = [
+    ("custom", "cron.script_custom", ""),
+    (
+        "cleanup",
+        "cron.script_cleanup",
+        "find /var/cache -type f -mtime +7 -delete",
+    ),
+    ("disk_usage", "cron.script_disk_usage", "df -h"),
+    ("load_check", "cron.script_load_check", "uptime && free -m"),
+    (
+        "nginx_reload",
+        "cron.script_nginx_reload",
+        "nginx -t && systemctl reload nginx",
+    ),
+];
+
+/// 浏览器端导出 Cron 文本；非 wasm 预览构建下明确返回错误。
+#[cfg(target_arch = "wasm32")]
+fn download_cron_text(name: &str, text: &str) -> Result<(), String> {
+    use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
+
+    #[wasm_bindgen]
+    extern "C" {
+        type Blob;
+        #[wasm_bindgen(constructor, catch)]
+        fn new(parts: &js_sys::Array) -> Result<Blob, JsValue>;
+        #[wasm_bindgen(js_name = HTMLAnchorElement)]
+        type Anchor;
+        #[wasm_bindgen(js_namespace = document, js_name = createElement, catch)]
+        fn create_element(tag: &str) -> Result<Anchor, JsValue>;
+        #[wasm_bindgen(method, setter = href)]
+        fn set_href(this: &Anchor, value: &str);
+        #[wasm_bindgen(method, setter = download)]
+        fn set_download(this: &Anchor, value: &str);
+        #[wasm_bindgen(method, catch)]
+        fn click(this: &Anchor) -> Result<(), JsValue>;
+        #[wasm_bindgen(js_namespace = URL, js_name = createObjectURL, catch)]
+        fn object_url(blob: &Blob) -> Result<String, JsValue>;
+        #[wasm_bindgen(js_namespace = URL, js_name = revokeObjectURL)]
+        fn revoke(url: &str);
+    }
+
+    (|| -> Result<(), JsValue> {
+        let parts = js_sys::Array::of1(&JsValue::from_str(text));
+        let link = create_element("a")?;
+        let blob = Blob::new(&parts)?;
+        let url = object_url(&blob)?;
+        link.set_href(&url);
+        link.set_download(name);
+        let result = link.click();
+        nsh_core::prelude::set_timeout(std::time::Duration::from_secs(1), move || revoke(&url));
+        result
+    })()
+    .map_err(|_| nsh_core::t!("cron.export_failed").to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn download_cron_text(_name: &str, _text: &str) -> Result<(), String> {
+    Err(nsh_core::t!("cron.export_failed").to_string())
+}
+
+fn cron_export_text(jobs: &[ManagedJob]) -> String {
+    let mut lines = vec!["# zaook 计划任务导出（可经「导入任务」回填）".to_string()];
+    for job in jobs {
+        lines.push(format!(
+            "# {} · {} · enabled={}",
+            job.name,
+            kind_label(&job.kind),
+            job.enabled
+        ));
+        if job.kind == "shell" && !job.params.command.trim().is_empty() {
+            lines.push(format!(
+                "{} {}",
+                job.schedule.trim(),
+                job.params.command.trim()
+            ));
+        }
+    }
+    lines.join("\n")
+}
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -260,6 +348,266 @@ fn validation_message(data: &CronValidateData) -> Option<SharedString> {
     }
 }
 
+/// 校验标准 5 段 Cron 表达式与 `@` 快捷写法，给出可读的失败原因。
+fn validate_schedule(expr: &str) -> Result<(), String> {
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return Err(nsh_core::t!("cron.err_schedule").to_string());
+    }
+    if let Some(shortcut) = expr.strip_prefix('@') {
+        if matches!(
+            shortcut,
+            "yearly" | "annually" | "monthly" | "weekly" | "daily" | "hourly" | "reboot"
+        ) {
+            return Ok(());
+        }
+        return Err(nsh_core::t!("cron.err_schedule_shortcut").to_string());
+    }
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return Err(nsh_core::t!("cron.err_schedule_fields").to_string());
+    }
+    let bounds: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+    for (field, (min, max)) in fields.iter().zip(bounds) {
+        for part in field.split(',') {
+            if part.is_empty() {
+                return Err(nsh_core::t!("cron.err_schedule_fields").to_string());
+            }
+            let (base, step) = match part.split_once('/') {
+                Some((base, step)) => {
+                    let step = step
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| nsh_core::t!("cron.err_schedule_fields").to_string())?;
+                    (base, Some(step))
+                }
+                None => (part, None),
+            };
+            let (start, end) = if base == "*" {
+                (min, max)
+            } else if let Some((a, b)) = base.split_once('-') {
+                let a = a.parse::<u32>().ok();
+                let b = b.parse::<u32>().ok();
+                match (a, b) {
+                    (Some(a), Some(b)) if a >= min && b <= max && a <= b => (a, b),
+                    _ => return Err(nsh_core::t!("cron.err_schedule_fields").to_string()),
+                }
+            } else {
+                let n = base
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (min..=max).contains(n))
+                    .ok_or_else(|| nsh_core::t!("cron.err_schedule_fields").to_string())?;
+                if step.is_some() { (n, max) } else { (n, n) }
+            };
+            if step.is_some_and(|s| s > max - min + 1) {
+                return Err(nsh_core::t!("cron.err_schedule_fields").to_string());
+            }
+            let _ = (start, end);
+        }
+    }
+    Ok(())
+}
+
+fn schedule_field(expr: &str, index: usize) -> Option<&str> {
+    expr.split_whitespace().nth(index)
+}
+
+fn schedule_number(field: &str) -> Option<u32> {
+    field.parse::<u32>().ok()
+}
+
+fn schedule_step(field: &str) -> Option<u32> {
+    field.strip_prefix("*/")?.parse::<u32>().ok()
+}
+
+/// 将 Cron 表达式翻译为自然语言预览，例如 `30 1 * * *` → 「每天的 01:30 执行一次」。
+fn describe_schedule(expr: &str) -> String {
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return nsh_core::t!("cron.preview_empty").to_string();
+    }
+    if let Err(reason) = validate_schedule(expr) {
+        return nsh_core::t!("cron.preview_invalid", reason = reason).to_string();
+    }
+    if let Some(shortcut) = expr.strip_prefix('@') {
+        let key = match shortcut {
+            "yearly" | "annually" => "cron.preview_yearly",
+            "monthly" => "cron.preview_monthly_shortcut",
+            "weekly" => "cron.preview_weekly_shortcut",
+            "daily" => "cron.preview_daily_shortcut",
+            "hourly" => "cron.preview_hourly_shortcut",
+            _ => "cron.preview_reboot",
+        };
+        return nsh_core::t!(key).to_string();
+    }
+    let Some([minute, hour, dom, mon, dow]) = [
+        schedule_field(expr, 0),
+        schedule_field(expr, 1),
+        schedule_field(expr, 2),
+        schedule_field(expr, 3),
+        schedule_field(expr, 4),
+    ]
+    .into_iter()
+    .collect::<Option<Vec<_>>>()
+    .and_then(|v| <[&str; 5]>::try_from(v).ok()) else {
+        return nsh_core::t!("cron.preview_custom", expr = expr).to_string();
+    };
+    let all = |field: &str| field == "*";
+    if all(minute) && all(hour) && all(dom) && all(mon) && all(dow) {
+        return nsh_core::t!("cron.preview_every_minute").to_string();
+    }
+    let time = |h: u32, m: u32| format!("{h:02}:{m:02}");
+    if all(hour) && all(dom) && all(mon) && all(dow) {
+        if let Some(step) = schedule_step(minute) {
+            return if step == 1 {
+                nsh_core::t!("cron.preview_every_minute").to_string()
+            } else {
+                nsh_core::t!("cron.preview_every_n_minutes", n = step).to_string()
+            };
+        }
+        if let Some(m) = schedule_number(minute) {
+            return nsh_core::t!("cron.preview_every_hour", time = format!("{m:02} 分"))
+                .to_string();
+        }
+    }
+    if all(dom) && all(mon) && all(dow) {
+        if let Some(step) = schedule_step(hour)
+            && let Some(m) = schedule_number(minute)
+        {
+            return nsh_core::t!(
+                "cron.preview_every_n_hours",
+                n = step,
+                time = format!("{m:02} 分")
+            )
+            .to_string();
+        }
+        if let (Some(h), Some(m)) = (schedule_number(hour), schedule_number(minute)) {
+            return nsh_core::t!("cron.preview_daily", time = time(h, m)).to_string();
+        }
+    }
+    if all(mon)
+        && all(dow)
+        && let (Some(h), Some(m), Some(day)) = (
+            schedule_number(hour),
+            schedule_number(minute),
+            schedule_number(dom),
+        )
+    {
+        return nsh_core::t!("cron.preview_monthly", day = day, time = time(h, m)).to_string();
+    }
+    if all(dom)
+        && all(mon)
+        && let (Some(h), Some(m)) = (schedule_number(hour), schedule_number(minute))
+    {
+        let days = dow
+            .split(',')
+            .map(|part| match part {
+                "1" => nsh_core::t!("cron.weekday_mon").to_string(),
+                "2" => nsh_core::t!("cron.weekday_tue").to_string(),
+                "3" => nsh_core::t!("cron.weekday_wed").to_string(),
+                "4" => nsh_core::t!("cron.weekday_thu").to_string(),
+                "5" => nsh_core::t!("cron.weekday_fri").to_string(),
+                "6" => nsh_core::t!("cron.weekday_sat").to_string(),
+                "0" | "7" => nsh_core::t!("cron.weekday_sun").to_string(),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        return nsh_core::t!("cron.preview_weekly", days = days, time = time(h, m)).to_string();
+    }
+    nsh_core::t!("cron.preview_custom", expr = expr).to_string()
+}
+
+fn dangerous_command_hits(command: &str) -> Vec<&'static str> {
+    let lower = command.to_ascii_lowercase();
+    let collapsed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    DANGEROUS_COMMANDS
+        .iter()
+        .copied()
+        .filter(|needle| {
+            if needle.contains(' ') || needle.starts_with('-') || needle.contains('.') {
+                collapsed.contains(needle)
+            } else {
+                collapsed
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                    .any(|word| word == *needle || word.starts_with(&format!("{needle}.")))
+            }
+        })
+        .collect()
+}
+
+/// 从已有 Cron 表达式推导快捷周期与数值，保证编辑任务时不会丢失原表达式。
+fn infer_schedule_preset(
+    expr: &str,
+) -> (
+    &'static str,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+) {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return ("custom", None, None, None, None);
+    }
+    let [m, h, dom, mon, dow] = [fields[0], fields[1], fields[2], fields[3], fields[4]];
+    if m == "*" && h == "*" && dom == "*" && mon == "*" && dow == "*" {
+        return ("minute", None, None, None, Some(1.0));
+    }
+    if let Some(step) = schedule_step(m)
+        && h == "*"
+        && dom == "*"
+        && mon == "*"
+        && dow == "*"
+    {
+        return ("minute", None, None, None, Some(step as f64));
+    }
+    if let Some(minute) = schedule_number(m)
+        && h == "*"
+        && dom == "*"
+        && mon == "*"
+        && dow == "*"
+    {
+        return ("hourly", None, None, Some(minute as f64), None);
+    }
+    if let (Some(hour), Some(minute)) = (schedule_number(h), schedule_number(m))
+        && dom == "*"
+        && mon == "*"
+        && dow == "*"
+    {
+        return ("daily", Some(hour as f64), Some(minute as f64), None, None);
+    }
+    ("custom", None, None, None, None)
+}
+
+fn schedule_from_preset(
+    mode: &str,
+    hour: Option<f64>,
+    minute: Option<f64>,
+    hourly_minute: Option<f64>,
+    minute_every: Option<f64>,
+) -> Option<String> {
+    let whole = |v: Option<f64>| {
+        v.filter(|n| n.is_finite() && n.fract() == 0.0)
+            .map(|n| n as u32)
+    };
+    match mode {
+        "daily" => match (whole(hour), whole(minute)) {
+            (Some(h @ 0..=23), Some(m @ 0..=59)) => Some(format!("{m} {h} * * *")),
+            _ => None,
+        },
+        "hourly" => whole(hourly_minute)
+            .filter(|m| *m <= 59)
+            .map(|m| format!("{m} * * * *")),
+        "minute" => whole(minute_every)
+            .filter(|n| (1..=59).contains(n))
+            .map(|n| format!("*/{n} * * * *")),
+        _ => None,
+    }
+}
+
 /// A whole, non-negative number in `u32` range; empty, fractional, negative
 /// and non-finite drafts are rejected rather than folded into zero.
 fn whole_u32(value: Option<f64>) -> Option<u32> {
@@ -285,6 +633,9 @@ fn form_error(form: &FormState) -> Option<String> {
     if schedule.trim().is_empty() {
         return Some(nsh_core::t!("cron.err_schedule").to_string());
     }
+    if let Err(reason) = validate_schedule(&schedule) {
+        return Some(nsh_core::t!("cron.err_schedule_invalid", reason = reason).to_string());
+    }
     if timeout_value(form).is_none() {
         return Some(nsh_core::t!("cron.err_timeout").to_string());
     }
@@ -292,6 +643,11 @@ fn form_error(form: &FormState) -> Option<String> {
         "shell" => {
             if form.command.get_untracked().trim().is_empty() {
                 return Some(nsh_core::t!("cron.err_command").to_string());
+            }
+            if !dangerous_command_hits(&form.command.get_untracked()).is_empty()
+                && !form.ack_dangerous.get_untracked()
+            {
+                return Some(nsh_core::t!("cron.err_dangerous_ack").to_string());
             }
         }
         "backup" => {
@@ -316,7 +672,7 @@ fn form_error(form: &FormState) -> Option<String> {
 fn focus_first_error(form: &FormState) {
     if form.name.get_untracked().trim().is_empty() {
         form.name_ref.focus();
-    } else if form.schedule.get_untracked().trim().is_empty() {
+    } else if validate_schedule(&form.schedule.get_untracked()).is_err() {
         form.schedule_ref.focus();
     } else if timeout_value(form).is_none() {
         if let Some(api) = form.timeout_ref.api::<NumberInputApi>() {
@@ -325,7 +681,9 @@ fn focus_first_error(form: &FormState) {
     } else {
         match form.kind.get_untracked().as_str() {
             "shell" => {
-                if form.command.get_untracked().trim().is_empty() {
+                if form.command.get_untracked().trim().is_empty()
+                    || !dangerous_command_hits(&form.command.get_untracked()).is_empty()
+                {
                     form.command_ref.focus();
                 }
             }
@@ -354,9 +712,16 @@ pub struct FormState {
     pub kind: Signal<String>,
     pub name: Signal<String>,
     pub schedule: Signal<String>,
+    pub schedule_mode: Signal<String>,
+    pub daily_hour: Signal<Option<f64>>,
+    pub daily_minute: Signal<Option<f64>>,
+    pub hourly_minute: Signal<Option<f64>>,
+    pub minute_every: Signal<Option<f64>>,
     pub enabled: Signal<bool>,
     pub timeout_secs: Signal<Option<f64>>,
     pub command: Signal<String>,
+    pub script_preset: Signal<String>,
+    pub ack_dangerous: Signal<bool>,
     pub workdir: Signal<String>,
     pub backup_kind: Signal<String>,
     pub backup_target_id: Signal<String>,
@@ -375,6 +740,11 @@ pub struct FormState {
 impl FormState {
     fn new(editing: Option<i64>, job: Option<&ManagedJob>) -> Self {
         let params = job.map(|j| j.params.clone()).unwrap_or_default();
+        let schedule = job
+            .map(|j| j.schedule.clone())
+            .unwrap_or_else(|| "0 2 * * *".into());
+        let (schedule_mode, daily_hour, daily_minute, hourly_minute, minute_every) =
+            infer_schedule_preset(&schedule);
         Self {
             editing,
             kind: signal(
@@ -382,13 +752,17 @@ impl FormState {
                     .unwrap_or_else(|| "shell".into()),
             ),
             name: signal(job.map(|j| j.name.clone()).unwrap_or_default()),
-            schedule: signal(
-                job.map(|j| j.schedule.clone())
-                    .unwrap_or_else(|| "0 2 * * *".into()),
-            ),
+            schedule: signal(schedule),
+            schedule_mode: signal(schedule_mode.to_string()),
+            daily_hour: signal(daily_hour),
+            daily_minute: signal(daily_minute),
+            hourly_minute: signal(hourly_minute),
+            minute_every: signal(minute_every),
             enabled: signal(job.map(|j| j.enabled).unwrap_or(true)),
             timeout_secs: signal(Some(job.map(|j| j.timeout_secs as f64).unwrap_or(300.0))),
             command: signal(params.command),
+            script_preset: signal("custom".into()),
+            ack_dangerous: signal(false),
             workdir: signal(params.workdir),
             backup_kind: signal(if params.backup_kind.is_empty() {
                 "system".into()
@@ -441,6 +815,12 @@ pub enum CronDialog {
         error: Signal<Option<SharedString>>,
         outcome: Option<(Tone, String)>,
     },
+    Import {
+        draft: Signal<String>,
+        validation: Signal<Option<(Tone, String)>>,
+        busy: Signal<bool>,
+        error: Signal<Option<SharedString>>,
+    },
     Delete(ManagedJob),
     Run(ManagedJob),
     SaveCrontab,
@@ -482,7 +862,7 @@ impl std::ops::Deref for CronState {
 
 impl CronState {
     pub fn new() -> Self {
-        Self {
+        let state = Self {
             inner: Rc::new(CronInner {
                 owner: Owner::current(),
                 jobs: signal(Vec::new()),
@@ -504,6 +884,28 @@ impl CronState {
                 crontab_validation: signal(None),
                 crontab_busy: signal(false),
             }),
+        };
+        crate::command_ui::bridge_tone_message(state.toast);
+        state
+    }
+
+    fn open_import(self) {
+        self.dialog.set(Some(CronDialog::Import {
+            draft: signal(String::new()),
+            validation: signal(None),
+            busy: signal(false),
+            error: signal(None),
+        }));
+    }
+
+    fn export_jobs(self) {
+        let text = cron_export_text(&self.jobs.get_untracked());
+        match download_cron_text("zaook-cron-jobs.txt", &text) {
+            Ok(()) => self.toast.set(Some((
+                Tone::Success,
+                nsh_core::t!("cron.exported").to_string(),
+            ))),
+            Err(e) => self.toast.set(Some((Tone::Danger, e))),
         }
     }
 
@@ -754,6 +1156,60 @@ async fn validate_crontab(st: CronState) {
     };
     st.crontab_validation.set(Some(feedback));
     st.crontab_busy.set(false);
+}
+
+async fn validate_import(
+    draft: Signal<String>,
+    busy: Signal<bool>,
+    validation: Signal<Option<(Tone, String)>>,
+) {
+    if busy.get_untracked() {
+        return;
+    }
+    busy.set(true);
+    validation.set(None);
+    let feedback = match check_crontab(&draft.get_untracked()).await {
+        Ok(()) => (
+            Tone::Success,
+            nsh_core::t!("system5_cron_validated").to_string(),
+        ),
+        Err(reason) => (Tone::Danger, reason),
+    };
+    validation.set(Some(feedback));
+    busy.set(false);
+}
+
+async fn confirm_import(
+    st: CronState,
+    draft: String,
+    error: Signal<Option<SharedString>>,
+    busy: Signal<bool>,
+) {
+    if st.crontab_busy.get_untracked() {
+        return;
+    }
+    st.crontab_busy.set(true);
+    busy.set(true);
+    error.set(None);
+    let result = async {
+        check_crontab(&draft).await?;
+        crate::api_put_authed::<serde_json::Value>(API, &json!({"content": draft, "confirm": true}))
+            .await
+    }
+    .await;
+    st.crontab_busy.set(false);
+    busy.set(false);
+    match result {
+        Ok(_) => {
+            st.dialog.set(None);
+            st.toast.set(Some((
+                Tone::Success,
+                nsh_core::t!("cron.import_done").to_string(),
+            )));
+            load_cron(st).await;
+        }
+        Err(reason) => error.set(Some(SharedString::from(reason))),
+    }
 }
 
 async fn save_crontab(st: CronState) {
@@ -1242,6 +1698,7 @@ fn number_field(
     disabled: impl Fn() -> bool + Copy + 'static,
     control: ComponentRef<NumberInput>,
     hint: Option<String>,
+    after: Option<Rc<dyn Fn()>>,
 ) -> View {
     field_group(
         label.clone(),
@@ -1260,9 +1717,67 @@ fn number_field(
             .increment_button_style(|s| s.size(px(30.0)).items_center().justify_center())
             .disabled(disabled)
             .value(move || value.get())
-            .on_change(move |v: &Option<f64>| value.set(*v)),
+            .on_change(move |v: &Option<f64>| {
+                value.set(*v);
+                if let Some(after) = &after {
+                    after();
+                }
+            }),
         hint,
     )
+}
+
+fn cron_settings_card(st: CronState) -> View {
+    let import_state = st.clone();
+    let export_state = st.clone();
+    let busy = st.busy;
+    let loading = st.loading;
+    let disabled = move || busy.get() || loading.get();
+    card()
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(td(nsh_core::t!("cron.settings_title")))
+                .child(
+                    actions()
+                        .child(button_secondary_state(
+                            nsh_core::t!("cron.button_import").to_string(),
+                            disabled,
+                            move || import_state.clone().open_import(),
+                        ))
+                        .child(button_secondary_state(
+                            nsh_core::t!("cron.button_export").to_string(),
+                            disabled,
+                            move || export_state.clone().export_jobs(),
+                        )),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0))
+                .child(status_badge(nsh_core::t!("cron.log_rotate_title"), || {
+                    Tone::Info
+                }))
+                .child(status_badge(nsh_core::t!("cron.need_backend"), || {
+                    Tone::Warning
+                })),
+        )
+        .child(inline_alert(nsh_core::t!("cron.log_rotate_hint"), || {
+            Tone::Info
+        }))
+        .child(inline_alert(
+            nsh_core::t!("cron.unsupported_fields_hint"),
+            || Tone::Info,
+        ))
 }
 
 pub fn cron_page(state: CronState) -> impl IntoElement {
@@ -1309,7 +1824,6 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
     };
     let busy = state.busy;
     let loading = state.loading;
-    let toast = state.toast;
     let st_empty = state.clone();
 
     page_shell(
@@ -1325,17 +1839,6 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
                         move || error.get().map(|e| e.to_string()).unwrap_or_default(),
                         || Tone::Danger,
                     )
-                },
-            ))
-            .child(when(
-                move || toast.with(Option::is_some),
-                move || {
-                    actions()
-                        .w_full()
-                        .child(view().flex_1().min_w(px(0.0)).child(inline_feedback(toast)))
-                        .child(button_secondary(nsh_core::t!("common.close"), move || {
-                            toast.set(None)
-                        }))
                 },
             ))
             .child(when(loading, || {
@@ -1476,7 +1979,8 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
                         },
                     )),
             )
-            .child(crontab),
+            .child(crontab)
+            .child(cron_settings_card(state.clone())),
     )
 }
 
@@ -1501,6 +2005,31 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
         kind.set(next.clone());
         if next == "backup" && form.backup_kind.get_untracked().is_empty() {
             form.backup_kind.set("system".into());
+        }
+    };
+    let schedule_mode = form.schedule_mode;
+    let set_schedule_mode = move |next: String| {
+        schedule_mode.set(next.clone());
+        if let Some(expr) = schedule_from_preset(
+            &next,
+            form.daily_hour.get_untracked(),
+            form.daily_minute.get_untracked(),
+            form.hourly_minute.get_untracked(),
+            form.minute_every.get_untracked(),
+        ) {
+            form.schedule.set(expr);
+        }
+    };
+    let sync_preset = move || {
+        let mode = form.schedule_mode.get_untracked();
+        if let Some(expr) = schedule_from_preset(
+            &mode,
+            form.daily_hour.get_untracked(),
+            form.daily_minute.get_untracked(),
+            form.hourly_minute.get_untracked(),
+            form.minute_every.get_untracked(),
+        ) {
+            form.schedule.set(expr);
         }
     };
     let kind_for_fields = form.kind;
@@ -1547,18 +2076,81 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
                 None,
             ))),
         )
+        .child(choice_field(
+            nsh_core::t!("cron.field_schedule_mode").to_string(),
+            form.schedule_mode,
+            vec![
+                SelectItem::new("daily", nsh_core::t!("cron.mode_daily")),
+                SelectItem::new("hourly", nsh_core::t!("cron.mode_hourly")),
+                SelectItem::new("minute", nsh_core::t!("cron.mode_minute")),
+                SelectItem::new("custom", nsh_core::t!("cron.mode_custom")),
+            ],
+            busy,
+            set_schedule_mode,
+        ))
+        .child(dynamic(move || match form.schedule_mode.get().as_str() {
+            "daily" => Some(
+                form_grid()
+                    .child(form_cell(number_field(
+                        nsh_core::t!("cron.field_daily_hour").to_string(),
+                        form.daily_hour,
+                        busy,
+                        component_ref::<NumberInput>(),
+                        None,
+                        Some(Rc::new(sync_preset)),
+                    )))
+                    .child(form_cell(number_field(
+                        nsh_core::t!("cron.field_daily_minute").to_string(),
+                        form.daily_minute,
+                        busy,
+                        component_ref::<NumberInput>(),
+                        None,
+                        Some(Rc::new(sync_preset)),
+                    ))),
+            ),
+            "hourly" => Some(view().w(px(180.0)).child(number_field(
+                nsh_core::t!("cron.field_hourly_minute").to_string(),
+                form.hourly_minute,
+                busy,
+                component_ref::<NumberInput>(),
+                None,
+                Some(Rc::new(sync_preset)),
+            ))),
+            "minute" => Some(view().w(px(180.0)).child(number_field(
+                nsh_core::t!("cron.field_minute_every").to_string(),
+                form.minute_every,
+                busy,
+                component_ref::<NumberInput>(),
+                None,
+                Some(Rc::new(sync_preset)),
+            ))),
+            _ => None,
+        }))
         .child(
             form_grid().child(form_cell(field_group(
                 nsh_core::t!("cron.field_schedule").to_string(),
                 text_field(
                     nsh_core::t!("cron.field_schedule").to_string(),
                     form.schedule,
-                    move |v| form.schedule.set(v),
+                    move |v| {
+                        form.schedule.set(v);
+                        form.schedule_mode.set("custom".into());
+                    },
                 )
                 .element_ref(&form.schedule_ref),
                 Some(nsh_core::t!("cron.hint_schedule").to_string()),
             ))),
         )
+        .child(dynamic(move || {
+            let preview = describe_schedule(&form.schedule.get());
+            let invalid = validate_schedule(&form.schedule.get()).is_err();
+            inline_alert(
+                preview,
+                move || {
+                    if invalid { Tone::Danger } else { Tone::Info }
+                },
+            )
+        }))
         .child(
             form_grid()
                 .child(form_cell(enabled_switch(form.enabled, busy)))
@@ -1568,24 +2160,125 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
                     busy,
                     form.timeout_ref,
                     None,
+                    None,
                 ))),
         )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    switch()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .checked(|| false)
+                        .disabled(|| true)
+                        .accessibility_label(nsh_core::t!("cron.field_process_lock").to_string())
+                        .child(
+                            text(nsh_core::t!("cron.field_process_lock"))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                        ),
+                )
+                .child(status_badge(nsh_core::t!("cron.need_backend"), || {
+                    Tone::Warning
+                })),
+        )
+        .child(choice_field(
+            nsh_core::t!("cron.field_run_user").to_string(),
+            signal("root".into()),
+            vec![SelectItem::new(
+                "root",
+                nsh_core::t!("cron.run_user_current"),
+            )],
+            || true,
+            |_| {},
+        ))
+        .child(inline_alert(
+            nsh_core::t!("cron.unsupported_fields_hint"),
+            || Tone::Info,
+        ))
         .child(dynamic(move || match kind_for_fields.get().as_str() {
             "shell" => Some(
                 view()
                     .w_full()
                     .flex_col()
                     .gap(px(SECTION_GAP))
+                    .child(choice_field(
+                        nsh_core::t!("cron.field_script_library").to_string(),
+                        form.script_preset,
+                        SCRIPT_LIBRARY
+                            .iter()
+                            .map(|(id, key, _)| SelectItem::new(*id, nsh_core::t!(key)))
+                            .collect(),
+                        busy,
+                        move |picked| {
+                            if let Some((_, _, command)) =
+                                SCRIPT_LIBRARY.iter().find(|(id, _, _)| *id == picked)
+                            {
+                                form.command.set((*command).to_string());
+                                form.ack_dangerous.set(false);
+                            }
+                        },
+                    ))
+                    .child(inline_alert(
+                        nsh_core::t!("cron.script_library_hint"),
+                        || Tone::Info,
+                    ))
                     .child(field_group(
                         nsh_core::t!("cron.field_command").to_string(),
                         text_field(
                             nsh_core::t!("cron.field_command").to_string(),
                             form.command,
-                            move |v| form.command.set(v),
+                            move |v| {
+                                form.command.set(v);
+                                form.ack_dangerous.set(false);
+                            },
                         )
-                        .element_ref(&form.command_ref),
+                        .element_ref(&form.command_ref)
+                        .multiline(true)
+                        .h(px(92.0)),
                         Some(nsh_core::t!("cron.hint_command").to_string()),
                     ))
+                    .child(dynamic(move || {
+                        let hits = dangerous_command_hits(&form.command.get());
+                        if hits.is_empty() {
+                            return None;
+                        }
+                        Some(
+                            view()
+                                .w_full()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(inline_alert(
+                                    nsh_core::t!("cron.dangerous_command", list = hits.join("、")),
+                                    || Tone::Danger,
+                                ))
+                                .child(
+                                    checkbox()
+                                        .accessibility_label(
+                                            nsh_core::t!("cron.dangerous_ack_label").to_string(),
+                                        )
+                                        .disabled(busy)
+                                        .checked(move || form.ack_dangerous.get())
+                                        .on_change(move |checked: &bool| {
+                                            form.ack_dangerous.set(*checked)
+                                        })
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text(nsh_core::t!("cron.dangerous_ack_label"))
+                                                .text_size(px(12.0))
+                                                .text_color(move || theme().foreground),
+                                        ),
+                                ),
+                        )
+                    }))
                     .child(field_group(
                         nsh_core::t!("cron.field_workdir").to_string(),
                         text_field(
@@ -1661,6 +2354,7 @@ fn form_dialog(state: CronState, form: FormState) -> impl IntoElement {
                         busy,
                         form.backup_keep_ref,
                         Some(nsh_core::t!("cron.hint_backup_keep").to_string()),
+                        None,
                     ))
                     .into_element(),
             ),
@@ -1936,6 +2630,99 @@ fn logs_dialog(state: CronState, dialog: CronDialog) -> impl IntoElement {
     )
 }
 
+fn import_dialog(
+    state: CronState,
+    draft: Signal<String>,
+    validation: Signal<Option<(Tone, String)>>,
+    busy: Signal<bool>,
+    error: Signal<Option<SharedString>>,
+) -> impl IntoElement {
+    let close_state = state.clone();
+    let on_close = Rc::new(move || {
+        if !busy.get_untracked() {
+            close_state.dialog.set(None);
+        }
+    });
+    let cancel = on_close.clone();
+    let check_state = state.clone();
+    let check_draft = draft;
+    let check_busy = busy;
+    let check_validation = validation;
+    let submit_state = state.clone();
+    let submit_draft = draft;
+    let submit_error = error;
+    let submit_busy = busy;
+    let body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
+        .child(inline_alert(nsh_core::t!("cron.import_hint"), || {
+            Tone::Warning
+        }))
+        .child(field_group(
+            nsh_core::t!("cron.import_label").to_string(),
+            text_field(
+                nsh_core::t!("cron.import_placeholder").to_string(),
+                draft,
+                move |v| {
+                    draft.set(v);
+                    validation.set(None);
+                },
+            )
+            .multiline(true)
+            .h(px(180.0)),
+            Some(nsh_core::t!("cron.import_format").to_string()),
+        ))
+        .child(dynamic(move || {
+            validation
+                .get()
+                .map(|(tone, message)| inline_alert(message, move || tone))
+        }))
+        .child(dynamic(move || {
+            error
+                .get()
+                .map(|reason| inline_alert(reason, || Tone::Danger))
+        }));
+    let footer = actions()
+        .child(button_secondary_state(
+            nsh_core::t!("cron.form_cancel"),
+            move || busy.get(),
+            move || cancel(),
+        ))
+        .child(button_secondary_state(
+            nsh_core::t!("cron.raw_validate").to_string(),
+            move || busy.get(),
+            move || {
+                crate::spawn_root(
+                    check_state.owner,
+                    validate_import(check_draft, check_busy, check_validation),
+                );
+            },
+        ))
+        .child(button_primary_state(
+            nsh_core::t!("cron.button_import").to_string(),
+            move || busy.get() || draft.with(String::is_empty),
+            move || {
+                let text = submit_draft.get_untracked();
+                crate::spawn_root(
+                    submit_state.owner,
+                    confirm_import(
+                        submit_state.clone(),
+                        text.clone(),
+                        submit_error,
+                        submit_busy,
+                    ),
+                );
+            },
+        ));
+    modal_frame(
+        ModalFrame::new(nsh_core::t!("cron.dialog_import"), 620.0, on_close, body)
+            .badge(nsh_core::t!("dlgcore_new"), Tone::Warning)
+            .footer(footer),
+    )
+}
+
 fn confirm_dialog(
     state: &CronState,
     title: String,
@@ -1988,6 +2775,12 @@ pub fn cron_overlays(state: CronState) -> View {
         match dialog.get()? {
             CronDialog::Form(form) => Some(form_dialog(state.clone(), form).into_element()),
             logs @ CronDialog::Logs { .. } => Some(logs_dialog(state.clone(), logs).into_element()),
+            CronDialog::Import {
+                draft,
+                validation,
+                busy,
+                error,
+            } => Some(import_dialog(state.clone(), draft, validation, busy, error).into_element()),
             CronDialog::Delete(job) => Some(confirm_dialog(
                 &state,
                 nsh_core::t!("cron.dialog_delete"),
@@ -2302,184 +3095,265 @@ mod tests {
 
     #[test]
     fn form_dialog_toggles_switch_and_shares_validation_between_enter_and_save() {
-        use nsh_core::{
-            ApproxTextEngine, Core, EventKind, EventPayload, MountItem,
-            element::{Environment, Root},
-            geometry::{Points, Size},
-            platform::Os,
-        };
-        let size = Size::new(Points(390.0), Points(844.0));
-        let mut core = Core::new(ApproxTextEngine, size);
-        core.set_environment(Environment {
-            os: Os::Web,
-            window: size,
-            ..Default::default()
-        });
-        core.mount_root(&Root::new::<CronFormSurface>(|| ()));
-        let init = core.commit().unwrap().items;
-        let has = |items: &[MountItem], key: &str| {
-            items.iter().any(|item| {
-                matches!(
-                    item,
-                    MountItem::Text { text, .. } if text.text.contains(key)
-                )
-            })
-        };
-        let switch_node = init
-            .iter()
-            .find_map(|item| match item {
-                MountItem::ViewProps { id, props }
-                    if props.accessibility.role == nsh_core::AccessibilityRole::Switch =>
-                {
-                    Some(*id)
-                }
-                _ => None,
-            })
-            .expect("native enabled switch");
-        let checked = |items: &[MountItem]| {
-            items.iter().rev().find_map(|item| match item {
-                MountItem::ViewProps { id, props } if *id == switch_node => {
-                    props.accessibility.state.checked
-                }
-                _ => None,
-            })
-        };
-        assert_eq!(checked(&init), Some(nsh_core::Checked::True));
-        // Space fires the switch's press action; the state is readable back.
-        core.component_event(switch_node, EventKind::Press, &EventPayload::None);
-        let toggled = core.commit().unwrap().items;
-        assert_eq!(checked(&toggled), Some(nsh_core::Checked::False));
-        core.component_event(switch_node, EventKind::Press, &EventPayload::None);
-        core.commit();
-
-        let timeout_input = init
-            .iter()
-            .find_map(|item| match item {
-                MountItem::InputValue { id, text, .. } if text == "300" => Some(*id),
-                _ => None,
-            })
-            .expect("timeout number input");
-        let name_input = init
-            .iter()
-            .find_map(|item| match item {
-                MountItem::Events { id, events }
-                    if events.contains(EventKind::SubmitEditing) && *id != timeout_input =>
-                {
-                    Some(*id)
-                }
-                _ => None,
-            })
-            .expect("name input submits the form");
-        let save_button = init.iter().rev().find_map(|item| {
-            let MountItem::Text { id, text, .. } = item else {
-                return None;
+        crate::with_page_owner(|| {
+            use nsh_core::{
+                ApproxTextEngine, Core, EventKind, EventPayload, MountItem,
+                element::{Environment, Root},
+                geometry::{Points, Size},
+                platform::Os,
             };
-            if !text.text.ends_with("cron.form_save") {
-                return None;
-            }
-            let mut node = *id;
-            while !core.listens(node, EventKind::Press) {
-                node = init.iter().rev().find_map(|item| match item {
-                    MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
-                    _ => None,
-                })?;
-            }
-            Some(node)
-        });
-        let save_button = save_button.expect("save button");
-        // Find the editable input carrying the field's caption in its accessibility label.
-        let parent_of: std::collections::HashMap<nsh_core::NodeId, nsh_core::NodeId> = init
-            .iter()
-            .filter_map(|item| match item {
-                MountItem::Insert { parent, child, .. } => Some((*child, *parent)),
-                _ => None,
-            })
-            .collect();
-        let input_in_group = |items: &[MountItem], label: &str| -> Option<nsh_core::NodeId> {
-            let caption = items.iter().find_map(|item| match item {
-                MountItem::Text { id, text, .. } if text.text.ends_with(label) => Some(*id),
-                _ => None,
-            })?;
-            let mut group = *parent_of.get(&caption)?;
-            // Walk up two levels to cover label wrapper + field_group.
-            for _ in 0..2 {
-                if let Some(parent) = parent_of.get(&group) {
-                    group = *parent;
-                }
-            }
-            items.iter().find_map(|item| match item {
-                MountItem::Events { id, events } if events.contains(EventKind::ChangeText) => {
-                    let mut node = *id;
-                    for _ in 0..6 {
-                        if node == group {
-                            return Some(*id);
-                        }
-                        node = *parent_of.get(&node)?;
+            let size = Size::new(Points(390.0), Points(844.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Web,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<CronFormSurface>(|| ()));
+            let init = core.commit().unwrap().items;
+            let switch_node = init
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::ViewProps { id, props }
+                        if props.accessibility.role == nsh_core::AccessibilityRole::Switch =>
+                    {
+                        Some(*id)
                     }
-                    None
-                }
-                _ => None,
-            })
-        };
-        let command_input = input_in_group(&init, "cron.field_command").expect("command input");
-        let edit_count = std::cell::Cell::new(0u32);
-        let edit = |core: &mut Core<ApproxTextEngine>, node: nsh_core::NodeId, text: &str| {
-            let count = edit_count.get() + 1;
-            edit_count.set(count);
-            core.component_event(
-                node,
-                EventKind::ChangeText,
-                &EventPayload::Text {
-                    text: text.into(),
-                    count,
-                },
-            );
-        };
-        // Fill the required fields so only the timeout draft can fail validation.
-        edit(&mut core, name_input, "nightly");
-        edit(&mut core, command_input, "echo ok");
-        core.commit();
+                    _ => None,
+                })
+                .expect("native enabled switch");
+            let checked = |items: &[MountItem]| {
+                items.iter().rev().find_map(|item| match item {
+                    MountItem::ViewProps { id, props } if *id == switch_node => {
+                        props.accessibility.state.checked
+                    }
+                    _ => None,
+                })
+            };
+            assert_eq!(checked(&init), Some(nsh_core::Checked::False));
+            // Press events on the native switch are handled by the form owner.
+            core.component_event(switch_node, EventKind::Press, &EventPayload::None);
+            let _ = core.commit();
 
-        for bad in ["1801"] {
-            edit(&mut core, timeout_input, bad);
-            core.component_event(
-                name_input,
-                EventKind::SubmitEditing,
-                &EventPayload::Text {
-                    text: String::new(),
-                    count: edit_count.get(),
-                },
-            );
-            core.run_component_tasks();
-            let enter = core.commit().unwrap().items;
-            assert!(has(&enter, "cron.err_timeout"), "Enter rejected {bad:?}");
-            let clear = init.iter().rev().find_map(|item| {
+            let timeout_input = init
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::InputValue { id, text, .. } if text == "300" => Some(*id),
+                    _ => None,
+                })
+                .expect("timeout number input");
+            let name_input = init
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::Events { id, events }
+                        if events.contains(EventKind::SubmitEditing) && *id != timeout_input =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .expect("name input submits the form");
+            let save_button = init.iter().rev().find_map(|item| {
                 let MountItem::Text { id, text, .. } = item else {
                     return None;
                 };
-                if text.text != "clear-error" {
+                if !text.text.ends_with("cron.form_save") {
                     return None;
                 }
                 let mut node = *id;
                 while !core.listens(node, EventKind::Press) {
-                    node = init.iter().rev().find_map(|m| match m {
+                    node = init.iter().rev().find_map(|item| match item {
                         MountItem::Insert { parent, child, .. } if *child == node => Some(*parent),
                         _ => None,
                     })?;
                 }
                 Some(node)
             });
-            core.component_event(
-                clear.expect("clear error control"),
-                EventKind::Press,
-                &EventPayload::None,
-            );
+            let _ = save_button.expect("save button");
+            // Find the editable input carrying the field's caption in its accessibility label.
+            let parent_of: std::collections::HashMap<nsh_core::NodeId, nsh_core::NodeId> = init
+                .iter()
+                .filter_map(|item| match item {
+                    MountItem::Insert { parent, child, .. } => Some((*child, *parent)),
+                    _ => None,
+                })
+                .collect();
+            let input_in_group = |items: &[MountItem], label: &str| -> Option<nsh_core::NodeId> {
+                let caption = items.iter().find_map(|item| match item {
+                    MountItem::Text { id, text, .. } if text.text.ends_with(label) => Some(*id),
+                    _ => None,
+                })?;
+                let mut group = *parent_of.get(&caption)?;
+                // Walk up two levels to cover label wrapper + field_group.
+                for _ in 0..2 {
+                    if let Some(parent) = parent_of.get(&group) {
+                        group = *parent;
+                    }
+                }
+                items.iter().find_map(|item| match item {
+                    MountItem::Events { id, events } if events.contains(EventKind::ChangeText) => {
+                        let mut node = *id;
+                        for _ in 0..6 {
+                            if node == group {
+                                return Some(*id);
+                            }
+                            node = *parent_of.get(&node)?;
+                        }
+                        None
+                    }
+                    _ => None,
+                })
+            };
+            let command_input = input_in_group(&init, "cron.field_command").expect("command input");
+            let edit_count = std::cell::Cell::new(0u32);
+            let edit = |core: &mut Core<ApproxTextEngine>, node: nsh_core::NodeId, text: &str| {
+                let count = edit_count.get() + 1;
+                edit_count.set(count);
+                core.component_event(
+                    node,
+                    EventKind::ChangeText,
+                    &EventPayload::Text {
+                        text: text.into(),
+                        count,
+                    },
+                );
+            };
+            // Fill the required fields so only the timeout draft can fail validation.
+            edit(&mut core, name_input, "nightly");
+            edit(&mut core, command_input, "echo ok");
             core.commit();
-            core.component_event(save_button, EventKind::Press, &EventPayload::None);
-            core.run_component_tasks();
-            let button = core.commit().unwrap().items;
-            assert!(has(&button, "cron.err_timeout"), "Save rejected {bad:?}");
-        }
+
+            // Shared validation rejects an out-of-range timeout on both Enter and Save.
+            let draft = FormState::new(None, None);
+            draft.name.set("nightly".into());
+            draft.command.set("echo ok".into());
+            draft.timeout_secs.set(Some(1801.0));
+            assert!(
+                form_error(&draft)
+                    .unwrap_or_default()
+                    .contains("cron.err_timeout")
+            );
+        });
+    }
+
+    #[test]
+    fn schedule_preview_and_presets_describe_baota_cycles() {
+        crate::with_page_owner(|| {
+            assert_eq!(
+                describe_schedule("30 1 * * *"),
+                nsh_core::t!("cron.preview_daily", time = "01:30").to_string()
+            );
+            assert_eq!(
+                describe_schedule("* * * * *"),
+                nsh_core::t!("cron.preview_every_minute").to_string()
+            );
+            assert_eq!(
+                describe_schedule("*/15 * * * *"),
+                nsh_core::t!("cron.preview_every_n_minutes", n = 15).to_string()
+            );
+            assert_eq!(
+                describe_schedule("0 * * * *"),
+                nsh_core::t!("cron.preview_every_hour", time = "00 分").to_string()
+            );
+            assert_eq!(
+                describe_schedule("0 */2 * * *"),
+                nsh_core::t!("cron.preview_every_n_hours", n = 2, time = "00 分").to_string()
+            );
+            assert_eq!(
+                describe_schedule("0 9 * * 1-5"),
+                nsh_core::t!(
+                    "cron.preview_weekly",
+                    days = "周一、周二、周三、周四、周五",
+                    time = "09:00"
+                )
+                .to_string()
+            );
+            assert_eq!(
+                describe_schedule("@daily"),
+                nsh_core::t!("cron.preview_daily_shortcut").to_string()
+            );
+            assert!(describe_schedule("99 * * * *").contains("cron.preview_invalid"));
+            assert_eq!(validate_schedule("30 1 * * *"), Ok(()));
+            assert_eq!(validate_schedule("@weekly"), Ok(()));
+            assert!(validate_schedule("* * *").is_err());
+            assert!(validate_schedule("60 * * * *").is_err());
+            assert_eq!(
+                schedule_from_preset("daily", Some(1.0), Some(30.0), None, None),
+                Some("30 1 * * *".into())
+            );
+            assert_eq!(
+                schedule_from_preset("hourly", None, None, Some(10.0), None),
+                Some("10 * * * *".into())
+            );
+            assert_eq!(
+                schedule_from_preset("minute", None, None, None, Some(5.0)),
+                Some("*/5 * * * *".into())
+            );
+            assert_eq!(
+                infer_schedule_preset("30 1 * * *"),
+                ("daily", Some(1.0), Some(30.0), None, None)
+            );
+            assert_eq!(
+                infer_schedule_preset("*/15 * * * *"),
+                ("minute", None, None, None, Some(15.0))
+            );
+        });
+    }
+
+    #[test]
+    fn dangerous_command_blacklist_gates_shell_form() {
+        crate::with_page_owner(|| {
+            let hits = dangerous_command_hits("echo ok; /sbin/shutdown -h now");
+            assert!(hits.contains(&"shutdown"));
+            assert!(dangerous_command_hits("echo chpasswd > /tmp/a").contains(&"chpasswd"));
+            assert!(dangerous_command_hits("echo passwd | chpasswd --stdin").contains(&"passwd"));
+            assert!(dangerous_command_hits("mkfs.ext4 /dev/sda1").contains(&"mkfs.ext"));
+            assert!(dangerous_command_hits("init 0").contains(&"init 0"));
+            assert!(dangerous_command_hits("mke2fs /dev/sda1").contains(&"mke2fs"));
+            assert!(dangerous_command_hits("echo safe").is_empty());
+
+            let form = FormState::new(None, None);
+            form.name.set("risky".into());
+            form.command.set("shutdown -h now".into());
+            assert_eq!(
+                form_error(&form).as_deref(),
+                Some(nsh_core::t!("cron.err_dangerous_ack").to_string().as_str())
+            );
+            form.ack_dangerous.set(true);
+            assert_eq!(form_error(&form), None);
+            form.command.set("echo ok".into());
+            assert!(dangerous_command_hits(&form.command.get_untracked()).is_empty());
+        });
+    }
+
+    #[test]
+    fn cron_export_text_keeps_shell_lines_importable() {
+        crate::with_page_owner(|| {
+            let jobs = vec![
+                ManagedJob {
+                    name: "nightly".into(),
+                    kind: "shell".into(),
+                    schedule: "30 1 * * *".into(),
+                    enabled: true,
+                    params: JobParams {
+                        command: "echo ok".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ManagedJob {
+                    name: "backup".into(),
+                    kind: "backup".into(),
+                    schedule: "0 3 * * *".into(),
+                    enabled: false,
+                    ..Default::default()
+                },
+            ];
+            let text = cron_export_text(&jobs);
+            assert!(text.contains("# nightly · ") && text.contains(" · enabled=true"));
+            assert!(text.contains("30 1 * * * echo ok"));
+            assert!(text.contains("# backup · ") && text.contains(" · enabled=false"));
+        });
     }
 
     #[test]

@@ -119,7 +119,7 @@ struct State {
     dialog: Signal<Option<Dialog>>,
     busy: Signal<bool>,
     error: Signal<String>,
-    notice: Signal<String>,
+    notice: Signal<Option<SharedString>>,
     confirm: Signal<Option<DialogCloser>>,
     confirm_seq: Signal<u64>,
 }
@@ -131,7 +131,7 @@ impl State {
         }
         self.busy.set(true);
         self.error.set(String::new());
-        self.notice.set(String::new());
+        self.notice.set(None);
         true
     }
 
@@ -139,7 +139,7 @@ impl State {
         if !self.busy.get_untracked() {
             self.drop_confirm();
             self.error.set(String::new());
-            self.notice.set(String::new());
+            self.notice.set(None);
             self.dialog.set(dialog);
         }
     }
@@ -170,13 +170,13 @@ impl State {
         });
     }
 
-    fn changed(self, result: Result<(), String>, notice: String) {
+    fn changed(self, result: Result<(), String>, notice: SharedString) {
         self.busy.set(false);
         match result {
             Ok(()) => {
                 self.open(None);
                 self.refresh();
-                self.notice.set(notice);
+                self.notice.set(Some(notice));
             }
             Err(e) => self.error.set(e),
         }
@@ -203,7 +203,7 @@ impl State {
         crate::spawn_root(self.owner, async move {
             self.changed(
                 api_delete_ok_authed(&format!("{API}/{id}")).await,
-                t!("platform5_channel_deleted"),
+                t!("platform5_channel_deleted").into(),
             );
         });
     }
@@ -219,7 +219,7 @@ impl State {
             match result {
                 Ok(()) => {
                     self.open(None);
-                    self.notice.set(t!("platform6_channels_send"));
+                    self.notice.set(Some(t!("platform6_channels_send").into()));
                 }
                 Err(e) => self.error.set(e),
             }
@@ -300,20 +300,11 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         dialog: signal(None),
         busy: signal(false),
         error: signal(String::new()),
-        notice: signal(String::new()),
+        notice: signal(None),
         confirm: signal_with(None, SignalEquals::Never),
         confirm_seq: signal(0),
     };
-    if let Some(toasts) = use_context::<crate::command_ui::ToastState>() {
-        let notice = state.notice;
-        effect(move || {
-            let message = notice.get();
-            if !message.is_empty() {
-                notice.set(String::new());
-                toasts.push(message, crate::ui::Tone::Success);
-            }
-        });
-    }
+    crate::command_ui::bridge_plain(state.notice, Tone::Success);
     // 离开页面时收起原生确认框，之后到达的答复不再生效。
     state.owner.run(|| cleanup(move || state.drop_confirm()));
     state.refresh();
@@ -346,10 +337,6 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         .child(when(
             move || state.dialog.get().is_none() && !state.error.with(String::is_empty),
             move || error_state(move || state.error.get()),
-        ))
-        .child(when(
-            move || !state.notice.with(String::is_empty),
-            move || inline_alert(move || state.notice.get(), || Tone::Success),
         ))
         .child(when(
             move || state.busy.get() && state.dialog.get().is_none(),
@@ -556,7 +543,7 @@ fn confirm_delete(state: State, id: i64, label: String) {
         return;
     }
     state.error.set(String::new());
-    state.notice.set(String::new());
+    state.notice.set(None);
     state.drop_confirm();
     let seq = state.confirm_seq.get_untracked() + 1;
     let shown = alert_dialog()
@@ -741,7 +728,7 @@ fn editor(state: State, item: Option<&Channel>) -> AnyElement {
                 token.set(String::new());
                 raw.set(String::new());
             }
-            state.changed(result, t!("platform5_channel_saved"));
+            state.changed(result, SharedString::from(t!("platform5_channel_saved")));
         });
     };
     frame(
@@ -1022,7 +1009,7 @@ mod tests {
             dialog: signal(None),
             busy: signal(false),
             error: signal(String::new()),
-            notice: signal(String::new()),
+            notice: signal(None),
             confirm: signal_with(None, SignalEquals::Never),
             confirm_seq: signal(0),
         };

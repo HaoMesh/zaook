@@ -198,7 +198,7 @@ pub(super) fn images_view(state: DockerState) -> View {
                 .child(small_btn(
                     t!("docker_ui.refresh"),
                     move || loading.get() || busy.get(),
-                    move || st_refresh.load_tab(DockerTab::Images, false),
+                    move || st_refresh.load_tab(DockerTab::LocalImages, false),
                 ))
                 .child(small_danger_btn(
                     t!("docker_ui.btn_prune_images"),
@@ -220,7 +220,7 @@ pub(super) fn images_view(state: DockerState) -> View {
                         small_btn(
                             t!("docker_ui.refresh"),
                             move || loading.get() || busy.get(),
-                            move || st.load_tab(DockerTab::Images, false),
+                            move || st.load_tab(DockerTab::LocalImages, false),
                         )
                         .into_element(),
                     ),

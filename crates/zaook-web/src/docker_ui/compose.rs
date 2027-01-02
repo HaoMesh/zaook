@@ -770,7 +770,7 @@ impl ComposeEditorState {
 // Compose 项目列表视图
 // ---------------------------------------------------------------------------
 
-fn compose_status_tone(status: &str) -> Tone {
+pub(super) fn compose_status_tone(status: &str) -> Tone {
     match status.trim().to_ascii_lowercase().as_str() {
         "running" => Tone::Success,
         "partial" => Tone::Warning,
@@ -779,7 +779,7 @@ fn compose_status_tone(status: &str) -> Tone {
     }
 }
 
-fn compose_status_label(status: &str) -> String {
+pub(super) fn compose_status_label(status: &str) -> String {
     match status.trim().to_ascii_lowercase().as_str() {
         "running" => t!("docker_ui.compose_status_running"),
         "partial" => t!("docker_ui.compose_status_partial"),
@@ -917,6 +917,70 @@ fn project_card(state: DockerState, p: ComposeProject) -> View {
         }
     }
 
+    let mut containers_col = view().w_full().flex_col().gap(px(6.0));
+    if !p.containers.is_empty() {
+        containers_col = containers_col.child(
+            text(t!("docker_ui.compose_containers_label"))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().muted_foreground),
+        );
+        for c in &p.containers {
+            let tone = containers::state_tone(&c.state);
+            let badge = containers::state_label(&c.state);
+            let name = if c.name.trim().is_empty() {
+                c.service.clone()
+            } else {
+                c.name.clone()
+            };
+            let st_logs = state.clone();
+            let cid = c.id.clone();
+            let sid: String = c.id.chars().take(12).collect();
+            let log_name = name.clone();
+            let shown = name.clone();
+            containers_col = containers_col.child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(
+                                text(shown)
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground)
+                                    .tooltip(text_tooltip(name.clone())),
+                            )
+                            .child(status_badge(badge, move || tone))
+                            .when(!c.service.trim().is_empty(), |row| {
+                                row.child(
+                                    text(c.service.clone())
+                                        .text_size(px(11.0))
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                            }),
+                    )
+                    .child(small_btn(
+                        t!("docker_ui.btn_logs"),
+                        || false,
+                        move || st_logs.open_logs(cid.clone(), sid.clone(), log_name.clone()),
+                    )),
+            );
+        }
+    }
+
     card()
         .w_full()
         .min_w(px(0.0))
@@ -981,6 +1045,7 @@ fn project_card(state: DockerState, p: ComposeProject) -> View {
         )
         .child(files_col)
         .child(services_row)
+        .child(containers_col)
 }
 
 pub(super) fn tab_view(state: DockerState) -> View {
@@ -1389,7 +1454,6 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
             let saving = i.saving;
             let conflict = i.conflict;
             let error = i.error;
-            let notice = i.notice;
             let diff_open = i.diff_open;
             let backups_open = i.backups_open;
             let discard_confirm = i.discard_confirm;
@@ -1547,16 +1611,6 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
                                     })
                                 },
                             ))
-                    },
-                ))
-                // 成功 / 提示条
-                .child(when(
-                    move || notice.with(Option::is_some),
-                    move || {
-                        inline_alert(
-                            move || notice.get().map(|s| s.to_string()).unwrap_or_default(),
-                            || Tone::Success,
-                        )
                     },
                 ))
                 // YAML 编辑区

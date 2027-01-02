@@ -1,9 +1,12 @@
-//! 数据库管理页：客户端探测、实例配置与库的增删。密码只在编辑器中输入。
+//! 数据库统一管理页：按引擎分组与筛选、远程接入状态、实例与库增删改查。
+//! 密码只在编辑器中输入；没有后端接口的宝塔扩展能力明确标注不可用。
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use nsh_base::{
-    SelectItem, alert_dialog, number_input, table, table_body, table_cell, table_head, table_header,
+    SelectItem, alert_dialog, number_input, table, table_body, table_cell, table_head,
+    table_header, theme, toggle, toggle_group,
 };
 use nsh_core::prelude::*;
 use serde::Deserialize;
@@ -11,8 +14,9 @@ use serde_json::{Value, json};
 
 use crate::icons::Icon;
 use crate::ui::{
-    ModalFrame, Tone, button_primary_state, button_secondary_state, choice_field, field_group,
-    icon_button_danger, inline_alert, modal_frame, password_field, status_badge, text_field,
+    ModalFrame, Tone, button_primary_state, button_secondary_state, card, choice_field,
+    field_group, icon_button_danger, inline_alert, modal_frame, password_field, status_badge,
+    text_field,
 };
 use crate::ui_layout::{
     SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid, loading_state,
@@ -141,6 +145,142 @@ fn read_only() -> bool {
         .is_some_and(|auth| auth.role.with(|role| role.as_deref() == Some("viewer")))
 }
 
+/// 宝塔数据库页展示的引擎分组；仅前 3 种有真实后端接口。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineFilter {
+    All,
+    MySql,
+    PostgreSql,
+    Sqlite,
+    SqlServer,
+    MongoDb,
+    Redis,
+}
+
+impl EngineFilter {
+    fn accepts(self, driver: Driver) -> bool {
+        match self {
+            Self::All => true,
+            Self::MySql => driver == Driver::MySql,
+            Self::PostgreSql => driver == Driver::PostgreSql,
+            Self::Sqlite => driver == Driver::Sqlite,
+            Self::SqlServer | Self::MongoDb | Self::Redis => false,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn title_key(self) -> &'static str {
+        match self {
+            Self::All => "database.scope_all",
+            Self::MySql => "database.mysql",
+            Self::PostgreSql => "database.postgresql",
+            Self::Sqlite => "database.sqlite",
+            Self::SqlServer => "database.sqlserver",
+            Self::MongoDb => "database.mongodb",
+            Self::Redis => "database.redis",
+        }
+    }
+
+    fn is_supported(self) -> bool {
+        matches!(
+            self,
+            Self::All | Self::MySql | Self::PostgreSql | Self::Sqlite
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScopeFilter {
+    All,
+    Local,
+    Remote,
+}
+
+impl ScopeFilter {
+    fn accepts(self, item: &Instance) -> bool {
+        match self {
+            Self::All => true,
+            Self::Local => !is_remote(item),
+            Self::Remote => is_remote(item),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn title_key(self) -> &'static str {
+        match self {
+            Self::All => "database.scope_all",
+            Self::Local => "database.scope_local",
+            Self::Remote => "database.scope_remote",
+        }
+    }
+}
+
+/// SQLite 或环回地址的 MySQL/PgSQL 视作本机实例；其他主机为远程接入。
+fn is_remote(item: &Instance) -> bool {
+    if item.driver == Driver::Sqlite {
+        return false;
+    }
+    let host = item.host.trim().to_ascii_lowercase();
+    !host.is_empty() && !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+/// 原生筛选组：`toggle_group()` + `toggle()`，与 Docker 模块风格一致。
+fn native_filter<T: Copy + PartialEq + 'static>(
+    current: Signal<T>,
+    label: String,
+    items: Vec<(T, &'static str)>,
+) -> impl IntoElement {
+    toggle_group()
+        .axis(nsh_core::geometry::Axis::Horizontal)
+        .accessibility_label(label)
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .children(items.into_iter().map(move |(value, caption)| {
+            let active = move || current.get() == value;
+            let title = nsh_core::t!(caption);
+            toggle()
+                .pressed(active)
+                .accessibility_label(title.clone())
+                .h(px(26.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || {
+                    if active() {
+                        theme().primary
+                    } else {
+                        theme().border
+                    }
+                })
+                .bg(move || {
+                    if active() {
+                        theme().primary
+                    } else {
+                        theme().background
+                    }
+                })
+                .on_change(move |_: &bool| current.set(value))
+                .child(
+                    text(title)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if active() {
+                                theme().primary_foreground
+                            } else {
+                                theme().foreground
+                            }
+                        }),
+                )
+                .into_element()
+        }))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Editor {
     id: Option<i64>,
@@ -241,6 +381,8 @@ struct Browser {
 
 impl Browser {
     fn new(item: &Instance) -> Rc<Self> {
+        let notice = signal(None);
+        crate::command_ui::bridge_plain(notice, Tone::Success);
         Rc::new(Self {
             id: item.id,
             instance: item.name.clone(),
@@ -250,7 +392,7 @@ impl Browser {
             items: signal(Vec::new()),
             loading: signal(false),
             error: signal(None),
-            notice: signal(None),
+            notice,
         })
     }
 
@@ -326,6 +468,10 @@ enum Dialog {
 struct DatabaseState {
     items: Signal<Vec<Instance>>,
     drivers: Signal<Option<Drivers>>,
+    engine: Signal<EngineFilter>,
+    scope: Signal<ScopeFilter>,
+    /// 真实连接测试结果：仅由 `/test` 接口写入，不推断未测试实例的状态。
+    test_results: Signal<BTreeMap<i64, bool>>,
     loading: Signal<bool>,
     busy: Signal<bool>,
     error: Message,
@@ -338,9 +484,12 @@ struct DatabaseState {
 
 impl DatabaseState {
     fn new() -> Self {
-        Self {
+        let state = Self {
             items: signal(Vec::new()),
             drivers: signal(None),
+            engine: signal(EngineFilter::All),
+            scope: signal(ScopeFilter::All),
+            test_results: signal(BTreeMap::new()),
             loading: signal(false),
             busy: signal(false),
             error: signal(None),
@@ -348,7 +497,9 @@ impl DatabaseState {
             dialog: signal(None),
             testing: signal(None),
             confirming: signal(false),
-        }
+        };
+        crate::command_ui::bridge_plain(state.notice, Tone::Success);
+        state
     }
 
     fn load(self) {
@@ -369,6 +520,14 @@ impl DatabaseState {
     fn edit(self, item: Option<&Instance>) {
         self.notice.set(None);
         self.dialog.set(Some(Dialog::Edit(Editor::new(item))));
+    }
+
+    /// 远程数据库接入：沿用真实实例编辑器，预选 MySQL 远程主机表单。
+    fn edit_remote(self) {
+        self.notice.set(None);
+        let ed = Editor::new(None);
+        ed.select(Driver::MySql);
+        self.dialog.set(Some(Dialog::Edit(ed)));
     }
 
     fn browse(self, item: &Instance) {
@@ -425,20 +584,34 @@ impl DatabaseState {
                 crate::api_post_authed::<TestResult>(&format!("{API}/{id}/test"), &json!({})).await;
             self.testing.set(None);
             match result {
-                Ok(res) if res.ok => self.notice.set(Some(SharedString::from(nsh_core::t!(
-                    "database.test_ok",
-                    latency_ms = res.latency_ms,
-                    message = res.message
-                )))),
-                Ok(res) if res.message.trim().is_empty() => self
-                    .error
-                    .set(Some(nsh_core::t!("database.test_failed").into())),
-                Ok(res) => self.error.set(Some(
-                    nsh_core::t!("infra5_database_test_reason", reason = res.message).into(),
-                )),
-                Err(e) => self.error.set(Some(
-                    nsh_core::t!("infra5_database_test_reason", reason = e).into(),
-                )),
+                Ok(res) => {
+                    self.test_results.update(|map| {
+                        map.insert(id, res.ok);
+                    });
+                    if res.ok {
+                        self.notice.set(Some(SharedString::from(nsh_core::t!(
+                            "database.test_ok",
+                            latency_ms = res.latency_ms,
+                            message = res.message
+                        ))));
+                    } else if res.message.trim().is_empty() {
+                        self.error
+                            .set(Some(nsh_core::t!("database.test_failed").into()));
+                    } else {
+                        self.error.set(Some(
+                            nsh_core::t!("infra5_database_test_reason", reason = res.message)
+                                .into(),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    self.test_results.update(|map| {
+                        map.insert(id, false);
+                    });
+                    self.error.set(Some(
+                        nsh_core::t!("infra5_database_test_reason", reason = e).into(),
+                    ));
+                }
             }
         });
     }
@@ -542,15 +715,9 @@ fn page_view(state: DatabaseState) -> View {
         }))
 }
 
-fn alerts(error: Message, notice: Message) -> impl IntoElement {
-    crate::command_ui::bridge_plain(notice, crate::ui::Tone::Success);
-    dynamic(move || {
-        if let Some(e) = error.get() {
-            Some(error_state(e))
-        } else {
-            notice.get().map(|msg| inline_alert(msg, || Tone::Success))
-        }
-    })
+/// 错误态保留在内联提示，短操作反馈由页面状态创建时的 Toast 桥接负责。
+fn alerts(error: Message) -> impl IntoElement {
+    dynamic(move || error.get().map(error_state))
 }
 
 fn driver_badge(driver: Driver, info: DriverStatus) -> View {
@@ -586,95 +753,275 @@ fn test_disabled(state: DatabaseState) -> bool {
     page_busy(state) || read_only()
 }
 
+fn capability_row(title: String, state_label: String, tone: Tone, desc: String) -> View {
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(4.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    text(title)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(status_badge(state_label, move || tone)),
+        )
+        .child(
+            text(desc)
+                .text_size(px(11.5))
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+/// 宝塔扩展能力状态：备份指向真实存在的「备份与恢复」能力，其余明确标注无接口。
+fn capabilities_panel() -> View {
+    let unavailable = nsh_core::t!("database.capability_unavailable");
+    card()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .px(px(14.0))
+        .py(px(6.0))
+        .child(
+            text(nsh_core::t!("database.capabilities_title"))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().card_foreground),
+        )
+        .child(capability_row(
+            nsh_core::t!("database.capability_backup"),
+            nsh_core::t!("database.capability_backup_state"),
+            Tone::Info,
+            nsh_core::t!("database.capability_backup_desc"),
+        ))
+        .child(capability_row(
+            nsh_core::t!("database.capability_phpmyadmin"),
+            unavailable.clone(),
+            Tone::Muted,
+            nsh_core::t!("database.capability_phpmyadmin_desc"),
+        ))
+        .child(capability_row(
+            nsh_core::t!("database.capability_sync"),
+            unavailable.clone(),
+            Tone::Muted,
+            nsh_core::t!("database.capability_sync_desc"),
+        ))
+        .child(capability_row(
+            nsh_core::t!("database.capability_advanced"),
+            unavailable,
+            Tone::Muted,
+            nsh_core::t!("database.capability_advanced_desc"),
+        ))
+}
+
+fn grouped_section(
+    state: DatabaseState,
+    driver: Driver,
+    items: Vec<Instance>,
+    results: &BTreeMap<i64, bool>,
+    client: Option<DriverStatus>,
+) -> View {
+    let narrow = window().width.0 < 680.0;
+    let remote = items.iter().filter(|item| is_remote(item)).count();
+    let mut header = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(status_badge(driver.label(), || Tone::Info))
+        .child(status_badge(
+            nsh_core::t!("infra2_database_count", count = items.len()),
+            || Tone::Info,
+        ))
+        .child(status_badge(
+            nsh_core::t!(
+                "database.group_remote_count",
+                remote = remote,
+                local = items.len() - remote
+            ),
+            || Tone::Muted,
+        ));
+    if let Some(info) = client {
+        header = header.child(driver_badge(driver, info));
+    }
+    let results = Rc::new(results.clone());
+    card()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .child(
+            view()
+                .w_full()
+                .px(px(12.0))
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(move || theme().border)
+                .child(header),
+        )
+        .child(dynamic(move || {
+            table_body()
+                .children(
+                    items
+                        .iter()
+                        .map(|item| instance_row(state, item, narrow, &results)),
+                )
+                .into_element()
+        }))
+}
+
 fn body_view(state: DatabaseState) -> View {
     let disabled = move || test_disabled(state);
     let status = dynamic(move || {
-        let count = state.items.with(|items| items.len());
-        let mut row = action_group().max_w_full().child(status_badge(
-            nsh_core::t!("infra2_database_count", count = count),
-            || Tone::Info,
-        ));
-        if let Some(d) = state.drivers.get() {
-            row = row
-                .child(driver_badge(Driver::MySql, d.mysql))
-                .child(driver_badge(Driver::PostgreSql, d.postgresql))
-                .child(driver_badge(Driver::Sqlite, d.sqlite));
+        let items = state.items.get();
+        let results = state.test_results.get();
+        let (mut ok, mut failed, mut untested) = (0usize, 0usize, 0usize);
+        for item in items.iter().filter(|item| is_remote(item)) {
+            match results.get(&item.id) {
+                Some(true) => ok += 1,
+                Some(false) => failed += 1,
+                None => untested += 1,
+            }
         }
-        row
-    });
-    let header = || {
-        table_header().child(
-            head_row()
-                .child(
-                    table_head()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(th(nsh_core::t!("database.name"))),
-                )
-                .child(
-                    table_head()
-                        .w(px(108.0))
-                        .flex_none()
-                        .child(th(nsh_core::t!("database.driver"))),
-                )
-                .child(
-                    table_head()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(th(nsh_core::t!("database.address"))),
-                )
-                .child(
-                    table_head()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(th(nsh_core::t!("database.username"))),
-                )
-                .child(
-                    table_head()
-                        .w(px(225.0))
-                        .flex_none()
-                        .flex_row()
-                        .justify_end()
-                        .child(th(nsh_core::t!("database.actions"))),
+        let tone = if failed > 0 {
+            Tone::Warning
+        } else if ok > 0 {
+            Tone::Success
+        } else {
+            Tone::Muted
+        };
+        action_group()
+            .max_w_full()
+            .child(status_badge(
+                nsh_core::t!("infra2_database_count", count = items.len()),
+                || Tone::Info,
+            ))
+            .child(status_badge(
+                nsh_core::t!(
+                    "database.remote_status_summary",
+                    ok = ok,
+                    failed = failed,
+                    untested = untested
                 ),
+                move || tone,
+            ))
+    });
+    let filters = card()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            native_filter(
+                state.engine,
+                nsh_core::t!("database.engine_filter_label"),
+                vec![
+                    (EngineFilter::All, "database.scope_all"),
+                    (EngineFilter::MySql, "database.mysql"),
+                    (EngineFilter::PostgreSql, "database.postgresql"),
+                    (EngineFilter::Sqlite, "database.sqlite"),
+                    (EngineFilter::SqlServer, "database.sqlserver"),
+                    (EngineFilter::MongoDb, "database.mongodb"),
+                    (EngineFilter::Redis, "database.redis"),
+                ],
+            )
+            .into_element(),
         )
-    };
-    let table = table_panel().child(
-        table()
+        .child(native_filter(
+            state.scope,
+            nsh_core::t!("database.scope_filter_label"),
+            vec![
+                (ScopeFilter::All, "database.scope_all"),
+                (ScopeFilter::Local, "database.scope_local"),
+                (ScopeFilter::Remote, "database.scope_remote"),
+            ],
+        ));
+    let body = dynamic(move || {
+        let engine = state.engine.get();
+        if !engine.is_supported() {
+            let st = state;
+            let driver = nsh_core::t!(engine.title_key());
+            return empty_state(
+                nsh_core::t!("database.engine_unsupported_title", driver = driver.clone()),
+                Some(nsh_core::t!(
+                    "database.engine_unsupported_desc",
+                    driver = driver
+                )),
+                Some(
+                    button_secondary_state(
+                        nsh_core::t!("database.filter_all"),
+                        || false,
+                        move || st.engine.set(EngineFilter::All),
+                    )
+                    .into_element(),
+                ),
+            )
+            .into_element();
+        }
+        if state.loading.get() {
+            return loading_state(nsh_core::t!("database.loading")).into_element();
+        }
+        let scope = state.scope.get();
+        let results = state.test_results.get();
+        let drivers = state.drivers.get();
+        let items: Vec<Instance> = state.items.with(|list| {
+            list.iter()
+                .filter(|item| engine.accepts(item.driver) && scope.accepts(item))
+                .cloned()
+                .collect()
+        });
+        if items.is_empty() {
+            if state.error.get().is_some() {
+                return view().into_element();
+            }
+            return empty_state(
+                nsh_core::t!("infra3_database_empty_title"),
+                Some(nsh_core::t!("database.empty_desc")),
+                Some(
+                    button_primary_state(nsh_core::t!("database.create"), disabled, move || {
+                        state.edit(None)
+                    })
+                    .into_element(),
+                ),
+            )
+            .into_element();
+        }
+        let mut col = view()
             .w_full()
             .min_w(px(0.0))
-            .accessibility_label(nsh_core::t!("nav.database"))
-            .child(when(|| window().width.0 >= 680.0, header))
-            .child(dynamic(move || {
-                if state.loading.get() {
-                    return loading_state(nsh_core::t!("database.loading")).into_element();
-                }
-                state.items.with(|items| {
-                    if items.is_empty() {
-                        if state.error.get().is_some() {
-                            return view().into_element();
-                        }
-                        return empty_state(
-                            nsh_core::t!("infra3_database_empty_title"),
-                            Some(nsh_core::t!("database.empty_desc")),
-                            Some(
-                                button_primary_state(
-                                    nsh_core::t!("database.create"),
-                                    disabled,
-                                    move || state.edit(None),
-                                )
-                                .into_element(),
-                            ),
-                        )
-                        .into_element();
-                    }
-                    let narrow = window().width.0 < 680.0;
-                    table_body()
-                        .children(items.iter().map(|item| instance_row(state, item, narrow)))
-                        .into_element()
-                })
-            })),
-    );
+            .flex_col()
+            .gap(px(SECTION_GAP));
+        for (driver, client) in [
+            (Driver::MySql, drivers.as_ref().map(|d| d.mysql.clone())),
+            (
+                Driver::PostgreSql,
+                drivers.as_ref().map(|d| d.postgresql.clone()),
+            ),
+            (Driver::Sqlite, drivers.as_ref().map(|d| d.sqlite.clone())),
+        ] {
+            let group: Vec<Instance> = items
+                .iter()
+                .filter(|item| item.driver == driver)
+                .cloned()
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            col = col.child(grouped_section(state, driver, group, &results, client));
+        }
+        col.into_element()
+    });
+
     view()
         .w_full()
         .min_w(px(0.0))
@@ -694,17 +1041,29 @@ fn body_view(state: DatabaseState) -> View {
                     move || page_busy(state),
                     move || state.load(),
                 ))
+                .child(button_secondary_state(
+                    nsh_core::t!("database.remote_button"),
+                    disabled,
+                    move || state.edit_remote(),
+                ))
                 .child(button_primary_state(
                     nsh_core::t!("database.create"),
                     disabled,
                     move || state.edit(None),
                 )),
         ))
-        .child(alerts(state.error, state.notice))
-        .child(table)
+        .child(alerts(state.error))
+        .child(filters)
+        .child(body)
+        .child(capabilities_panel())
 }
 
-fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> impl IntoElement {
+fn instance_row(
+    state: DatabaseState,
+    item: &Instance,
+    narrow: bool,
+    results: &BTreeMap<i64, bool>,
+) -> impl IntoElement {
     let id = item.id;
     let name = item.name.clone();
     let data = Rc::new(item.clone());
@@ -752,7 +1111,18 @@ fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> impl Int
             .disabled(edit_disabled)
             .tooltip(tip(nsh_core::t!("database.delete"))),
         );
-    let driver = status_badge(item.driver.label(), || Tone::Info);
+    let (scope_label, scope_tone) = if is_remote(item) {
+        (nsh_core::t!("database.remote_access"), Tone::Info)
+    } else {
+        (nsh_core::t!("database.local_access"), Tone::Muted)
+    };
+    let scope = status_badge(scope_label, move || scope_tone);
+    let (health_label, health_tone) = match results.get(&id) {
+        Some(true) => (nsh_core::t!("database.test_status_ok"), Tone::Success),
+        Some(false) => (nsh_core::t!("database.test_status_failed"), Tone::Danger),
+        None => (nsh_core::t!("database.test_status_untested"), Tone::Muted),
+    };
+    let health = status_badge(health_label, move || health_tone);
     let address_text = item.address();
     let address = copyable(
         td_muted(address_text.clone()),
@@ -775,7 +1145,8 @@ fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> impl Int
                     .flex_col()
                     .gap(px(4.0))
                     .child(with_tip(td(item.name.clone()), item.name.clone()))
-                    .child(driver)
+                    .child(scope)
+                    .child(health)
                     .child(address)
                     .child(user),
             )
@@ -788,8 +1159,9 @@ fn instance_row(state: DatabaseState, item: &Instance, narrow: bool) -> impl Int
                 .min_w(px(0.0))
                 .child(with_tip(td(item.name.clone()), item.name.clone())),
         )
-        .child(table_cell().w(px(108.0)).flex_none().child(driver))
-        .child(table_cell().flex_1().min_w(px(0.0)).child(address))
+        .child(table_cell().w(px(110.0)).flex_none().child(address))
+        .child(table_cell().w(px(96.0)).flex_none().child(scope))
+        .child(table_cell().w(px(110.0)).flex_none().child(health))
         .child(table_cell().flex_1().min_w(px(0.0)).child(user))
         .child(table_cell().flex_none().child(controls))
 }
@@ -982,7 +1354,7 @@ fn databases_modal(state: DatabaseState, browser: Rc<Browser>) -> impl IntoEleme
                 move || add.create(state.busy),
             )),
     );
-    let messages = alerts(browser.error, browser.notice);
+    let messages = alerts(browser.error);
     let table = table_panel().child(
         table()
             .w_full()

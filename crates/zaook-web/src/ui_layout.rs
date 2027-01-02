@@ -229,6 +229,7 @@ pub const TABLE_HEAD_H: f32 = 34.0;
 /// 表格数据行最小高度。
 pub const TABLE_ROW_H: f32 = 44.0;
 /// 左侧分栏导航默认宽度。
+#[allow(dead_code)]
 pub const SIDE_NAV_W: f32 = 208.0;
 
 // ---------------------------------------------------------------------------
@@ -267,16 +268,35 @@ pub fn page_shell(body: impl IntoElement) -> View {
         )
 }
 
-/// 页面内容列：全宽自适应，**禁止**再套任意 `max_w` 造成右侧大片留白。
+/// 页面内容列：默认全宽自适应；主题配置选择「定宽」时居中限制最大宽度。
 pub fn page_body(body: impl IntoElement) -> View {
-    view()
+    let inner = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(PAGE_GAP))
         .px(px(PAGE_PAD_X))
         .py(px(PAGE_PAD_Y))
-        .child(body)
+        .child(body);
+    match crate::pages::theme_settings::container_max_width() {
+        Some(max) => view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .items_center()
+            .child(inner.max_w(px(max))),
+        None => inner,
+    }
+}
+
+/// 主题配置中的侧边栏宽度（默认与 [`SIDE_NAV_W`] 一致）。
+pub fn side_nav_width() -> f32 {
+    crate::pages::theme_settings::side_nav_width()
+}
+
+/// 主题配置中的面板圆角（默认与 [`PANEL_RADIUS`] 一致）。
+pub fn panel_radius() -> f32 {
+    crate::pages::theme_settings::panel_radius()
 }
 
 /// 标准页头：左侧标题 + 副标题，右侧操作区（用 [`action_group`] 组织按钮）。
@@ -383,7 +403,7 @@ pub fn section(
         .gap(px(10.0))
         .px(px(14.0))
         .py(px(12.0))
-        .rounded(px(PANEL_RADIUS))
+        .rounded(px(panel_radius()))
         .bg(move || theme().card)
         .border_1()
         .border_color(move || theme().border)
@@ -555,7 +575,7 @@ pub fn table_panel() -> View {
         .w_full()
         .min_w(px(0.0))
         .flex_col()
-        .rounded(px(PANEL_RADIUS))
+        .rounded(px(panel_radius()))
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().card)

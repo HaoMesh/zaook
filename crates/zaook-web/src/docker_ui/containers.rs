@@ -43,7 +43,7 @@ impl ContainerFilter {
     }
 }
 
-fn state_tone(state: &str) -> Tone {
+pub(super) fn state_tone(state: &str) -> Tone {
     match state.trim().to_ascii_lowercase().as_str() {
         "running" => Tone::Success,
         "paused" | "restarting" => Tone::Warning,
@@ -53,7 +53,7 @@ fn state_tone(state: &str) -> Tone {
     }
 }
 
-fn state_label(state: &str) -> String {
+pub(super) fn state_label(state: &str) -> String {
     match state.trim().to_ascii_lowercase().as_str() {
         "running" => t!("docker_ui.state_running"),
         "paused" => t!("docker_ui.state_paused"),
@@ -66,7 +66,7 @@ fn state_label(state: &str) -> String {
     }
 }
 
-fn group_tone(running: usize, total: usize) -> Tone {
+pub(super) fn group_tone(running: usize, total: usize) -> Tone {
     if total == 0 {
         Tone::Muted
     } else if running == 0 {
@@ -78,7 +78,7 @@ fn group_tone(running: usize, total: usize) -> Tone {
     }
 }
 
-fn group_status_label(running: usize, total: usize) -> String {
+pub(super) fn group_status_label(running: usize, total: usize) -> String {
     if total == 0 || running == 0 {
         t!("docker_ui.compose_status_stopped")
     } else if running == total {

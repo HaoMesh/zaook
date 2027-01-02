@@ -15,11 +15,11 @@ use crate::{
     ui::{
         self, ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
         button_secondary_state, card, field_group, filter_chip, inline_alert, kv_row, modal_frame,
-        password_field, status_badge, text_field, theme_option,
+        password_field, status_badge, text_field,
     },
     ui_layout::{
-        SIDE_NAV_W, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
-        loading_state, page_shell, pagination_bar, side_nav_item, split_content, split_layout,
+        action_group, chip_group, empty_state, error_state, form_cell, form_grid, loading_state,
+        page_shell, pagination_bar, side_nav_item, side_nav_width, split_content, split_layout,
         table_head, table_panel, table_row, td, td_muted, th, toolbar,
     },
 };
@@ -138,7 +138,7 @@ fn health_card(
                 .gap(px(8.0))
                 .child(
                     text(nsh_core::t!("overview.health_title"))
-                        .text_size(px(14.0))
+                        .text_size(px(theme_settings::home_status_font_size() + 2.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().card_foreground),
                 )
@@ -160,7 +160,17 @@ fn health_card(
                         .get()
                         .map(|h| format_uptime(h.uptime_seconds))
                         .unwrap_or_else(dash)
-                })),
+                }))
+                .child(
+                    text(move || {
+                        nsh_core::t!(
+                            "overview.updated_at",
+                            time = format_clock_utc8(last_updated.get())
+                        )
+                    })
+                    .text_size(px(theme_settings::home_status_font_size()))
+                    .text_color(move || theme().muted_foreground),
+                ),
         )
         .child(badge_kv_row(
             nsh_core::t!("overview.database"),
@@ -185,16 +195,6 @@ fn health_card(
                     None => dash(),
                 },
             )),
-        )
-        .child(
-            text(move || {
-                nsh_core::t!(
-                    "overview.updated_at",
-                    time = format_clock_utc8(last_updated.get())
-                )
-            })
-            .text_size(px(12.0))
-            .text_color(move || theme().muted_foreground),
         )
 }
 
@@ -531,7 +531,7 @@ pub fn overview_page(
                     .otherwise(monitor_disabled_hint),
             )
             .child(when(
-                move || wide.get(),
+                move || wide.get() && theme_settings::home_status_style() == "card",
                 move || {
                     view()
                         .w_full()
@@ -556,7 +556,7 @@ pub fn overview_page(
                 },
             ))
             .child(when(
-                move || !wide.get(),
+                move || !wide.get() || theme_settings::home_status_style() != "card",
                 move || {
                     view()
                         .flex_col()
@@ -565,29 +565,6 @@ pub fn overview_page(
                         .child(system_card(sysinfo))
                 },
             )),
-    )
-}
-
-fn theme_tile(
-    mode: ThemeMode,
-    theme_mode: Signal<ThemeMode>,
-    on_save: impl Fn(ThemeMode) + Copy + 'static,
-) -> impl IntoElement {
-    let title = match mode {
-        ThemeMode::System => nsh_core::t!("settings.theme_system"),
-        ThemeMode::Light => nsh_core::t!("settings.theme_light"),
-        ThemeMode::Dark => nsh_core::t!("settings.theme_dark"),
-    };
-    let desc = match mode {
-        ThemeMode::System => nsh_core::t!("settings.theme_system_desc"),
-        ThemeMode::Light => nsh_core::t!("settings.theme_light_desc"),
-        ThemeMode::Dark => nsh_core::t!("settings.theme_dark_desc"),
-    };
-    theme_option(
-        title,
-        desc,
-        move || theme_mode.get() == mode,
-        move || on_save(mode),
     )
 }
 
@@ -1106,14 +1083,18 @@ fn maintenance_card(state: &MaintState) -> View {
 mod ext_auth;
 pub(crate) mod feedback;
 mod panel_access;
+mod panel_entry;
 mod resource_scopes;
+mod security_settings;
+mod status_row;
+pub(crate) mod theme_settings;
 
 struct SettingsTab {
     key: &'static str,
     permission: Option<&'static str>,
 }
 
-static SETTINGS_TABS: [SettingsTab; 13] = [
+static SETTINGS_TABS: [SettingsTab; 15] = [
     SettingsTab {
         key: "settings.appearance_title",
         permission: None,
@@ -1164,6 +1145,14 @@ static SETTINGS_TABS: [SettingsTab; 13] = [
     },
     SettingsTab {
         key: "settings.ext_auth_title",
+        permission: Some("settings.manage"),
+    },
+    SettingsTab {
+        key: "settings.security_title",
+        permission: Some("settings.manage"),
+    },
+    SettingsTab {
+        key: "panel_entry.title",
         permission: Some("settings.manage"),
     },
 ];
@@ -1261,15 +1250,27 @@ pub fn settings_page(
                 resource_scopes::scopes_card().into_element()
             }
             12 if can(permissions, "settings.manage")() => ext_auth::ext_auth_card().into_element(),
-            _ => appearance_card(theme_mode, saving, save_msg, save_is_error, on_save_theme)
-                .into_element(),
+            13 if can(permissions, "settings.manage")() => {
+                security_settings::security_card(section, permissions).into_element()
+            }
+            14 if can(permissions, "settings.manage")() => {
+                panel_entry::entry_card(section, permissions).into_element()
+            }
+            _ => theme_settings::ui_theme_card(
+                theme_mode,
+                saving,
+                save_msg,
+                save_is_error,
+                on_save_theme,
+            )
+            .into_element(),
         }
     };
 
     dynamic(move || {
         if wide.get() {
             split_layout(
-                SIDE_NAV_W,
+                side_nav_width(),
                 build_nav(false),
                 split_content(render_content()),
             )
@@ -1297,66 +1298,6 @@ pub fn settings_page(
                 .into_element()
         }
     })
-}
-
-fn appearance_card(
-    theme_mode: Signal<ThemeMode>,
-    saving: Signal<bool>,
-    save_msg: Signal<SharedString>,
-    save_is_error: Signal<bool>,
-    on_save_theme: impl Fn(ThemeMode) + Copy + 'static,
-) -> View {
-    card()
-        .w_full()
-        .child(
-            text(nsh_core::t!("settings.appearance_title"))
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().card_foreground),
-        )
-        .child(
-            text(nsh_core::t!("settings.appearance_desc"))
-                .text_size(px(12.0))
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(
-            form_grid()
-                .child(form_cell(theme_tile(
-                    ThemeMode::System,
-                    theme_mode,
-                    on_save_theme,
-                )))
-                .child(form_cell(theme_tile(
-                    ThemeMode::Light,
-                    theme_mode,
-                    on_save_theme,
-                )))
-                .child(form_cell(theme_tile(
-                    ThemeMode::Dark,
-                    theme_mode,
-                    on_save_theme,
-                ))),
-        )
-        .child(crate::interaction::shortcut_settings())
-        .child(when(
-            move || saving.get(),
-            move || status_badge(nsh_core::t!("settings.saving"), || Tone::Info),
-        ))
-        .child(when(
-            move || !saving.get() && !save_msg.get().is_empty(),
-            move || {
-                inline_alert(
-                    move || save_msg.get(),
-                    move || {
-                        if save_is_error.get() {
-                            Tone::Danger
-                        } else {
-                            Tone::Success
-                        }
-                    },
-                )
-            },
-        ))
 }
 
 fn runtime_card(

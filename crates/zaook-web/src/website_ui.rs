@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use nsh_base::{
-    TabElement, alert_dialog, tab, table, table_body, table_cell, table_head, table_header, tabs,
-    theme,
+    PopoverEvent, SelectItem, TabElement, alert_dialog, checkbox, popover, select, tab, table,
+    table_body, table_cell, table_head, table_header, tabs, theme,
 };
 use nsh_core::{geometry::Axis, prelude::*, t, url_scheme::HistoryBehavior};
 use serde::Deserialize;
@@ -26,8 +26,8 @@ use crate::ui::{
     text_field,
 };
 use crate::ui_layout::{
-    action_group, empty_state, error_state, form_cell, form_grid, loading_state, page_shell,
-    table_panel, td, td_muted, th, toolbar,
+    action_group, empty_state, error_state, form_cell, form_grid, info_hover, loading_state,
+    page_shell, table_panel, td, td_muted, th, toolbar,
 };
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -110,6 +110,54 @@ pub struct WebsiteListData {
 pub(crate) const WEBSITE_KINDS: [&str; 6] =
     ["traditional", "node", "python", "go", "other", "proxy"];
 
+/// 添加站点的创建方式：单个站点与每行一个域名的批量建站共用同一套表单与校验。
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum CreateMode {
+    #[default]
+    Site,
+    Batch,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(super) struct CertOption {
+    pub(super) name: String,
+    pub(super) path: String,
+    pub(super) primary_domain: String,
+    pub(super) has_key: bool,
+    pub(super) status: String,
+}
+
+#[derive(Deserialize)]
+struct CertInventory {
+    #[serde(default)]
+    items: Vec<CertOption>,
+}
+
+#[derive(Deserialize)]
+struct DirEntry {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct DirListing {
+    #[serde(default)]
+    entries: Vec<DirEntry>,
+}
+
+/// 站项目录选择器状态：仅浏览目录，选中后回填调用方的根目录信号。
+#[derive(Clone, Copy, PartialEq)]
+struct DirPicker {
+    path: Signal<String>,
+    dirs: Signal<Vec<(String, String)>>,
+    loading: Signal<bool>,
+    error: Signal<Option<SharedString>>,
+}
+
 fn is_runtime_kind(kind: &str) -> bool {
     matches!(kind, "node" | "python" | "go" | "other")
 }
@@ -172,6 +220,85 @@ fn site_kind_label(item: &WebsiteItem) -> SharedString {
     site_kind_from_parts(&item.kind, fpm)
 }
 
+/// 校验宝塔支持的域名写法：普通域名、IP、泛解析 `*.domain.com`、
+/// 加端口 `www.domain.com:88` 与 IPv6 `[2001:db8::1]:88`。
+pub(super) fn valid_domain_spec(spec: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.len() > 254 {
+        return false;
+    }
+    let (host, port) = if let Some(rest) = spec.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            Some(port)
+        };
+        (ipv6, port)
+    } else if let Some((host, port)) = spec.rsplit_once(':') {
+        (host, Some(port))
+    } else {
+        (spec, None)
+    };
+    if let Some(port) = port
+        && !(1..=65535).contains(&port.parse::<u16>().unwrap_or(0))
+    {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let host = host.strip_prefix("*.").unwrap_or(host);
+    if host.is_empty() || host.contains('*') || host.contains(':') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    }) && host.contains('.')
+}
+
+fn domain_host(spec: &str) -> &str {
+    let spec = spec.trim().trim_start_matches("*.");
+    if let Some(rest) = spec.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(spec);
+    }
+    spec.rsplit_once(':').map(|(host, _)| host).unwrap_or(spec)
+}
+
+fn site_name_for_domain(domain: &str, index: usize, used: &mut Vec<String>) -> String {
+    let mut base = domain_host(domain)
+        .split('.')
+        .next()
+        .unwrap_or("site")
+        .bytes()
+        .filter(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        .map(char::from)
+        .collect::<String>();
+    if base.len() < 2 || base.starts_with('-') || base.ends_with('-') {
+        base = format!("site{}", index + 1);
+    }
+    base.truncate(24);
+    let base = base.trim_matches('-').to_string();
+    let mut candidate = base.clone();
+    let mut suffix = 2;
+    while used.contains(&candidate) {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    used.push(candidate.clone());
+    candidate
+}
+
 #[derive(PartialEq)]
 struct SiteTarget {
     id: i64,
@@ -199,6 +326,7 @@ struct WebsiteEditor {
     pub port: Signal<String>,
     pub ssl_cert: Signal<String>,
     pub ssl_key: Signal<String>,
+    pub batch_root: Signal<String>,
     pub enabled: Signal<bool>,
     pub busy: Signal<bool>,
     pub error: Signal<Option<SharedString>>,
@@ -243,23 +371,54 @@ impl WebsiteEditor {
             port: signal(port),
             ssl_cert: signal(cert),
             ssl_key: signal(key),
+            batch_root: signal("/var/www/{name}".into()),
             enabled: signal(enabled),
             busy: signal(false),
             error: signal(None),
         }
     }
 
+    /// 批量建站：每行一个域名，按模板生成站点名与独立根目录。
+    pub(super) fn batch_specs(self) -> Result<Vec<(String, String, String)>, String> {
+        let lines: Vec<String> = self
+            .domains
+            .get_untracked()
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if lines.is_empty() {
+            return Err(t!("website.err_domains"));
+        }
+        for domain in &lines {
+            if !valid_domain_spec(domain) {
+                return Err(t!("website.err_domain_format", domain = domain));
+            }
+        }
+        let template = self.batch_root.get_untracked();
+        let template = if template.trim().is_empty() {
+            "/var/www/{name}".to_string()
+        } else {
+            template.trim().to_string()
+        };
+        let mut used = Vec::new();
+        let mut specs = Vec::with_capacity(lines.len());
+        for (index, domain) in lines.into_iter().enumerate() {
+            let name = site_name_for_domain(&domain, index, &mut used);
+            let root = template
+                .replace("{name}", &name)
+                .replace("{domain}", domain_host(&domain));
+            if !root.starts_with('/') {
+                return Err(t!("website.err_root"));
+            }
+            specs.push((name, root, domain));
+        }
+        Ok(specs)
+    }
+
     fn payload(self) -> Result<Value, String> {
         let name = self.name.get_untracked().trim().to_ascii_lowercase();
-        if !(2..=32).contains(&name.len())
-            || name.starts_with('-')
-            || name.ends_with('-')
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return Err(t!("website.err_name"));
-        }
         let domains: Vec<String> = self
             .domains
             .get_untracked()
@@ -269,6 +428,26 @@ impl WebsiteEditor {
             .collect();
         if domains.is_empty() {
             return Err(t!("website.err_domains"));
+        }
+        let root = self.root_dir.get_untracked();
+        self.payload_for(&name, domains, &root)
+    }
+
+    fn payload_for(self, name: &str, domains: Vec<String>, root: &str) -> Result<Value, String> {
+        let name = name.trim().to_ascii_lowercase();
+        if !(2..=32).contains(&name.len())
+            || name.starts_with('-')
+            || name.ends_with('-')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(t!("website.err_name"));
+        }
+        for domain in &domains {
+            if !valid_domain_spec(domain) {
+                return Err(t!("website.err_domain_format", domain = domain));
+            }
         }
         let raw = self.port.get_untracked();
         let port = if raw.trim().is_empty() {
@@ -281,7 +460,6 @@ impl WebsiteEditor {
                 .ok_or_else(|| t!("website.err_port"))?
         };
         let kind = self.kind.get_untracked();
-        let root = self.root_dir.get_untracked();
         let upstream = self.upstream.get_untracked();
         if kind != "proxy" && !root.trim().starts_with('/') {
             return Err(t!("website.err_root"));
@@ -329,6 +507,13 @@ pub struct WebsiteState {
     app_feedback: Signal<Option<(SharedString, Tone)>>,
     pub runtimes: Signal<RuntimeInventory>,
     pub kind_filter: Signal<String>,
+    pub visible_kinds: Signal<Vec<String>>,
+    pub category_settings_open: Signal<bool>,
+    pub create_mode: Signal<CreateMode>,
+    pub certificates: Signal<Vec<CertOption>>,
+    pub templates: Signal<Vec<(String, String)>>,
+    dir_picker: Signal<Option<DirPicker>>,
+    dir_target: Signal<Option<Signal<String>>>,
     pub nginx_busy: Signal<bool>,
     pub search: Signal<String>,
     pub seed_index: Signal<bool>,
@@ -353,12 +538,20 @@ impl WebsiteState {
             app_feedback: signal(None),
             runtimes: signal(RuntimeInventory::default()),
             kind_filter: signal("traditional".to_string()),
+            visible_kinds: signal(WEBSITE_KINDS.iter().map(|k| (*k).to_string()).collect()),
+            category_settings_open: signal(false),
+            create_mode: signal(CreateMode::Site),
+            certificates: signal(Vec::new()),
+            templates: signal(Vec::new()),
+            dir_picker: signal(None),
+            dir_target: signal(None),
             nginx_busy: signal(false),
             search: signal(String::new()),
             seed_index: signal(true),
             editor_tab: signal(details::Tab::Basic),
         };
         crate::command_ui::bridge_plain(state.notice, Tone::Success);
+        crate::command_ui::bridge_message_tone(state.app_feedback);
         state
     }
 
@@ -411,6 +604,80 @@ impl WebsiteState {
                 self.runtimes.set(data);
             }
         });
+    }
+
+    fn load_certificates(self) {
+        crate::spawn_root(self.owner, async move {
+            if let Ok(data) = crate::api_get_authed::<CertInventory>("/api/v1/certificates").await {
+                self.certificates.set(data.items);
+            }
+        });
+    }
+
+    fn load_templates(self) {
+        crate::spawn_root(self.owner, async move {
+            if let Ok(data) =
+                crate::api_get_authed::<Vec<(String, String)>>("/api/v1/website/templates").await
+            {
+                self.templates.set(data);
+            }
+        });
+    }
+
+    pub(super) fn toggle_visible_kind(self, kind: &'static str) {
+        let current = self.visible_kinds.get_untracked();
+        let next = if let Some(index) = current.iter().position(|k| k == kind) {
+            if current.len() <= 1 {
+                return;
+            }
+            let mut list = current;
+            list.remove(index);
+            list
+        } else {
+            WEBSITE_KINDS
+                .iter()
+                .copied()
+                .filter(|k| current.iter().any(|shown| shown == k) || *k == kind)
+                .map(str::to_string)
+                .collect()
+        };
+        if !next.contains(&self.kind_filter.get_untracked())
+            && let Some(first) = next.first()
+        {
+            self.kind_filter.set(first.clone());
+        }
+        self.visible_kinds.set(next);
+    }
+
+    pub(super) fn open_dir_picker(self, target: Signal<String>) {
+        let start = target.get_untracked();
+        let initial = if start.trim().starts_with('/') {
+            start.trim().to_string()
+        } else {
+            "/var/www".to_string()
+        };
+        let picker = DirPicker {
+            path: signal(initial),
+            dirs: signal(Vec::new()),
+            loading: signal(false),
+            error: signal(None),
+        };
+        self.dir_target.set(Some(target));
+        self.dir_picker.set(Some(picker));
+        picker.load();
+    }
+
+    pub(super) fn pick_dir(self, path: String) {
+        if let Some(target) = self.dir_target.get_untracked() {
+            let value = if self.create_mode.get_untracked() == CreateMode::Batch {
+                format!("{}/{{name}}", path.trim_end_matches('/'))
+            } else {
+                path
+            };
+            target.set(value);
+        }
+        self.dir_picker.set(None);
+        self.dir_target.set(None);
     }
 
     pub(super) fn app_action(self, id: i64, action: &'static str) {
@@ -601,6 +868,10 @@ impl WebsiteState {
         if ed.busy.get_untracked() {
             return;
         }
+        if ed.id.is_none() && self.create_mode.get_untracked() == CreateMode::Batch {
+            self.submit_batch(ed);
+            return;
+        }
         let body = match ed.payload() {
             Ok(body) => body,
             Err(e) => {
@@ -641,11 +912,103 @@ impl WebsiteState {
             }
         });
     }
+
+    /// 批量建站复用同一套单站配置校验，逐行创建并通过 Toast 汇总结果。
+    fn submit_batch(self, ed: WebsiteEditor) {
+        let specs = match ed.batch_specs().and_then(|specs| {
+            for (name, root, domain) in &specs {
+                ed.payload_for(name, vec![domain.clone()], root)?;
+            }
+            Ok(specs)
+        }) {
+            Ok(specs) => specs,
+            Err(e) => {
+                ed.error.set(Some(e.into()));
+                return;
+            }
+        };
+        ed.busy.set(true);
+        ed.error.set(None);
+        let seed_index = self.seed_index.get_untracked();
+        crate::spawn_root(self.owner, async move {
+            let mut ok = 0usize;
+            let mut failures = Vec::new();
+            for (name, root, domain) in specs {
+                let mut body = match ed.payload_for(&name, vec![domain.clone()], &root) {
+                    Ok(body) => body,
+                    Err(e) => {
+                        failures.push(format!("{domain}: {e}"));
+                        continue;
+                    }
+                };
+                body["seed_index"] = json!(seed_index);
+                match crate::api_post_authed::<WebsiteItem>("/api/v1/websites", &body).await {
+                    Ok(_) => ok += 1,
+                    Err(e) => failures.push(format!("{domain}: {e}")),
+                }
+            }
+            ed.busy.set(false);
+            let message = SharedString::from(t!(
+                "website.batch_created_toast",
+                ok = ok,
+                failed = failures.len()
+            ));
+            self.notice.set(Some(message.clone()));
+            if failures.is_empty() {
+                self.editor.set(None);
+            } else {
+                ed.error.set(Some(message));
+            }
+            self.load();
+        });
+    }
 }
 
 impl Default for WebsiteState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl DirPicker {
+    fn load(self) {
+        if self.loading.get_untracked() {
+            return;
+        }
+        self.loading.set(true);
+        self.error.set(None);
+        let path = self.path.get_untracked();
+        let owner = Owner::current();
+        crate::spawn_root(owner, async move {
+            let endpoint = format!(
+                "/api/v1/files/list?path={}&page=1&page_size=200&sort=name&order=asc&q=&ext=&show_hidden=false",
+                crate::encode_segment(&path)
+            );
+            match crate::api_get_authed::<DirListing>(&endpoint).await {
+                Ok(listing) => {
+                    let mut dirs = listing
+                        .entries
+                        .into_iter()
+                        .filter(|e| e.kind == "dir")
+                        .map(|e| (e.name, e.path))
+                        .collect::<Vec<_>>();
+                    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+                    self.dirs.set(dirs);
+                }
+                Err(e) => self.error.set(Some(e.into())),
+            }
+            self.loading.set(false);
+        });
+    }
+}
+
+fn parent_dir(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    let (parent, _) = trimmed.rsplit_once('/')?;
+    if parent.is_empty() {
+        (parent != trimmed).then(|| "/".to_string())
+    } else {
+        Some(parent.to_string())
     }
 }
 
@@ -761,29 +1124,127 @@ fn kind_tab(state: WebsiteState, kind: &'static str, count: usize) -> TabElement
 fn kind_tabs(state: WebsiteState) -> View {
     let active = state.kind_filter;
     let items = state.items;
+    let visible = state.visible_kinds;
+    let settings_open = state.category_settings_open;
+    let settings_state = state;
+    let category_settings = popover()
+        .open(move || Some(settings_open.get()))
+        .on_open_change(move |event: &PopoverEvent| {
+            if let PopoverEvent::OpenChange(open, _) = event {
+                settings_open.set(*open);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(Points(6.0))
+        .margin(Points(8.0))
+        .trigger(button_secondary(
+            t!("website.category_settings"),
+            move || {
+                let _ = settings_open.get();
+            },
+        ))
+        .child(
+            view()
+                .w(px(236.0))
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(move || theme().popover)
+                .border_1()
+                .border_color(move || theme().border)
+                .child(
+                    text(t!("website.category_settings_hint"))
+                        .text_size(px(11.5))
+                        .text_color(|| theme().muted_foreground),
+                )
+                .children(WEBSITE_KINDS.into_iter().map(move |kind| {
+                    let st = settings_state;
+                    let shown = move || visible.with(|list| list.iter().any(|k| k == kind));
+                    let box_shown = shown;
+                    let text_shown = shown;
+                    checkbox()
+                        .checked(shown)
+                        .on_change(move |_: &bool| st.toggle_visible_kind(kind))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .flex_none()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(move || {
+                                    if box_shown() {
+                                        theme().primary
+                                    } else {
+                                        theme().input
+                                    }
+                                })
+                                .bg(move || {
+                                    if box_shown() {
+                                        theme().primary
+                                    } else {
+                                        theme().background
+                                    }
+                                })
+                                .child(
+                                    text("✓")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(move || theme().primary_foreground)
+                                        .opacity(
+                                            move || if text_shown() { 1.0_f32 } else { 0.0_f32 },
+                                        ),
+                                ),
+                        )
+                        .child(text(kind_label(kind)).text_size(px(12.5)))
+                })),
+        );
     view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(8.0))
-        .child(dynamic(move || {
-            let list = items.get();
-            tabs()
-                .orientation(Some(Axis::Horizontal))
-                .accessibility_label(t!("website.field_kind"))
+        .child(
+            view()
+                .w_full()
                 .flex_row()
                 .items_center()
-                .flex_wrap()
-                .gap(px(6.0))
-                .children(WEBSITE_KINDS.iter().map(move |kind| {
-                    let kind = *kind;
-                    let count = list
-                        .iter()
-                        .filter(|item| normalize_kind(&item.kind) == kind)
-                        .count();
-                    kind_tab(state, kind, count)
+                .justify_between()
+                .gap(px(8.0))
+                .child(dynamic(move || {
+                    let list = items.get();
+                    let shown = visible.get();
+                    tabs()
+                        .orientation(Some(Axis::Horizontal))
+                        .accessibility_label(t!("website.field_kind"))
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(
+                            WEBSITE_KINDS
+                                .iter()
+                                .copied()
+                                .filter(move |kind| shown.iter().any(|k| k == *kind))
+                                .map(move |kind| {
+                                    let count = list
+                                        .iter()
+                                        .filter(|item| normalize_kind(&item.kind) == kind)
+                                        .count();
+                                    kind_tab(state, kind, count)
+                                }),
+                        )
                 }))
-        }))
+                .child(category_settings),
+        )
         .child(dynamic(move || {
             text(kind_description(&active.get()))
                 .w_full()
@@ -891,6 +1352,8 @@ pub fn website_page() -> impl IntoElement {
     });
     state.load();
     state.load_runtimes();
+    state.load_certificates();
+    state.load_templates();
     page_view(state)
 }
 
@@ -909,13 +1372,18 @@ fn page_view(state: WebsiteState) -> impl IntoElement {
                 editor_modal(state, ed)
             })
         }))
+        .child(dynamic(move || {
+            state
+                .dir_picker
+                .get()
+                .map(|picker| dir_picker_modal(state, picker))
+        }))
 }
 
 fn body_view(state: WebsiteState) -> View {
     let items = state.items;
     let loading = state.loading;
     let error = state.error;
-    let notice = state.notice;
     let loaded = state.loaded;
     let busy = move || state.page_busy();
 
@@ -1181,15 +1649,6 @@ fn body_view(state: WebsiteState) -> View {
             move || error.get().is_some(),
             move || error_state(move || error.get().map(|e| e.to_string()).unwrap_or_default()),
         ))
-        .child(when(
-            move || notice.get().is_some(),
-            move || {
-                inline_alert(
-                    move || notice.get().map(|n| n.to_string()).unwrap_or_default(),
-                    || Tone::Success,
-                )
-            },
-        ))
         .child(table)
 }
 
@@ -1438,6 +1897,8 @@ fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
                             t!("website.saving")
                         } else if ed.id.is_some() {
                             t!("website.btn_save")
+                        } else if state.create_mode.get() == CreateMode::Batch {
+                            t!("website.create_mode_batch")
                         } else {
                             t!("website.btn_create")
                         }
@@ -1459,14 +1920,252 @@ fn editor_modal(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
     )
 }
 
-fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
-    let draft = ed.draft;
-    let kind = ed.kind.get_untracked();
-    let mut form = view()
+fn creation_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> TabElement {
+    tab()
+        .selected(selected)
+        .accessibility_label(label.clone())
+        .on_press(move |_: &()| on_press())
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+/// 根目录输入与原生目录选择器：批量建站时改为根目录模板，均来自文件模块浏览结果。
+fn root_dir_field(state: WebsiteState, ed: WebsiteEditor, label: String) -> View {
+    let batch = move || ed.id.is_none() && state.create_mode.get() == CreateMode::Batch;
+    form_cell(field_group(
+        label,
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(dynamic(move || {
+                if batch() {
+                    text_field("/var/www/{name}".into(), ed.batch_root, move |v| {
+                        ed.batch_root.set(v)
+                    })
+                } else {
+                    text_field(
+                        t!("website.field_root_placeholder"),
+                        ed.root_dir,
+                        move |v| ed.root_dir.set(v),
+                    )
+                }
+            }))
+            .child(button_secondary_state(
+                t!("website.dir_picker"),
+                move || ed.busy.get(),
+                move || {
+                    if batch() {
+                        state.open_dir_picker(ed.batch_root)
+                    } else {
+                        state.open_dir_picker(ed.root_dir)
+                    }
+                },
+            )),
+        None,
+    ))
+}
+
+/// 从证书中心已签发证书中选择 PEM 路径；私钥路径仍需确认后填写。
+fn certificate_select(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
+    let certificates = state.certificates;
+    dynamic(move || {
+        let mut items = vec![SelectItem::new(String::new(), t!("website.no_certificate"))];
+        items.extend(
+            certificates
+                .get()
+                .into_iter()
+                .filter(|c| c.has_key && !c.path.is_empty())
+                .map(|cert| {
+                    let title = if cert.primary_domain.is_empty() {
+                        cert.name.clone()
+                    } else {
+                        format!("{} · {}", cert.name, cert.primary_domain)
+                    };
+                    SelectItem::new(cert.path.clone(), title)
+                }),
+        );
+        let titles = items.clone();
+        field_group(
+            t!("website.select_certificate"),
+            select()
+                .w_full()
+                .accessibility_label(t!("website.select_certificate"))
+                .items(items)
+                .trigger(
+                    view()
+                        .w_full()
+                        .h(px(32.0))
+                        .px(px(10.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(move || theme().input)
+                        .bg(move || theme().background)
+                        .child(td(move || {
+                            let current = ed.ssl_cert.get();
+                            if current.trim().is_empty() {
+                                SharedString::from(t!("website.no_certificate"))
+                            } else {
+                                titles
+                                    .iter()
+                                    .find(|item| item.value.as_ref() == current.as_str())
+                                    .map(|item| item.title.clone())
+                                    .unwrap_or_else(|| SharedString::from(current))
+                            }
+                        }))
+                        .child(crate::icons::ui_icon(crate::icons::Icon::ChevronDown, 15.0)),
+                )
+                .app_class("disabled:opacity-50")
+                .popup_class("rounded-md border border-border bg-card p-1")
+                .item_class(
+                    "rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent selected:bg-muted",
+                )
+                .disabled(move || ed.busy.get())
+                .value(move || ed.ssl_cert.get())
+                .on_change(move |selected: &Option<SharedString>| {
+                    if let Some(path) = selected {
+                        ed.ssl_cert.set(path.to_string());
+                    }
+                }),
+            Some(t!("website.select_certificate_hint")),
+        )
+    })
+}
+
+fn dir_picker_modal(state: WebsiteState, picker: DirPicker) -> impl IntoElement {
+    let path = picker.path;
+    let current = path.get_untracked();
+    let on_close: Rc<dyn Fn()> = Rc::new(move || state.dir_picker.set(None));
+    let cancel = on_close.clone();
+    let body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(10.0))
+        .child(toolbar(
+            copyable(
+                crate::ui_layout::td_mono(current.clone()),
+                t!("website.dir_picker_title"),
+                current.clone(),
+            ),
+            action_group().child(dynamic(move || {
+                parent_dir(&path.get()).map(|parent| {
+                    button_secondary(t!("website.dir_up"), move || {
+                        path.set(parent.clone());
+                        picker.load();
+                    })
+                })
+            })),
+        ))
+        .child(inline_alert(t!("website.dir_picker_hint"), || Tone::Info))
+        .child(dynamic(move || {
+            if picker.loading.get() {
+                return loading_state(t!("website.loading"));
+            }
+            if let Some(error) = picker.error.get() {
+                return error_state(error);
+            }
+            let dirs = picker.dirs.get();
+            if dirs.is_empty() {
+                return empty_state(t!("website.dir_empty"), None, None);
+            }
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(4.0))
+                .children(dirs.into_iter().map(|(name, dir)| {
+                    let go = dir.clone();
+                    button_secondary(name, move || {
+                        path.set(go.clone());
+                        picker.load();
+                    })
+                }))
+        }));
+    modal_frame(
+        ModalFrame::new(t!("website.dir_picker_title"), 560.0, on_close, body).footer(
+            view()
+                .w_full()
+                .flex_row()
+                .justify_end()
+                .gap(px(8.0))
+                .child(button_secondary(t!("common.cancel"), move || cancel()))
+                .child(button_secondary_state(
+                    t!("website.dir_picker"),
+                    move || picker.loading.get(),
+                    move || state.pick_dir(path.get_untracked()),
+                )),
+        ),
+    )
+}
+
+fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
+    let draft = ed.draft;
+    let mode = state.create_mode;
+    let is_create = ed.id.is_none();
+    let mut form = view().w_full().min_w(px(0.0)).flex_col().gap(px(12.0));
+
+    if is_create {
+        form = form.child(
+            tabs()
+                .orientation(Some(Axis::Horizontal))
+                .accessibility_label(t!("website.create_mode_site"))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(creation_tab(
+                    t!("website.create_mode_site"),
+                    move || mode.get() == CreateMode::Site,
+                    move || mode.set(CreateMode::Site),
+                ))
+                .child(creation_tab(
+                    t!("website.create_mode_batch"),
+                    move || mode.get() == CreateMode::Batch,
+                    move || mode.set(CreateMode::Batch),
+                )),
+        );
+    }
+
+    form = form
         .child(
             view()
                 .w_full()
@@ -1480,11 +2179,11 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                         .text_color(|| theme().muted_foreground),
                 )
                 .child(status_badge(
-                    site_kind_from_parts(&kind, &draft.php_fpm_value()),
+                    move || site_kind_from_parts(&ed.kind.get(), &draft.php_fpm_value()),
                     || Tone::Info,
                 ))
                 .child(
-                    text(kind_description(&kind))
+                    text(move || kind_description(&ed.kind.get()))
                         .flex_1()
                         .min_w(px(0.0))
                         .text_size(px(12.0))
@@ -1508,278 +2207,272 @@ fn basic_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                     ed.port,
                 )),
         )
-        .child(field_group(
-            t!("website.field_domains"),
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    text(t!("website.field_domains"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM),
+                )
+                .child(info_hover(
+                    status_badge(t!("website.domain_format_details"), || Tone::Info),
+                    view()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            text(t!("website.domain_format_details"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(text("example.com").text_size(px(11.5)))
+                        .child(text("*.example.com").text_size(px(11.5)))
+                        .child(text("www.example.com:88").text_size(px(11.5)))
+                        .child(text("[2001:db8::1]:88").text_size(px(11.5)))
+                        .child(text("192.168.1.10").text_size(px(11.5))),
+                )),
+        )
+        .child(
             text_field(
                 t!("website.field_domains_placeholder"),
                 ed.domains,
                 move |v| ed.domains.set(v),
             )
+            .multiline(true)
+            .h(px(72.0))
             .readonly(move || ed.busy.get())
             .on_submit(move |_: &str| state.submit(ed)),
-            Some(t!("website.field_domains_hint")),
-        ))
-        .child(when(
-            move || ed.id.is_none() && normalize_kind(&ed.kind.get()) == "traditional",
+        )
+        .child(
+            text(move || {
+                if mode.get() == CreateMode::Batch {
+                    t!("website.batch_domain_hint")
+                } else {
+                    t!("website.field_domains_hint")
+                }
+            })
+            .w_full()
+            .text_size(px(11.0))
+            .text_color(|| theme().muted_foreground),
+        );
+
+    if is_create {
+        let kinds = ["static", "php", "node", "python", "go", "other", "proxy"];
+        let items = kinds
+            .iter()
+            .map(|k| SelectItem::new((*k).to_string(), kind_label(k).to_string()))
+            .collect::<Vec<_>>();
+        let st_kind = state;
+        let draft_kind = draft;
+        form = form.child(crate::ui::choice_field(
+            t!("website.field_kind"),
+            ed.kind,
+            items,
+            move || ed.busy.get(),
+            move |selected: String| {
+                if selected == "php"
+                    && draft_kind.php_fpm_value().is_empty()
+                    && let Some(first) = runtime_tools(st_kind, "php").into_iter().next()
+                {
+                    draft_kind.php_fpm.set(first.value);
+                }
+            },
+        ));
+        let templates = state.templates;
+        let draft_tpl = draft;
+        form = form.child(when(
+            move || !templates.get().is_empty(),
             move || {
-                let st_create = state;
-                let draft_create = draft;
-                let ed_create = ed;
+                let list = templates.get();
                 field_group(
-                    t!("website.field_kind"),
-                    chip_group()
-                        .child(pick_chip(
-                            t!("website.kind_static"),
-                            move || ed_create.kind.get() == "static",
-                            move || ed_create.kind.set("static".into()),
-                        ))
-                        .child(pick_chip(
-                            t!("website.kind_php"),
-                            move || ed_create.kind.get() == "php",
+                    t!("website.template"),
+                    chip_group().children(list.into_iter().map(|(key, rule)| {
+                        let rule_value = rule;
+                        let key_cmp = key.clone();
+                        let key_set = key.clone();
+                        pick_chip(
+                            key.clone(),
+                            move || draft_tpl.template.get() == key_cmp,
                             move || {
-                                ed_create.kind.set("php".into());
-                                if draft_create.php_fpm_value().is_empty()
-                                    && let Some(first) =
-                                        runtime_tools(st_create, "php").into_iter().next()
-                                {
-                                    draft_create.php_fpm.set(first.value);
-                                }
+                                draft_tpl.template.set(key_set.clone());
+                                draft_tpl.rewrite.set(rule_value.clone());
                             },
-                        )),
-                    None,
+                        )
+                    })),
+                    Some(t!("website.template_add_hint")),
                 )
             },
-        ))
-        .child(dynamic(move || match ed.kind.get().as_str() {
-            "proxy" => view().child(text_input(
-                t!("website.field_upstream"),
-                t!("website.field_upstream_placeholder"),
-                ed.upstream,
-            )),
-            "static" => view().child(text_input(
-                t!("website.field_root"),
-                t!("website.field_root_placeholder"),
-                ed.root_dir,
-            )),
-            "php" => {
-                let options = runtime_tools(state, "php");
-                let mut col = view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(text_input(
-                        t!("website.field_root"),
-                        t!("website.field_root_placeholder"),
-                        ed.root_dir,
-                    ));
-                if !options.is_empty() {
-                    col = col.child(field_group(
-                        t!("website.php_fpm_detected"),
-                        chip_group().children(options.into_iter().map(|option| {
-                            let active_value = option.value.clone();
-                            let set_value = option.value;
-                            pick_chip(
-                                option.label,
-                                move || draft.php_fpm.get() == active_value,
-                                move || draft.php_fpm.set(set_value.clone()),
-                            )
-                        })),
-                        Some(t!("website.php_version_hint")),
-                    ));
-                }
-                let presets = [
-                    ("PHP 8.3", "unix:/run/php/php8.3-fpm.sock"),
-                    ("PHP 8.2", "unix:/run/php/php8.2-fpm.sock"),
-                    ("PHP 8.1", "unix:/run/php/php8.1-fpm.sock"),
-                    ("PHP 7.4", "unix:/run/php/php7.4-fpm.sock"),
-                ];
-                col = col
-                    .child(field_group(
-                        t!("website.php_version_presets"),
-                        chip_group().children(presets.into_iter().map(move |(label, value)| {
-                            pick_chip(
-                                label.to_string(),
-                                move || draft.php_fpm.get() == value,
-                                move || draft.php_fpm.set(value.into()),
-                            )
-                        })),
-                        Some(t!("website.php_version_preset_hint")),
-                    ))
-                    .child(field_group(
-                        t!("website.field_php_fpm"),
-                        text_field(
-                            "unix:/run/php/php8.3-fpm.sock".into(),
-                            draft.php_fpm,
-                            move |v| draft.php_fpm.set(v),
-                        ),
-                        Some(t!("website.field_php_fpm_hint")),
-                    ));
-                col
-            }
-            kind if is_runtime_kind(kind) => {
-                let tools = runtime_tools(state, kind);
-                let presets = runtime_presets(kind);
-                let mut col = view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        form_grid()
-                            .child(text_input(
-                                t!("website.field_project_dir"),
-                                t!("website.field_root_placeholder"),
-                                ed.root_dir,
-                            ))
-                            .child(text_input_hint(
-                                t!("website.field_app_port"),
-                                "3000".into(),
-                                draft.app_port,
-                                t!("website.field_app_port_hint"),
-                            )),
-                    );
-                if !tools.is_empty() {
-                    col = col.child(field_group(
-                        t!("website.runtime_detected"),
-                        chip_group().children(tools.into_iter().map(|tool| {
-                            let active_value = tool.value.clone();
-                            let set_value = tool.value;
-                            pick_chip(
-                                tool.label,
-                                move || draft.app_runtime.get() == active_value,
-                                move || draft.app_runtime.set(set_value.clone()),
-                            )
-                        })),
-                        None,
-                    ));
-                }
-                col = col
-                    .child(text_input_hint(
-                        t!("website.field_app_runtime"),
-                        runtime_placeholder(kind),
-                        draft.app_runtime,
-                        t!("website.field_app_runtime_hint"),
-                    ))
-                    .child(field_group(
-                        t!("website.field_app_command"),
-                        text_field(
-                            command_placeholder(kind).into(),
-                            draft.app_command,
-                            move |v| draft.app_command.set(v),
+        ));
+    }
+
+    form = form.child(when(
+        move || is_create && mode.get() == CreateMode::Batch,
+        move || inline_alert(t!("website.batch_root_hint"), || Tone::Info),
+    ));
+
+    form = form.child(dynamic(move || match ed.kind.get().as_str() {
+        "proxy" => view().child(text_input(
+            t!("website.field_upstream"),
+            t!("website.field_upstream_placeholder"),
+            ed.upstream,
+        )),
+        "static" => view().child(root_dir_field(state, ed, t!("website.field_root"))),
+        "php" => {
+            let options = runtime_tools(state, "php");
+            let mut col = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(10.0))
+                .child(root_dir_field(state, ed, t!("website.field_root")));
+            if !options.is_empty() {
+                col = col.child(field_group(
+                    t!("website.php_fpm_detected"),
+                    chip_group().children(options.into_iter().map(|option| {
+                        let active_value = option.value.clone();
+                        let set_value = option.value;
+                        pick_chip(
+                            option.label,
+                            move || draft.php_fpm.get() == active_value,
+                            move || draft.php_fpm.set(set_value.clone()),
                         )
-                        .multiline(true)
-                        .h(px(64.0)),
-                        Some(t!("website.field_app_command_hint")),
-                    ));
-                if !presets.is_empty() {
-                    let port = draft.app_port.get_untracked();
-                    let port = if port.trim().is_empty() {
-                        "3000".to_string()
-                    } else {
-                        port.trim().to_string()
-                    };
-                    col = col.child(field_group(
-                        t!("website.app_presets"),
-                        chip_group().children(presets.into_iter().map(move |(label, template)| {
-                            let command = template.replace("{port}", &port);
-                            button_secondary(label.to_string(), move || {
-                                draft.app_command.set(command.clone())
-                            })
-                        })),
-                        None,
-                    ));
-                }
-                col.child(field_group(
-                    t!("website.field_app_env"),
-                    text_field("NODE_ENV=production".into(), draft.app_env, move |v| {
-                        draft.app_env.set(v)
-                    })
-                    .multiline(true)
-                    .h(px(84.0)),
-                    Some(t!("website.field_app_env_hint")),
-                ))
-                .child(chip_group().child(toggle_chip(
-                    t!("website.field_app_auto_restart"),
-                    move || draft.app_auto_restart.get(),
-                    move |on: bool| draft.app_auto_restart.set(on),
-                )))
+                    })),
+                    Some(t!("website.php_version_hint")),
+                ));
             }
-            _ => view(),
-        }));
-    form = form
-        .child(
-            form_grid()
-                .child(text_input(
-                    t!("website.field_ssl_cert"),
-                    "/etc/ssl/fullchain.pem".into(),
-                    ed.ssl_cert,
+            let presets = [
+                ("PHP 8.3", "unix:/run/php/php8.3-fpm.sock"),
+                ("PHP 8.2", "unix:/run/php/php8.2-fpm.sock"),
+                ("PHP 8.1", "unix:/run/php/php8.1-fpm.sock"),
+                ("PHP 7.4", "unix:/run/php/php7.4-fpm.sock"),
+            ];
+            col = col
+                .child(field_group(
+                    t!("website.php_version_presets"),
+                    chip_group().children(presets.into_iter().map(move |(label, value)| {
+                        pick_chip(
+                            label.to_string(),
+                            move || draft.php_fpm.get() == value,
+                            move || draft.php_fpm.set(value.into()),
+                        )
+                    })),
+                    Some(t!("website.php_version_preset_hint")),
                 ))
-                .child(text_input(
-                    t!("website.field_ssl_key"),
-                    "/etc/ssl/privkey.pem".into(),
-                    ed.ssl_key,
-                )),
-        )
+                .child(field_group(
+                    t!("website.field_php_fpm"),
+                    text_field(
+                        "unix:/run/php/php8.3-fpm.sock".into(),
+                        draft.php_fpm,
+                        move |v| draft.php_fpm.set(v),
+                    ),
+                    Some(t!("website.field_php_fpm_hint")),
+                ));
+            col
+        }
+        kind if is_runtime_kind(kind) => {
+            let tools = runtime_tools(state, kind);
+            let presets = runtime_presets(kind);
+            let mut col = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    form_grid()
+                        .child(root_dir_field(state, ed, t!("website.field_project_dir")))
+                        .child(text_input_hint(
+                            t!("website.field_app_port"),
+                            "3000".into(),
+                            draft.app_port,
+                            t!("website.field_app_port_hint"),
+                        )),
+                );
+            if !tools.is_empty() {
+                col = col.child(field_group(
+                    t!("website.runtime_detected"),
+                    chip_group().children(tools.into_iter().map(|tool| {
+                        let active_value = tool.value.clone();
+                        let set_value = tool.value;
+                        pick_chip(
+                            tool.label,
+                            move || draft.app_runtime.get() == active_value,
+                            move || draft.app_runtime.set(set_value.clone()),
+                        )
+                    })),
+                    None,
+                ));
+            }
+            col = col
+                .child(text_input_hint(
+                    t!("website.field_app_runtime"),
+                    runtime_placeholder(kind),
+                    draft.app_runtime,
+                    t!("website.field_app_runtime_hint"),
+                ))
+                .child(field_group(
+                    t!("website.field_app_command"),
+                    text_field(
+                        command_placeholder(kind).into(),
+                        draft.app_command,
+                        move |v| draft.app_command.set(v),
+                    )
+                    .multiline(true)
+                    .h(px(64.0)),
+                    Some(t!("website.field_app_command_hint")),
+                ));
+            if !presets.is_empty() {
+                let port = draft.app_port.get_untracked();
+                let port = if port.trim().is_empty() {
+                    "3000".to_string()
+                } else {
+                    port.trim().to_string()
+                };
+                col = col.child(field_group(
+                    t!("website.app_presets"),
+                    chip_group().children(presets.into_iter().map(move |(label, template)| {
+                        let command = template.replace("{port}", &port);
+                        button_secondary(label.to_string(), move || {
+                            draft.app_command.set(command.clone())
+                        })
+                    })),
+                    None,
+                ));
+            }
+            col.child(field_group(
+                t!("website.field_app_env"),
+                text_field("NODE_ENV=production".into(), draft.app_env, move |v| {
+                    draft.app_env.set(v)
+                })
+                .multiline(true)
+                .h(px(84.0)),
+                Some(t!("website.field_app_env_hint")),
+            ))
+            .child(chip_group().child(toggle_chip(
+                t!("website.field_app_auto_restart"),
+                move || draft.app_auto_restart.get(),
+                move |on: bool| draft.app_auto_restart.set(on),
+            )))
+        }
+        _ => view(),
+    }));
+
+    form = form
+        .child(inline_alert(t!("website.ftp_db_hint"), || Tone::Info))
         .child(
-            text(nsh_core::t!("website.ssl_hint"))
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
+            action_group()
+                .child(button_secondary(t!("website.btn_manage_ftp"), || {
+                    crate::request_page(crate::Page::Ftp);
+                }))
+                .child(button_secondary(t!("website.btn_manage_database"), || {
+                    crate::request_page(crate::Page::Database);
+                })),
         )
         .child(when(
-            move || !ed.ssl_cert.get().trim().is_empty() && !ed.ssl_key.get().trim().is_empty(),
-            move || {
-                chip_group()
-                    .child(toggle_chip(
-                        t!("website.opt_http2"),
-                        move || draft.http2.get(),
-                        move |on: bool| draft.http2.set(on),
-                    ))
-                    .child(toggle_chip(
-                        t!("website.opt_force_https"),
-                        move || draft.force_https.get(),
-                        move |on: bool| draft.force_https.set(on),
-                    ))
-                    .child(toggle_chip(
-                        t!("website.opt_hsts"),
-                        move || draft.hsts.get(),
-                        move |on: bool| draft.hsts.set(on),
-                    ))
-            },
-        ))
-        .child(field_group(
-            t!("website.auth_title"),
-            chip_group().child(toggle_chip(
-                t!("website.auth_enable"),
-                move || draft.auth_enabled.get(),
-                move |on: bool| draft.auth_enabled.set(on),
-            )),
-            Some(t!("website.auth_hint")),
-        ))
-        .child(when(
-            move || draft.auth_enabled.get(),
-            move || {
-                view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(text_input(
-                        t!("website.auth_username"),
-                        "admin".into(),
-                        draft.auth_username,
-                    ))
-                    .child(field_group(
-                        t!("website.auth_password"),
-                        password_field(t!("website.auth_hint"), draft.auth_password, move |v| {
-                            draft.auth_password.set(v)
-                        }),
-                        None,
-                    ))
-            },
-        ))
-        .child(when(
-            move || ed.id.is_none() && is_traditional_kind(&ed.kind.get()),
+            move || is_create && is_traditional_kind(&ed.kind.get()),
             move || {
                 chip_group().child(toggle_chip(
                     t!("website.seed_index"),
@@ -1881,17 +2574,17 @@ mod tests {
             for (button, expected) in [
                 ("website.kind_node", "website.kind_desc_node"),
                 ("website.btn_edit", "website.field_domains"),
+                ("website.tab_ssl", "website.field_ssl_cert"),
                 ("website.app_tab", "website.app_restart"),
                 ("website.rewrite", "website.rewrite_rule"),
                 ("website.tab_proxy", "website.proxy_add"),
                 ("website.proxy_add", "website.host"),
-                ("website.redirect", "website.redirect_add"),
                 ("website.redirect_add", "302"),
-                ("website.hotlink", "website.deny_code"),
                 ("website.logs", "website.access_switch"),
-                ("website.config", "website.opt_gzip"),
-                ("website.basic", "website.field_ssl_cert"),
+                ("website.tab_security", "website.opt_gzip"),
+                ("website.tab_dir_auth", "website.auth_enable"),
                 ("website.auth_enable", "website.auth_username"),
+                ("website.basic", "website.field_name"),
             ] {
                 let mut node = mounted
                     .iter()
@@ -1919,7 +2612,18 @@ mod tests {
                     .unwrap_or_else(|| panic!("no changes after {button} at {width}"))
                     .items;
                 assert!(changes.iter().any(|item|matches!(item,MountItem::Text{text,..} if text.text.contains(expected))),"{button} -> {expected} at {width}");
-                if button == "website.config" {
+                if button == "website.rewrite" {
+                    for label in ["website.deny_code", "website.protect"] {
+                        assert!(
+                            changes.iter().any(|item| matches!(
+                                item,
+                                MountItem::Text { text, .. } if text.text.contains(label)
+                            )),
+                            "{label} at {width}"
+                        );
+                    }
+                }
+                if button == "website.tab_dir_auth" {
                     for label in [
                         "website.access_title",
                         "website.access_allow",
@@ -1954,7 +2658,7 @@ mod tests {
         for (button, labels) in [
             ("website.btn_edit", vec!["website.basic"]),
             (
-                "website.config",
+                "website.tab_security",
                 vec![
                     "website.waf_title",
                     "website.waf_test_title",
@@ -2182,6 +2886,74 @@ mod tests {
             );
             ed.draft.auth_username.set(String::new());
             assert!(ed.payload().is_err(), "username required");
+        });
+    }
+
+    #[test]
+    fn domain_formats_and_batch_specs_cover_bt_panel_cases() {
+        for valid in [
+            "example.com",
+            "*.example.com",
+            "www.example.com:88",
+            "[2001:db8::1]:88",
+            "192.168.1.10",
+            "[2001:db8::1]",
+        ] {
+            assert!(valid_domain_spec(valid), "should accept {valid}");
+        }
+        for invalid in [
+            "not a domain",
+            "sub.*.example.com",
+            "*example.com",
+            "example.com:0",
+            "example.com:99999",
+            "2001:db8::1",
+            "[2001:db8::1]bad",
+            "-bad.example.com",
+            "localhost",
+        ] {
+            assert!(!valid_domain_spec(invalid), "should reject {invalid}");
+        }
+        crate::with_page_owner(|| {
+            let ed = WebsiteEditor::new(None, "static");
+            ed.domains.set(
+                "blog.example.com\nshop.example.com:88\n*.wild.example.com\nshop.example.com"
+                    .into(),
+            );
+            let specs = ed.batch_specs().unwrap();
+            assert_eq!(specs.len(), 4);
+            assert_eq!(
+                specs[0],
+                (
+                    "blog".into(),
+                    "/var/www/blog".into(),
+                    "blog.example.com".into()
+                )
+            );
+            assert_eq!(
+                specs[1],
+                (
+                    "shop".into(),
+                    "/var/www/shop".into(),
+                    "shop.example.com:88".into()
+                )
+            );
+            assert_eq!(
+                specs[2],
+                (
+                    "wild".into(),
+                    "/var/www/wild".into(),
+                    "*.wild.example.com".into()
+                )
+            );
+            assert_eq!(specs[3].0, "shop-2");
+            ed.batch_root.set("/srv/sites/{name}".into());
+            assert_eq!(ed.batch_specs().unwrap()[0].1, "/srv/sites/blog");
+            ed.domains.set("blog.example.com\nbad..domain".into());
+            assert!(ed.batch_specs().is_err());
+            ed.domains.set("blog.example.com".into());
+            ed.batch_root.set("relative/{name}".into());
+            assert!(ed.batch_specs().is_err());
         });
     }
 }

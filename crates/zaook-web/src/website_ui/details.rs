@@ -1,7 +1,9 @@
 //! Per-site drafts live as long as the editor, not the selected tab.
 use super::*;
 use crate::ui::{button_danger_outline, choice_field, mono_font};
-use nsh_base::SelectItem;
+use nsh_base::{
+    SelectItem, accordion, accordion_header, accordion_item, accordion_panel, accordion_trigger,
+};
 use nsh_core::t;
 use std::{collections::BTreeMap, time::Duration};
 
@@ -667,6 +669,93 @@ fn stack() -> View {
     view().w_full().min_w(px(0.0)).flex_col().gap(px(12.0))
 }
 
+/// 原生 `Accordion` 分组：默认展开全部分组，避免关键状态藏在折叠层下。
+fn sections(groups: Vec<AccordionGroup>) -> impl IntoElement {
+    let open = signal(
+        groups
+            .iter()
+            .map(|group| SharedString::from(group.id))
+            .collect::<Vec<_>>(),
+    );
+    let toggle_open = open;
+    accordion()
+        .multiple(true)
+        .value(open)
+        .on_change(move |next: &Vec<SharedString>| toggle_open.set(next.clone()))
+        .w_full()
+        .flex_col()
+        .gap(px(10.0))
+        .children(groups.into_iter().map(|group| {
+            let is_open = move || open.with(|list| list.iter().any(|v| v == group.id));
+            let border = is_open;
+            accordion_item()
+                .value(group.id)
+                .w_full()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(move || {
+                    if border() {
+                        theme().primary.opacity(0.45)
+                    } else {
+                        theme().border
+                    }
+                })
+                .bg(move || theme().background)
+                .child(
+                    accordion_header().child(
+                        accordion_trigger()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .hover(|s| s.opacity(0.9))
+                            .child(
+                                text(group.title)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(|| theme().foreground),
+                            )
+                            .child(group.badge)
+                            .child(
+                                text("▾")
+                                    .text_size(px(11.0))
+                                    .text_color(|| theme().muted_foreground)
+                                    .opacity(move || if is_open() { 1.0_f32 } else { 0.45_f32 }),
+                            ),
+                    ),
+                )
+                .child(
+                    accordion_panel().reveal(true).child(
+                        view()
+                            .w_full()
+                            .px(px(12.0))
+                            .pb(px(12.0))
+                            .child(group.content),
+                    ),
+                )
+        }))
+}
+
+struct AccordionGroup {
+    id: &'static str,
+    title: String,
+    badge: View,
+    content: View,
+}
+
+fn group(id: &'static str, title: String, badge: View, content: View) -> AccordionGroup {
+    AccordionGroup {
+        id,
+        title,
+        badge,
+        content,
+    }
+}
+
 fn field(label: String, hint: &str, value: Signal<String>) -> View {
     field_group(
         label,
@@ -741,13 +830,14 @@ fn rules<T: Copy + PartialEq + 'static>(
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tab {
     Basic,
-    App,
+    Ssl,
     Rewrite,
     Proxy,
-    Redirect,
-    Hotlink,
+    DirAuth,
+    App,
     Logs,
-    Config,
+    Security,
+    Backup,
 }
 
 /// 编辑器的单个页签：选中态由 `tab` 持有，切换只影响下方面板内容。
@@ -801,12 +891,13 @@ pub(super) fn editor_tabs(state: WebsiteState, ed: WebsiteEditor, initial: Tab) 
     let tab = signal(initial);
     let draft = ed.draft;
     let fixed = [
+        (Ssl, t!("website.tab_ssl")),
         (Rewrite, t!("website.rewrite")),
         (Proxy, t!("website.tab_proxy")),
-        (Redirect, t!("website.redirect")),
-        (Hotlink, t!("website.hotlink")),
+        (DirAuth, t!("website.tab_dir_auth")),
         (Logs, t!("website.logs")),
-        (Config, t!("website.config")),
+        (Security, t!("website.tab_security")),
+        (Backup, t!("website.tab_backup")),
     ];
     stack()
         .child(
@@ -837,16 +928,222 @@ pub(super) fn editor_tabs(state: WebsiteState, ed: WebsiteEditor, initial: Tab) 
                 })),
         )
         .child(dynamic(move || match tab.get() {
-            Basic => basic_tab(state, ed),
-            App if is_runtime_kind(&ed.kind.get()) => app_tab(state, ed),
-            App => basic_tab(state, ed),
-            Rewrite => draft.rewrite_tab(),
-            Proxy => draft.proxy_tab(),
-            Redirect => draft.redirect_tab(),
-            Hotlink => draft.hotlink_tab(),
-            Logs => logs_tab(ed),
-            Config => config_tab(ed),
+            Basic => basic_tab(state, ed).into_element(),
+            Ssl => ssl_tab(state, ed).into_element(),
+            Rewrite => sections(vec![
+                group(
+                    "rewrite",
+                    t!("website.sub_rewrite"),
+                    view(),
+                    draft.rewrite_tab(),
+                ),
+                group(
+                    "hotlink",
+                    t!("website.hotlink"),
+                    view(),
+                    draft.hotlink_tab(),
+                ),
+            ])
+            .into_element(),
+            Proxy => sections(vec![
+                group("proxy", t!("website.sub_proxy"), view(), draft.proxy_tab()),
+                group(
+                    "redirect",
+                    t!("website.redirect"),
+                    view(),
+                    draft.redirect_tab(),
+                ),
+            ])
+            .into_element(),
+            DirAuth => dir_auth_tab(state, ed).into_element(),
+            App if is_runtime_kind(&ed.kind.get()) => app_tab(state, ed).into_element(),
+            App => basic_tab(state, ed).into_element(),
+            Logs => logs_tab(ed).into_element(),
+            Security => config_tab(ed).into_element(),
+            Backup => backup_tab(ed).into_element(),
         }))
+}
+
+fn ssl_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
+    let draft = ed.draft;
+    let configured = !ed.ssl_cert.get_untracked().trim().is_empty()
+        && !ed.ssl_key.get_untracked().trim().is_empty();
+    stack()
+        .child(
+            action_group()
+                .child(status_badge(
+                    if configured {
+                        t!("website.ssl_configured")
+                    } else {
+                        t!("website.ssl_not_configured")
+                    },
+                    move || {
+                        if !ed.ssl_cert.get().trim().is_empty()
+                            && !ed.ssl_key.get().trim().is_empty()
+                        {
+                            Tone::Success
+                        } else {
+                            Tone::Warning
+                        }
+                    },
+                ))
+                .child(inline_alert(t!("website.ssl_hint"), || Tone::Info)),
+        )
+        .child(certificate_select(state, ed))
+        .child(
+            form_grid()
+                .child(text_input(
+                    t!("website.field_ssl_cert"),
+                    "/etc/ssl/fullchain.pem".into(),
+                    ed.ssl_cert,
+                ))
+                .child(text_input(
+                    t!("website.field_ssl_key"),
+                    "/etc/ssl/privkey.pem".into(),
+                    ed.ssl_key,
+                )),
+        )
+        .child(when(
+            move || !ed.ssl_cert.get().trim().is_empty() && !ed.ssl_key.get().trim().is_empty(),
+            move || {
+                chip_group()
+                    .child(toggle(t!("website.opt_http2"), draft.http2))
+                    .child(toggle(t!("website.opt_force_https"), draft.force_https))
+                    .child(toggle(t!("website.opt_hsts"), draft.hsts))
+            },
+        ))
+}
+
+fn dir_auth_tab(state: WebsiteState, ed: WebsiteEditor) -> impl IntoElement {
+    let draft = ed.draft;
+    let mut dir_fields = view().w_full().flex_col().gap(px(10.0));
+    if ed.kind.get_untracked() != "proxy" {
+        dir_fields = dir_fields.child(root_dir_field(state, ed, t!("website.field_root")));
+    }
+    dir_fields = dir_fields
+        .child(field_group(
+            t!("website.field_index_files"),
+            text_field("index.html index.htm".into(), draft.index_files, move |v| {
+                draft.index_files.set(v)
+            }),
+            Some(t!("website.field_index_files_hint")),
+        ))
+        .child(chip_group().child(toggle(t!("website.opt_autoindex"), draft.autoindex)));
+    if ed.id.is_none() && is_traditional_kind(&ed.kind.get_untracked()) {
+        dir_fields = dir_fields.child(chip_group().child(toggle_chip(
+            t!("website.seed_index"),
+            move || state.seed_index.get(),
+            move |on: bool| state.seed_index.set(on),
+        )));
+    }
+    let auth_fields = stack()
+        .child(chip_group().child(toggle(t!("website.auth_enable"), draft.auth_enabled)))
+        .child(hint(t!("website.auth_hint")))
+        .child(when(
+            move || draft.auth_enabled.get(),
+            move || {
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(text_input(
+                        t!("website.auth_username"),
+                        "admin".into(),
+                        draft.auth_username,
+                    ))
+                    .child(field_group(
+                        t!("website.auth_password"),
+                        password_field(t!("website.auth_hint"), draft.auth_password, move |v| {
+                            draft.auth_password.set(v)
+                        }),
+                        None,
+                    ))
+            },
+        ));
+    let access_fields = stack()
+        .child(field_group(
+            t!("website.access_allow"),
+            text_field(
+                "192.168.1.0/24, 2001:db8::/32".into(),
+                draft.access_allow,
+                move |v| draft.access_allow.set(v),
+            )
+            .multiline(true)
+            .h(px(72.0)),
+            None,
+        ))
+        .child(field_group(
+            t!("website.access_deny"),
+            text_field(
+                "10.0.0.0/8\n2001:db8:1::/48".into(),
+                draft.access_deny,
+                move |v| draft.access_deny.set(v),
+            )
+            .multiline(true)
+            .h(px(72.0)),
+            None,
+        ))
+        .child(hint(t!("website.access_hint")));
+    let auth_badge = status_badge(t!("website.auth_title"), move || {
+        if draft.auth_enabled.get() {
+            Tone::Success
+        } else {
+            Tone::Muted
+        }
+    });
+    sections(vec![
+        group("dir", t!("website.sub_dir"), view(), dir_fields),
+        group("auth", t!("website.auth_title"), auth_badge, auth_fields),
+        group("access", t!("website.access_title"), view(), access_fields),
+    ])
+}
+
+fn backup_tab(ed: WebsiteEditor) -> View {
+    let has_ssl = !ed.ssl_cert.get_untracked().trim().is_empty();
+    stack()
+        .child(
+            action_group()
+                .child(status_badge(
+                    if ed.id.is_some() {
+                        t!("website.sub_dir")
+                    } else {
+                        t!("dlginfra_badge_create")
+                    },
+                    || Tone::Info,
+                ))
+                .child(status_badge(
+                    if has_ssl {
+                        t!("website.ssl_configured")
+                    } else {
+                        t!("website.ssl_not_configured")
+                    },
+                    move || {
+                        if !ed.ssl_cert.get().trim().is_empty() {
+                            Tone::Success
+                        } else {
+                            Tone::Warning
+                        }
+                    },
+                )),
+        )
+        .child(super::feedback::with_tip(
+            crate::ui::kv_row(
+                t!("website.field_root"),
+                if ed.root_dir.get_untracked().trim().is_empty() {
+                    t!("common.unknown").to_string()
+                } else {
+                    ed.root_dir.get_untracked()
+                },
+            ),
+            ed.root_dir.get_untracked(),
+        ))
+        .child(inline_alert(t!("website.backup_hint"), || Tone::Info))
+        .child(
+            action_group().child(button_secondary(t!("website.btn_open_backups"), || {
+                crate::request_page(crate::Page::Backups);
+            })),
+        )
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -950,12 +1247,6 @@ fn app_tab(state: WebsiteState, ed: WebsiteEditor) -> View {
                         .child(action_btn(t!("website.app_stop"), "stop")),
                 ),
         )
-        .child(dynamic(move || {
-            state
-                .app_feedback
-                .get()
-                .map(|(message, tone)| inline_alert(message, move || tone))
-        }))
         .child(toolbar(
             th(t!("website.app_logs")),
             action_group()
@@ -1002,7 +1293,7 @@ fn code_block(content: impl IntoReactive<SharedString> + 'static) -> impl IntoEl
     )
 }
 
-fn config_tab(ed: WebsiteEditor) -> View {
+fn config_tab(ed: WebsiteEditor) -> impl IntoElement {
     let draft = ed.draft;
     let extra = draft.extra;
     let preview = signal(String::new());
@@ -1025,11 +1316,6 @@ fn config_tab(ed: WebsiteEditor) -> View {
     };
     refresh();
     let perf = stack()
-        .child(
-            text(nsh_core::t!("website.field_optimize"))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM),
-        )
         .child(
             chip_group()
                 .child(toggle(t!("website.opt_gzip"), draft.gzip))
@@ -1067,54 +1353,8 @@ fn config_tab(ed: WebsiteEditor) -> View {
             })),
             None,
         ))
-        .child(field_group(
-            t!("website.field_index_files"),
-            text_field("index.html index.htm".into(), draft.index_files, move |v| {
-                draft.index_files.set(v)
-            }),
-            Some(t!("website.field_index_files_hint")),
-        ))
-        .child(
-            text(nsh_core::t!("website.optimize_hint"))
-                .w_full()
-                .text_size(px(12.0))
-                .text_color(|| theme().muted_foreground),
-        );
-    let access = stack()
-        .child(
-            text(nsh_core::t!("website.access_title"))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM),
-        )
-        .child(field_group(
-            t!("website.access_allow"),
-            text_field(
-                "192.168.1.0/24, 2001:db8::/32".into(),
-                draft.access_allow,
-                move |v| draft.access_allow.set(v),
-            )
-            .multiline(true)
-            .h(px(72.0)),
-            None,
-        ))
-        .child(field_group(
-            t!("website.access_deny"),
-            text_field(
-                "10.0.0.0/8\n2001:db8:1::/48".into(),
-                draft.access_deny,
-                move |v| draft.access_deny.set(v),
-            )
-            .multiline(true)
-            .h(px(72.0)),
-            None,
-        ))
-        .child(hint(t!("website.access_hint")));
+        .child(hint(t!("website.optimize_hint")));
     let waf = stack()
-        .child(
-            text(nsh_core::t!("website.waf_title"))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM),
-        )
         .child(
             chip_group()
                 .child(toggle(
@@ -1202,11 +1442,9 @@ fn config_tab(ed: WebsiteEditor) -> View {
                 })),
             Some(t!("website.waf_max_header_hint")),
         ))
-        .child(
-            text(nsh_core::t!("website.rate_limit_title"))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM),
-        )
+        .child(waf_test_card(draft))
+        .child(hint(t!("website.waf_hint")));
+    let rate_limit = stack()
         .child(chip_group().child(toggle(
             nsh_core::t!("website.rate_limit_enable"),
             draft.rate_limit_enabled,
@@ -1246,45 +1484,35 @@ fn config_tab(ed: WebsiteEditor) -> View {
                 draft.rate_limit_burst.set(v)
             }),
             Some(t!("website.rate_limit_hint")),
-        ))
-        .child(
-            text(nsh_core::t!("website.headers_title"))
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM),
-        )
-        .child(
-            chip_group()
-                .child(toggle(
-                    nsh_core::t!("website.headers_enable"),
-                    draft.headers_enabled,
-                ))
-                .child(toggle(
-                    nsh_core::t!("website.headers_nosniff"),
-                    draft.headers_nosniff,
-                ))
-                .child(toggle(
-                    nsh_core::t!("website.headers_frame"),
-                    draft.headers_frame,
-                ))
-                .child(toggle(
-                    nsh_core::t!("website.headers_referrer"),
-                    draft.headers_referrer,
-                ))
-                .child(toggle(
-                    nsh_core::t!("website.headers_permissions"),
-                    draft.headers_permissions,
-                ))
-                .child(toggle(
-                    nsh_core::t!("website.headers_csp"),
-                    draft.headers_csp,
-                )),
-        )
-        .child(hint(t!("website.waf_hint")));
-    stack()
-        .child(perf)
-        .child(access)
-        .child(waf)
-        .child(waf_test_card(draft))
+        ));
+    let headers = stack().child(
+        chip_group()
+            .child(toggle(
+                nsh_core::t!("website.headers_enable"),
+                draft.headers_enabled,
+            ))
+            .child(toggle(
+                nsh_core::t!("website.headers_nosniff"),
+                draft.headers_nosniff,
+            ))
+            .child(toggle(
+                nsh_core::t!("website.headers_frame"),
+                draft.headers_frame,
+            ))
+            .child(toggle(
+                nsh_core::t!("website.headers_referrer"),
+                draft.headers_referrer,
+            ))
+            .child(toggle(
+                nsh_core::t!("website.headers_permissions"),
+                draft.headers_permissions,
+            ))
+            .child(toggle(
+                nsh_core::t!("website.headers_csp"),
+                draft.headers_csp,
+            )),
+    );
+    let advanced = stack()
         .child(field_group(
             t!("website.extra"),
             text_field("client_max_body_size 64m;".into(), extra, move |v| {
@@ -1298,7 +1526,45 @@ fn config_tab(ed: WebsiteEditor) -> View {
             th(t!("website.preview")),
             button_secondary_state(t!("common.refresh"), move || loading.get(), refresh),
         ))
-        .child(code_block(move || preview.get()))
+        .child(code_block(move || preview.get()));
+    let waf_badge = status_badge(t!("website.waf_title"), move || {
+        if draft.waf_enabled.get() {
+            Tone::Success
+        } else {
+            Tone::Muted
+        }
+    });
+    let rate_badge = status_badge(t!("website.rate_limit_title"), move || {
+        if draft.rate_limit_enabled.get() {
+            Tone::Success
+        } else {
+            Tone::Muted
+        }
+    });
+    let headers_badge = status_badge(t!("website.headers_title"), move || {
+        if draft.headers_enabled.get() {
+            Tone::Success
+        } else {
+            Tone::Muted
+        }
+    });
+    sections(vec![
+        group("perf", t!("website.field_optimize"), view(), perf),
+        group("waf", t!("website.waf_title"), waf_badge, waf),
+        group(
+            "rate",
+            t!("website.rate_limit_title"),
+            rate_badge,
+            rate_limit,
+        ),
+        group(
+            "headers",
+            t!("website.headers_title"),
+            headers_badge,
+            headers,
+        ),
+        group("advanced", t!("website.sub_advanced"), view(), advanced),
+    ])
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1680,6 +1946,7 @@ fn logs_tab(ed: WebsiteEditor) -> View {
     let clear_busy = signal(false);
     let clear_error = signal(None::<String>);
     let clear_notice = signal(None::<SharedString>);
+    crate::command_ui::bridge_plain(clear_notice, crate::ui::Tone::Success);
     let clear_confirm = signal(false);
     let request_ban = move |ip: String, confirm: bool| {
         if ban_busy.get_untracked() {
@@ -1778,30 +2045,7 @@ fn logs_tab(ed: WebsiteEditor) -> View {
             })
         }))
         .child(dynamic(move || ban_error.get().map(error_state)))
-        .child(when(
-            move || ban_notice.get().is_some(),
-            move || {
-                inline_alert(
-                    move || ban_notice.get().map(|n| n.to_string()).unwrap_or_default(),
-                    || Tone::Success,
-                )
-            },
-        ))
         .child(dynamic(move || clear_error.get().map(error_state)))
-        .child(when(
-            move || clear_notice.get().is_some(),
-            move || {
-                inline_alert(
-                    move || {
-                        clear_notice
-                            .get()
-                            .map(|n| n.to_string())
-                            .unwrap_or_default()
-                    },
-                    || Tone::Success,
-                )
-            },
-        ))
         .child(dynamic(move || {
             loaded.get().then(|| {
                 logs.with(|data| {

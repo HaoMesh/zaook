@@ -2,9 +2,15 @@
 use nsh_base::{OtpInputApi, ScrollbarLook, ScrollbarMode, ScrollbarTheme, theme};
 use nsh_core::{keymap::Keystroke, platform::Os, prelude::*, storage::Storage, t};
 
-use crate::ui::{Tone, button_secondary, inline_alert};
+use crate::{
+    pages::theme_settings::{apply_tokens, load_config},
+    ui::{Tone, button_secondary, inline_alert},
+};
 
+/// 按本机主题配置刷新滚动条与主题 Token；App 启动与主题设置保存时都会调用。
 pub(super) fn configure_scrollbars() {
+    let cfg = load_config();
+    apply_tokens(&cfg);
     let mut vertical = ScrollbarLook::default();
     vertical.class = Some("absolute top-0 bottom-0 right-0 w-2 p-px".into());
     vertical.thumb_class = Some(
@@ -18,8 +24,12 @@ pub(super) fn configure_scrollbars() {
             .into(),
     );
     let mut bars = ScrollbarTheme::default();
-    bars.mode = ScrollbarMode::Hover;
-    bars.min_thumb_length = px(32.0);
+    bars.mode = match cfg.scrollbar_mode.as_str() {
+        "scrolling" => ScrollbarMode::Scrolling,
+        "always" => ScrollbarMode::Always,
+        _ => ScrollbarMode::Hover,
+    };
+    bars.min_thumb_length = px(cfg.scrollbar_min_thumb as f32);
     bars.vertical = Some(vertical);
     bars.horizontal = Some(horizontal);
     nsh_base::set_scrollbar_theme(Some(bars));

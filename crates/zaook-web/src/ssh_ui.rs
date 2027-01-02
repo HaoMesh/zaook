@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use nsh_base::{SelectEntry, SelectItem, checkbox, number_input, select, theme};
+use nsh_base::{SelectEntry, SelectItem, checkbox, number_input, select, tab, tabs, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -153,8 +153,16 @@ enum Dialog {
     SaveSettings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageTab {
+    Login,
+    Settings,
+    Keys,
+}
+
 #[derive(Clone, Copy)]
 struct SshState {
+    tab: Signal<PageTab>,
     info: Signal<Option<Info>>,
     form: Form,
     failures: Signal<Option<LoginFailures>>,
@@ -176,6 +184,7 @@ struct SshState {
 impl SshState {
     fn new() -> Self {
         let state = Self {
+            tab: signal(PageTab::Login),
             info: signal(None),
             form: Form::new(),
             failures: signal(None),
@@ -195,6 +204,7 @@ impl SshState {
         };
         crate::command_ui::bridge_plain(state.login_notice, Tone::Success);
         crate::command_ui::bridge_plain(state.keys_notice, Tone::Success);
+        crate::command_ui::bridge_message_tone(state.feedback);
         state
     }
 
@@ -412,7 +422,55 @@ pub fn ssh_page() -> impl IntoElement {
     page_view(state)
 }
 
-fn page_view(state: SshState) -> View {
+fn ssh_page_tab(
+    label: String,
+    selected: impl Fn() -> bool + Copy + 'static,
+    badge: View,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    tab()
+        .selected(selected)
+        .accessibility_label(label.clone())
+        .on_press(move |_: &()| on_press())
+        .h(px(28.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.9))
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+        .child(badge)
+}
+
+fn page_view(state: SshState) -> impl IntoElement {
+    let current = state.tab;
     let header = dynamic(move || {
         state.info.with(|info| {
             info.as_ref().map(|info| {
@@ -434,6 +492,32 @@ fn page_view(state: SshState) -> View {
             })
         })
     });
+    let failures = state.failures;
+    let info = state.info;
+    let login_badge = status_badge(
+        move || {
+            failures
+                .with(|f| f.as_ref().map(|data| data.total_failed.max(0).to_string()))
+                .unwrap_or_default()
+        },
+        move || {
+            if failures.with(|f| f.as_ref().is_some_and(|data| data.total_failed > 0)) {
+                Tone::Danger
+            } else {
+                Tone::Muted
+            }
+        },
+    );
+    let keys_badge = status_badge(
+        move || {
+            info.with(|i| {
+                i.as_ref()
+                    .map(|i| i.keys.len().to_string())
+                    .unwrap_or_default()
+            })
+        },
+        || Tone::Info,
+    );
     let body = view()
         .w_full()
         .min_w(px(0.0))
@@ -453,11 +537,72 @@ fn page_view(state: SshState) -> View {
                 move || state.load(true),
             )),
         ))
-        .child(login_stats_section(state))
-        .child(when(
-            move || state.info.with(Option::is_some),
-            move || settings_section(state),
-        ))
+        .child(
+            tabs()
+                .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+                .accessibility_label(t!("ssh.settings"))
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(ssh_page_tab(
+                    t!("ssh.tab_login"),
+                    move || current.get() == PageTab::Login,
+                    login_badge,
+                    move || current.set(PageTab::Login),
+                ))
+                .child(ssh_page_tab(
+                    t!("ssh.tab_settings"),
+                    move || current.get() == PageTab::Settings,
+                    protection_badge(state),
+                    move || current.set(PageTab::Settings),
+                ))
+                .child(ssh_page_tab(
+                    t!("ssh.tab_keys"),
+                    move || current.get() == PageTab::Keys,
+                    keys_badge,
+                    move || current.set(PageTab::Keys),
+                )),
+        )
+        .child(dynamic(move || match current.get() {
+            PageTab::Login => login_stats_section(state).into_element(),
+            PageTab::Settings => when(
+                move || state.info.with(Option::is_some),
+                move || settings_section(state),
+            )
+            .into_element(),
+            PageTab::Keys => keys_section(state).into_element(),
+        }));
+    view()
+        .flex_1()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .flex_col()
+        .child(page_shell(body))
+        .child(dynamic(move || {
+            state.dialog.get().map(|dialog| key_modal(state, dialog))
+        }))
+}
+
+fn protection_badge(state: SshState) -> View {
+    let form = state.form;
+    status_badge(t!("ssh.protection_summary"), move || {
+        let risk = form.password.with(|v| v == "yes")
+            || form.root.with(|v| v == "yes")
+            || form.empty_passwords.with(|v| v == "yes")
+            || form.x11.with(|v| v == "yes");
+        if risk { Tone::Warning } else { Tone::Success }
+    })
+}
+
+fn keys_section(state: SshState) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(SECTION_GAP))
         .child(dynamic(move || {
             state.info.with(|info| {
                 info.as_ref().map(|info| {
@@ -487,12 +632,6 @@ fn page_view(state: SshState) -> View {
                     )
                 })
             })
-        }))
-        .child(dynamic(move || {
-            state
-                .keys_notice
-                .get()
-                .map(|message| inline_alert(message, || Tone::Success))
         }))
         .child(table_panel().child(dynamic(move || {
             if state.loading.get() {
@@ -524,18 +663,7 @@ fn page_view(state: SshState) -> View {
                     .child((!narrow).then(key_header))
                     .children(info.keys.iter().map(|key| key_row(state, key, narrow)))
             })
-        })));
-    view()
-        .flex_1()
-        .w_full()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .overflow_hidden()
-        .flex_col()
-        .child(page_shell(body))
-        .child(dynamic(move || {
-            state.dialog.get().map(|dialog| key_modal(state, dialog))
-        }))
+        })))
 }
 
 fn login_stats_section(state: SshState) -> View {
@@ -625,18 +753,7 @@ fn login_stats_section(state: SshState) -> View {
     section(
         t!("ssh.login_stats"),
         Some(t!("ssh.login_stats_hint")),
-        view()
-            .w_full()
-            .min_w(px(0.0))
-            .flex_col()
-            .gap(px(SECTION_GAP))
-            .child(dynamic(move || {
-                state
-                    .login_notice
-                    .get()
-                    .map(|message| inline_alert(message, || Tone::Success))
-            }))
-            .child(content),
+        content,
     )
 }
 
@@ -806,16 +923,8 @@ fn settings_section(state: SshState) -> View {
             .w_full()
             .flex_col()
             .gap(px(SECTION_GAP))
+            .child(risk_badges(form))
             .child(fields)
-            .child(dynamic(move || {
-                state.feedback.get().map(|(message, tone)| {
-                    if tone == Tone::Danger {
-                        error_state(message)
-                    } else {
-                        inline_alert(message, move || tone)
-                    }
-                })
-            }))
             .child(
                 action_group()
                     .w_full()
@@ -833,6 +942,53 @@ fn settings_section(state: SshState) -> View {
                     )),
             ),
     )
+}
+
+/// 登录防护关键项的语义状态徽章：密码 / Root / 空密码 / 公钥 / X11 / 端口。
+fn risk_badges(form: Form) -> View {
+    let policy_badge = |label: String, value: Signal<String>, safe: &'static str, risk: Tone| {
+        status_badge(label, move || match value.get().as_str() {
+            v if v == safe => Tone::Success,
+            "no" if safe != "no" => Tone::Success,
+            "yes" if safe == "no" => risk,
+            "yes" => Tone::Warning,
+            _ => Tone::Muted,
+        })
+    };
+    action_group()
+        .max_w_full()
+        .child(status_badge(t!("ssh.port"), move || {
+            if form.port.with(|p| p.is_some_and(|n| n == 22.0)) {
+                Tone::Warning
+            } else {
+                Tone::Info
+            }
+        }))
+        .child(policy_badge(
+            t!("ssh.root"),
+            form.root,
+            "prohibit-password",
+            Tone::Danger,
+        ))
+        .child(policy_badge(
+            t!("ssh.password"),
+            form.password,
+            "no",
+            Tone::Warning,
+        ))
+        .child(policy_badge(
+            t!("ssh.pubkey"),
+            form.pubkey,
+            "yes",
+            Tone::Warning,
+        ))
+        .child(policy_badge(
+            t!("ssh.empty_passwords"),
+            form.empty_passwords,
+            "no",
+            Tone::Danger,
+        ))
+        .child(policy_badge(t!("ssh.x11"), form.x11, "no", Tone::Warning))
 }
 
 fn col() -> View {
@@ -1223,25 +1379,18 @@ mod tests {
                 |item| matches!(item, MountItem::Text { text, .. } if text.text.ends_with(key)),
             )
         };
-        for key in [
-            "ssh.active",
-            "/test/sshd_config",
-            "ssh.prohibit",
-            "ssh.save",
-            "SHA256:example",
-            "alice",
-        ] {
+        for key in ["ssh.active", "/test/sshd_config"] {
             assert!(has(&mounted, key), "missing {key}");
         }
-        for expected in ["ssh.key_hint", "ssh.err_key"] {
+        let press = |core: &mut Core<ApproxTextEngine>, mounted: &[MountItem], label: &str| {
             let mut node = mounted
                 .iter()
                 .rev()
                 .find_map(|item| match item {
-                    MountItem::Text { id, text, .. } if text.text.ends_with("ssh.add") => Some(*id),
+                    MountItem::Text { id, text, .. } if text.text.ends_with(label) => Some(*id),
                     _ => None,
                 })
-                .unwrap();
+                .unwrap_or_else(|| panic!("missing {label}"));
             while !core.listens(node, EventKind::Press) {
                 node = mounted
                     .iter()
@@ -1253,7 +1402,18 @@ mod tests {
                     .unwrap();
             }
             core.component_event(node, EventKind::Press, &EventPayload::None);
-            let changes = core.commit().unwrap().items;
+            core.commit().unwrap().items
+        };
+        mounted.extend(press(&mut core, &mounted, "ssh.tab_settings"));
+        for key in ["ssh.prohibit", "ssh.save"] {
+            assert!(has(&mounted, key), "missing {key}");
+        }
+        mounted.extend(press(&mut core, &mounted, "ssh.tab_keys"));
+        for key in ["SHA256:example", "alice"] {
+            assert!(has(&mounted, key), "missing {key}");
+        }
+        for expected in ["ssh.key_hint", "ssh.err_key"] {
+            let changes = press(&mut core, &mounted, "ssh.add");
             assert!(has(&changes, expected), "missing {expected}");
             mounted.extend(changes);
         }

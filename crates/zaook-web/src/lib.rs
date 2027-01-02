@@ -1239,6 +1239,7 @@ fn topbar(
     on_cycle_theme: impl Fn() + 'static,
     on_logout: impl Fn() + 'static,
     on_open_palette: Rc<dyn Fn()>,
+    deploy_open: Signal<bool>,
 ) -> View {
     monitor.ensure_connected();
     let compact = computed(move || {
@@ -1296,6 +1297,15 @@ fn topbar(
             },
         ))
         .child(inbox.button())
+        .child(topbar_action(
+            nsh_core::t!("deploy.title"),
+            move || deploy_open.set(true),
+            icons::icon(icons::Icon::Plus)
+                .w(px(15.0))
+                .h(px(15.0))
+                .text_color(move || theme().foreground)
+                .into_element(),
+        ))
         .child(task_ui::task_center(move || compact.get()))
         .child(topbar_action(
             nsh_core::t!("command_palette.open"),
@@ -1543,6 +1553,7 @@ fn authed_shell(
     toasts: command_ui::ToastState,
     on_open_palette: Rc<dyn Fn()>,
 ) -> View {
+    let deploy_open = signal(false);
     let NavSignals {
         page: active,
         mobile_open,
@@ -1954,6 +1965,7 @@ fn authed_shell(
                                         on_cycle_theme,
                                         on_logout,
                                         topbar_palette,
+                                        deploy_open,
                                     )),
                             )
                             .child(workspace_ui::page_area(
@@ -2026,6 +2038,10 @@ fn authed_shell(
                 desk.switch_mode(true);
                 toasts.push(nsh_core::t!("command_palette.toast_desktop"), Tone::Info);
             },
+        ))
+        .child(when(
+            move || deploy_open.get(),
+            move || task_ui::deploy_dialog(Rc::new(move || deploy_open.set(false))),
         ))
         .child(command_ui::stack(toasts))
 }

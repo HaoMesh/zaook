@@ -10,7 +10,7 @@ use crate::{
     hub_ui::{muted_text, stamp},
     icons::{Icon, ui_icon},
     pages::feedback::{busy_label, copy_button, labeled_icon_button, with_text_tooltip},
-    ui::{Tone, button_secondary_state, inline_alert, status_badge, tone_fg},
+    ui::{Tone, button_secondary_state, status_badge, tone_fg},
     ui_layout::{
         action_group, empty_state, error_state, loading_state, page_shell, table_panel, toolbar,
     },
@@ -435,11 +435,6 @@ impl Inbox {
                     || status_badge(nsh_core::t!("infra4_processing"), || Tone::Info),
                 ))
                 .child(dynamic(move || self.error.get().map(error_state)))
-                .child(dynamic(move || {
-                    self.notice
-                        .get()
-                        .map(|msg| inline_alert(msg, || Tone::Success))
-                }))
                 .child(dynamic(move || {
                     self.items.with(|items| {
                         if items.is_empty() {

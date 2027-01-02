@@ -1,8 +1,10 @@
-//! 阶段 7 前端：Docker 管理（容器 / 镜像 / 网络 / 卷 / Compose + 日志流 + 进容器终端）。
+//! Docker 管理：宝塔式分页（总览 / 容器 / 本地镜像 / Compose / 网络 / 卷 / 设置等）
+//! + 日志流 + 进容器终端 + Compose 差异编辑与备份回滚。
 
 mod compose;
 mod containers;
 mod logs;
+mod overview;
 mod resources;
 
 use std::cell::{Cell, RefCell};
@@ -34,7 +36,6 @@ use crate::ui::{
 use crate::ui_layout::{page_shell, text_tooltip};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(8);
-const NOTICE_TTL: Duration = Duration::from_secs(4);
 
 // ---------------------------------------------------------------------------
 // 后端 API 数据结构（严格对齐阶段 7 契约）
@@ -249,6 +250,15 @@ pub(super) struct DockerApiError {
     pub message: String,
 }
 
+/// 读取资源列表：各分页签与总览共用同一批 Docker API。
+pub(super) async fn fetch_items<T: DeserializeOwned + Default>(
+    endpoint: &str,
+) -> Result<Vec<T>, DockerApiError> {
+    api_req::<ItemsData<T>>("GET", endpoint, None)
+        .await
+        .map(|d| d.items)
+}
+
 pub(super) async fn api_req<T: DeserializeOwned>(
     method: &str,
     endpoint: &str,
@@ -460,11 +470,17 @@ pub(super) fn dt_styles() -> DataTableStyles {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DockerTab {
+    Overview,
+    AppStore,
+    Websites,
     Containers,
-    Images,
+    RemoteImages,
+    LocalImages,
+    Compose,
     Networks,
     Volumes,
-    Compose,
+    Registry,
+    Settings,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -628,7 +644,6 @@ pub(crate) struct DockerInner {
     paused: Rc<Cell<bool>>,
     started: Rc<Cell<bool>>,
     poll_gen: Cell<u64>,
-    notice_gen: Cell<u64>,
     tab: Signal<DockerTab>,
     summary: Signal<Option<DockerSummary>>,
     summary_loading: Signal<bool>,
@@ -636,6 +651,7 @@ pub(crate) struct DockerInner {
     busy: Signal<bool>,
     error: Signal<Option<SharedString>>,
     notice: Signal<Option<SharedString>>,
+    overview_loaded: Signal<bool>,
     containers: Signal<Vec<ContainerView>>,
     containers_loaded: Signal<bool>,
     container_filter: Signal<containers::ContainerFilter>,
@@ -690,14 +706,14 @@ impl DockerState {
                 paused: Rc::new(Cell::new(false)),
                 started: Rc::new(Cell::new(false)),
                 poll_gen: Cell::new(0),
-                notice_gen: Cell::new(0),
-                tab: signal(DockerTab::Containers),
+                tab: signal(DockerTab::Overview),
                 summary: signal(None),
                 summary_loading: signal(false),
                 tab_loading: signal(false),
                 busy: signal(false),
                 error: signal(None),
                 notice: signal(None),
+                overview_loaded: signal(false),
                 containers: signal(Vec::new()),
                 containers_loaded: signal(false),
                 container_filter: signal(containers::ContainerFilter::All),
@@ -773,17 +789,8 @@ impl DockerState {
     }
 
     pub(super) fn set_notice(&self, msg: String) {
+        // App 根已通过 bridge_plain 将 notice 转为全局 Toast 并清空该 signal。
         self.notice.set(Some(SharedString::from(msg)));
-        let token = self.notice_gen.get().wrapping_add(1);
-        self.notice_gen.set(token);
-        let st = self.clone();
-        self.owner.run(move || {
-            set_timeout(NOTICE_TTL, move || {
-                if st.alive.get() && st.notice_gen.get() == token {
-                    st.notice.set(None);
-                }
-            });
-        });
     }
 
     fn copy_resource(&self, label: String, value: String) -> nsh_base::ButtonElement {
@@ -817,7 +824,11 @@ impl DockerState {
                     let available = data.available;
                     st.summary.set(Some(data));
                     if available && load_active_tab && (!silent || !st.paused.get()) {
-                        st.load_tab(st.tab.get_untracked(), silent);
+                        let current = st.tab.get_untracked();
+                        // 总览轮询只刷新 summary 计数，避免每 8 秒重复拉取 5 个资源列表。
+                        if !silent || current != DockerTab::Overview {
+                            st.load_tab(current, silent);
+                        }
                     }
                     if available && !silent {
                         st.schedule_poll();
@@ -839,68 +850,106 @@ impl DockerState {
         }
         let st = self.clone();
         crate::spawn_root(self.owner, async move {
-            let err = match tab {
-                DockerTab::Containers => {
-                    match api_req::<ItemsData<ContainerView>>("GET", "containers", None).await {
-                        Ok(d) => {
-                            if st.alive.get() {
-                                st.containers.set(d.items);
-                                st.containers_loaded.set(true);
-                            }
-                            None
-                        }
-                        Err(e) => Some(e.message),
-                    }
-                }
-                DockerTab::Images => {
-                    match api_req::<ItemsData<ImageView>>("GET", "images", None).await {
-                        Ok(d) => {
-                            if st.alive.get() {
-                                st.images.set(d.items);
-                                st.images_loaded.set(true);
-                            }
-                            None
-                        }
-                        Err(e) => Some(e.message),
-                    }
-                }
-                DockerTab::Networks => {
-                    match api_req::<ItemsData<NetworkView>>("GET", "networks", None).await {
-                        Ok(d) => {
-                            if st.alive.get() {
-                                st.networks.set(d.items);
-                                st.networks_loaded.set(true);
-                            }
-                            None
-                        }
-                        Err(e) => Some(e.message),
-                    }
-                }
-                DockerTab::Volumes => {
-                    match api_req::<ItemsData<VolumeView>>("GET", "volumes", None).await {
-                        Ok(d) => {
-                            if st.alive.get() {
-                                st.volumes.set(d.items);
-                                st.volumes_loaded.set(true);
-                            }
-                            None
-                        }
-                        Err(e) => Some(e.message),
-                    }
-                }
-                DockerTab::Compose => {
-                    match api_req::<ItemsData<ComposeProject>>("GET", "compose", None).await {
-                        Ok(d) => {
-                            if st.alive.get() {
-                                st.compose_projects.set(d.items);
-                                st.compose_loaded.set(true);
-                            }
-                            None
-                        }
-                        Err(e) => Some(e.message),
-                    }
+            let mut first_err: Option<String> = None;
+            let mut record = |err: Option<String>| {
+                if first_err.is_none() {
+                    first_err = err;
                 }
             };
+            match tab {
+                DockerTab::Overview => {
+                    match fetch_items::<ContainerView>("containers").await {
+                        Ok(items) if st.alive.get() => {
+                            st.containers.set(items);
+                            st.containers_loaded.set(true);
+                        }
+                        Ok(_) => {}
+                        Err(e) => record(Some(e.message)),
+                    }
+                    match fetch_items::<ImageView>("images").await {
+                        Ok(items) if st.alive.get() => {
+                            st.images.set(items);
+                            st.images_loaded.set(true);
+                        }
+                        Ok(_) => {}
+                        Err(e) => record(Some(e.message)),
+                    }
+                    match fetch_items::<NetworkView>("networks").await {
+                        Ok(items) if st.alive.get() => {
+                            st.networks.set(items);
+                            st.networks_loaded.set(true);
+                        }
+                        Ok(_) => {}
+                        Err(e) => record(Some(e.message)),
+                    }
+                    match fetch_items::<VolumeView>("volumes").await {
+                        Ok(items) if st.alive.get() => {
+                            st.volumes.set(items);
+                            st.volumes_loaded.set(true);
+                        }
+                        Ok(_) => {}
+                        Err(e) => record(Some(e.message)),
+                    }
+                    match fetch_items::<ComposeProject>("compose").await {
+                        Ok(items) if st.alive.get() => {
+                            st.compose_projects.set(items);
+                            st.compose_loaded.set(true);
+                        }
+                        Ok(_) => {}
+                        Err(e) => record(Some(e.message)),
+                    }
+                    if st.alive.get() {
+                        st.overview_loaded.set(true);
+                    }
+                }
+                DockerTab::Containers => match fetch_items::<ContainerView>("containers").await {
+                    Ok(items) if st.alive.get() => {
+                        st.containers.set(items);
+                        st.containers_loaded.set(true);
+                    }
+                    Ok(_) => {}
+                    Err(e) => record(Some(e.message)),
+                },
+                DockerTab::LocalImages => match fetch_items::<ImageView>("images").await {
+                    Ok(items) if st.alive.get() => {
+                        st.images.set(items);
+                        st.images_loaded.set(true);
+                    }
+                    Ok(_) => {}
+                    Err(e) => record(Some(e.message)),
+                },
+                DockerTab::Networks => match fetch_items::<NetworkView>("networks").await {
+                    Ok(items) if st.alive.get() => {
+                        st.networks.set(items);
+                        st.networks_loaded.set(true);
+                    }
+                    Ok(_) => {}
+                    Err(e) => record(Some(e.message)),
+                },
+                DockerTab::Volumes => match fetch_items::<VolumeView>("volumes").await {
+                    Ok(items) if st.alive.get() => {
+                        st.volumes.set(items);
+                        st.volumes_loaded.set(true);
+                    }
+                    Ok(_) => {}
+                    Err(e) => record(Some(e.message)),
+                },
+                DockerTab::Compose => match fetch_items::<ComposeProject>("compose").await {
+                    Ok(items) if st.alive.get() => {
+                        st.compose_projects.set(items);
+                        st.compose_loaded.set(true);
+                    }
+                    Ok(_) => {}
+                    Err(e) => record(Some(e.message)),
+                },
+                // 以下模块没有后端接口，绝不伪装数据。
+                DockerTab::AppStore
+                | DockerTab::Websites
+                | DockerTab::RemoteImages
+                | DockerTab::Registry
+                | DockerTab::Settings => {}
+            }
+            let err = first_err;
             if !st.alive.get() {
                 return;
             }
@@ -926,11 +975,17 @@ impl DockerState {
         self.tab.set(tab);
         self.error.set(None);
         let already_loaded = match tab {
+            DockerTab::Overview => self.overview_loaded.get_untracked(),
             DockerTab::Containers => self.containers_loaded.get_untracked(),
-            DockerTab::Images => self.images_loaded.get_untracked(),
+            DockerTab::LocalImages => self.images_loaded.get_untracked(),
             DockerTab::Networks => self.networks_loaded.get_untracked(),
             DockerTab::Volumes => self.volumes_loaded.get_untracked(),
             DockerTab::Compose => self.compose_loaded.get_untracked(),
+            DockerTab::AppStore
+            | DockerTab::Websites
+            | DockerTab::RemoteImages
+            | DockerTab::Registry
+            | DockerTab::Settings => true,
         };
         self.load_tab(tab, already_loaded);
         self.schedule_poll();
@@ -1164,7 +1219,7 @@ impl DockerState {
                         .to_string()
                     };
                     st.set_notice(message);
-                    st.load_tab(DockerTab::Images, false);
+                    st.load_tab(DockerTab::LocalImages, false);
                     st.load_summary(true, false);
                 }
                 Err(e) => {
@@ -1464,10 +1519,43 @@ fn status_bar(state: DockerState) -> View {
                     move || refresh_st.refresh_all(false),
                 )),
         )
-        .child(when(busy, || {
-            crate::ui_layout::loading_state(t!("infra4_processing"))
-        }))
-        .child(tab_chips(state))
+}
+
+/// 宝塔式顶部快捷入口：能落地的直接切到对应分页，无后端能力的切到明确说明页。
+fn quick_actions(state: DockerState) -> View {
+    let items: [(DockerTab, &'static str); 5] = [
+        (DockerTab::AppStore, "docker_ui.action_one_click_app"),
+        (DockerTab::Websites, "docker_ui.action_quick_site"),
+        (DockerTab::Containers, "docker_ui.action_container_manage"),
+        (DockerTab::Compose, "docker_ui.action_compose_manage"),
+        (DockerTab::Settings, "docker_ui.action_install"),
+    ];
+    let mut row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0));
+    for (target, key) in items {
+        let st = state.clone();
+        row = row.child(small_btn(t!(key), || false, move || st.select_tab(target)));
+    }
+    card()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(
+            text(t!("docker_ui.quick_actions_label"))
+                .flex_none()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(row)
 }
 
 /// 原生页签：选中态、键盘行为与读屏语义由 `tab()` / `tabs()` 提供。
@@ -1517,12 +1605,18 @@ fn view_tab(
 
 fn tab_chips(state: DockerState) -> impl IntoElement {
     let tab_sig = state.tab;
-    let items: [(DockerTab, &'static str); 5] = [
+    let items: [(DockerTab, &'static str); 11] = [
+        (DockerTab::Overview, "docker_ui.tab_overview"),
+        (DockerTab::AppStore, "docker_ui.tab_app_store"),
+        (DockerTab::Websites, "docker_ui.tab_websites"),
         (DockerTab::Containers, "docker_ui.tab_containers"),
-        (DockerTab::Images, "docker_ui.tab_images"),
+        (DockerTab::RemoteImages, "docker_ui.tab_remote_images"),
+        (DockerTab::LocalImages, "docker_ui.tab_local_images"),
+        (DockerTab::Compose, "docker_ui.tab_compose"),
         (DockerTab::Networks, "docker_ui.tab_networks"),
         (DockerTab::Volumes, "docker_ui.tab_volumes"),
-        (DockerTab::Compose, "docker_ui.tab_compose"),
+        (DockerTab::Registry, "docker_ui.tab_registry"),
+        (DockerTab::Settings, "docker_ui.tab_settings"),
     ];
     let mut bar = tabs()
         .orientation(Some(nsh_core::geometry::Axis::Horizontal))
@@ -1600,7 +1694,6 @@ fn unavailable_card(state: DockerState) -> View {
 
 fn banners(state: DockerState) -> View {
     let error = state.error;
-    let notice = state.notice;
     let confirm_error = state.confirm_error;
     view()
         .w_full()
@@ -1631,35 +1724,6 @@ fn banners(state: DockerState) -> View {
                         || false,
                         move || {
                             error.set(None);
-                        },
-                    ))
-            },
-        ))
-        .child(when(
-            move || notice.with(Option::is_some),
-            move || {
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .flex_wrap()
-                    .min_w(px(0.0))
-                    .gap(px(8.0))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .child(inline_alert(
-                                move || notice.get().map(|s| s.to_string()).unwrap_or_default(),
-                                || Tone::Success,
-                            )),
-                    )
-                    .child(small_btn(
-                        t!("docker_ui.close"),
-                        || false,
-                        move || {
-                            notice.set(None);
                         },
                     ))
             },
@@ -1739,8 +1803,54 @@ pub(crate) fn page_with_state(state: DockerState) -> View {
                 .w_full()
                 .min_w(px(0.0))
                 .flex_col()
-                .gap(px(14.0))
+                .gap(px(12.0))
                 .child(banners(st_banners))
+                .child(when(
+                    move || summary.get().is_some_and(|s| s.available),
+                    move || {
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(status_bar(st_bar.clone()))
+                            .child(quick_actions(st_body.clone()))
+                            .child(tab_chips(st_body.clone()))
+                            .child({
+                                let body = st_body.clone();
+                                dynamic(move || match tab.get() {
+                                    DockerTab::Overview => {
+                                        overview::overview_view(body.clone()).into_element()
+                                    }
+                                    DockerTab::AppStore
+                                    | DockerTab::Websites
+                                    | DockerTab::RemoteImages
+                                    | DockerTab::Registry => {
+                                        overview::unsupported_view(body.clone(), tab.get())
+                                            .into_element()
+                                    }
+                                    DockerTab::Containers => {
+                                        containers::tab_view(body.clone()).into_element()
+                                    }
+                                    DockerTab::LocalImages => {
+                                        resources::images_view(body.clone()).into_element()
+                                    }
+                                    DockerTab::Compose => {
+                                        compose::tab_view(body.clone()).into_element()
+                                    }
+                                    DockerTab::Networks => {
+                                        resources::networks_view(body.clone()).into_element()
+                                    }
+                                    DockerTab::Volumes => {
+                                        resources::volumes_view(body.clone()).into_element()
+                                    }
+                                    DockerTab::Settings => {
+                                        overview::settings_view(body.clone()).into_element()
+                                    }
+                                })
+                            })
+                    },
+                ))
                 .child(dynamic(move || {
                     let sum = summary.get();
                     match sum {
@@ -1761,33 +1871,7 @@ pub(crate) fn page_with_state(state: DockerState) -> View {
                         Some(s) if !s.available => {
                             unavailable_card(st_unavail.clone()).into_element()
                         }
-                        Some(_) => {
-                            let body_st = st_body.clone();
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .flex_col()
-                                .gap(px(14.0))
-                                .child(status_bar(st_bar.clone()))
-                                .child(dynamic(move || match tab.get() {
-                                    DockerTab::Containers => {
-                                        containers::tab_view(body_st.clone()).into_element()
-                                    }
-                                    DockerTab::Images => {
-                                        resources::images_view(body_st.clone()).into_element()
-                                    }
-                                    DockerTab::Networks => {
-                                        resources::networks_view(body_st.clone()).into_element()
-                                    }
-                                    DockerTab::Volumes => {
-                                        resources::volumes_view(body_st.clone()).into_element()
-                                    }
-                                    DockerTab::Compose => {
-                                        compose::tab_view(body_st.clone()).into_element()
-                                    }
-                                }))
-                                .into_element()
-                        }
+                        Some(_) => view().into_element(),
                     }
                 })),
         ))

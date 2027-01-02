@@ -20,7 +20,7 @@ use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state, card,
     field_group, inline_alert, modal_frame, password_field, status_badge, text_field, tone_fg,
 };
-use crate::ui_layout::{self, empty_state, loading_state, page_shell};
+use crate::ui_layout::{self, action_group, empty_state, loading_state, page_shell};
 use serde_json::json;
 
 pub(crate) mod charts;
@@ -500,8 +500,12 @@ pub struct Inner {
     owner: Owner,
     history_owner: Cell<Option<Owner>>,
     pub history_range: Signal<SharedString>,
+    pub history_preset: Signal<SharedString>,
+    pub custom_from: Signal<String>,
+    pub custom_to: Signal<String>,
     history_seq: Signal<u64>,
     pub history: Signal<Vec<HistoryPoint>>,
+    pub history_visible: Signal<Vec<HistoryPoint>>,
     pub history_loading: Signal<bool>,
     pub history_error: Signal<Option<SharedString>>,
     pub history_pick: Signal<Option<usize>>,
@@ -545,6 +549,7 @@ pub struct Inner {
     pub notify_form_token: Signal<String>,
     pub notify_form_target: Signal<String>,
     pub tab: Signal<SharedString>,
+    pub alert_center_tab: Signal<SharedString>,
     pub rules: Signal<Vec<AlertRuleItem>>,
     pub rules_loading: Signal<bool>,
     pub rules_error: Signal<Option<SharedString>>,
@@ -638,9 +643,13 @@ impl MonitorState {
                     socket_generation: Cell::new(None),
                     owner: Owner::current(),
                     history_owner: Cell::new(None),
-                    history_range: signal::<SharedString>(SharedString::from("1h")),
+                    history_range: signal::<SharedString>(SharedString::from("24h")),
+                    history_preset: signal::<SharedString>(SharedString::from("today")),
+                    custom_from: signal(String::new()),
+                    custom_to: signal(String::new()),
                     history_seq: signal(0_u64),
                     history: signal::<Vec<HistoryPoint>>(Vec::new()),
+                    history_visible: signal::<Vec<HistoryPoint>>(Vec::new()),
                     history_loading: signal::<bool>(false),
                     history_error: signal::<Option<SharedString>>(None),
                     history_pick: signal::<Option<usize>>(None),
@@ -684,6 +693,7 @@ impl MonitorState {
                     notify_form_token: signal::<String>(String::new()),
                     notify_form_target: signal::<String>(String::new()),
                     tab: signal::<SharedString>(SharedString::from("live")),
+                    alert_center_tab: signal::<SharedString>(SharedString::from("list")),
                     rules: signal::<Vec<AlertRuleItem>>(Vec::new()),
                     rules_loading: signal::<bool>(false),
                     rules_error: signal::<Option<SharedString>>(None),
@@ -1068,9 +1078,22 @@ impl MonitorState {
         }
         self.history_owner.set(Some(Owner::current()));
         let state = self.clone();
+        let visible = self.clone();
+        effect(move || {
+            let now = (nsh_core::time::unix_ms() / 1000.0) as i64;
+            let points = visible_history(
+                &visible.history.get(),
+                visible.history_preset.get().as_ref(),
+                &visible.custom_from.get(),
+                &visible.custom_to.get(),
+                now,
+            );
+            visible.history_visible.set(points);
+        });
         cleanup(move || {
             state.history_owner.set(None);
             state.tab.set("live".into());
+            state.alert_center_tab.set("list".into());
             state.alert_open.set(false);
             state.notify_open.set(false);
             state.history_cfg_open.set(false);
@@ -1079,6 +1102,7 @@ impl MonitorState {
         });
         self.refresh_history_data();
         self.refresh_history_config(false);
+        self.refresh_notify();
         self.refresh_rules();
         self.refresh_channels();
         self.refresh_events();
@@ -1096,6 +1120,7 @@ impl MonitorState {
         owner.run(move || {
             set_timeout(std::time::Duration::from_secs(15), move || {
                 st.refresh_history_data();
+                st.refresh_notify();
                 st.refresh_events();
                 st.refresh_snapshots();
                 st.schedule_history_poll();
@@ -1103,13 +1128,33 @@ impl MonitorState {
         });
     }
 
-    pub fn set_history_range(&self, range: &'static str) {
+    /// 切换「昨天 / 今天 / 最近七天 / 自定义」并映射到后端已有的范围查询。
+    pub fn set_history_preset(&self, preset: &'static str) {
         if self.history_owner.get().is_none() {
             return;
         }
-        if self.history_range.get_untracked().as_ref() == range {
+        let range = history_query_range(
+            preset,
+            &self.custom_from.get_untracked(),
+            &self.custom_to.get_untracked(),
+        );
+        self.history_preset.set(SharedString::from(preset));
+        self.history_range.set(SharedString::from(range));
+        self.history_pick.set(None);
+        self.refresh_history();
+    }
+
+    /// 自定义起止时间变化时重新查询并刷新报表。
+    pub fn apply_custom_history(&self) {
+        if self.history_owner.get().is_none() {
             return;
         }
+        let range = history_query_range(
+            "custom",
+            &self.custom_from.get_untracked(),
+            &self.custom_to.get_untracked(),
+        );
+        self.history_preset.set(SharedString::from("custom"));
         self.history_range.set(SharedString::from(range));
         self.history_pick.set(None);
         self.refresh_history();
@@ -1577,16 +1622,34 @@ impl MonitorState {
         }
         self.tab.set(SharedString::from(tab));
         match tab {
-            "rules" => {
-                self.refresh_rules();
-                self.refresh_channels();
+            "daily" | "alerts" => {
+                self.refresh_history_data();
+                self.refresh_events();
             }
-            "channels" => {
-                self.refresh_channels();
-                self.refresh_rules();
-            }
-            "events" => self.refresh_events(),
             _ => self.refresh_snapshots(),
+        }
+    }
+
+    pub fn set_alert_center_tab(&self, tab: &'static str) {
+        if self.alert_center_tab.get_untracked().as_ref() == tab {
+            return;
+        }
+        self.alert_center_tab.set(SharedString::from(tab));
+        match tab {
+            "settings" => {
+                self.refresh_rules();
+                self.refresh_channels();
+                self.refresh_notify();
+            }
+            "logs" => {
+                self.refresh_events();
+                self.refresh_notify();
+            }
+            _ => {
+                self.refresh_events();
+                self.refresh_alerts();
+                self.refresh_rules();
+            }
         }
     }
 
@@ -3524,6 +3587,202 @@ fn history_stats(points: &[HistoryPoint], cpu: bool) -> String {
     )
 }
 
+const UTC8_OFFSET_SECS: i64 = 8 * 3600;
+
+/// UTC+8 当天的起止 Unix 秒（左闭右开）。
+fn utc8_day_bounds(ts: i64) -> (i64, i64) {
+    let local = ts + UTC8_OFFSET_SECS;
+    let day = local.div_euclid(86_400);
+    (
+        day * 86_400 - UTC8_OFFSET_SECS,
+        (day + 1) * 86_400 - UTC8_OFFSET_SECS,
+    )
+}
+
+/// 解析 `YYYY-MM-DD` 或 `YYYY-MM-DDTHH:MM`（按 UTC+8 解释），返回 Unix 秒。
+fn parse_utc8_datetime(raw: &str, end_of_day: bool) -> Option<i64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (date, time) = match raw.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (raw, None),
+    };
+    let mut parts = date.split('-');
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let month = parts.next()?.parse::<u32>().ok()?;
+    let day = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Howard Hinnant 的 days_from_civil，避免 chrono 依赖。
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let seconds = if let Some(time) = time {
+        let mut clocks = time.split(':');
+        let hour = clocks.next()?.parse::<i64>().ok()?;
+        let minute = clocks.next()?.parse::<i64>().ok()?;
+        if clocks.next().is_some() || !(0..24).contains(&hour) || !(0..60).contains(&minute) {
+            return None;
+        }
+        hour * 3600 + minute * 60 + if end_of_day { 59 } else { 0 }
+    } else if end_of_day {
+        86_399
+    } else {
+        0
+    };
+    Some(days * 86_400 + seconds - UTC8_OFFSET_SECS)
+}
+
+/// 快捷范围映射到后端已有的历史查询区间；客户端再按 UTC+8 精筛。
+fn history_query_range(preset: &str, custom_from: &str, custom_to: &str) -> &'static str {
+    match preset {
+        "today" => "24h",
+        "yesterday" => "7d",
+        "custom" => {
+            let from = parse_utc8_datetime(custom_from, false);
+            let to = parse_utc8_datetime(custom_to, true);
+            match (from, to) {
+                (Some(a), Some(b)) if b.saturating_sub(a) <= 7 * 86_400 => "7d",
+                _ => "30d",
+            }
+        }
+        _ => "7d",
+    }
+}
+
+/// 按「昨天 / 今天 / 最近七天 / 自定义」过滤历史采样点；单位与后端一致。
+fn visible_history(
+    points: &[HistoryPoint],
+    preset: &str,
+    custom_from: &str,
+    custom_to: &str,
+    now_ts: i64,
+) -> Vec<HistoryPoint> {
+    let window = match preset {
+        "today" => Some(utc8_day_bounds(now_ts)),
+        "yesterday" => Some(utc8_day_bounds(now_ts.saturating_sub(86_400))),
+        "7d" => Some((now_ts.saturating_sub(7 * 86_400), now_ts.saturating_add(1))),
+        "custom" => {
+            let from = parse_utc8_datetime(custom_from, false);
+            let to = parse_utc8_datetime(custom_to, true);
+            match (from, to) {
+                (Some(a), Some(b)) => Some((a, b)),
+                (Some(a), None) => Some((a, i64::MAX)),
+                (None, Some(b)) => Some((i64::MIN, b)),
+                (None, None) => None,
+            }
+        }
+        _ => None,
+    };
+    let Some((start, end)) = window else {
+        return points.to_vec();
+    };
+    points
+        .iter()
+        .filter(|point| point.ts >= start && point.ts <= end)
+        .cloned()
+        .collect()
+}
+
+fn fmt_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3600;
+    let minutes = (secs % 3600) / 60;
+    if days > 0 {
+        t!(
+            "monitor.daily_uptime_days",
+            days = days,
+            hours = hours,
+            minutes = minutes
+        )
+        .to_string()
+    } else {
+        t!(
+            "monitor.daily_uptime_hours",
+            hours = hours,
+            minutes = minutes
+        )
+        .to_string()
+    }
+}
+
+/// 后端字节/秒转换为面板日报展示单位 KB/s。
+fn fmt_kb_per_sec(bytes_per_sec: Option<f64>) -> String {
+    match bytes_per_sec {
+        Some(v) if v.is_finite() => format!("{:.1} KB/s", v / 1024.0),
+        _ => dash(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DailySummary {
+    peak_cpu: f64,
+    avg_cpu: f64,
+    peak_mem: f64,
+    avg_mem: f64,
+    samples: usize,
+    alerts: usize,
+    uptime: String,
+}
+
+fn daily_summary(
+    points: &[HistoryPoint],
+    recent_alerts: &[RecentAlert],
+    events: &[AlertEventItem],
+    uptime_seconds: u64,
+    window: Option<(i64, i64)>,
+) -> DailySummary {
+    let in_window = |ts: i64| window.is_none_or(|(start, end)| ts >= start && ts <= end);
+    let (peak_cpu, avg_cpu, peak_mem, avg_mem, samples) = {
+        let mut pc = 0.0_f64;
+        let mut sc = 0.0_f64;
+        let mut pm = 0.0_f64;
+        let mut sm = 0.0_f64;
+        let mut cn = 0_usize;
+        let mut mn = 0_usize;
+        for point in points {
+            if let Some(cpu) = history_value(point, true) {
+                pc = pc.max(cpu);
+                sc += cpu;
+                cn += 1;
+            }
+            if let Some(mem) = history_value(point, false) {
+                pm = pm.max(mem);
+                sm += mem;
+                mn += 1;
+            }
+        }
+        (
+            pc,
+            sc / cn.max(1) as f64,
+            pm,
+            sm / mn.max(1) as f64,
+            cn.max(mn),
+        )
+    };
+    let alerts = events.iter().filter(|event| in_window(event.ts)).count()
+        + recent_alerts
+            .iter()
+            .filter(|alert| in_window(alert.ts))
+            .count();
+    DailySummary {
+        peak_cpu,
+        avg_cpu,
+        peak_mem,
+        avg_mem,
+        samples,
+        alerts,
+        uptime: fmt_uptime(uptime_seconds),
+    }
+}
+
 fn history_card(title_key: &'static str, hist: Signal<Vec<HistoryPoint>>, cpu: bool) -> View {
     let hover = signal(None::<u32>);
     let values = computed(move || hist.with(|points| history_buckets(points, cpu)));
@@ -3692,14 +3951,11 @@ fn open_url(url: &str) {
     }
 }
 
-fn history_section(state: MonitorState) -> View {
-    let hist = state.history;
-    let pick = state.history_pick;
-    let range = state.history_range;
-    let loading = state.history_loading;
-    let herror = state.history_error;
-    let cfg_state = state.clone();
-    let st_refresh = state.clone();
+/// 供历史趋势与面板日报共用的快捷范围切换与自定义时间输入。
+fn history_range_bar(state: MonitorState) -> View {
+    let preset = state.history_preset;
+    let custom_from = state.custom_from;
+    let custom_to = state.custom_to;
     let mut range_tabs = tabs()
         .orientation(Some(nsh_core::geometry::Axis::Horizontal))
         .accessibility_label(t!("monitor.history_range_label"))
@@ -3708,19 +3964,68 @@ fn history_section(state: MonitorState) -> View {
         .flex_wrap()
         .gap(px(6.0));
     for (key, label_key) in [
-        ("1h", "monitor.history_range_1h"),
-        ("6h", "monitor.history_range_6h"),
-        ("24h", "monitor.history_range_24h"),
-        ("7d", "monitor.history_range_7d"),
-        ("30d", "monitor.history_range_30d"),
+        ("yesterday", "monitor.range_yesterday"),
+        ("today", "monitor.range_today"),
+        ("7d", "monitor.range_last_7d"),
+        ("custom", "monitor.range_custom"),
     ] {
         let click = state.clone();
         range_tabs = range_tabs.child(page_tab(
             t!(label_key),
-            move || range.get().as_ref() == key,
-            move || click.set_history_range(key),
+            move || preset.get().as_ref() == key,
+            move || click.set_history_preset(key),
         ));
     }
+    let apply_state = state.clone();
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(8.0))
+        .child(range_tabs)
+        .child(when(
+            move || preset.get().as_ref() == "custom",
+            move || {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(field_group(
+                        t!("monitor.range_custom_from").to_string(),
+                        text_field("2027-01-01T00:00".to_string(), custom_from, move |v| {
+                            custom_from.set(v)
+                        }),
+                        None,
+                    ))
+                    .child(field_group(
+                        t!("monitor.range_custom_to").to_string(),
+                        text_field("2027-01-01T23:59".to_string(), custom_to, move |v| {
+                            custom_to.set(v)
+                        }),
+                        None,
+                    ))
+                    .child({
+                        let apply = apply_state.clone();
+                        button_secondary_state(
+                            t!("monitor.range_custom_apply").to_string(),
+                            || false,
+                            move || apply.apply_custom_history(),
+                        )
+                    })
+            },
+        ))
+}
+
+fn history_section(state: MonitorState) -> View {
+    let hist = state.history_visible;
+    let pick = state.history_pick;
+    let range = state.history_range;
+    let loading = state.history_loading;
+    let herror = state.history_error;
+    let cfg_state = state.clone();
+    let st_refresh = state.clone();
     view()
         .w_full()
         .min_w(px(0.0))
@@ -3742,7 +4047,6 @@ fn history_section(state: MonitorState) -> View {
                         .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
-                        .child(range_tabs)
                         .child(button_secondary_state(
                             t!("monitor.history_cfg_button"),
                             || false,
@@ -3764,6 +4068,7 @@ fn history_section(state: MonitorState) -> View {
                         )),
                 ),
         )
+        .child(history_range_bar(state.clone()))
         .child(when(
             move || herror.get().is_some(),
             move || {
@@ -3803,6 +4108,7 @@ fn history_section(state: MonitorState) -> View {
                     .min_w(px(0.0))
                     .flex_col()
                     .gap(px(12.0))
+                    .child(inline_alert(t!("monitor.history_unit_hint"), || Tone::Info))
                     .child(history_card("monitor.history_cpu_title", hist, true))
                     .child(history_card("monitor.history_mem_title", hist, false))
                     .child(history_frames(hist, pick))
@@ -4018,6 +4324,8 @@ fn history_cfg_modal(state: MonitorState) -> impl IntoElement {
     let retention = state.history_cfg_retention;
     let error = state.history_cfg_error;
     let saving = state.history_cfg_saving;
+    let retention_days = state.history_config.with(|cfg| cfg.retention_days);
+    let monitoring_on = state.history_owner.get().is_some();
 
     let on_close: Rc<dyn Fn()> = Rc::new(move || open_state.close_history_cfg_modal());
     let body = view()
@@ -4025,6 +4333,30 @@ fn history_cfg_modal(state: MonitorState) -> impl IntoElement {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(10.0))
+        .child(
+            action_group()
+                .child(status_badge(t!("monitor.setting_monitor_enabled"), || {
+                    Tone::Info
+                }))
+                .child(status_badge(
+                    if monitoring_on {
+                        t!("monitor.alerts_state_on")
+                    } else {
+                        t!("monitor.alerts_state_off")
+                    },
+                    move || {
+                        if monitoring_on {
+                            Tone::Success
+                        } else {
+                            Tone::Danger
+                        }
+                    },
+                ))
+                .child(status_badge(
+                    t!("monitor.setting_retention_days", days = retention_days),
+                    || Tone::Info,
+                )),
+        )
         .child(number_field(
             t!("monitor.history_cfg_interval").to_string(),
             interval,
@@ -4037,6 +4369,17 @@ fn history_cfg_modal(state: MonitorState) -> impl IntoElement {
             move || saving.get(),
             None,
         ))
+        .child(
+            action_group()
+                .child(status_badge(t!("monitor.setting_log_size"), || Tone::Info))
+                .child(status_badge(t!("monitor.setting_clear_history"), || {
+                    Tone::Info
+                }))
+                .child(status_badge(t!("monitor.need_backend"), || Tone::Warning)),
+        )
+        .child(inline_alert(t!("monitor.setting_unsupported_hint"), || {
+            Tone::Info
+        }))
         .child(
             text(t!("monitor.history_cfg_hint"))
                 .text_size(px(11.0))
@@ -4715,12 +5058,46 @@ fn delivery_badges(sent: i64, failed: i64) -> View {
         ))
 }
 
-const MONITOR_TABS: [(&str, &str); 4] = [
+const MONITOR_TABS: [(&str, &str); 3] = [
     ("live", "monitor.tab_live"),
-    ("rules", "monitor.tab_rules"),
-    ("channels", "monitor.tab_channels"),
-    ("events", "monitor.tab_events"),
+    ("daily", "monitor.tab_daily"),
+    ("alerts", "monitor.tab_alerts"),
 ];
+
+const ALERT_CENTER_TABS: [(&str, &str); 3] = [
+    ("list", "monitor.alert_tab_list"),
+    ("settings", "monitor.alert_tab_settings"),
+    ("logs", "monitor.alert_tab_logs"),
+];
+
+/// 告警日志中展示的发送成功/失败与原因，直接来自现有事件与通知事件数据。
+fn event_delivery_reason(event: &AlertEventItem) -> String {
+    let mut parts = Vec::new();
+    if event.failed > 0 {
+        let reason = serde_json::from_str::<serde_json::Value>(&event.detail)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .or_else(|| value.get("reason"))
+                    .or_else(|| value.get("failed_reason"))
+                    .or_else(|| value.get("delivery_errors"))
+                    .and_then(|item| item.as_str().map(str::to_string))
+            })
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| event.message.clone());
+        parts.push(t!("monitor.logs_failed_reason", reason = reason).to_string());
+    } else if event.sent > 0 {
+        parts.push(t!("monitor.logs_delivered_ok").to_string());
+    } else {
+        parts.push(t!("monitor.logs_not_sent").to_string());
+    }
+    let detail = event.detail.trim();
+    if !detail.is_empty() && !matches!(detail, "{}" | "null") && detail.len() <= 240 {
+        parts.push(detail.to_string());
+    }
+    parts.join(" · ")
+}
 
 fn metric_label(metric: &str) -> String {
     match metric {
@@ -4918,6 +5295,14 @@ fn rule_row(state: MonitorState, rule: AlertRuleItem) -> View {
                 ))
                 .child(status_badge(
                     move || enabled_text.clone(),
+                    move || enabled_tone,
+                ))
+                .child(status_badge(
+                    if enabled {
+                        t!("monitor.task_running")
+                    } else {
+                        t!("monitor.task_stopped")
+                    },
                     move || enabled_tone,
                 )),
         )
@@ -5472,202 +5857,6 @@ fn alert_event_row(state: MonitorState, event: AlertEventItem) -> View {
                     id.to_string().into()
                 })),
         )
-}
-
-fn events_tab(state: MonitorState, _wide: Memo<bool>) -> View {
-    let status = state.events_status;
-    let level = state.events_level;
-    let metric = state.events_metric;
-    let events = state.events;
-    let loading = state.events_loading;
-    let error = state.events_error;
-    let notice = state.events_notice;
-    let list_state = state.clone();
-    let refresh_state = state.clone();
-    let empty_refresh_state = state.clone();
-
-    let status_apply = state.clone();
-    let level_apply = state.clone();
-    let metric_apply = state.clone();
-    let status_row = view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.0))
-        .child(
-            text(t!("monitor.events_filter_status"))
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(view().w(px(190.0)).child(choice_field(
-            t!("monitor.events_filter_status").to_string(),
-            key_items(&EVENT_STATUS_OPTIONS),
-            move || status.get(),
-            move |picked: SharedString| {
-                if let Some(value) = option_value(&EVENT_STATUS_OPTIONS, &picked) {
-                    status_apply.set_events_status(value);
-                }
-            },
-        )));
-
-    let level_row = view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.0))
-        .child(
-            text(t!("monitor.events_filter_level"))
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(view().w(px(190.0)).child(choice_field(
-            t!("monitor.events_filter_level").to_string(),
-            key_items(&EVENT_LEVEL_OPTIONS),
-            move || level.get(),
-            move |picked: SharedString| {
-                if let Some(value) = option_value(&EVENT_LEVEL_OPTIONS, &picked) {
-                    level_apply.set_events_level(value);
-                }
-            },
-        )));
-
-    let metric_row = view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.0))
-        .child(
-            text(t!("monitor.events_filter_metric"))
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(view().w(px(190.0)).child(choice_field(
-            t!("monitor.events_filter_metric").to_string(),
-            key_items(&EVENT_METRIC_OPTIONS),
-            move || metric.get(),
-            move |picked: SharedString| {
-                if let Some(value) = option_value(&EVENT_METRIC_OPTIONS, &picked) {
-                    metric_apply.set_events_metric(value);
-                }
-            },
-        )));
-
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(section_title("monitor.events_title"))
-                .child(button_secondary_state(
-                    busy_label(
-                        t!("monitor.events_refresh"),
-                        t!("core5_refreshing"),
-                        move || loading.get(),
-                    ),
-                    move || loading.get(),
-                    move || refresh_state.refresh_events(),
-                )),
-        )
-        .child(dynamic(move || {
-            let list = events.get();
-            if list.is_empty() {
-                return None;
-            }
-            let open = list.iter().filter(|event| event.status == "open").count();
-            let acknowledged = list
-                .iter()
-                .filter(|event| event.status == "acknowledged")
-                .count();
-            let resolved = list
-                .iter()
-                .filter(|event| event.status == "resolved")
-                .count();
-            Some(
-                view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(status_badge(
-                        format!("{} {}", t!("monitor.events_status_open"), open),
-                        || Tone::Danger,
-                    ))
-                    .child(status_badge(
-                        format!(
-                            "{} {}",
-                            t!("monitor.events_status_acknowledged"),
-                            acknowledged
-                        ),
-                        || Tone::Warning,
-                    ))
-                    .child(status_badge(
-                        format!("{} {}", t!("monitor.events_status_resolved"), resolved),
-                        || Tone::Success,
-                    )),
-            )
-        }))
-        .child(status_row)
-        .child(level_row)
-        .child(metric_row)
-        .child(when(
-            move || error.get().is_some(),
-            move || {
-                inline_alert(
-                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
-                    || Tone::Danger,
-                )
-            },
-        ))
-        .child(when(
-            move || notice.get().is_some(),
-            move || {
-                inline_alert(
-                    move || notice.get().map(|e| e.to_string()).unwrap_or_default(),
-                    || Tone::Success,
-                )
-            },
-        ))
-        .child(when(
-            move || loading.get() && events.get().is_empty(),
-            move || loading_state(t!("monitor.events_loading")),
-        ))
-        .child(when(
-            move || !loading.get() && events.with(Vec::is_empty) && error.with(Option::is_none),
-            move || {
-                let refresh = empty_refresh_state.clone();
-                card().child(empty_state(
-                    t!("monitor.events_empty"),
-                    Some(t!("core3_monitor_events_empty_desc")),
-                    Some(
-                        button_secondary_state(
-                            t!("monitor.events_refresh"),
-                            move || loading.get(),
-                            move || refresh.refresh_events(),
-                        )
-                        .into_element(),
-                    ),
-                ))
-            },
-        ))
-        .child(dynamic(move || {
-            let list = events.get();
-            let mut col = view().w_full().min_w(px(0.0)).flex_col().gap(px(8.0));
-            for event in list {
-                col = col.child(alert_event_row(list_state.clone(), event));
-            }
-            col
-        }))
 }
 
 fn snapshots_card(state: MonitorState) -> View {
@@ -6243,6 +6432,553 @@ fn channel_modal(state: MonitorState) -> impl IntoElement {
     )
 }
 
+/// 面板日报：汇总峰值、均值、告警次数与运行时长，数据全部来自现有历史/告警接口。
+fn daily_report_view(state: MonitorState, wide: Memo<bool>) -> View {
+    let hist = state.history_visible;
+    let cfg_state = state.clone();
+    let refresh_state = state.clone();
+    let range = state.history_range;
+    let history_loading = state.history_loading;
+    let preset = state.history_preset;
+    let custom_from = state.custom_from;
+    let custom_to = state.custom_to;
+    let summary_state = state.clone();
+    let summary = computed(move || {
+        let points = hist.get();
+        let now = (nsh_core::time::unix_ms() / 1000.0) as i64;
+        let window = match preset.get().as_ref() {
+            "today" => Some(utc8_day_bounds(now)),
+            "yesterday" => Some(utc8_day_bounds(now.saturating_sub(86_400))),
+            "7d" => Some((now.saturating_sub(7 * 86_400), now.saturating_add(1))),
+            "custom" => match (
+                parse_utc8_datetime(&custom_from.get(), false),
+                parse_utc8_datetime(&custom_to.get(), true),
+            ) {
+                (Some(a), Some(b)) => Some((a, b)),
+                (Some(a), None) => Some((a, i64::MAX)),
+                (None, Some(b)) => Some((i64::MIN, b)),
+                (None, None) => None,
+            },
+            _ => None,
+        };
+        let recent = summary_state
+            .alerts
+            .get()
+            .map(|data| data.recent)
+            .unwrap_or_default();
+        daily_summary(
+            &points,
+            &recent,
+            &summary_state.events.get(),
+            summary_state
+                .latest
+                .get()
+                .map(|s| s.uptime_seconds)
+                .unwrap_or(0),
+            window,
+        )
+    });
+    fn metric_card(
+        label: String,
+        value: impl IntoReactive<SharedString> + 'static,
+        tone: Tone,
+    ) -> View {
+        card()
+            .flex_1()
+            .min_w(px(150.0))
+            .flex_col()
+            .gap(px(6.0))
+            .child(ui_layout::td_muted(label))
+            .child(status_badge(value, move || tone))
+    }
+    let io_rows = state.latest.with(|latest| match latest {
+        Some(sample) => {
+            let mut rows = Vec::new();
+            for disk in &sample.disks {
+                rows.push(format!(
+                    "{} · R {} / W {}",
+                    disk.device,
+                    fmt_kb_per_sec(disk.read_bytes_per_sec),
+                    fmt_kb_per_sec(disk.write_bytes_per_sec)
+                ));
+            }
+            for net in &sample.networks {
+                rows.push(format!(
+                    "{} · RX {} / TX {}",
+                    net.interface,
+                    fmt_kb_per_sec(net.rx_bytes_per_sec),
+                    fmt_kb_per_sec(net.tx_bytes_per_sec)
+                ));
+            }
+            rows
+        }
+        None => Vec::new(),
+    });
+    let retention_days = state.history_config.with(|cfg| cfg.retention_days);
+    let monitoring_on = state.history_owner.get().is_some();
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(section_title("monitor.tab_daily"))
+                .child(
+                    ui_layout::action_group()
+                        .child(button_secondary_state(
+                            t!("monitor.history_cfg_button"),
+                            || false,
+                            move || cfg_state.open_history_cfg_modal(),
+                        ))
+                        .child(button_secondary_state(
+                            t!("monitor.history_export_csv"),
+                            || false,
+                            move || open_url(&history_export_url(range.get().as_ref(), "csv")),
+                        ))
+                        .child(button_secondary_state(
+                            t!("common.refresh"),
+                            move || history_loading.get(),
+                            move || refresh_state.refresh_history_data(),
+                        )),
+                ),
+        )
+        .child(history_range_bar(state.clone()))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0))
+                .child(metric_card(
+                    t!("monitor.daily_peak_cpu"),
+                    move || format!("{:.1}%", summary.get().peak_cpu),
+                    Tone::Info,
+                ))
+                .child(metric_card(
+                    t!("monitor.daily_avg_cpu"),
+                    move || format!("{:.1}%", summary.get().avg_cpu),
+                    Tone::Info,
+                ))
+                .child(metric_card(
+                    t!("monitor.daily_peak_mem"),
+                    move || format!("{:.1}%", summary.get().peak_mem),
+                    Tone::Info,
+                ))
+                .child(metric_card(
+                    t!("monitor.daily_avg_mem"),
+                    move || format!("{:.1}%", summary.get().avg_mem),
+                    Tone::Info,
+                ))
+                .child(metric_card(
+                    t!("monitor.daily_alert_count"),
+                    move || summary.get().alerts.to_string(),
+                    Tone::Warning,
+                ))
+                .child(metric_card(
+                    t!("monitor.daily_uptime"),
+                    move || summary.get().uptime.clone(),
+                    Tone::Success,
+                )),
+        )
+        .child(
+            action_group()
+                .child(status_badge(t!("monitor.setting_monitor_enabled"), || {
+                    Tone::Info
+                }))
+                .child(status_badge(
+                    if monitoring_on {
+                        t!("monitor.alerts_state_on")
+                    } else {
+                        t!("monitor.alerts_state_off")
+                    },
+                    move || {
+                        if monitoring_on {
+                            Tone::Success
+                        } else {
+                            Tone::Danger
+                        }
+                    },
+                ))
+                .child(status_badge(
+                    t!("monitor.setting_retention_days", days = retention_days),
+                    || Tone::Info,
+                ))
+                .child(status_badge(t!("monitor.setting_log_size"), || Tone::Info))
+                .child(status_badge(t!("monitor.setting_clear_history"), || {
+                    Tone::Info
+                }))
+                .child(status_badge(t!("monitor.need_backend"), || Tone::Warning)),
+        )
+        .child(inline_alert(t!("monitor.daily_rate_hint"), || Tone::Info))
+        .child(
+            card()
+                .w_full()
+                .flex_col()
+                .gap(px(6.0))
+                .child(ui_layout::td_muted(t!("monitor.daily_io_title")))
+                .child(if io_rows.is_empty() {
+                    ui_layout::td_muted(t!("monitor.daily_io_empty")).into_element()
+                } else {
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .children(io_rows.into_iter().map(ui_layout::td_mono))
+                        .into_element()
+                }),
+        )
+        .child(when(
+            move || wide.get(),
+            move || {
+                view()
+                    .w_full()
+                    .flex_row()
+                    .gap(px(12.0))
+                    .items_start()
+                    .child(history_card("monitor.history_cpu_title", hist, true))
+                    .child(history_card("monitor.history_mem_title", hist, false))
+            },
+        ))
+        .child(when(
+            move || !wide.get(),
+            move || {
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(history_card("monitor.history_cpu_title", hist, true))
+                    .child(history_card("monitor.history_mem_title", hist, false))
+            },
+        ))
+}
+
+/// 告警通知中心：原生 `tabs()` 组织「告警列表 / 告警设置 / 告警日志」三视图。
+fn alert_center_view(state: MonitorState, wide: Memo<bool>) -> View {
+    let current = state.alert_center_tab;
+    let mut bar = tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .accessibility_label(t!("monitor.alert_center_label"))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+    for (key, label_key) in ALERT_CENTER_TABS {
+        let click = state.clone();
+        bar = bar.child(page_tab(
+            t!(label_key),
+            move || current.get().as_ref() == key,
+            move || click.set_alert_center_tab(key),
+        ));
+    }
+    let list_state = state.clone();
+    let settings_state = state.clone();
+    let logs_state = state.clone();
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(12.0))
+        .child(bar)
+        .child(dynamic(move || match current.get().as_ref() {
+            "settings" => alert_settings_view(settings_state.clone(), wide).into_element(),
+            "logs" => alert_logs_view(logs_state.clone()).into_element(),
+            _ => alert_list_view(list_state.clone()).into_element(),
+        }))
+}
+
+fn alert_list_view(state: MonitorState) -> View {
+    let refresh_state = state.clone();
+    let new_state = state.clone();
+    let list_state = state.clone();
+    let events_state = state.clone();
+    let alerts = state.alerts;
+    let rules = state.rules;
+    let events = state.events;
+    let error = state.events_error;
+    let notice = state.events_notice;
+    let loading = state.events_loading;
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(12.0))
+        .child(ui_layout::toolbar(
+            action_group().child(status_badge(t!("monitor.alert_tab_list"), || Tone::Info)),
+            action_group()
+                .child(button_secondary_state(
+                    t!("monitor.events_refresh"),
+                    move || loading.get(),
+                    move || refresh_state.refresh_events(),
+                ))
+                .child(button_primary_state(
+                    t!("monitor.rules_new").to_string(),
+                    || false,
+                    move || new_state.open_rule_modal(None),
+                )),
+        ))
+        .child(alert_banner(alerts))
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                inline_alert(
+                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Danger,
+                )
+            },
+        ))
+        .child(when(
+            move || notice.get().is_some(),
+            move || {
+                inline_alert(
+                    move || notice.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Success,
+                )
+            },
+        ))
+        .child(section_title("monitor.rules_title"))
+        .child(dynamic(move || {
+            let list = rules.get();
+            if list.is_empty() {
+                return None;
+            }
+            Some(
+                view().w_full().flex_col().gap(px(8.0)).children(
+                    list.into_iter()
+                        .map(|rule| rule_row(list_state.clone(), rule)),
+                ),
+            )
+        }))
+        .child(section_title("monitor.events_title"))
+        .child(dynamic(move || {
+            let list = events.get();
+            if list.is_empty() {
+                return Some(card().child(empty_state(
+                    t!("monitor.events_empty"),
+                    Some(t!("core3_monitor_events_empty_desc")),
+                    None,
+                )));
+            }
+            Some(
+                view().w_full().flex_col().gap(px(8.0)).children(
+                    list.into_iter()
+                        .map(|event| alert_event_row(events_state.clone(), event)),
+                ),
+            )
+        }))
+}
+
+fn alert_settings_view(state: MonitorState, wide: Memo<bool>) -> View {
+    let notify_state = state.clone();
+    let daily_limit = state.notify_daily_limit;
+    let quiet_enabled = state.notify_quiet_enabled;
+    let repeat_secs = state.notify_repeat;
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(12.0))
+        .child(rules_tab(state.clone(), wide))
+        .child(
+            card()
+                .w_full()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(crate::ui_layout::td(t!("monitor.notify_title")))
+                        .child(button_secondary_state(
+                            t!("monitor.notify_button"),
+                            || false,
+                            move || notify_state.open_notify_modal(),
+                        )),
+                )
+                .child(
+                    action_group()
+                        .child(status_badge(
+                            move || t!("monitor.setting_daily_limit", limit = daily_limit.get()),
+                            || Tone::Info,
+                        ))
+                        .child(status_badge(
+                            move || {
+                                if quiet_enabled.get() {
+                                    t!("monitor.notify_quiet_on")
+                                } else {
+                                    t!("monitor.notify_quiet_off")
+                                }
+                            },
+                            || Tone::Info,
+                        ))
+                        .child(status_badge(
+                            move || t!("monitor.setting_repeat_secs", secs = repeat_secs.get()),
+                            || Tone::Info,
+                        )),
+                )
+                .child(inline_alert(t!("monitor.notify_rules_hint"), || Tone::Info)),
+        )
+        .child(channels_tab(state.clone(), wide))
+        .child(
+            card()
+                .w_full()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    action_group()
+                        .child(status_badge(t!("monitor.alert_task_ssl_expiry"), || {
+                            Tone::Info
+                        }))
+                        .child(status_badge(t!("monitor.need_backend"), || Tone::Warning)),
+                )
+                .child(inline_alert(t!("monitor.alert_task_ssl_hint"), || {
+                    Tone::Info
+                }))
+                .child(action_group().child(button_secondary_state(
+                    t!("monitor.alert_task_open_certs"),
+                    || false,
+                    || crate::navigate("certificate"),
+                ))),
+        )
+}
+
+fn alert_logs_view(state: MonitorState) -> View {
+    let refresh_state = state.clone();
+    let list_state = state.clone();
+    let events = state.events;
+    let notify_events = state.notify_events;
+    let loading = state.events_loading;
+    let notify_loading = state.notify_loading;
+    let error = state.events_error;
+    let status = state.events_status;
+    let level = state.events_level;
+    let metric = state.events_metric;
+    let status_apply = state.clone();
+    let level_apply = state.clone();
+    let metric_apply = state.clone();
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(ui_layout::toolbar(
+            action_group().child(status_badge(t!("monitor.alert_tab_logs"), || Tone::Info)),
+            action_group().child(button_secondary_state(
+                t!("monitor.events_refresh"),
+                move || loading.get() || notify_loading.get(),
+                move || {
+                    refresh_state.refresh_events();
+                    refresh_state.refresh_notify();
+                },
+            )),
+        ))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0))
+                .child(view().w(px(180.0)).child(choice_field(
+                    t!("monitor.events_filter_status").to_string(),
+                    key_items(&EVENT_STATUS_OPTIONS),
+                    move || status.get(),
+                    move |picked: SharedString| {
+                        if let Some(value) = option_value(&EVENT_STATUS_OPTIONS, &picked) {
+                            status_apply.set_events_status(value);
+                        }
+                    },
+                )))
+                .child(view().w(px(180.0)).child(choice_field(
+                    t!("monitor.events_filter_level").to_string(),
+                    key_items(&EVENT_LEVEL_OPTIONS),
+                    move || level.get(),
+                    move |picked: SharedString| {
+                        if let Some(value) = option_value(&EVENT_LEVEL_OPTIONS, &picked) {
+                            level_apply.set_events_level(value);
+                        }
+                    },
+                )))
+                .child(view().w(px(180.0)).child(choice_field(
+                    t!("monitor.events_filter_metric").to_string(),
+                    key_items(&EVENT_METRIC_OPTIONS),
+                    move || metric.get(),
+                    move |picked: SharedString| {
+                        if let Some(value) = option_value(&EVENT_METRIC_OPTIONS, &picked) {
+                            metric_apply.set_events_metric(value);
+                        }
+                    },
+                ))),
+        )
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                inline_alert(
+                    move || error.get().map(|e| e.to_string()).unwrap_or_default(),
+                    || Tone::Danger,
+                )
+            },
+        ))
+        .child(section_title("monitor.logs_delivery_title"))
+        .child(dynamic(move || {
+            let list = events.get();
+            if list.is_empty() {
+                return Some(card().child(empty_state(
+                    t!("monitor.events_empty"),
+                    Some(t!("core3_monitor_events_empty_desc")),
+                    None,
+                )));
+            }
+            Some(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(list.into_iter().map(|event| {
+                        let reason = event_delivery_reason(&event);
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(alert_event_row(list_state.clone(), event))
+                            .child(
+                                text(reason)
+                                    .text_size(px(11.0))
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                    })),
+            )
+        }))
+        .child(section_title("monitor.notify_events_title"))
+        .child(dynamic(move || {
+            let list = notify_events.get();
+            if list.is_empty() {
+                return Some(card().child(empty_state(
+                    t!("monitor.notify_events_empty"),
+                    None,
+                    None,
+                )));
+            }
+            Some(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .children(list.into_iter().map(event_row)),
+            )
+        }))
+}
+
 pub fn monitor_page_with_history(
     state: MonitorState,
     wide: Memo<bool>,
@@ -6274,9 +7010,8 @@ pub fn monitor_page_with_history(
     let delete_confirm_open = state.clone();
     let tab_state = state.clone();
     let live_state = state.clone();
-    let rules_state = state.clone();
-    let channels_state = state.clone();
-    let events_state = state.clone();
+    let daily_state = state.clone();
+    let alert_center_state = state.clone();
 
     let content = view()
         .w_full()
@@ -6399,6 +7134,14 @@ pub fn monitor_page_with_history(
                                 .flex_row()
                                 .justify_end()
                                 .child(button_secondary_state(
+                                    t!("monitor.tab_alerts"),
+                                    || false,
+                                    {
+                                        let os = open_state.clone();
+                                        move || os.set_tab("alerts")
+                                    },
+                                ))
+                                .child(button_secondary_state(
                                     t!("monitor.alerts_button"),
                                     || false,
                                     move || open_state.open_alert_modal(),
@@ -6424,16 +7167,12 @@ pub fn monitor_page_with_history(
             },
         ))
         .child(when(
-            move || tab.get().as_ref() == "rules",
-            move || rules_tab(rules_state.clone(), wide),
+            move || tab.get().as_ref() == "daily",
+            move || daily_report_view(daily_state.clone(), wide),
         ))
         .child(when(
-            move || tab.get().as_ref() == "channels",
-            move || channels_tab(channels_state.clone(), wide),
-        ))
-        .child(when(
-            move || tab.get().as_ref() == "events",
-            move || events_tab(events_state.clone(), wide),
+            move || tab.get().as_ref() == "alerts",
+            move || alert_center_view(alert_center_state.clone(), wide),
         ));
 
     view()
@@ -6830,6 +7569,135 @@ mod tests {
             state.apply_history_result(newest, generation, Ok(HistoryData::default()));
             assert_eq!(state.history_error.get_untracked(), None);
             assert!(state.history.with(Vec::is_empty));
+        });
+    }
+
+    #[test]
+    fn history_ranges_map_to_backend_queries_and_filter_utc8_days() {
+        let now = parse_utc8_datetime("2027-01-02T15:30", false).unwrap();
+        assert_eq!(history_query_range("today", "", ""), "24h");
+        assert_eq!(history_query_range("yesterday", "", ""), "7d");
+        assert_eq!(history_query_range("7d", "", ""), "7d");
+        assert_eq!(
+            history_query_range("custom", "2026-12-01", "2026-12-20"),
+            "30d"
+        );
+        assert_eq!(
+            history_query_range("custom", "2027-01-01", "2027-01-02"),
+            "7d"
+        );
+
+        let (start, end) = utc8_day_bounds(now);
+        assert_eq!(start, parse_utc8_datetime("2027-01-02", false).unwrap());
+        assert_eq!(end, parse_utc8_datetime("2027-01-03", false).unwrap());
+        assert_eq!(
+            parse_utc8_datetime("2027-01-02T23:59", true).unwrap() - start,
+            86_399
+        );
+        assert_eq!(parse_utc8_datetime("2027-13-01", false), None);
+        assert_eq!(parse_utc8_datetime("2027-01-02T24:00", false), None);
+
+        let points = vec![
+            HistoryPoint {
+                ts: start - 60,
+                cpu_percent: 10.0,
+                ..Default::default()
+            },
+            HistoryPoint {
+                ts: start + 60,
+                cpu_percent: 20.0,
+                ..Default::default()
+            },
+            HistoryPoint {
+                ts: end - 60,
+                cpu_percent: 40.0,
+                ..Default::default()
+            },
+            HistoryPoint {
+                ts: end + 60,
+                cpu_percent: 90.0,
+                ..Default::default()
+            },
+        ];
+        let today = visible_history(&points, "today", "", "", now);
+        assert_eq!(today.len(), 2);
+        assert_eq!(today[0].cpu_percent, 20.0);
+        assert_eq!(today[1].cpu_percent, 40.0);
+        let yesterday = visible_history(&points, "yesterday", "", "", now);
+        assert_eq!(yesterday.len(), 1);
+        assert_eq!(yesterday[0].cpu_percent, 10.0);
+        let custom = visible_history(
+            &points,
+            "custom",
+            "2027-01-02T00:00",
+            "2027-01-02T01:00",
+            now,
+        );
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].cpu_percent, 20.0);
+    }
+
+    #[test]
+    fn daily_report_summary_and_kb_per_sec_units() {
+        crate::with_page_owner(|| {
+            let points = vec![
+                HistoryPoint {
+                    ts: 100,
+                    cpu_percent: 20.0,
+                    mem_used_bytes: 40,
+                    mem_total_bytes: 100,
+                    ..Default::default()
+                },
+                HistoryPoint {
+                    ts: 200,
+                    cpu_percent: 80.0,
+                    mem_used_bytes: 80,
+                    mem_total_bytes: 100,
+                    ..Default::default()
+                },
+            ];
+            let recent = vec![RecentAlert {
+                ts: 150,
+                ..Default::default()
+            }];
+            let events = vec![AlertEventItem {
+                ts: 160,
+                ..Default::default()
+            }];
+            let summary = daily_summary(&points, &recent, &events, 90_061, Some((0, 300)));
+            assert_eq!(summary.peak_cpu, 80.0);
+            assert_eq!(summary.avg_cpu, 50.0);
+            assert_eq!(summary.peak_mem, 80.0);
+            assert_eq!(summary.avg_mem, 60.0);
+            assert_eq!(summary.samples, 2);
+            assert_eq!(summary.alerts, 2);
+            assert!(!summary.uptime.is_empty());
+            assert_eq!(fmt_kb_per_sec(Some(2048.0)), "2.0 KB/s");
+            assert_eq!(fmt_kb_per_sec(None), "--");
+        });
+    }
+
+    #[test]
+    fn alert_logs_expose_delivery_success_and_failure_reasons() {
+        crate::with_page_owner(|| {
+            let ok = AlertEventItem {
+                sent: 1,
+                failed: 0,
+                ..Default::default()
+            };
+            assert!(event_delivery_reason(&ok).contains("monitor.logs_delivered_ok"));
+            let failed = AlertEventItem {
+                sent: 0,
+                failed: 2,
+                message: "mail rejected".into(),
+                detail: r#"{"error":"smtp timeout"}"#.into(),
+                ..Default::default()
+            };
+            let reason = event_delivery_reason(&failed);
+            assert!(reason.contains("smtp timeout"));
+            assert!(reason.contains("monitor.logs_failed_reason"));
+            let silent = AlertEventItem::default();
+            assert!(event_delivery_reason(&silent).contains("monitor.logs_not_sent"));
         });
     }
 
