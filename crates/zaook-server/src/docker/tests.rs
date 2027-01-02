@@ -93,6 +93,21 @@ fn validates_container_ids_projects_and_scopes() {
             "docker_invalid_scope",
         );
     }
+    assert_eq!(
+        super::resources::prune_command_args("images", true, Some("72h")).unwrap(),
+        vec!["image", "prune", "-f", "--all", "--filter", "until=72h"]
+    );
+    assert_eq!(
+        super::resources::prune_command_args("build_cache", true, None).unwrap(),
+        vec!["builder", "prune", "-f", "--all"]
+    );
+    assert_eq!(
+        super::resources::prune_command_args("networks", true, Some("24h")).unwrap(),
+        vec!["network", "prune", "-f", "--filter", "until=24h"]
+    );
+    for bad_until in ["now", "1d", "24h;rm -rf /", ""] {
+        assert!(super::resources::prune_filter(Some(bad_until)).is_err(), "{bad_until}");
+    }
 }
 
 #[test]

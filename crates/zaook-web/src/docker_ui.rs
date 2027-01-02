@@ -235,6 +235,8 @@ struct ItemsData<T> {
 pub(super) struct ActionMessageData {
     #[serde(default)]
     pub message: String,
+    #[serde(default)]
+    pub reclaimed: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -311,11 +313,20 @@ pub(super) async fn api_req<T: DeserializeOwned>(
 }
 
 /// 资源清理：`POST /api/v1/docker/prune`，scope 由后端白名单校验。
-async fn prune_scope(scope: &str) -> Result<ActionMessageData, DockerApiError> {
+async fn prune_scope(
+    scope: &str,
+    all: bool,
+    until: &'static str,
+) -> Result<ActionMessageData, DockerApiError> {
     api_req::<ActionMessageData>(
         "POST",
         "prune",
-        Some(&json!({ "scope": scope, "confirm": true })),
+        Some(&json!({
+            "scope": scope,
+            "confirm": true,
+            "all": all,
+            "until": if until.is_empty() { Value::Null } else { json!(until) },
+        })),
     )
     .await
 }
@@ -702,6 +713,8 @@ pub(crate) struct DockerInner {
     compose_loaded: Signal<bool>,
     confirm: Signal<Option<ConfirmModal>>,
     confirm_error: Signal<Option<SharedString>>,
+    prune_all: Signal<bool>,
+    prune_until: Signal<&'static str>,
     /// 原生确认弹窗的关闭句柄：卸载或重置时把它从屏幕上撤下。
     confirm_closer: RefCell<Option<DialogCloser>>,
     logs: logs::LogModalState,
@@ -764,6 +777,8 @@ impl DockerState {
                 compose_loaded: signal(false),
                 confirm: signal(None),
                 confirm_error: signal(None),
+                prune_all: signal(false),
+                prune_until: signal(""),
                 confirm_closer: RefCell::new(None),
                 logs: logs::LogModalState::new(owner),
                 editor: compose::ComposeEditorState::new(owner),
@@ -1110,6 +1125,30 @@ impl DockerState {
         });
     }
 
+    pub(super) fn set_prune_all(&self, enabled: bool) {
+        self.prune_all.set(enabled);
+    }
+
+    pub(super) fn set_prune_until(&self, value: &'static str) {
+        self.prune_until.set(value);
+    }
+
+    fn prune_options_suffix(&self) -> String {
+        let mut parts = Vec::new();
+        if self.prune_all.get_untracked() {
+            parts.push(t!("docker_ui.prune_all_short").to_string());
+        }
+        let until = self.prune_until.get_untracked();
+        if !until.is_empty() {
+            parts.push(until.to_string());
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            t!("docker_ui.prune_options_suffix", options = parts.join(" · ")).to_string()
+        }
+    }
+
     /// 危险操作统一走原生确认弹窗：只接受明确的确认动作，其余答案一律不发请求。
     pub(super) fn open_confirm(&self, modal: ConfirmModal) {
         if self.busy.get_untracked() {
@@ -1117,7 +1156,14 @@ impl DockerState {
         }
         self.confirm_error.set(None);
         let title = modal.title();
-        let description = modal.body();
+        let mut description = modal.body();
+        if modal.is_prune() {
+            let suffix = self.prune_options_suffix();
+            if !suffix.is_empty() {
+                description.push_str(" ");
+                description.push_str(&suffix);
+            }
+        }
         let confirm_label = modal.confirm_label();
         self.confirm.set(Some(modal));
         let shown = alert_dialog()
@@ -1325,8 +1371,22 @@ impl DockerState {
                     )
                     .await
                 }
-                ConfirmModal::PruneImages => prune_scope("images").await,
-                ConfirmModal::PruneContainers => prune_scope("containers").await,
+                ConfirmModal::PruneImages => {
+                    prune_scope(
+                        "images",
+                        st.prune_all.get_untracked(),
+                        st.prune_until.get_untracked(),
+                    )
+                    .await
+                }
+                ConfirmModal::PruneContainers => {
+                    prune_scope(
+                        "containers",
+                        st.prune_all.get_untracked(),
+                        st.prune_until.get_untracked(),
+                    )
+                    .await
+                }
                 ConfirmModal::NetworkRemove { id, .. } => {
                     let ep = format!("networks/{}/remove", encode_segment(&id));
                     api_req::<ActionMessageData>("POST", &ep, Some(&json!({ "confirm": true })))
@@ -1337,9 +1397,30 @@ impl DockerState {
                     api_req::<ActionMessageData>("POST", &ep, Some(&json!({ "confirm": true })))
                         .await
                 }
-                ConfirmModal::PruneNetworks => prune_scope("networks").await,
-                ConfirmModal::PruneVolumes => prune_scope("volumes").await,
-                ConfirmModal::PruneBuildCache => prune_scope("build_cache").await,
+                ConfirmModal::PruneNetworks => {
+                    prune_scope(
+                        "networks",
+                        st.prune_all.get_untracked(),
+                        st.prune_until.get_untracked(),
+                    )
+                    .await
+                }
+                ConfirmModal::PruneVolumes => {
+                    prune_scope(
+                        "volumes",
+                        st.prune_all.get_untracked(),
+                        st.prune_until.get_untracked(),
+                    )
+                    .await
+                }
+                ConfirmModal::PruneBuildCache => {
+                    prune_scope(
+                        "build_cache",
+                        st.prune_all.get_untracked(),
+                        st.prune_until.get_untracked(),
+                    )
+                    .await
+                }
                 ConfirmModal::ComposeDown { project } => {
                     let ep = format!("compose/{}/action", encode_segment(&project));
                     api_req::<ActionMessageData>(
@@ -1362,6 +1443,11 @@ impl DockerState {
                         t!("docker_ui.action_done")
                     } else {
                         data.message
+                    };
+                    let msg = if is_prune && !data.reclaimed.trim().is_empty() {
+                        format!("{} · {}", msg, t!("docker_ui.prune_reclaimed", size = data.reclaimed))
+                    } else {
+                        msg
                     };
                     st.set_notice(msg);
                     st.refresh_all(true);

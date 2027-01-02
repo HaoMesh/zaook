@@ -77,6 +77,61 @@ impl DiskKind {
     }
 }
 
+pub(super) fn prune_options_bar(state: DockerState) -> View {
+    let st_all = state.clone();
+    let st_any = state.clone();
+    let st_24 = state.clone();
+    let st_72 = state.clone();
+    let st_168 = state.clone();
+    let st_720 = state.clone();
+    let all = state.prune_all;
+    let until = state.prune_until;
+    view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .child(button_secondary_state(
+            move || {
+                if all.get() {
+                    t!("docker_ui.prune_all_on")
+                } else {
+                    t!("docker_ui.prune_all_off")
+                }
+            },
+            || false,
+            move || st_all.set_prune_all(!all.get_untracked()),
+        ))
+        .child(small_btn(
+            t!("docker_ui.prune_until_any"),
+            move || until.get() == "",
+            move || st_any.set_prune_until(""),
+        ))
+        .child(small_btn(
+            "24h",
+            move || until.get() == "24h",
+            move || st_24.set_prune_until("24h"),
+        ))
+        .child(small_btn(
+            "72h",
+            move || until.get() == "72h",
+            move || st_72.set_prune_until("72h"),
+        ))
+        .child(small_btn(
+            "168h",
+            move || until.get() == "168h",
+            move || st_168.set_prune_until("168h"),
+        ))
+        .child(small_btn(
+            "720h",
+            move || until.get() == "720h",
+            move || st_720.set_prune_until("720h"),
+        ))
+}
+
 fn disk_usage_header() -> View {
     table_head()
         .child(
@@ -454,16 +509,17 @@ pub(super) fn overview_view(state: DockerState) -> View {
                             .child(empty_state(t!("docker_ui.disk_usage_empty"), None, None))
                             .into_element();
                     }
-                    let mut table = table_panel().child(disk_usage_header());
-                    for item in summary.disk_usage {
-                        table = table.child(disk_usage_row(st_disk.clone(), item));
-                    }
                     view()
                         .w_full()
-                        .min_w(px(0.0))
-                        .px(px(12.0))
-                        .pb(px(12.0))
-                        .child(table)
+                        .flex_col()
+                        .child(prune_options_bar(st_disk.clone()))
+                        .child({
+                            let mut table = table_panel().child(disk_usage_header());
+                            for item in summary.disk_usage {
+                                table = table.child(disk_usage_row(st_disk.clone(), item));
+                            }
+                            table
+                        })
                         .into_element()
                 })),
         )

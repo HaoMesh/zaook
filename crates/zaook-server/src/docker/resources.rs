@@ -757,21 +757,66 @@ pub(super) struct PruneBody {
     pub(super) scope: String,
     #[serde(default)]
     pub(super) confirm: bool,
+    #[serde(default)]
+    pub(super) all: bool,
+    #[serde(default)]
+    pub(super) until: Option<String>,
+}
+
+pub(super) fn prune_filter(until: Option<&str>) -> Result<Option<&'static str>, AppError> {
+    let Some(value) = until.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    match value {
+        "24h" => Ok(Some("until=24h")),
+        "72h" => Ok(Some("until=72h")),
+        "168h" => Ok(Some("until=168h")),
+        "720h" => Ok(Some("until=720h")),
+        _ => Err(bad("docker_invalid_scope")),
+    }
+}
+
+/// 构造真实 docker prune 参数；`all` 与 `until` 仅作用于后端白名单内的 scope。
+pub(super) fn prune_command_args(
+    scope: &str,
+    all: bool,
+    until: Option<&str>,
+) -> Result<Vec<&'static str>, AppError> {
+    let mut parts = prune_args(scope)?.to_vec();
+    let filter = prune_filter(until)?;
+    if all && matches!(scope, "images" | "build_cache") {
+        parts.push("--all");
+    }
+    if let Some(filter) = filter {
+        parts.push("--filter");
+        parts.push(filter);
+    }
+    Ok(parts)
+}
+
+fn reclaimed_from(stdout: &str) -> Option<&str> {
+    stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.split_once("Total reclaimed space:"))
+        .map(|(_, tail)| tail.trim())
+        .filter(|tail| !tail.is_empty())
 }
 
 pub(super) async fn prune(access: DockerAccess, payload: Payload<PruneBody>) -> Reply {
     let body = json_body(payload)?;
     let scope = body.scope.trim().to_string();
-    let args = prune_args(&scope)?;
+    let args = prune_command_args(&scope, body.all, body.until.as_deref())?;
     let confirmed = body.confirm;
     let action = format!("docker.{scope}.prune");
-    let detail = json!({"scope": scope.clone()});
+    let detail = json!({"scope": scope.clone(), "all": body.all, "until": body.until});
     let out_scope = scope.clone();
     access
         .change(action, scope, detail, async move {
             confirm(confirmed)?;
-            let out = run(command(args), ACTION, Failure::Command).await?;
-            Ok(json!({"scope": out_scope, "message": out.message()}))
+            let out = run(command(&args), ACTION, Failure::Command).await?;
+            let reclaimed = reclaimed_from(&out.stdout).unwrap_or("").to_string();
+            Ok(json!({"scope": out_scope, "message": out.message(), "reclaimed": reclaimed}))
         })
         .await
 }
