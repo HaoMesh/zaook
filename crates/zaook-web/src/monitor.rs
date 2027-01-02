@@ -3866,6 +3866,26 @@ fn daily_summary(
     }
 }
 
+/// 运行日报百分比指标：与实时监控同一套阈值语义色（90% 危险、75% 警告，其余正常前景色）。
+fn daily_pct_color(pct: f64) -> AdaptiveColor {
+    if pct >= 90.0 {
+        tone_fg(Tone::Danger)
+    } else if pct >= 75.0 {
+        tone_fg(Tone::Warning)
+    } else {
+        theme().foreground
+    }
+}
+
+/// 运行日报告警次数：0 次保持中性灰，有告警才使用警告色。
+fn daily_alert_color(count: usize) -> AdaptiveColor {
+    if count == 0 {
+        tone_fg(Tone::Muted)
+    } else {
+        tone_fg(Tone::Warning)
+    }
+}
+
 fn history_card(title_key: &'static str, hist: Signal<Vec<HistoryPoint>>, cpu: bool) -> View {
     let hover = signal(None::<u32>);
     let values = computed(move || hist.with(|points| history_buckets(points, cpu)));
@@ -6971,7 +6991,23 @@ fn daily_io_table(latest: Signal<Option<Sample>>) -> View {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(8.0))
-        .child(section_title("monitor.daily_io_table_title"))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(section_title("monitor.daily_io_table_title"))
+                .child(
+                    view().flex_1().min_w(px(200.0)).child(
+                        text(t!("monitor.daily_rate_hint"))
+                            .text_size(px(11.5))
+                            .text_color(move || theme().muted_foreground),
+                    ),
+                ),
+        )
         .child(
             ui_layout::table_panel().child(
                 scroll().horizontal().w_full().min_w(px(0.0)).child(
@@ -7116,15 +7152,21 @@ fn daily_report_view(state: MonitorState, wide: Memo<bool>) -> View {
     fn metric_card(
         label: String,
         value: impl IntoReactive<SharedString> + 'static,
-        tone: Tone,
+        color: impl Fn() -> AdaptiveColor + Copy + 'static,
     ) -> View {
         card()
             .flex_1()
             .min_w(px(150.0))
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(4.0))
             .child(ui_layout::td_muted(label))
-            .child(status_badge(value, move || tone))
+            .child(
+                text(value)
+                    .font_family(crate::ui::mono_font)
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(move || color()),
+            )
     }
     view()
         .w_full()
@@ -7170,35 +7212,34 @@ fn daily_report_view(state: MonitorState, wide: Memo<bool>) -> View {
                 .child(metric_card(
                     t!("monitor.daily_peak_cpu"),
                     move || format!("{:.1}%", summary.get().peak_cpu),
-                    Tone::Info,
+                    move || daily_pct_color(summary.get().peak_cpu),
                 ))
                 .child(metric_card(
                     t!("monitor.daily_avg_cpu"),
                     move || format!("{:.1}%", summary.get().avg_cpu),
-                    Tone::Info,
+                    move || daily_pct_color(summary.get().avg_cpu),
                 ))
                 .child(metric_card(
                     t!("monitor.daily_peak_mem"),
                     move || format!("{:.1}%", summary.get().peak_mem),
-                    Tone::Info,
+                    move || daily_pct_color(summary.get().peak_mem),
                 ))
                 .child(metric_card(
                     t!("monitor.daily_avg_mem"),
                     move || format!("{:.1}%", summary.get().avg_mem),
-                    Tone::Info,
+                    move || daily_pct_color(summary.get().avg_mem),
                 ))
                 .child(metric_card(
                     t!("monitor.daily_alert_count"),
                     move || summary.get().alerts.to_string(),
-                    Tone::Warning,
+                    move || daily_alert_color(summary.get().alerts),
                 ))
                 .child(metric_card(
                     t!("monitor.daily_uptime"),
                     move || summary.get().uptime.clone(),
-                    Tone::Success,
+                    move || theme().foreground,
                 )),
         )
-        .child(inline_alert(t!("monitor.daily_rate_hint"), || Tone::Info))
         .child(daily_io_table(state.latest))
         .child(when(
             move || wide.get(),
@@ -7270,11 +7311,9 @@ fn alert_center_view(state: MonitorState, wide: Memo<bool>) -> View {
 
 fn alert_list_view(state: MonitorState) -> View {
     let refresh_state = state.clone();
-    let new_state = state.clone();
-    let list_state = state.clone();
+    let settings_state = state.clone();
     let events_state = state.clone();
     let alerts = state.alerts;
-    let rules = state.rules;
     let events = state.events;
     let error = state.events_error;
     let loading = state.events_loading;
@@ -7284,20 +7323,35 @@ fn alert_list_view(state: MonitorState) -> View {
         .flex_col()
         .gap(px(12.0))
         .child(ui_layout::toolbar(
-            action_group().child(status_badge(t!("monitor.alert_tab_list"), || Tone::Info)),
+            action_group().child(status_badge(
+                move || {
+                    let count = alerts.get().map(|data| data.active.len()).unwrap_or(0);
+                    t!("monitor.alerts_active_banner", detail = count).to_string()
+                },
+                move || {
+                    if alerts
+                        .get()
+                        .map(|data| !data.active.is_empty())
+                        .unwrap_or(false)
+                    {
+                        Tone::Warning
+                    } else {
+                        Tone::Muted
+                    }
+                },
+            )),
             action_group()
                 .child(button_secondary_state(
                     t!("monitor.events_refresh"),
                     move || loading.get(),
                     move || refresh_state.refresh_events(),
                 ))
-                .child(button_primary_state(
-                    t!("monitor.rules_new").to_string(),
+                .child(button_secondary_state(
+                    t!("monitor.alert_tab_settings"),
                     || false,
-                    move || new_state.open_rule_modal(None),
+                    move || settings_state.set_alert_center_tab("settings"),
                 )),
         ))
-        .child(alert_banner(alerts))
         .child(when(
             move || error.get().is_some(),
             move || {
@@ -7307,19 +7361,6 @@ fn alert_list_view(state: MonitorState) -> View {
                 )
             },
         ))
-        .child(section_title("monitor.rules_title"))
-        .child(dynamic(move || {
-            let list = rules.get();
-            if list.is_empty() {
-                return None;
-            }
-            Some(
-                view().w_full().flex_col().gap(px(8.0)).children(
-                    list.into_iter()
-                        .map(|rule| rule_row(list_state.clone(), rule)),
-                ),
-            )
-        }))
         .child(section_title("monitor.events_title"))
         .child(dynamic(move || {
             let list = events.get();
@@ -7384,7 +7425,13 @@ fn alert_settings_view(state: MonitorState, wide: Memo<bool>) -> View {
                                     t!("monitor.notify_quiet_off")
                                 }
                             },
-                            || Tone::Info,
+                            move || {
+                                if quiet_enabled.get() {
+                                    Tone::Info
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
                         ))
                         .child(status_badge(
                             move || t!("monitor.setting_repeat_secs", secs = repeat_secs.get()),
@@ -7416,7 +7463,33 @@ fn alert_logs_view(state: MonitorState) -> View {
         .flex_col()
         .gap(px(10.0))
         .child(ui_layout::toolbar(
-            action_group().child(status_badge(t!("monitor.alert_tab_logs"), || Tone::Info)),
+            action_group()
+                .child(status_badge(
+                    move || format!("{} {}", t!("monitor.events_title"), events.get().len()),
+                    move || {
+                        if events.get().is_empty() {
+                            Tone::Muted
+                        } else {
+                            Tone::Info
+                        }
+                    },
+                ))
+                .child(status_badge(
+                    move || {
+                        format!(
+                            "{} {}",
+                            t!("monitor.notify_events_title"),
+                            notify_events.get().len()
+                        )
+                    },
+                    move || {
+                        if notify_events.get().is_empty() {
+                            Tone::Muted
+                        } else {
+                            Tone::Info
+                        }
+                    },
+                )),
             action_group().child(button_secondary_state(
                 t!("monitor.events_refresh"),
                 move || loading.get() || notify_loading.get(),
@@ -7428,40 +7501,60 @@ fn alert_logs_view(state: MonitorState) -> View {
         ))
         .child(
             view()
+                .w_full()
+                .min_w(px(0.0))
                 .flex_row()
                 .flex_wrap()
                 .items_center()
                 .gap(px(10.0))
-                .child(view().w(px(180.0)).child(choice_field(
-                    t!("monitor.events_filter_status").to_string(),
-                    key_items(&EVENT_STATUS_OPTIONS),
-                    move || status.get(),
-                    move |picked: SharedString| {
-                        if let Some(value) = option_value(&EVENT_STATUS_OPTIONS, &picked) {
-                            status_apply.set_events_status(value);
-                        }
-                    },
-                )))
-                .child(view().w(px(180.0)).child(choice_field(
-                    t!("monitor.events_filter_level").to_string(),
-                    key_items(&EVENT_LEVEL_OPTIONS),
-                    move || level.get(),
-                    move |picked: SharedString| {
-                        if let Some(value) = option_value(&EVENT_LEVEL_OPTIONS, &picked) {
-                            level_apply.set_events_level(value);
-                        }
-                    },
-                )))
-                .child(view().w(px(180.0)).child(choice_field(
-                    t!("monitor.events_filter_metric").to_string(),
-                    key_items(&EVENT_METRIC_OPTIONS),
-                    move || metric.get(),
-                    move |picked: SharedString| {
-                        if let Some(value) = option_value(&EVENT_METRIC_OPTIONS, &picked) {
-                            metric_apply.set_events_metric(value);
-                        }
-                    },
-                ))),
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .max_w(px(220.0))
+                        .child(choice_field(
+                            t!("monitor.events_filter_status").to_string(),
+                            key_items(&EVENT_STATUS_OPTIONS),
+                            move || status.get(),
+                            move |picked: SharedString| {
+                                if let Some(value) = option_value(&EVENT_STATUS_OPTIONS, &picked) {
+                                    status_apply.set_events_status(value);
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .max_w(px(220.0))
+                        .child(choice_field(
+                            t!("monitor.events_filter_level").to_string(),
+                            key_items(&EVENT_LEVEL_OPTIONS),
+                            move || level.get(),
+                            move |picked: SharedString| {
+                                if let Some(value) = option_value(&EVENT_LEVEL_OPTIONS, &picked) {
+                                    level_apply.set_events_level(value);
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .max_w(px(220.0))
+                        .child(choice_field(
+                            t!("monitor.events_filter_metric").to_string(),
+                            key_items(&EVENT_METRIC_OPTIONS),
+                            move || metric.get(),
+                            move |picked: SharedString| {
+                                if let Some(value) = option_value(&EVENT_METRIC_OPTIONS, &picked) {
+                                    metric_apply.set_events_metric(value);
+                                }
+                            },
+                        )),
+                ),
         )
         .child(when(
             move || error.get().is_some(),

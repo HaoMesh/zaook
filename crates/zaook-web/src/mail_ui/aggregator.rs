@@ -1942,18 +1942,18 @@ fn message_list(state: AggState, compact: Memo<bool>) -> View {
                             } else {
                                 FontWeight::NORMAL
                             };
-                            let mut marks = String::new();
+                            let mut marks: Vec<String> = Vec::new();
                             if starred {
-                                marks.push('★');
+                                marks.push("★".to_string());
                             }
                             if m.has_attachments {
-                                marks.push_str(&nsh_core::t!("platform6_mail_attachment"));
+                                marks.push(nsh_core::t!("platform6_mail_attachment"));
                             }
                             if compact {
                                 if !marks.is_empty() {
-                                    marks.push_str(" · ");
+                                    marks.push("·".to_string());
                                 }
-                                marks.push_str(&t("mailagg_ui.read_message"));
+                                marks.push(t("mailagg_ui.read_message"));
                             }
                             let mut row = nsh_base::button()
                                 .w_full()
@@ -2017,12 +2017,21 @@ fn message_list(state: AggState, compact: Memo<bool>) -> View {
                                     true,
                                 ));
                             if !marks.is_empty() {
-                                row = row.child(truncated_line(
-                                    marks,
-                                    11.0,
-                                    FontWeight::NORMAL,
-                                    true,
-                                ));
+                                row = row.child(
+                                    view()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .children(marks.into_iter().map(|mark| {
+                                            text(SharedString::from(mark))
+                                                .max_w_full()
+                                                .truncate()
+                                                .text_size(px(11.0))
+                                                .text_color(move || theme().muted_foreground)
+                                        })),
+                                );
                             }
                             row.on_press(move || state.open_message(id))
                         }))
@@ -2339,57 +2348,59 @@ fn drafts_body(state: AggState) -> View {
         .child(alerts(state.error, state.notice))
         .child(
             table_panel().child(
-                table()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .accessibility_label(t("platform2_ui.mail_draft"))
-                    .child(
-                        table_header().child(
-                            head_row()
-                                .child(
-                                    table_head()
-                                        .flex_1()
-                                        .min_w(px(200.0))
-                                        .child(th(t("mailagg_ui.subject"))),
+                scroll().horizontal().w_full().min_w(px(0.0)).child(
+                    table()
+                        .w_full()
+                        .min_w(px(760.0))
+                        .accessibility_label(t("platform2_ui.mail_draft"))
+                        .child(
+                            table_header().child(
+                                head_row()
+                                    .child(
+                                        table_head()
+                                            .flex_1()
+                                            .min_w(px(200.0))
+                                            .child(th(t("mailagg_ui.subject"))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(240.0))
+                                            .flex_none()
+                                            .child(th(t("mailagg_ui.to"))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(148.0))
+                                            .flex_none()
+                                            .child(th(t("mailagg_ui.updated_at"))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(168.0))
+                                            .flex_none()
+                                            .justify_end()
+                                            .child(th(nsh_core::t!("mail.actions"))),
+                                    ),
+                            ),
+                        )
+                        .child(dynamic(move || {
+                            if state.loading.get() {
+                                return loading_state(t("mailagg_ui.loading")).into_element();
+                            }
+                            let items = state.drafts.get();
+                            if items.is_empty() {
+                                return empty_state(
+                                    t("mailagg_ui.drafts_empty"),
+                                    Some(nsh_core::t!("platform6_mail_drafts_empty_desc")),
+                                    Some(compose_button(state).into_element()),
                                 )
-                                .child(
-                                    table_head()
-                                        .w(px(240.0))
-                                        .flex_none()
-                                        .child(th(t("mailagg_ui.to"))),
-                                )
-                                .child(
-                                    table_head()
-                                        .w(px(148.0))
-                                        .flex_none()
-                                        .child(th(t("mailagg_ui.updated_at"))),
-                                )
-                                .child(
-                                    table_head()
-                                        .w(px(168.0))
-                                        .flex_none()
-                                        .justify_end()
-                                        .child(th(nsh_core::t!("mail.actions"))),
-                                ),
-                        ),
-                    )
-                    .child(dynamic(move || {
-                        if state.loading.get() {
-                            return loading_state(t("mailagg_ui.loading")).into_element();
-                        }
-                        let items = state.drafts.get();
-                        if items.is_empty() {
-                            return empty_state(
-                                t("mailagg_ui.drafts_empty"),
-                                Some(nsh_core::t!("platform6_mail_drafts_empty_desc")),
-                                Some(compose_button(state).into_element()),
-                            )
-                            .into_element();
-                        }
-                        table_body()
-                            .children(items.into_iter().map(|d| draft_row(state, d)))
-                            .into_element()
-                    })),
+                                .into_element();
+                            }
+                            table_body()
+                                .children(items.into_iter().map(|d| draft_row(state, d)))
+                                .into_element()
+                        })),
+                ),
             ),
         )
 }
@@ -2482,57 +2493,59 @@ fn outbox_body(state: AggState) -> View {
         .child(label(t("mailagg_ui.undo_window")))
         .child(
             table_panel().child(
-                table()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .accessibility_label(t("mailagg_ui.outbox"))
-                    .child(
-                        table_header().child(
-                            head_row()
-                                .child(
-                                    table_head()
-                                        .w(px(220.0))
-                                        .flex_none()
-                                        .child(th(t("mailagg_ui.to"))),
+                scroll().horizontal().w_full().min_w(px(0.0)).child(
+                    table()
+                        .w_full()
+                        .min_w(px(740.0))
+                        .accessibility_label(t("mailagg_ui.outbox"))
+                        .child(
+                            table_header().child(
+                                head_row()
+                                    .child(
+                                        table_head()
+                                            .w(px(220.0))
+                                            .flex_none()
+                                            .child(th(t("mailagg_ui.to"))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .flex_1()
+                                            .min_w(px(220.0))
+                                            .child(th(t("mailagg_ui.subject"))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(108.0))
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("mail.status"))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(176.0))
+                                            .flex_none()
+                                            .justify_end()
+                                            .child(th(nsh_core::t!("mail.actions"))),
+                                    ),
+                            ),
+                        )
+                        .child(dynamic(move || {
+                            if state.loading.get() {
+                                return loading_state(t("mailagg_ui.loading")).into_element();
+                            }
+                            let items = state.outbox.get();
+                            if items.is_empty() {
+                                return empty_state(
+                                    t("mailagg_ui.outbox_empty"),
+                                    Some(t("platform3_mailagg_outbox_empty_desc")),
+                                    Some(compose_button(state).into_element()),
                                 )
-                                .child(
-                                    table_head()
-                                        .flex_1()
-                                        .min_w(px(220.0))
-                                        .child(th(t("mailagg_ui.subject"))),
-                                )
-                                .child(
-                                    table_head()
-                                        .w(px(108.0))
-                                        .flex_none()
-                                        .child(th(nsh_core::t!("mail.status"))),
-                                )
-                                .child(
-                                    table_head()
-                                        .w(px(176.0))
-                                        .flex_none()
-                                        .justify_end()
-                                        .child(th(nsh_core::t!("mail.actions"))),
-                                ),
-                        ),
-                    )
-                    .child(dynamic(move || {
-                        if state.loading.get() {
-                            return loading_state(t("mailagg_ui.loading")).into_element();
-                        }
-                        let items = state.outbox.get();
-                        if items.is_empty() {
-                            return empty_state(
-                                t("mailagg_ui.outbox_empty"),
-                                Some(t("platform3_mailagg_outbox_empty_desc")),
-                                Some(compose_button(state).into_element()),
-                            )
-                            .into_element();
-                        }
-                        table_body()
-                            .children(items.into_iter().map(|item| outbox_row(state, item)))
-                            .into_element()
-                    })),
+                                .into_element();
+                            }
+                            table_body()
+                                .children(items.into_iter().map(|item| outbox_row(state, item)))
+                                .into_element()
+                        })),
+                ),
             ),
         )
 }
@@ -2650,57 +2663,59 @@ fn accounts_body(state: AggState) -> View {
         .child(alerts(state.error, state.notice))
         .child(
             table_panel().child(
-                table()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .accessibility_label(t("mailagg_ui.accounts"))
-                    .child(
-                        table_header().child(
-                            head_row()
-                                .child(
-                                    table_head()
-                                        .flex_1()
-                                        .min_w(px(240.0))
-                                        .child(th(t("mailagg_ui.account_name"))),
+                scroll().horizontal().w_full().min_w(px(0.0)).child(
+                    table()
+                        .w_full()
+                        .min_w(px(840.0))
+                        .accessibility_label(t("mailagg_ui.accounts"))
+                        .child(
+                            table_header().child(
+                                head_row()
+                                    .child(
+                                        table_head()
+                                            .flex_1()
+                                            .min_w(px(240.0))
+                                            .child(th(t("mailagg_ui.account_name"))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(110.0))
+                                            .flex_none()
+                                            .child(th(t("mailagg_ui.provider"))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(220.0))
+                                            .flex_none()
+                                            .child(th(nsh_core::t!("platform6_mail_sync_status"))),
+                                    )
+                                    .child(
+                                        table_head()
+                                            .w(px(260.0))
+                                            .flex_none()
+                                            .justify_end()
+                                            .child(th(nsh_core::t!("mail.actions"))),
+                                    ),
+                            ),
+                        )
+                        .child(dynamic(move || {
+                            if state.loading.get() {
+                                return loading_state(t("mailagg_ui.loading")).into_element();
+                            }
+                            let items = state.accounts.get();
+                            if items.is_empty() {
+                                return empty_state(
+                                    t("mailagg_ui.no_accounts"),
+                                    Some(t("mailagg_ui.no_accounts_desc")),
+                                    Some(add_account_button(state).into_element()),
                                 )
-                                .child(
-                                    table_head()
-                                        .w(px(110.0))
-                                        .flex_none()
-                                        .child(th(t("mailagg_ui.provider"))),
-                                )
-                                .child(
-                                    table_head()
-                                        .w(px(220.0))
-                                        .flex_none()
-                                        .child(th(nsh_core::t!("platform6_mail_sync_status"))),
-                                )
-                                .child(
-                                    table_head()
-                                        .w(px(260.0))
-                                        .flex_none()
-                                        .justify_end()
-                                        .child(th(nsh_core::t!("mail.actions"))),
-                                ),
-                        ),
-                    )
-                    .child(dynamic(move || {
-                        if state.loading.get() {
-                            return loading_state(t("mailagg_ui.loading")).into_element();
-                        }
-                        let items = state.accounts.get();
-                        if items.is_empty() {
-                            return empty_state(
-                                t("mailagg_ui.no_accounts"),
-                                Some(t("mailagg_ui.no_accounts_desc")),
-                                Some(add_account_button(state).into_element()),
-                            )
-                            .into_element();
-                        }
-                        table_body()
-                            .children(items.into_iter().map(|acc| account_row(state, acc)))
-                            .into_element()
-                    })),
+                                .into_element();
+                            }
+                            table_body()
+                                .children(items.into_iter().map(|acc| account_row(state, acc)))
+                                .into_element()
+                        })),
+                ),
             ),
         )
 }
