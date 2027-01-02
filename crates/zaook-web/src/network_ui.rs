@@ -16,6 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::files_ui::copy_button;
+use crate::icons::{Icon, ui_icon};
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state, card,
     field_group, inline_alert, modal_frame, status_badge, text_field, tone_fg,
@@ -2202,11 +2203,7 @@ fn zone_picker(state: NetState, zones: Vec<String>) -> View {
                 .text_size(px(13.0))
                 .text_color(move || theme().foreground),
         )
-        .child(
-            text("▾")
-                .text_size(px(11.0))
-                .text_color(move || theme().muted_foreground),
-        );
+        .child(ui_icon(Icon::ChevronDown, 13.0).text_color(move || theme().muted_foreground));
     card()
         .w_full()
         .gap(px(6.0))

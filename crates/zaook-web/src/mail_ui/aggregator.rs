@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::hub_ui::{copyable_value, working_label};
-use crate::icons::Icon;
+use crate::icons::{Icon, ui_icon};
 use crate::monitor::fmt_bytes;
 use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
@@ -1943,14 +1943,11 @@ fn message_list(state: AggState, compact: Memo<bool>) -> View {
                                 FontWeight::NORMAL
                             };
                             let mut marks: Vec<String> = Vec::new();
-                            if starred {
-                                marks.push("★".to_string());
-                            }
                             if m.has_attachments {
                                 marks.push(nsh_core::t!("platform6_mail_attachment"));
                             }
                             if compact {
-                                if !marks.is_empty() {
+                                if !marks.is_empty() || starred {
                                     marks.push("·".to_string());
                                 }
                                 marks.push(t("mailagg_ui.read_message"));
@@ -2016,22 +2013,26 @@ fn message_list(state: AggState, compact: Memo<bool>) -> View {
                                     FontWeight::NORMAL,
                                     true,
                                 ));
-                            if !marks.is_empty() {
-                                row = row.child(
-                                    view()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .children(marks.into_iter().map(|mark| {
-                                            text(SharedString::from(mark))
-                                                .max_w_full()
-                                                .truncate()
-                                                .text_size(px(11.0))
-                                                .text_color(move || theme().muted_foreground)
-                                        })),
-                                );
+                            if starred || !marks.is_empty() {
+                                let mut meta = view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0));
+                                if starred {
+                                    meta = meta.child(
+                                        ui_icon(Icon::Star, 12.0)
+                                            .text_color(move || theme().muted_foreground),
+                                    );
+                                }
+                                row = row.child(meta.children(marks.into_iter().map(|mark| {
+                                    text(SharedString::from(mark))
+                                        .max_w_full()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(move || theme().muted_foreground)
+                                })));
                             }
                             row.on_press(move || state.open_message(id))
                         }))

@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use super::*;
 use crate::files_ui::copy_text;
-use crate::icons::Icon;
+use crate::icons::{Icon, ui_icon};
 use crate::ui::{Tone, button_secondary, icon_button, inline_alert, status_badge};
 
 const MAX_LOG_LINES: usize = 2000;
@@ -649,8 +649,7 @@ pub(super) fn overlay(state: DockerState) -> AnyElement {
                                 .text_color(move || theme().foreground),
                         )
                         .child(
-                            text("▾")
-                                .text_size(px(11.0))
+                            ui_icon(Icon::ChevronDown, 13.0)
                                 .text_color(move || theme().muted_foreground),
                         ),
                 );

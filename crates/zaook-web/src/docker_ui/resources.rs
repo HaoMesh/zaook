@@ -13,7 +13,7 @@ use crate::ui::{
     ModalFrame, Tone, button_primary_state, button_secondary_state, card, field_group,
     inline_alert, modal_frame, status_badge, text_field,
 };
-use crate::ui_layout::{td, td_muted, th, toolbar};
+use crate::ui_layout::{table_panel, td, td_muted, th, toolbar};
 
 /// 镜像筛选。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,16 +340,22 @@ fn network_row(state: DockerState, net: NetworkView) -> impl IntoElement {
             "docker_ui.network_containers",
             count = net.containers
         ))))
-        .child(table_cell().w(px(96.0)).flex_none().child(small_danger_btn(
-            t!("docker_ui.btn_remove"),
-            move || busy.get(),
-            move || {
-                st_rm.open_confirm(ConfirmModal::NetworkRemove {
-                    id: id_rm.clone(),
-                    name: name_rm.clone(),
-                });
-            },
-        )))
+        .child(
+            table_cell()
+                .w(px(96.0))
+                .flex_none()
+                .justify_end()
+                .child(small_danger_btn(
+                    t!("docker_ui.btn_remove"),
+                    move || busy.get(),
+                    move || {
+                        st_rm.open_confirm(ConfirmModal::NetworkRemove {
+                            id: id_rm.clone(),
+                            name: name_rm.clone(),
+                        });
+                    },
+                )),
+        )
 }
 
 pub(super) fn networks_view(state: DockerState) -> View {
@@ -475,54 +481,60 @@ pub(super) fn networks_view(state: DockerState) -> View {
                 )
                 .into_element();
             }
-            table()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .accessibility_label(t!("docker_ui.networks_table_label"))
+            table_panel()
                 .child(
-                    table_header().w_full().min_w(px(0.0)).flex_col().child(
-                        table_row()
+                    scroll().horizontal().w_full().min_w(px(0.0)).child(
+                        table()
                             .w_full()
-                            .min_w(px(0.0))
-                            .h(px(34.0))
-                            .flex_none()
-                            .items_center()
-                            .gap(px(12.0))
-                            .px(px(12.0))
-                            .border_b_1()
-                            .border_color(move || theme().border)
-                            .bg(move || theme().background)
+                            .min_w(px(680.0))
+                            .flex_col()
+                            .accessibility_label(t!("docker_ui.networks_table_label"))
                             .child(
-                                table_head()
-                                    .flex_1()
-                                    .min_w(px(200.0))
-                                    .child(th(t!("docker_ui.col_name"))),
+                                table_header().w_full().min_w(px(0.0)).flex_col().child(
+                                    table_row()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .h(px(34.0))
+                                        .flex_none()
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .px(px(12.0))
+                                        .border_b_1()
+                                        .border_color(move || theme().border)
+                                        .bg(move || theme().background)
+                                        .child(
+                                            table_head()
+                                                .flex_1()
+                                                .min_w(px(200.0))
+                                                .child(th(t!("docker_ui.col_name"))),
+                                        )
+                                        .child(
+                                            table_head()
+                                                .w(px(220.0))
+                                                .flex_none()
+                                                .child(th(t!("docker_ui.col_driver_scope"))),
+                                        )
+                                        .child(
+                                            table_head()
+                                                .w(px(120.0))
+                                                .flex_none()
+                                                .child(th(t!("docker_ui.col_containers"))),
+                                        )
+                                        .child(
+                                            table_head()
+                                                .w(px(96.0))
+                                                .flex_none()
+                                                .justify_end()
+                                                .child(th(t!("docker_ui.col_actions"))),
+                                        ),
+                                ),
                             )
                             .child(
-                                table_head()
-                                    .w(px(220.0))
-                                    .flex_none()
-                                    .child(th(t!("docker_ui.col_driver_scope"))),
-                            )
-                            .child(
-                                table_head()
-                                    .w(px(120.0))
-                                    .flex_none()
-                                    .child(th(t!("docker_ui.col_containers"))),
-                            )
-                            .child(
-                                table_head()
-                                    .w(px(96.0))
-                                    .flex_none()
-                                    .child(th(t!("docker_ui.col_actions"))),
+                                table_body().w_full().min_w(px(0.0)).flex_col().children(
+                                    rows.iter()
+                                        .map(|net| network_row(st_list.clone(), net.clone())),
+                                ),
                             ),
-                    ),
-                )
-                .child(
-                    table_body().w_full().min_w(px(0.0)).flex_col().children(
-                        rows.iter()
-                            .map(|net| network_row(st_list.clone(), net.clone())),
                     ),
                 )
                 .into_element()
@@ -610,15 +622,21 @@ fn volume_row(state: DockerState, vol: VolumeView) -> impl IntoElement {
                 t!("docker_ui.volume_created", time = vol.created_at)
             },
         )))
-        .child(table_cell().w(px(96.0)).flex_none().child(small_danger_btn(
-            t!("docker_ui.btn_remove"),
-            move || busy.get(),
-            move || {
-                st_rm.open_confirm(ConfirmModal::VolumeRemove {
-                    name: name_rm.clone(),
-                });
-            },
-        )))
+        .child(
+            table_cell()
+                .w(px(96.0))
+                .flex_none()
+                .justify_end()
+                .child(small_danger_btn(
+                    t!("docker_ui.btn_remove"),
+                    move || busy.get(),
+                    move || {
+                        st_rm.open_confirm(ConfirmModal::VolumeRemove {
+                            name: name_rm.clone(),
+                        });
+                    },
+                )),
+        )
 }
 
 pub(super) fn volumes_view(state: DockerState) -> View {
@@ -723,54 +741,60 @@ pub(super) fn volumes_view(state: DockerState) -> View {
                 )
                 .into_element();
             }
-            table()
-                .w_full()
-                .min_w(px(0.0))
-                .flex_col()
-                .accessibility_label(t!("docker_ui.volumes_table_label"))
+            table_panel()
                 .child(
-                    table_header().w_full().min_w(px(0.0)).flex_col().child(
-                        table_row()
+                    scroll().horizontal().w_full().min_w(px(0.0)).child(
+                        table()
                             .w_full()
-                            .min_w(px(0.0))
-                            .h(px(34.0))
-                            .flex_none()
-                            .items_center()
-                            .gap(px(12.0))
-                            .px(px(12.0))
-                            .border_b_1()
-                            .border_color(move || theme().border)
-                            .bg(move || theme().background)
+                            .min_w(px(760.0))
+                            .flex_col()
+                            .accessibility_label(t!("docker_ui.volumes_table_label"))
                             .child(
-                                table_head()
-                                    .flex_1()
-                                    .min_w(px(220.0))
-                                    .child(th(t!("docker_ui.col_name"))),
+                                table_header().w_full().min_w(px(0.0)).flex_col().child(
+                                    table_row()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .h(px(34.0))
+                                        .flex_none()
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .px(px(12.0))
+                                        .border_b_1()
+                                        .border_color(move || theme().border)
+                                        .bg(move || theme().background)
+                                        .child(
+                                            table_head()
+                                                .flex_1()
+                                                .min_w(px(220.0))
+                                                .child(th(t!("docker_ui.col_name"))),
+                                        )
+                                        .child(
+                                            table_head()
+                                                .flex_1()
+                                                .min_w(px(200.0))
+                                                .child(th(t!("docker_ui.col_mountpoint"))),
+                                        )
+                                        .child(
+                                            table_head()
+                                                .w(px(190.0))
+                                                .flex_none()
+                                                .child(th(t!("docker_ui.col_created"))),
+                                        )
+                                        .child(
+                                            table_head()
+                                                .w(px(96.0))
+                                                .flex_none()
+                                                .justify_end()
+                                                .child(th(t!("docker_ui.col_actions"))),
+                                        ),
+                                ),
                             )
                             .child(
-                                table_head()
-                                    .flex_1()
-                                    .min_w(px(200.0))
-                                    .child(th(t!("docker_ui.col_mountpoint"))),
-                            )
-                            .child(
-                                table_head()
-                                    .w(px(190.0))
-                                    .flex_none()
-                                    .child(th(t!("docker_ui.col_created"))),
-                            )
-                            .child(
-                                table_head()
-                                    .w(px(96.0))
-                                    .flex_none()
-                                    .child(th(t!("docker_ui.col_actions"))),
+                                table_body().w_full().min_w(px(0.0)).flex_col().children(
+                                    rows.iter()
+                                        .map(|vol| volume_row(st_list.clone(), vol.clone())),
+                                ),
                             ),
-                    ),
-                )
-                .child(
-                    table_body().w_full().min_w(px(0.0)).flex_col().children(
-                        rows.iter()
-                            .map(|vol| volume_row(st_list.clone(), vol.clone())),
                     ),
                 )
                 .into_element()

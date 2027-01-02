@@ -1,4 +1,5 @@
 use super::*;
+use crate::icons::ui_icon;
 use std::{collections::BTreeMap, rc::Rc, time::Duration};
 
 use nsh_base::{SliderValue, menu, menu_item, progress, slider, tab, tabs};
@@ -1060,7 +1061,9 @@ fn breadcrumb_bar(s: Scan, report: &Report) -> View {
 
     for (idx, seg) in collapsed.leading.into_iter().enumerate() {
         if idx > 0 {
-            bar = bar.child(hint("›"));
+            bar = bar.child(
+                ui_icon(Icon::ChevronRight, 12.0).text_color(move || theme().muted_foreground),
+            );
         }
         let is_current = !has_hidden && idx + 1 == total_len;
         bar = bar.child(breadcrumb_segment_button(s, seg, idx == 0, is_current));
@@ -1069,7 +1072,9 @@ fn breadcrumb_bar(s: Scan, report: &Report) -> View {
     if has_hidden {
         let more_label = nsh_core::t!("files_ui.treemap_more");
         let st_more = s;
-        bar = bar.child(hint("›")).child(
+        bar = bar
+            .child(ui_icon(Icon::ChevronRight, 12.0).text_color(move || theme().muted_foreground));
+        bar = bar.child(
             menu()
                 .popup_class(panes::MENU_POPUP_CLASS)
                 .popup_style(|st| st.max_w(px(320.0)))
@@ -1112,12 +1117,16 @@ fn breadcrumb_bar(s: Scan, report: &Report) -> View {
 
         let trailing_len = collapsed.trailing.len();
         for (idx, seg) in collapsed.trailing.into_iter().enumerate() {
-            bar = bar.child(hint("›")).child(breadcrumb_segment_button(
-                s,
-                seg,
-                false,
-                idx + 1 == trailing_len,
-            ));
+            bar = bar
+                .child(
+                    ui_icon(Icon::ChevronRight, 12.0).text_color(move || theme().muted_foreground),
+                )
+                .child(breadcrumb_segment_button(
+                    s,
+                    seg,
+                    false,
+                    idx + 1 == trailing_len,
+                ));
         }
     }
 

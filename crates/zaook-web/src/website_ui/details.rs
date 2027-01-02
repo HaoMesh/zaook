@@ -1,5 +1,6 @@
 //! Per-site drafts live as long as the editor, not the selected tab.
 use super::*;
+use crate::icons::{Icon, ui_icon};
 use crate::ui::{button_danger_outline, choice_field, mono_font};
 use nsh_base::{
     SelectItem, accordion, accordion_header, accordion_item, accordion_panel, accordion_trigger,
@@ -721,8 +722,7 @@ fn sections(groups: Vec<AccordionGroup>) -> impl IntoElement {
                             )
                             .child(group.badge)
                             .child(
-                                text("▾")
-                                    .text_size(px(11.0))
+                                ui_icon(Icon::ChevronDown, 13.0)
                                     .text_color(|| theme().muted_foreground)
                                     .opacity(move || if is_open() { 1.0_f32 } else { 0.45_f32 }),
                             ),
