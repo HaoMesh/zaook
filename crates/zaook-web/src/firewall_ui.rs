@@ -9,8 +9,8 @@ mod system;
 use std::{net::IpAddr, rc::Rc};
 
 use nsh_base::{
-    SelectEntry, SelectItem, alert_dialog, checkbox, radio, radio_group, select, tab, table,
-    table_body, table_cell, table_head, table_header, table_row, tabs, theme,
+    SelectEntry, SelectItem, alert_dialog, checkbox, radio, radio_group, select, table, table_body,
+    table_cell, table_head, table_header, table_row, theme,
 };
 use nsh_core::{prelude::*, t};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -23,8 +23,9 @@ use crate::{
         field_group, icon_button_danger, inline_alert, modal_frame, status_badge, text_field,
     },
     ui_layout::{
-        SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell, form_grid,
-        loading_state, page_shell, section, table_panel, td, td_mono, td_muted, th, toolbar,
+        ModuleTab, SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell,
+        form_grid, loading_state, module_tabs, page_shell, section, table_panel, td, td_mono,
+        td_muted, th, toolbar,
     },
 };
 
@@ -1413,6 +1414,7 @@ pub fn unified_page(
         }
     });
 
+    let panel_ref = element_ref();
     view()
         .flex_1()
         .w_full()
@@ -1421,34 +1423,29 @@ pub fn unified_page(
         .overflow_hidden()
         .flex_col()
         .child(
-            view().w_full().px(px(16.0)).pt(px(12.0)).child(
-                tabs()
-                    .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-                    .accessibility_label(t!("nav.firewall"))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(when(
-                        move || firewall.get() || !net.get(),
-                        move || {
-                            section_tab(
-                                t!("nav.firewall"),
-                                move || tab.get() == UnifiedTab::Firewall,
-                                move || requested.set(UnifiedTab::Firewall),
-                            )
-                        },
-                    ))
-                    .child(when(
-                        move || net.get() || !firewall.get(),
-                        move || {
-                            section_tab(
-                                t!("nav.network_overview"),
-                                move || tab.get() == UnifiedTab::Network,
-                                move || requested.set(UnifiedTab::Network),
-                            )
-                        },
-                    )),
-            ),
+            view()
+                .w_full()
+                .px(px(16.0))
+                .pt(px(12.0))
+                .child(dynamic(move || {
+                    let mut items = Vec::new();
+                    if firewall.get() || !net.get() {
+                        items.push(ModuleTab::new(UnifiedTab::Firewall, t!("nav.firewall")));
+                    }
+                    if net.get() || !firewall.get() {
+                        items.push(ModuleTab::new(
+                            UnifiedTab::Network,
+                            t!("nav.network_overview"),
+                        ));
+                    }
+                    module_tabs(
+                        t!("nav.firewall"),
+                        panel_ref,
+                        items,
+                        move || Some(tab.get()),
+                        move |next| requested.set(next),
+                    )
+                })),
         )
         .child(
             view()
@@ -1458,6 +1455,8 @@ pub fn unified_page(
                 .min_h(px(0.0))
                 .overflow_hidden()
                 .flex_col()
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
                 .child(dynamic(move || {
                     if let Some(pending) = modules.pending_view() {
                         return pending.into_element();
@@ -1486,147 +1485,75 @@ pub fn unified_page(
         )
 }
 
-/// 页内页签：原生 tab 负责语义、键盘与选中态，外观由本页给。
-fn section_tab(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::TabElement {
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
-        .h(px(28.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-}
-
 fn page_view(state: State) -> View {
     let mounted = state;
     cleanup(move || mounted.drop_confirm());
-    let tabs_bar = tabs()
-        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-        .accessibility_label(t!("firewall.tabs_label"))
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0))
-        .flex_auto()
-        .min_w(px(0.0))
-        .max_w_full()
-        .child(section_tab(
-            t!("firewall.tab_rules"),
-            move || state.tab.get() == Tab::Rules,
-            move || state.tab.set(Tab::Rules),
-        ))
-        .child(section_tab(
-            t!("firewall.tab_bans"),
-            move || state.tab.get() == Tab::Bans,
-            move || state.tab.set(Tab::Bans),
-        ))
-        .child(section_tab(
-            t!("firewall.tab_forwards"),
-            move || state.tab.get() == Tab::Forwards,
-            move || state.tab.set(Tab::Forwards),
-        ))
-        .child(section_tab(
-            t!("firewall.tab_guard"),
-            move || state.tab.get() == Tab::Guard,
-            move || state.tab.set(Tab::Guard),
-        ))
-        .child(section_tab(
-            t!("firewall.tab_fail2ban"),
-            move || state.tab.get() == Tab::Fail2ban,
-            move || state.tab.set(Tab::Fail2ban),
-        ))
-        .child(section_tab(
-            t!("firewall.tab_crowdsec"),
-            move || state.tab.get() == Tab::Crowdsec,
-            move || {
-                state.tab.set(Tab::Crowdsec);
-                if state.crowdsec.with(Option::is_none) {
-                    state.load_crowdsec();
-                }
-            },
-        ))
-        .child(section_tab(
-            t!("firewall.tab_geoip"),
-            move || state.tab.get() == Tab::GeoIp,
-            move || state.tab.set(Tab::GeoIp),
-        ))
-        .child(section_tab(
-            t!("firewall.tab_security"),
-            move || state.tab.get() == Tab::Security,
-            move || state.tab.set(Tab::Security),
-        ))
-        .child(section_tab(
-            t!("firewall.tab_system"),
-            move || state.tab.get() == Tab::System,
-            move || state.tab.set(Tab::System),
-        ));
+    let panel_ref = element_ref();
+    let tabs_bar = module_tabs(
+        t!("firewall.tabs_label"),
+        panel_ref,
+        [
+            ModuleTab::new(Tab::Rules, t!("firewall.tab_rules")),
+            ModuleTab::new(Tab::Bans, t!("firewall.tab_bans")),
+            ModuleTab::new(Tab::Forwards, t!("firewall.tab_forwards")),
+            ModuleTab::new(Tab::Guard, t!("firewall.tab_guard")),
+            ModuleTab::new(Tab::Fail2ban, t!("firewall.tab_fail2ban")),
+            ModuleTab::new(Tab::Crowdsec, t!("firewall.tab_crowdsec")),
+            ModuleTab::new(Tab::GeoIp, t!("firewall.tab_geoip")),
+            ModuleTab::new(Tab::Security, t!("firewall.tab_security")),
+            ModuleTab::new(Tab::System, t!("firewall.tab_system")),
+        ],
+        move || Some(state.tab.get()),
+        move |next| {
+            state.tab.set(next);
+            if next == Tab::Crowdsec && state.crowdsec.with(Option::is_none) {
+                state.load_crowdsec();
+            }
+        },
+    );
     let body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
-        .child(toolbar(
-            tabs_bar,
-            action_group()
-                .max_w_full()
-                .child(dynamic(move || {
-                    state.status.get().map(|status| badges(&status))
-                }))
-                .child(button_secondary_state(
-                    move || {
-                        if state.loading.get() {
-                            t!("firewall.loading")
-                        } else {
-                            t!("common.refresh")
-                        }
-                    },
-                    move || {
-                        state.busy.get()
-                            || state.loading.get()
-                            || state.scan_busy.get()
-                            || state.guard.with(Option::is_none)
-                            || state.bans.with(Option::is_none)
-                            || state.forwards.with(Option::is_none)
-                            || state.scans.with(Option::is_none)
-                            || state.crowdsec_loading.get()
-                    },
-                    move || state.load(),
-                )),
-        ))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(view().flex_1().min_w(px(220.0)).child(tabs_bar))
+                .child(
+                    action_group()
+                        .max_w_full()
+                        .child(dynamic(move || {
+                            state.status.get().map(|status| badges(&status))
+                        }))
+                        .child(button_secondary_state(
+                            move || {
+                                if state.loading.get() {
+                                    t!("firewall.loading")
+                                } else {
+                                    t!("common.refresh")
+                                }
+                            },
+                            move || {
+                                state.busy.get()
+                                    || state.loading.get()
+                                    || state.scan_busy.get()
+                                    || state.guard.with(Option::is_none)
+                                    || state.bans.with(Option::is_none)
+                                    || state.forwards.with(Option::is_none)
+                                    || state.scans.with(Option::is_none)
+                                    || state.crowdsec_loading.get()
+                            },
+                            move || state.load(),
+                        )),
+                ),
+        )
         .child(dynamic(move || {
             if matches!(state.tab.get(), Tab::Guard | Tab::Fail2ban | Tab::GeoIp) {
                 None
@@ -1634,23 +1561,24 @@ fn page_view(state: State) -> View {
                 state.error.get().map(error_state)
             }
         }))
-        .child(dynamic(move || {
-            state
-                .notice
-                .get()
-                .map(|msg| inline_alert(msg, || Tone::Success))
-        }))
-        .child(dynamic(move || match state.tab.get() {
-            Tab::Rules => rules_view(state),
-            Tab::Bans => bans_view(state),
-            Tab::Forwards => forwards_view(state),
-            Tab::Guard => guard_view(state),
-            Tab::Fail2ban => fail2ban::fail2ban_tab(|| !read_only()),
-            Tab::Crowdsec => crowdsec_view(state),
-            Tab::GeoIp => geoip::geoip_tab(|| !read_only()),
-            Tab::Security => security_view(state),
-            Tab::System => system::system_view(state),
-        }));
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(dynamic(move || match state.tab.get() {
+                    Tab::Rules => rules_view(state),
+                    Tab::Bans => bans_view(state),
+                    Tab::Forwards => forwards_view(state),
+                    Tab::Guard => guard_view(state),
+                    Tab::Fail2ban => fail2ban::fail2ban_tab(|| !read_only()),
+                    Tab::Crowdsec => crowdsec_view(state),
+                    Tab::GeoIp => geoip::geoip_tab(|| !read_only()),
+                    Tab::Security => security_view(state),
+                    Tab::System => system::system_view(state),
+                })),
+        );
     view()
         .flex_1()
         .w_full()
@@ -2625,40 +2553,48 @@ fn selected_report(state: State) -> Option<ScanReport> {
 }
 
 fn security_view(state: State) -> View {
-    let subtabs = tabs()
-        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-        .accessibility_label(t!("firewall.security_subtabs_label"))
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(section_tab(
-            t!("firewall.security_subtab_report"),
-            move || state.security_subtab.get() == findings::SecuritySubTab::Report,
-            move || state.security_subtab.set(findings::SecuritySubTab::Report),
-        ))
-        .child(section_tab(
-            t!("firewall.security_subtab_findings"),
-            move || state.security_subtab.get() == findings::SecuritySubTab::Findings,
-            move || {
-                state
-                    .security_subtab
-                    .set(findings::SecuritySubTab::Findings);
-                if state.findings.items.with_untracked(Option::is_none) {
-                    state.findings.load();
-                }
-            },
-        ));
+    let panel_ref = element_ref();
+    let subtabs = module_tabs(
+        t!("firewall.security_subtabs_label"),
+        panel_ref,
+        [
+            ModuleTab::new(
+                findings::SecuritySubTab::Report,
+                t!("firewall.security_subtab_report"),
+            ),
+            ModuleTab::new(
+                findings::SecuritySubTab::Findings,
+                t!("firewall.security_subtab_findings"),
+            ),
+        ],
+        move || Some(state.security_subtab.get()),
+        move |next| {
+            state.security_subtab.set(next);
+            if next == findings::SecuritySubTab::Findings
+                && state.findings.items.with_untracked(Option::is_none)
+            {
+                state.findings.load();
+            }
+        },
+    );
     view()
         .w_full()
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(subtabs)
-        .child(dynamic(move || match state.security_subtab.get() {
-            findings::SecuritySubTab::Report => security_report_view(state),
-            findings::SecuritySubTab::Findings => {
-                findings::findings_view(state.findings, move || state.write_disabled())
-            }
-        }))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(dynamic(move || match state.security_subtab.get() {
+                    findings::SecuritySubTab::Report => security_report_view(state),
+                    findings::SecuritySubTab::Findings => {
+                        findings::findings_view(state.findings, move || state.write_disabled())
+                    }
+                })),
+        )
 }
 
 /// 体检历史里的一个报告版本：选中即展示该报告。

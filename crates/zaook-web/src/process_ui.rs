@@ -14,7 +14,7 @@ use nsh_base::data_table::ColumnFixed;
 use nsh_base::text_view::PartStyle;
 use nsh_base::{
     DataTableApi, DataTableCell, DataTableColumn, DataTableRows, DataTableStyles, alert_dialog,
-    button, checkbox, data_table, radio, radio_group, tab, tabs, theme,
+    button, checkbox, data_table, radio, radio_group, theme,
 };
 use nsh_core::element::StyleRefinement;
 use nsh_core::geometry::Axis;
@@ -30,7 +30,7 @@ use crate::ui::{
     ModalFrame, Tone, button_danger, button_secondary, button_secondary_state, card, inline_alert,
     modal_frame, status_badge, text_field,
 };
-use crate::ui_layout::text_tooltip;
+use crate::ui_layout::{ModuleTab, module_tabs, text_tooltip};
 
 /// 自动轮询间隔。
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -1640,52 +1640,6 @@ fn copy_detail_row(
         ))
 }
 
-/// 一个原生页签：选中态、键盘行为与读屏语义由 `tab()` / `tabs()` 提供。
-fn filter_tab(
-    label: impl Into<SharedString>,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::TabElement {
-    let label: SharedString = label.into();
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
-        .h(px(28.0))
-        .px(px(12.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-}
-
 fn sort_radio(
     key: SortKey,
     label: impl Into<SharedString>,
@@ -1750,33 +1704,25 @@ fn sort_group(state: ProcessState) -> impl IntoElement {
 // ---------------------------------------------------------------------------
 
 /// 页内工具栏行：页面标题与副标题由顶栏统一展示，页内不再重复。
-fn page_header(state: ProcessState) -> impl IntoElement {
-    let st_processes = state.clone();
-    let st_ports = state.clone();
-    let st_occ = state.clone();
+fn page_header(state: ProcessState, panel_ref: ElementRef) -> impl IntoElement {
     let current = state.tab;
-    tabs()
-        .orientation(Some(Axis::Horizontal))
-        .accessibility_label(nsh_core::t!("system6_process_tabs"))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0))
-        .child(filter_tab(
-            nsh_core::t!("system6_process_tab_processes"),
-            move || current.get() == ProcessTab::Processes,
-            move || st_processes.select_tab(ProcessTab::Processes),
-        ))
-        .child(filter_tab(
-            nsh_core::t!("system6_process_tab_ports"),
-            move || current.get() == ProcessTab::Ports,
-            move || st_ports.select_tab(ProcessTab::Ports),
-        ))
-        .child(filter_tab(
-            nsh_core::t!("system6_process_tab_occupancy"),
-            move || current.get() == ProcessTab::Occupancy,
-            move || st_occ.select_tab(ProcessTab::Occupancy),
-        ))
+    module_tabs(
+        nsh_core::t!("system6_process_tabs"),
+        panel_ref,
+        [
+            ModuleTab::new(
+                ProcessTab::Processes,
+                nsh_core::t!("system6_process_tab_processes"),
+            ),
+            ModuleTab::new(ProcessTab::Ports, nsh_core::t!("system6_process_tab_ports")),
+            ModuleTab::new(
+                ProcessTab::Occupancy,
+                nsh_core::t!("system6_process_tab_occupancy"),
+            ),
+        ],
+        move || Some(current.get()),
+        move |target| state.select_tab(target),
+    )
 }
 
 fn processes_toolbar(state: ProcessState) -> impl IntoElement {
@@ -3392,28 +3338,35 @@ pub fn process_page() -> impl IntoElement {
     let st_cleanup = state.clone();
     cleanup(move || st_cleanup.drop_confirm());
     let tab = state.tab;
-    let notice = state.notice;
-
+    let panel_ref = element_ref();
     crate::ui_layout::page_shell(
         view()
             .w_full()
             .min_w(px(0.0))
             .flex_col()
             .gap(px(12.0))
-            .child(page_header(state.clone()))
-            .child(inline_feedback(notice))
-            .child(when(
-                move || tab.get() == ProcessTab::Processes,
-                move || processes_panel(st_processes.clone()),
-            ))
-            .child(when(
-                move || tab.get() == ProcessTab::Ports,
-                move || ports_panel(st_ports.clone()),
-            ))
-            .child(when(
-                move || tab.get() == ProcessTab::Occupancy,
-                move || occupancy_panel(st_occ.clone()),
-            ))
+            .child(page_header(state.clone(), panel_ref))
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(12.0))
+                    .role(AccessibilityRole::TabPanel)
+                    .element_ref(&panel_ref)
+                    .child(when(
+                        move || tab.get() == ProcessTab::Processes,
+                        move || processes_panel(st_processes.clone()),
+                    ))
+                    .child(when(
+                        move || tab.get() == ProcessTab::Ports,
+                        move || ports_panel(st_ports.clone()),
+                    ))
+                    .child(when(
+                        move || tab.get() == ProcessTab::Occupancy,
+                        move || occupancy_panel(st_occ.clone()),
+                    )),
+            )
             .child(detail_modal(st_detail))
             .child(connections_modal(st_conn)),
     )

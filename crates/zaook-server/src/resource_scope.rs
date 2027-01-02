@@ -195,7 +195,9 @@ fn id_matches(resource_type: &str, scope_id: &str, resource_id: &str) -> bool {
         if scope == "/" || scope == target {
             return true;
         }
-        return target.starts_with(&format!("{scope}/"));
+        return target
+            .strip_prefix(scope.as_str())
+            .is_some_and(|rest| rest.starts_with('/'));
     }
     scope_id == resource_id
 }
@@ -237,20 +239,7 @@ pub(crate) async fn check_resource_access(
     resource_id: &str,
     action: &str,
 ) -> Result<(), AppError> {
-    if role == "admin" {
-        return Ok(());
-    }
-    let scopes = load_scopes(db, user_id).await?;
-    let typed: Vec<_> = scopes
-        .iter()
-        .filter(|s| s.resource_type == resource_type)
-        .collect();
-    if typed.is_empty() {
-        return Ok(());
-    }
-    if typed.iter().any(|s| {
-        id_matches(resource_type, &s.resource_id, resource_id) && action_allows(&s.actions, action)
-    }) {
+    if is_resource_allowed(db, user_id, role, resource_type, resource_id, action).await? {
         Ok(())
     } else {
         Err(forbidden())
@@ -393,16 +382,11 @@ pub(crate) async fn is_resource_allowed(
         return Ok(true);
     }
     let scopes = load_scopes(db, user_id).await?;
-    let typed: Vec<_> = scopes
-        .iter()
-        .filter(|s| s.resource_type == resource_type)
-        .collect();
-    if typed.is_empty() {
-        return Ok(true);
-    }
-    Ok(typed.iter().any(|s| {
-        id_matches(resource_type, &s.resource_id, resource_id) && action_allows(&s.actions, action)
-    }))
+    let mut typed = scopes.iter().filter(|s| s.resource_type == resource_type).peekable();
+    Ok(typed.peek().is_none()
+        || typed.any(|s| {
+            id_matches(resource_type, &s.resource_id, resource_id) && action_allows(&s.actions, action)
+        }))
 }
 
 /// Extracts the container id from WebSocket log paths

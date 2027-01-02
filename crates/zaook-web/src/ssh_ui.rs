@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use nsh_base::{SelectEntry, SelectItem, checkbox, number_input, select, tab, tabs, theme};
+use nsh_base::{SelectEntry, SelectItem, checkbox, number_input, select, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,9 +13,9 @@ use crate::ui::{
     field_group, icon_button_danger, inline_alert, modal_frame, status_badge, text_field,
 };
 use crate::ui_layout::{
-    PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
-    loading_state, page_shell, section, table_head, table_panel, table_row, td, td_mono, td_muted,
-    th, toolbar,
+    ModuleTab, PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
+    loading_state, module_tabs, page_shell, section, table_head, table_panel, table_row, td,
+    td_mono, td_muted, th, toolbar,
 };
 
 use crate::website_ui::feedback::{copyable, danger_confirm, tip, with_tip};
@@ -422,55 +422,9 @@ pub fn ssh_page() -> impl IntoElement {
     page_view(state)
 }
 
-fn ssh_page_tab(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    badge: View,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    tab()
-        .selected(selected)
-        .accessibility_label(label.clone())
-        .on_press(move |_: &()| on_press())
-        .h(px(28.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-        .child(badge)
-}
-
 fn page_view(state: SshState) -> impl IntoElement {
     let current = state.tab;
+    let panel_ref = element_ref();
     let header = dynamic(move || {
         state.info.with(|info| {
             info.as_ref().map(|info| {
@@ -484,6 +438,7 @@ fn page_view(state: SshState) -> impl IntoElement {
                 action_group()
                     .max_w_full()
                     .child(status_badge(label, move || tone))
+                    .child(protection_badge(state))
                     .child(copyable(
                         td_muted(info.config_path.clone()),
                         t!("infra5_ssh_config_path"),
@@ -494,29 +449,25 @@ fn page_view(state: SshState) -> impl IntoElement {
     });
     let failures = state.failures;
     let info = state.info;
-    let login_badge = status_badge(
-        move || {
-            failures
-                .with(|f| f.as_ref().map(|data| data.total_failed.max(0).to_string()))
-                .unwrap_or_default()
-        },
-        move || {
-            if failures.with(|f| f.as_ref().is_some_and(|data| data.total_failed > 0)) {
-                Tone::Danger
-            } else {
-                Tone::Muted
-            }
-        },
-    );
-    let keys_badge = status_badge(
-        move || {
-            info.with(|i| {
-                i.as_ref()
-                    .map(|i| i.keys.len().to_string())
-                    .unwrap_or_default()
-            })
-        },
-        || Tone::Info,
+    let tab_bar = module_tabs(
+        t!("ssh.settings"),
+        panel_ref,
+        [
+            ModuleTab::new(PageTab::Settings, t!("ssh.tab_settings")),
+            ModuleTab::new(PageTab::Keys, t!("ssh.tab_keys"))
+                .badge(move || info.with(|i| i.as_ref().map(|i| i.keys.len()).unwrap_or(0))),
+            ModuleTab::new(PageTab::Login, t!("ssh.tab_login"))
+                .badge(move || {
+                    failures.with(|f| {
+                        f.as_ref()
+                            .map(|data| data.total_failed.max(0) as usize)
+                            .unwrap_or(0)
+                    })
+                })
+                .badge_tone(Tone::Danger),
+        ],
+        move || Some(current.get()),
+        move |next| current.set(next),
     );
     let body = view()
         .w_full()
@@ -537,42 +488,23 @@ fn page_view(state: SshState) -> impl IntoElement {
                 move || state.load(true),
             )),
         ))
+        .child(tab_bar)
         .child(
-            tabs()
-                .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-                .accessibility_label(t!("ssh.settings"))
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap(px(6.0))
-                .child(ssh_page_tab(
-                    t!("ssh.tab_login"),
-                    move || current.get() == PageTab::Login,
-                    login_badge,
-                    move || current.set(PageTab::Login),
-                ))
-                .child(ssh_page_tab(
-                    t!("ssh.tab_settings"),
-                    move || current.get() == PageTab::Settings,
-                    protection_badge(state),
-                    move || current.set(PageTab::Settings),
-                ))
-                .child(ssh_page_tab(
-                    t!("ssh.tab_keys"),
-                    move || current.get() == PageTab::Keys,
-                    keys_badge,
-                    move || current.set(PageTab::Keys),
-                )),
-        )
-        .child(dynamic(move || match current.get() {
-            PageTab::Login => login_stats_section(state).into_element(),
-            PageTab::Settings => when(
-                move || state.info.with(Option::is_some),
-                move || settings_section(state),
-            )
-            .into_element(),
-            PageTab::Keys => keys_section(state).into_element(),
-        }));
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(dynamic(move || match current.get() {
+                    PageTab::Login => login_stats_section(state).into_element(),
+                    PageTab::Settings => when(
+                        move || state.info.with(Option::is_some),
+                        move || settings_section(state),
+                    )
+                    .into_element(),
+                    PageTab::Keys => keys_section(state).into_element(),
+                })),
+        );
     view()
         .flex_1()
         .w_full()

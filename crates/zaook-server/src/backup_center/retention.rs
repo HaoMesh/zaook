@@ -2,7 +2,10 @@
 //! Manual backups, rollback snapshots and pre-migration archives have no owner.
 use rusqlite::{TransactionBehavior, params};
 
-use super::{AppError, AppState, BackupJob, center_root, delete_job, open_conn, safe_archive_path};
+use super::{
+    AppError, AppState, BackupJob, center_root, delete_job, open_conn, safe_archive_path,
+    unlink_archive,
+};
 
 pub(crate) fn record_and_prune(
     state: &AppState,
@@ -47,13 +50,8 @@ pub(crate) fn record_and_prune(
     let mut failed = 0;
     for (id, filename) in victims {
         // Validate before unlinking; a previously removed file only needs its DB row removed.
-        let result = match root.join(&filename).symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            _ => safe_archive_path(db_path, &filename)
-                .and_then(|path| std::fs::remove_file(path).map_err(Into::into)),
-        };
-        if let Err(error) = result {
-            tracing::warn!(schedule, archive = id, %error, "backup retention failed");
+        if let Err(error) = unlink_archive(&root, &filename) {
+            tracing::warn!(schedule, archive = id, code = error.code(), "backup retention failed");
             failed += 1;
             continue;
         }

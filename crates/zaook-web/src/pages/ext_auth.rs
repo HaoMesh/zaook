@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use super::feedback::{busy_label, danger_confirm_button};
 use crate::{
+    command_ui::bridge_plain,
     ui::{
         ModalFrame, Tone, button_danger_outline, button_secondary_state, card, field_group,
         inline_alert, modal_frame, password_field, status_badge, text_field,
@@ -202,6 +203,7 @@ struct Form {
     loaded: Signal<bool>,
     confirm_open: Signal<bool>,
     message: Signal<Option<(bool, String)>>,
+    notice: Signal<Option<SharedString>>,
 }
 
 impl Form {
@@ -223,8 +225,7 @@ impl Form {
                         .load(&d.ldap, &LDAP_KEYS, d.ldap.has_bind_password);
                     self.loaded.set(true);
                     if refreshing {
-                        self.message
-                            .set(Some((false, t!("core5_ext_auth_refreshed"))));
+                        self.notice.set(Some(t!("core5_ext_auth_refreshed").into()));
                     }
                 }
                 Err(e) => self.message.set(Some((true, e))),
@@ -273,8 +274,7 @@ impl Form {
                     self.ldap
                         .load(&d.ldap, &LDAP_KEYS, d.ldap.has_bind_password);
                     self.confirm_open.set(false);
-                    self.message
-                        .set(Some((false, t!("settings.ext_auth_saved"))));
+                    self.notice.set(Some(t!("settings.ext_auth_saved").into()));
                 }
                 Err(e) => self.message.set(Some((true, e))),
             }
@@ -314,7 +314,11 @@ impl Form {
                     } else {
                         result.detail
                     };
-                    self.message.set(Some((!result.ok, detail)));
+                    if result.ok {
+                        self.notice.set(Some(detail.into()));
+                    } else {
+                        self.message.set(Some((true, detail)));
+                    }
                 }
                 Err(e) => self.message.set(Some((true, e))),
             }
@@ -477,7 +481,9 @@ pub(super) fn ext_auth_card() -> View {
         loaded: signal(false),
         confirm_open: signal(false),
         message: signal(None),
+        notice: signal(None),
     };
+    bridge_plain(form.notice, Tone::Success);
     form.refresh();
     card()
         .w_full()

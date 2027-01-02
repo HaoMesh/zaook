@@ -351,7 +351,7 @@ async fn record_run(
         )
         .await
     {
-        tracing::warn!(%error, action, "failed to record toolbox run");
+        tracing::warn!(code = error.code(), action, "failed to record toolbox run");
     }
 }
 

@@ -1,8 +1,8 @@
 //! 工具箱页面（Page::Toolbox）：网络检测、系统清理、Supervisor 进程管理与系统配置（Hosts / Swap）。
 
 use nsh_base::{
-    alert_dialog, checkbox, number_input, tab, table, table_body, table_cell, table_head,
-    table_header, table_row, tabs, theme, toggle, toggle_group,
+    alert_dialog, checkbox, number_input, table, table_body, table_cell, table_head, table_header,
+    table_row, theme, toggle, toggle_group,
 };
 use nsh_core::prelude::*;
 use serde::Deserialize;
@@ -16,8 +16,8 @@ use crate::ui::{
     inline_alert, kv_row, status_badge, text_field,
 };
 use crate::ui_layout::{
-    action_group, empty_state, error_state, form_cell, form_grid, loading_state, page_shell, td,
-    td_muted, text_tooltip, th,
+    ModuleTab, action_group, empty_state, error_state, form_cell, form_grid, loading_state,
+    module_tabs, page_shell, td, td_muted, text_tooltip, th,
 };
 
 const API: &str = "/api/v1/toolbox";
@@ -1126,106 +1126,54 @@ fn page_view(state: ToolboxState) -> View {
 
 fn body_view(state: ToolboxState, narrow: Memo<bool>) -> View {
     let current = state.tab;
-    let tab_bar = tabs()
-        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-        .accessibility_label(nsh_core::t!("toolbox.tabs_label"))
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0))
-        .child(view_tab(
-            nsh_core::t!(ToolboxTab::Network.key()).to_string(),
-            move || current.get() == ToolboxTab::Network,
-            move || state.select_tab(ToolboxTab::Network),
-        ))
-        .child(view_tab(
-            nsh_core::t!(ToolboxTab::Cleanup.key()).to_string(),
-            move || current.get() == ToolboxTab::Cleanup,
-            move || state.select_tab(ToolboxTab::Cleanup),
-        ))
-        .child(view_tab(
-            nsh_core::t!(ToolboxTab::Supervisor.key()).to_string(),
-            move || current.get() == ToolboxTab::Supervisor,
-            move || state.select_tab(ToolboxTab::Supervisor),
-        ))
-        .child(view_tab(
-            nsh_core::t!(ToolboxTab::System.key()).to_string(),
-            move || current.get() == ToolboxTab::System,
-            move || state.select_tab(ToolboxTab::System),
-        ));
+    let panel_ref = element_ref();
+    let tab_bar = module_tabs(
+        nsh_core::t!("toolbox.tabs_label"),
+        panel_ref,
+        [
+            ToolboxTab::Network,
+            ToolboxTab::Cleanup,
+            ToolboxTab::Supervisor,
+            ToolboxTab::System,
+        ]
+        .into_iter()
+        .map(|target| ModuleTab::new(target, nsh_core::t!(target.key()))),
+        move || Some(current.get()),
+        move |target| state.select_tab(target),
+    );
     view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(12.0))
         .child(
-            card().w_full().gap(px(10.0)).child(
-                view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(tab_bar)
-                    .child(when(read_only, move || {
-                        text(nsh_core::t!("toolbox.readonly_hint"))
-                            .text_size(px(11.0))
-                            .text_color(move || theme().muted_foreground)
-                    })),
-            ),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(view().flex_1().min_w(px(200.0)).child(tab_bar))
+                .child(when(read_only, move || {
+                    text(nsh_core::t!("toolbox.readonly_hint"))
+                        .text_size(px(11.0))
+                        .text_color(move || theme().muted_foreground)
+                })),
         )
-        .child(dynamic(move || match state.tab.get() {
-            ToolboxTab::Network => network_view(state).into_element(),
-            ToolboxTab::Cleanup => cleanup_view(state, narrow).into_element(),
-            ToolboxTab::Supervisor => supervisor_view(state, narrow).into_element(),
-            ToolboxTab::System => system_view(state).into_element(),
-        }))
-}
-
-/// 原生页签：选中态、键盘方向键与读屏语义都由 `tab()` / `tabs()` 提供。
-fn view_tab(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::TabElement {
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
         .child(
-            text(label)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(dynamic(move || match state.tab.get() {
+                    ToolboxTab::Network => network_view(state).into_element(),
+                    ToolboxTab::Cleanup => cleanup_view(state, narrow).into_element(),
+                    ToolboxTab::Supervisor => supervisor_view(state, narrow).into_element(),
+                    ToolboxTab::System => system_view(state).into_element(),
+                })),
         )
 }
 
@@ -1975,12 +1923,6 @@ fn cleanup_view(state: ToolboxState, narrow: Memo<bool>) -> View {
         }))
         .child(dynamic(move || {
             state
-                .cleanup_notice
-                .get()
-                .map(|notice| inline_alert(notice, || Tone::Success).into_element())
-        }))
-        .child(dynamic(move || {
-            state
                 .preview
                 .with(|preview| preview.as_ref().is_some_and(|preview| !preview.is_root))
                 .then(|| {
@@ -2314,12 +2256,6 @@ fn supervisor_view(state: ToolboxState, narrow: Memo<bool>) -> View {
                 .sup_error
                 .get()
                 .map(|error| error_state(error).into_element())
-        }))
-        .child(dynamic(move || {
-            state
-                .sup_notice
-                .get()
-                .map(|notice| inline_alert(notice, || Tone::Success).into_element())
         }));
     if loading && status.is_none() {
         return col.child(loading_state(nsh_core::t!("toolbox.supervisor_loading")));
@@ -2700,12 +2636,6 @@ fn hosts_card(state: ToolboxState) -> View {
                 .map(|error| error_state(error).into_element())
         }))
         .child(dynamic(move || {
-            state
-                .hosts_notice
-                .get()
-                .map(|notice| inline_alert(notice, || Tone::Success).into_element())
-        }))
-        .child(dynamic(move || {
             let entries = state
                 .hosts
                 .with(|data| data.as_ref().map(|d| d.entries.clone()).unwrap_or_default());
@@ -3007,12 +2937,6 @@ fn swap_card(state: ToolboxState) -> View {
                 .swap_error
                 .get()
                 .map(|error| error_state(error).into_element())
-        }))
-        .child(dynamic(move || {
-            state
-                .swap_notice
-                .get()
-                .map(|notice| inline_alert(notice, || Tone::Success).into_element())
         }))
 }
 

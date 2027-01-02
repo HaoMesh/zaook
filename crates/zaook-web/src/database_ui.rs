@@ -19,8 +19,8 @@ use crate::ui::{
     text_field,
 };
 use crate::ui_layout::{
-    SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid, loading_state,
-    page_shell, table_panel, td, td_muted, th, toolbar,
+    ModuleTab, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
+    loading_state, module_tabs, page_shell, table_panel, td, td_muted, th, toolbar,
 };
 
 use crate::website_ui::feedback::{copyable, data_row, head_row, tip, with_tip};
@@ -147,6 +147,7 @@ fn read_only() -> bool {
 
 /// 宝塔数据库页展示的引擎分组；仅前 3 种有真实后端接口。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // 预留引擎筛选，当前仅有前三类的后端接口入口
 enum EngineFilter {
     All,
     MySql,
@@ -916,36 +917,31 @@ fn body_view(state: DatabaseState) -> View {
                 move || tone,
             ))
     });
-    let filters = card()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            native_filter(
-                state.engine,
-                nsh_core::t!("database.engine_filter_label"),
-                vec![
-                    (EngineFilter::All, "database.scope_all"),
-                    (EngineFilter::MySql, "database.mysql"),
-                    (EngineFilter::PostgreSql, "database.postgresql"),
-                    (EngineFilter::Sqlite, "database.sqlite"),
-                    (EngineFilter::SqlServer, "database.sqlserver"),
-                    (EngineFilter::MongoDb, "database.mongodb"),
-                    (EngineFilter::Redis, "database.redis"),
-                ],
-            )
-            .into_element(),
-        )
-        .child(native_filter(
-            state.scope,
-            nsh_core::t!("database.scope_filter_label"),
-            vec![
-                (ScopeFilter::All, "database.scope_all"),
-                (ScopeFilter::Local, "database.scope_local"),
-                (ScopeFilter::Remote, "database.scope_remote"),
-            ],
-        ));
+    let panel_ref = element_ref();
+    let engine_tabs = module_tabs(
+        nsh_core::t!("database.engine_filter_label"),
+        panel_ref,
+        [
+            ModuleTab::new(EngineFilter::All, nsh_core::t!("database.scope_all")),
+            ModuleTab::new(EngineFilter::MySql, nsh_core::t!("database.mysql")),
+            ModuleTab::new(
+                EngineFilter::PostgreSql,
+                nsh_core::t!("database.postgresql"),
+            ),
+            ModuleTab::new(EngineFilter::Sqlite, nsh_core::t!("database.sqlite")),
+        ],
+        move || Some(state.engine.get()),
+        move |next| state.engine.set(next),
+    );
+    let scope_filters = native_filter(
+        state.scope,
+        nsh_core::t!("database.scope_filter_label"),
+        vec![
+            (ScopeFilter::All, "database.scope_all"),
+            (ScopeFilter::Local, "database.scope_local"),
+            (ScopeFilter::Remote, "database.scope_remote"),
+        ],
+    );
     let body = dynamic(move || {
         let engine = state.engine.get();
         if !engine.is_supported() {
@@ -1053,8 +1049,18 @@ fn body_view(state: DatabaseState) -> View {
                 )),
         ))
         .child(alerts(state.error))
-        .child(filters)
-        .child(body)
+        .child(engine_tabs)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(SECTION_GAP))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(scope_filters)
+                .child(body),
+        )
         .child(capabilities_panel())
 }
 

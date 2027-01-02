@@ -64,6 +64,7 @@ pub(super) fn status_row(
 }
 
 /// 原生 tabs 的单个标签按钮。
+#[allow(dead_code)]
 pub(super) fn tab_button(
     label: String,
     selected: impl Fn() -> bool + Copy + 'static,

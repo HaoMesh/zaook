@@ -37,7 +37,7 @@ pub(super) fn rehearse(
     let meta = file.metadata().map_err(|_| IO)?;
     if meta.nlink() != 1
         || meta.len() != job.size_bytes
-        || meta.len() > MAX_ARCHIVE_BYTES + 16 * 1024 * 1024
+        || meta.len() > MAX_COMPRESSED_ARCHIVE_BYTES
     {
         return Err("归档不是独立文件、大小异常或与备份记录不符");
     }
@@ -478,7 +478,7 @@ mod tests {
             sqlite_files: BTreeMap::new(),
         };
         let archive = dir.join("backup.tar.gz");
-        let (size_bytes, _) = write_archive(&archive, &manifest, &entries).unwrap();
+        let size_bytes = write_archive(&archive, &manifest, &entries).unwrap();
         let job = BackupJob {
             id: 1,
             kind: "database".into(),
@@ -492,7 +492,8 @@ mod tests {
             note: String::new(),
         };
         let stage = dir.join("stage");
-        let parsed = extract_archive(&archive, &stage).unwrap();
+        fs::create_dir(&stage).unwrap();
+        let parsed = extract_from(open_archive(&archive).unwrap(), &stage).unwrap();
         let mut report = Report::new(&job, false);
         assert_eq!(
             database(&conn, &stage, &parsed, &mut report),

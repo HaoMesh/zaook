@@ -90,12 +90,14 @@ fn preflight_rejects_every_invalid_item_before_first_change() {
         StatusCode::CONFLICT,
         "target_exists",
     );
-    check(
-        &dir.path("a"),
-        "twice",
-        StatusCode::BAD_REQUEST,
-        "bad_request",
-    );
+    for name in ["twice", "a"] {
+        check(
+            &dir.path("sub/../a"),
+            name,
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        );
+    }
     check(
         &dir.path("link"),
         "other",

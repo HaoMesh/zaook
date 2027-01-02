@@ -41,6 +41,11 @@ impl AppError {
         }
     }
 
+    pub(crate) fn localized(status: StatusCode, namespace: &str, code: &'static str) -> Self {
+        let key = format!("{namespace}.{code}");
+        Self::api(status, code, rust_i18n::t!(key.as_str()).to_string())
+    }
+
     pub fn with_detail(mut self, value: serde_json::Value) -> Self {
         if let Self::Api { detail, .. } = &mut self {
             *detail = Some(value);
@@ -74,28 +79,36 @@ impl AppError {
 
     pub fn status(&self) -> StatusCode {
         match self {
-            Self::Config(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Validation(_) => StatusCode::BAD_REQUEST,
-            Self::Io(_) | Self::TomlDe(_) | Self::TomlSer(_) | Self::Db(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
             Self::Api { status, .. } => *status,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
-    /// User-facing, localized message. Internal details go to the log only.
+    /// User-facing, localized message.
     pub(crate) fn public_message(&self) -> String {
         match self {
             Self::Validation(detail) => {
                 rust_i18n::t!("errors.validation", detail = detail).to_string()
             }
             Self::Config(_) => rust_i18n::t!("errors.config").to_string(),
-            Self::Io(_) | Self::TomlDe(_) | Self::TomlSer(_) | Self::Db(_) => {
-                rust_i18n::t!("errors.internal").to_string()
-            }
-            Self::Internal(_) => rust_i18n::t!("errors.internal").to_string(),
             Self::Api { message, .. } => message.clone(),
+            _ => rust_i18n::t!("errors.internal").to_string(),
         }
+    }
+
+    pub(crate) fn response(self) -> Response {
+        let status = self.status();
+        let code = self.code();
+        let (message, detail) = match self {
+            Self::Api { message, detail, .. } => (message, detail),
+            other => (other.public_message(), None),
+        };
+        let mut body = json!({"error": {"code": code, "message": message}});
+        if let Some(detail) = detail {
+            body["error"]["detail"] = detail;
+        }
+        (status, Json(body)).into_response()
     }
 }
 
@@ -103,22 +116,12 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status();
         let code = self.code();
-        // Docker 的 stderr 可能回显 Compose 配置或容器日志，只向已鉴权的调用者返回。
-        if matches!(code, "docker_command_failed" | "compose_validate_failed") {
-            tracing::warn!(code, "request rejected");
-        } else if status.is_server_error() {
-            tracing::error!(error = %self, "request failed");
+        // 错误详情可能包含请求数据、配置或外部命令输出。
+        if status.is_server_error() {
+            tracing::error!(code, status = status.as_u16(), "request failed");
         } else {
-            tracing::warn!(error = %self, "request rejected");
+            tracing::warn!(code, status = status.as_u16(), "request rejected");
         }
-        let mut body = json!({"error": {"code": code, "message": self.public_message()}});
-        if let Self::Api {
-            detail: Some(detail),
-            ..
-        } = self
-        {
-            body["error"]["detail"] = detail;
-        }
-        (status, Json(body)).into_response()
+        self.response()
     }
 }

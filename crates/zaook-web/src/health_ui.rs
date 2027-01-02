@@ -4,10 +4,11 @@ use nsh_core::prelude::*;
 use serde::Deserialize;
 
 use crate::{
+    command_ui::bridge_plain,
     hub_ui::stamp,
     icons::Icon,
     pages::feedback::{busy_label, labeled_icon_button, with_text_tooltip},
-    ui::{Tone, button_secondary_state, inline_alert, status_badge},
+    ui::{Tone, button_secondary_state, filter_chip, status_badge},
     ui_layout::{action_group, empty_state, error_state, loading_state, page_shell, th, toolbar},
 };
 
@@ -33,17 +34,21 @@ struct HealthState {
     items: Signal<Vec<HealthCheck>>,
     loading: Signal<bool>,
     error: Signal<Option<SharedString>>,
-    refreshed: Signal<bool>,
+    notice: Signal<Option<SharedString>>,
+    only_abnormal: Signal<bool>,
 }
 
 impl HealthState {
     fn new(owner: Owner) -> Self {
+        let notice = signal(None);
+        bridge_plain(notice, Tone::Success);
         Self {
             owner,
             items: signal(Vec::new()),
             loading: signal(false),
             error: signal(None),
-            refreshed: signal(false),
+            notice,
+            only_abnormal: signal(false),
         }
     }
 
@@ -52,13 +57,15 @@ impl HealthState {
             return;
         }
         self.loading.set(true);
-        self.refreshed.set(false);
         self.error.set(None);
         crate::spawn_root(self.owner, async move {
             match crate::api_get_authed::<Report>(API).await {
                 Ok(report) => {
                     self.items.set(report.items);
-                    self.refreshed.set(refresh);
+                    if refresh {
+                        self.notice
+                            .set(Some(nsh_core::t!("core5_health_refreshed").into()));
+                    }
                 }
                 Err(error) => self.error.set(Some(error.into())),
             }
@@ -229,10 +236,6 @@ pub(crate) fn page(_wide: Memo<bool>) -> impl IntoElement {
             )),
         ))
         .child(dynamic(move || state.error.get().map(error_state)))
-        .child(when(
-            move || state.refreshed.get(),
-            || inline_alert(nsh_core::t!("core5_health_refreshed"), || Tone::Success),
-        ))
         .child(dynamic(move || {
             if state.loading.get() && state.items.with(|items| items.is_empty()) {
                 return loading_state(t!("core6_health_loading")).into_element();
@@ -264,29 +267,66 @@ pub(crate) fn page(_wide: Memo<bool>) -> impl IntoElement {
                     Status::Unknown => unknown += 1,
                 }
             }
-            let summary = action_group()
-                .gap(px(8.0))
-                .child(status_badge(format!("{} {ok}", Status::Ok.label()), || {
-                    Tone::Success
-                }))
-                .child(status_badge(
-                    format!("{} {warn}", Status::Warning.label()),
-                    || Tone::Warning,
-                ))
-                .child(status_badge(
-                    format!("{} {crit}", Status::Critical.label()),
-                    || Tone::Danger,
-                ))
-                .child(status_badge(
-                    format!("{} {unknown}", Status::Unknown.label()),
-                    || Tone::Muted,
-                ))
-                .child(status_badge(
-                    format!("{} {disabled}", Status::Disabled.label()),
-                    || Tone::Danger,
-                ));
+            let summary = toolbar(
+                action_group()
+                    .gap(px(8.0))
+                    .child(status_badge(format!("{} {ok}", Status::Ok.label()), || {
+                        Tone::Success
+                    }))
+                    .child(status_badge(
+                        format!("{} {warn}", Status::Warning.label()),
+                        || Tone::Warning,
+                    ))
+                    .child(status_badge(
+                        format!("{} {crit}", Status::Critical.label()),
+                        || Tone::Danger,
+                    ))
+                    .child(status_badge(
+                        format!("{} {unknown}", Status::Unknown.label()),
+                        || Tone::Muted,
+                    ))
+                    .child(status_badge(
+                        format!("{} {disabled}", Status::Disabled.label()),
+                        || Tone::Danger,
+                    )),
+                filter_chip(
+                    t!("core6_health_only_abnormal"),
+                    move || state.only_abnormal.get(),
+                    move || state.only_abnormal.update(|v| *v = !*v),
+                ),
+            );
+            let only_abnormal = state.only_abnormal.get();
+            let filtered: Vec<HealthCheck> = if only_abnormal {
+                items
+                    .into_iter()
+                    .filter(|item| Status::parse(&item.status) != Status::Ok)
+                    .collect()
+            } else {
+                items
+            };
+            if filtered.is_empty() {
+                return view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(summary)
+                    .child(empty_state(
+                        t!("core6_health_all_ok"),
+                        None,
+                        Some(
+                            button_secondary_state(
+                                t!("ops.filter_all"),
+                                || false,
+                                move || state.only_abnormal.set(false),
+                            )
+                            .into_element(),
+                        ),
+                    ))
+                    .into_element();
+            }
             let mut rows = table_body();
-            for item in items {
+            for item in filtered {
                 rows = rows.child(check_row(item));
             }
             view()

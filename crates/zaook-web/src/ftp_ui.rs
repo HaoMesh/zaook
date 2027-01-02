@@ -528,13 +528,7 @@ fn page_view(state: FtpState) -> View {
 
 fn alerts(error: Message, notice: Message) -> impl IntoElement {
     crate::command_ui::bridge_plain(notice, crate::ui::Tone::Success);
-    dynamic(move || {
-        if let Some(e) = error.get() {
-            Some(error_state(e))
-        } else {
-            notice.get().map(|msg| inline_alert(msg, || Tone::Success))
-        }
-    })
+    dynamic(move || error.get().map(error_state))
 }
 
 fn col() -> View {

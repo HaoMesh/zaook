@@ -7,20 +7,17 @@
 use std::rc::Rc;
 
 use nsh_base::{
-    accordion, accordion_header, accordion_item, accordion_panel, accordion_trigger, tabs, theme,
+    accordion, accordion_header, accordion_item, accordion_panel, accordion_trigger, theme,
 };
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 
-use super::{
-    feedback::busy_label,
-    status_row::{status_row, tab_button},
-};
+use super::{feedback::busy_label, status_row::status_row};
 use crate::{
     command_ui::bridge_message_tone,
     rbac_ui::can,
     ui::{Tone, button_secondary_state, card, inline_alert},
-    ui_layout::{action_group, loading_state},
+    ui_layout::{ModuleTab, action_group, loading_state, module_tabs},
 };
 
 const ACCESS_API: &str = "/api/v1/settings/access";
@@ -146,6 +143,7 @@ pub(super) fn security_card(section: Signal<usize>, permissions: Signal<Vec<Stri
     form.refresh();
 
     let tab = signal(0_usize);
+    let panel_ref = element_ref();
     let expanded = signal(vec![SharedString::from("login")]);
 
     let access_desc = move || {
@@ -163,28 +161,17 @@ pub(super) fn security_card(section: Signal<usize>, permissions: Signal<Vec<Stri
         format!("{base} · {entry}")
     };
 
-    let mut tabs_list = tabs()
-        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0))
-        .accessibility_label(t!("security.title"));
-    for (idx, key) in [
-        "security.tab_server",
-        "security.tab_integration",
-        "security.tab_pending",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let key = *key;
-        tabs_list = tabs_list.child(tab_button(
-            t!(key),
-            move || tab.get() == idx,
-            move || tab.set(idx),
-        ));
-    }
+    let tabs_list = module_tabs(
+        t!("security.title"),
+        panel_ref,
+        [
+            ModuleTab::new(0_usize, t!("security.tab_server")),
+            ModuleTab::new(1_usize, t!("security.tab_integration")),
+            ModuleTab::new(2_usize, t!("security.tab_pending")),
+        ],
+        move || Some(tab.get()),
+        move |next| tab.set(next),
+    );
 
     let content = dynamic(move || match tab.get() {
         0 => view()
@@ -377,7 +364,14 @@ pub(super) fn security_card(section: Signal<usize>, permissions: Signal<Vec<Stri
                 .text_color(move || theme().muted_foreground),
         )
         .child(tabs_list)
-        .child(content)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(content),
+        )
         .child(action_group().child(button_secondary_state(
             busy_label(t!("common.refresh"), t!("core5_refreshing"), move || {
                 form.busy.get()

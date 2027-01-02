@@ -2,6 +2,8 @@ use serde_json::Value;
 
 use crate::{auth::now_unix, db::Db, error::AppError};
 
+const REDACTED: &str = "***";
+
 fn is_sensitive_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     k.contains("password")
@@ -12,8 +14,7 @@ fn is_sensitive_key(key: &str) -> bool {
         || k.contains("credential")
         || k.contains("passphrase")
         || k.contains("signature")
-        || k == "key"
-        || k == "pass"
+        || matches!(k.as_str(), "key" | "pass" | "apikey" | "privatekey" | "sshkey")
         || k.ends_with("_key")
         || k.ends_with("-key")
         || k.ends_with("_pass")
@@ -27,7 +28,7 @@ pub fn sanitize_json(value: &Value) -> Value {
             let mut out = serde_json::Map::new();
             for (k, v) in map {
                 if is_sensitive_key(k) {
-                    out.insert(k.clone(), Value::String("***".to_string()));
+                    out.insert(k.clone(), Value::String(REDACTED.to_owned()));
                 } else {
                     out.insert(k.clone(), sanitize_json(v));
                 }
@@ -46,41 +47,51 @@ pub fn sanitize_detail(detail: &Value) -> String {
 }
 
 /// Best-effort redaction for raw text details that are not JSON objects.
-#[allow(dead_code)]
 pub fn sanitize_text(input: &str) -> String {
-    const MARKERS: [&str; 9] = [
-        "password=",
-        "password:",
-        "token=",
-        "token:",
-        "secret=",
-        "secret:",
-        "Authorization: ",
-        "Cookie: ",
-        "Bearer ",
+    const HEADERS: &[&str] = &["authorization:", "cookie:", "x-api-key:", "x-csrf-token:"];
+    const VALUES: &[&str] = &[
+        "password=", "password:", "token=", "token:", "secret=", "secret:", "api_key=",
+        "api-key=", "private_key=", "passphrase=", "bearer ",
     ];
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     loop {
-        let mut best: Option<(usize, &str)> = None;
-        for marker in MARKERS {
-            if let Some(idx) = rest.find(marker)
-                && best.map(|(i, _)| idx < i).unwrap_or(true)
-            {
-                best = Some((idx, marker));
-            }
-        }
-        let Some((idx, marker)) = best else {
+        let found = rest.char_indices().find_map(|(index, _)| {
+            let tail = &rest[index..];
+            [(HEADERS, true), (VALUES, false)]
+                .into_iter()
+                .find_map(|(markers, header)| {
+                    markers.iter().find_map(|marker| {
+                        tail.get(..marker.len())
+                            .filter(|prefix| prefix.eq_ignore_ascii_case(marker))
+                            .map(|_| (index + marker.len(), header))
+                    })
+                })
+        });
+        let Some((after_marker, header)) = found else {
             out.push_str(rest);
             break;
         };
-        let after_marker = idx + marker.len();
-        out.push_str(&rest[..after_marker]);
-        out.push_str("***");
-        let tail = &rest[after_marker..];
-        let tail = tail.trim_start_matches([' ', '\t']);
-        let end = tail.find(['&', ';', ' ', '\t', '\n']).unwrap_or(tail.len());
-        rest = &tail[end..];
+        let tail = rest[after_marker..].trim_start_matches([' ', '\t']);
+        let value_start = rest.len() - tail.len();
+        out.push_str(&rest[..value_start]);
+        out.push_str(REDACTED);
+        let end = if header {
+            tail.find(['\r', '\n'])
+        } else if let Some(quote @ ('\'' | '"')) = tail.chars().next() {
+            let mut escaped = false;
+            tail[1..].char_indices().find_map(|(index, ch)| {
+                if matches!(ch, '\r' | '\n') {
+                    return Some(index + 1);
+                }
+                let end = !escaped && ch == quote;
+                escaped = !escaped && ch == '\\';
+                end.then_some(index + 2)
+            })
+        } else {
+            tail.find(['&', ';', ' ', '\t', '\r', '\n'])
+        };
+        rest = &tail[end.unwrap_or(tail.len())..];
     }
     out
 }
@@ -146,6 +157,15 @@ mod tests {
         assert!(!clean.contains("hunter2"));
         assert!(!clean.contains("abc123"));
         assert!(clean.contains("username=admin"));
+    }
+
+    #[test]
+    fn redacts_full_header_values_regardless_of_case() {
+        let text = "authorization: Bearer a1\r\nCOOKIE: a=b1; c=d1\nx-api-key: e1\nPassword='with space'&ok=1";
+        assert_eq!(
+            sanitize_text(text),
+            "authorization: ***\r\nCOOKIE: ***\nx-api-key: ***\nPassword=***&ok=1"
+        );
     }
 
     #[test]

@@ -92,7 +92,7 @@ pub struct TaskManager {
 #[derive(Clone, Default)]
 struct TaskPersistence {
     db: Option<Db>,
-    queue: Arc<tokio::sync::Mutex<()>>,
+    queue: Arc<Mutex<Option<VecDeque<TaskWrite>>>>,
 }
 
 #[derive(Default)]
@@ -110,9 +110,8 @@ struct TaskRecord {
     lifetime: Weak<TaskLifetime>,
 }
 
-#[derive(Clone)]
 enum TaskWrite {
-    Upsert(TaskItem),
+    Upsert(Arc<TaskItem>, Option<Arc<TaskItem>>),
     Delete(Vec<String>),
 }
 
@@ -132,15 +131,45 @@ impl TaskManager {
         let Some(db) = lock(&self.inner).persistence.db.clone() else {
             return;
         };
-        let recovered = match db
+        let (recovered, seq, last_started, recovered_at) = match db
             .with_conn(|c| {
                 c.execute_batch(BACKGROUND_TASKS_TABLE)?;
-                let mut stmt = c.prepare(
+                let tx =
+                    rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+                let (seq, last_started) = {
+                    let mut stmt = tx.prepare("SELECT id, started_at_ms FROM background_tasks")?;
+                    let mut rows = stmt.query([])?;
+                    let (mut seq, mut last_started) = (0, 0);
+                    while let Some(row) = rows.next()? {
+                        if let Some(current) = task_seq(&row.get::<_, String>(0)?) {
+                            seq = seq.max(current);
+                        }
+                        last_started = last_started.max(row.get::<_, i64>(1)?);
+                    }
+                    (seq, last_started as u64)
+                };
+                let interrupted_at_ms = now_ms() as i64;
+                tx.execute(
+                    "UPDATE background_tasks SET status = 'interrupted',
+                         detail = CASE WHEN detail = '' THEN ?1 ELSE ?1 || '（重启前：' || detail || '）' END,
+                         finished_at_ms = MAX(?2, started_at_ms)
+                     WHERE status = 'running'",
+                    params![INTERRUPTED_DETAIL, interrupted_at_ms],
+                )?;
+                tx.execute(
+                    "DELETE FROM background_tasks WHERE id IN (
+                         SELECT id FROM background_tasks
+                         ORDER BY COALESCE(finished_at_ms, ?1) DESC, started_at_ms DESC, id DESC
+                         LIMIT -1 OFFSET ?2
+                     )",
+                    params![interrupted_at_ms, MAX_FINISHED_TASKS as i64],
+                )?;
+                let mut stmt = tx.prepare(
                     "SELECT id, kind, title, target, status, progress, detail, started_at_ms, finished_at_ms, ref_id
-                     FROM background_tasks ORDER BY started_at_ms, id",
+                     FROM background_tasks ORDER BY COALESCE(finished_at_ms, ?1), started_at_ms, id",
                 )?;
                 let rows = stmt
-                    .query_map([], |r| {
+                    .query_map([interrupted_at_ms], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -156,39 +185,29 @@ impl TaskManager {
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 drop(stmt);
-                let finished_at_ms = now_ms() as i64;
-                let tx =
-                    rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
-                for (id, status, ..) in &rows {
-                    if status == "running" {
-                        tx.execute(
-                            "UPDATE background_tasks SET status = 'interrupted', detail = ?2, finished_at_ms = ?3
-                             WHERE id = ?1",
-                            params![id.as_str(), INTERRUPTED_DETAIL, finished_at_ms],
-                        )?;
-                    }
-                }
                 tx.commit()?;
-                Ok(rows)
+                Ok((rows, seq, last_started, interrupted_at_ms))
             })
             .await
         {
             Ok(rows) => rows,
             Err(err) => {
-                tracing::warn!(%err, "background task recovery failed");
+                tracing::warn!(code = err.code(), "background task recovery failed");
                 return;
             }
         };
 
         let mut state = lock(&self.inner);
+        state.seq = state.seq.max(seq);
+        state.last_started_at_ms = state.last_started_at_ms.max(last_started);
         for (
             id,
             kind,
             title,
             target,
-            stored_status,
+            status,
             progress,
-            previous,
+            detail,
             started_at_ms,
             finished_at_ms,
             ref_id,
@@ -196,24 +215,12 @@ impl TaskManager {
         {
             let started_at_ms = started_at_ms.max(0) as u64;
             let finished_at_ms =
-                Some((finished_at_ms.unwrap_or(now_ms() as i64).max(0) as u64).max(started_at_ms));
-            state.seq = state.seq.max(task_seq(&id).unwrap_or(0));
-            state.last_started_at_ms = state.last_started_at_ms.max(started_at_ms);
+                (finished_at_ms.unwrap_or(recovered_at).max(0) as u64).max(started_at_ms);
             if state.running.values().any(|r| r.item.id == id)
                 || state.finished.iter().any(|item| item.id == id)
             {
                 continue;
             }
-            let (status, detail) = if stored_status == "running" {
-                let detail = if previous.is_empty() {
-                    INTERRUPTED_DETAIL.to_owned()
-                } else {
-                    format!("{INTERRUPTED_DETAIL}（重启前：{previous}）")
-                };
-                ("interrupted".to_owned(), detail)
-            } else {
-                (stored_status, previous)
-            };
             let item = Arc::new(TaskItem {
                 id,
                 kind,
@@ -223,8 +230,8 @@ impl TaskManager {
                 progress,
                 detail,
                 started_at_ms,
-                finished_at_ms,
-                elapsed_ms: 0,
+                finished_at_ms: Some(finished_at_ms),
+                elapsed_ms: finished_at_ms - started_at_ms,
                 cancellable: false,
                 ref_id,
             });
@@ -248,7 +255,7 @@ impl TaskManager {
         let started = Instant::now();
         let started_at_ms = now_ms();
 
-        let (persistence, item, handle) = {
+        let (worker, handle) = {
             let mut state = lock(&self.inner);
             state.seq += 1;
             let seq = state.seq;
@@ -283,15 +290,14 @@ impl TaskManager {
                 },
             );
             (
-                state.persistence.clone(),
-                item,
+                enqueue(&state.persistence, TaskWrite::Upsert(item, None)),
                 TaskHandle {
                     id,
                     _lifetime: lifetime,
                 },
             )
         };
-        persist(&persistence, TaskWrite::Upsert(Arc::unwrap_or_clone(item)));
+        persist(worker);
         handle
     }
 
@@ -301,19 +307,18 @@ impl TaskManager {
         };
         let progress = progress.map(|value| value.min(100));
         let detail = detail.into();
-        let updated = {
+        let worker = {
             let mut state = lock(&self.inner);
-            let persistence = state.persistence.clone();
-            state.running.get_mut(&seq).map(|record| {
-                let item = Arc::make_mut(&mut record.item);
-                item.progress = progress;
-                item.detail = detail;
-                (persistence.clone(), Arc::clone(&record.item))
-            })
+            let Some(record) = state.running.get_mut(&seq) else {
+                return;
+            };
+            let item = Arc::make_mut(&mut record.item);
+            item.progress = progress;
+            item.detail = detail;
+            let item = Arc::clone(&record.item);
+            enqueue(&state.persistence, TaskWrite::Upsert(item, None))
         };
-        if let Some((persistence, item)) = updated {
-            persist(&persistence, TaskWrite::Upsert(Arc::unwrap_or_clone(item)));
-        }
+        persist(worker);
     }
 
     pub fn succeed(&self, id: &str, detail: impl Into<String>) {
@@ -357,18 +362,29 @@ impl TaskManager {
     }
 
     pub fn clear_finished(&self) -> usize {
-        let (persistence, finished) = {
+        let (worker, count) = {
             let mut state = lock(&self.inner);
-            (
-                state.persistence.clone(),
-                std::mem::take(&mut state.finished),
-            )
+            let count = state.finished.len();
+            if count == 0 {
+                return 0;
+            }
+            let finished = std::mem::take(&mut state.finished);
+            let worker = if state.persistence.db.is_some() {
+                let ids = finished
+                    .into_iter()
+                    .map(|item| match Arc::try_unwrap(item) {
+                        Ok(item) => item.id,
+                        Err(item) => item.id.clone(),
+                    })
+                    .collect();
+                enqueue(&state.persistence, TaskWrite::Delete(ids))
+            } else {
+                None
+            };
+            (worker, count)
         };
-        let ids: Vec<String> = finished.iter().map(|item| item.id.clone()).collect();
-        if !ids.is_empty() {
-            persist(&persistence, TaskWrite::Delete(ids));
-        }
-        finished.len()
+        persist(worker);
+        count
     }
 
     /// 是否仍存在该 id 的任务（运行中或已结束）。
@@ -390,7 +406,7 @@ fn task_seq(id: &str) -> Option<u64> {
 }
 
 fn finish_task(registry: &Mutex<TaskState>, seq: u64, status: String, detail: String) {
-    let (persistence, item, evicted) = {
+    let worker = {
         let mut state = lock(registry);
         let Some(mut record) = state.running.remove(&seq) else {
             return;
@@ -413,64 +429,50 @@ fn finish_task(registry: &Mutex<TaskState>, seq: u64, status: String, detail: St
             None
         };
         state.finished.push_back(record.item.clone());
-        (state.persistence.clone(), Arc::clone(&record.item), evicted)
+        enqueue(&state.persistence, TaskWrite::Upsert(record.item, evicted))
     };
-    persist(&persistence, TaskWrite::Upsert(Arc::unwrap_or_clone(item)));
-    if let Some(evicted) = evicted {
-        persist(
-            &persistence,
-            TaskWrite::Delete(vec![evicted.id.to_string()]),
-        );
+    persist(worker);
+}
+
+// Enqueue while holding the registry lock so database writes follow state transitions.
+fn enqueue(persistence: &TaskPersistence, write: TaskWrite) -> Option<TaskPersistence> {
+    persistence.db.as_ref()?;
+    let mut queue = lock(&persistence.queue);
+    if let Some(pending) = queue.as_mut() {
+        if let (Some(TaskWrite::Upsert(previous, None)), TaskWrite::Upsert(item, _)) =
+            (pending.back(), &write)
+            && previous.id == item.id
+        {
+            pending.pop_back();
+        }
+        pending.push_back(write);
+        return None;
     }
+    *queue = Some(VecDeque::from([write]));
+    Some(persistence.clone())
 }
 
 /// 数据库写入失败只记警告，内存中的任务状态始终保持一致。
-fn persist(persistence: &TaskPersistence, write: TaskWrite) {
-    let Some(db) = persistence.db.clone() else {
+fn persist(worker: Option<TaskPersistence>) {
+    let Some(TaskPersistence {
+        db: Some(db),
+        queue,
+    }) = worker
+    else {
         return;
     };
-    let queue = Arc::clone(&persistence.queue);
+    let worker_queue = Arc::clone(&queue);
     let fut = async move {
-        let _ordered = queue.lock().await;
-        let result = db
-            .with_conn(move |c| {
-                c.execute_batch(BACKGROUND_TASKS_TABLE)?;
-                match write {
-                    TaskWrite::Upsert(item) => {
-                        c.execute(
-                            "INSERT INTO background_tasks
-                             (id, kind, title, target, status, progress, detail, started_at_ms, finished_at_ms, ref_id)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                             ON CONFLICT(id) DO UPDATE SET
-                               status = excluded.status,
-                               progress = excluded.progress,
-                               detail = excluded.detail,
-                               finished_at_ms = excluded.finished_at_ms",
-                            params![
-                                item.id,
-                                item.kind,
-                                item.title,
-                                item.target,
-                                item.status,
-                                item.progress.map(i64::from),
-                                item.detail,
-                                item.started_at_ms as i64,
-                                item.finished_at_ms.map(|ms| ms as i64),
-                                item.ref_id,
-                            ],
-                        )?;
-                    }
-                    TaskWrite::Delete(ids) => {
-                        for id in ids {
-                            c.execute("DELETE FROM background_tasks WHERE id = ?1", [id])?;
-                        }
-                    }
-                }
-                Ok(())
-            })
-            .await;
-        if let Err(err) = result {
-            tracing::warn!(%err, "background task persistence failed");
+        loop {
+            let write = {
+                let mut pending = lock(&worker_queue);
+                let Some(write) = pending.as_mut().and_then(VecDeque::pop_front) else {
+                    *pending = None;
+                    return;
+                };
+                write
+            };
+            persist_write(&db, write).await;
         }
     };
     if let Ok(handle) = Handle::try_current() {
@@ -481,7 +483,56 @@ fn persist(persistence: &TaskPersistence, write: TaskWrite) {
     {
         runtime.block_on(fut);
     } else {
+        *lock(&queue) = None;
         tracing::warn!("background task persistence runtime unavailable");
+    }
+}
+
+async fn persist_write(db: &Db, write: TaskWrite) {
+    let result = db
+        .with_conn(move |c| {
+            c.execute_batch(BACKGROUND_TASKS_TABLE)?;
+            let tx = c.unchecked_transaction()?;
+            match write {
+                TaskWrite::Upsert(item, evicted) => {
+                    tx.execute(
+                        "INSERT INTO background_tasks
+                         (id, kind, title, target, status, progress, detail, started_at_ms, finished_at_ms, ref_id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                         ON CONFLICT(id) DO UPDATE SET
+                           status = excluded.status,
+                           progress = excluded.progress,
+                           detail = excluded.detail,
+                           finished_at_ms = excluded.finished_at_ms",
+                        params![
+                            item.id,
+                            item.kind,
+                            item.title,
+                            item.target,
+                            item.status,
+                            item.progress.map(i64::from),
+                            item.detail,
+                            item.started_at_ms as i64,
+                            item.finished_at_ms.map(|ms| ms as i64),
+                            item.ref_id,
+                        ],
+                    )?;
+                    if let Some(evicted) = evicted {
+                        tx.execute("DELETE FROM background_tasks WHERE id = ?1", [evicted.id.as_str()])?;
+                    }
+                }
+                TaskWrite::Delete(ids) => {
+                    for id in ids {
+                        tx.execute("DELETE FROM background_tasks WHERE id = ?1", [id])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await;
+    if let Err(err) = result {
+        tracing::warn!(code = err.code(), "background task persistence failed");
     }
 }
 
@@ -759,6 +810,14 @@ mod tests {
         assert!(interrupted.finished_at_ms.is_some());
         assert!(interrupted.detail.contains("服务重启"));
         assert!(interrupted.detail.contains("核对"));
+        assert!(interrupted.detail.contains("写入中"));
+        let restarted_again = TaskManager::new();
+        restarted_again.attach_db(db);
+        runtime.block_on(restarted_again.recover_on_startup());
+        let items = restarted_again.list();
+        let saved = items.iter().find(|item| item.id == interrupted.id).unwrap();
+        assert_eq!(saved.detail, interrupted.detail);
+        assert_eq!(saved.finished_at_ms, interrupted.finished_at_ms);
         let done = items.iter().find(|item| item.id == done.id).unwrap();
         assert_eq!(done.status, "done");
         assert_eq!(done.detail, "备份完成");

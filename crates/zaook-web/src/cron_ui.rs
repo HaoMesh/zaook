@@ -21,8 +21,8 @@ use crate::ui::{
     inline_alert, modal_frame, status_badge, text_field, tone_fg,
 };
 use crate::ui_layout::{
-    SECTION_GAP, chip_group, empty_state, form_cell, form_grid, loading_state, page_shell,
-    table_head, table_row, td, td_mono, td_muted, text_tooltip, th,
+    ModuleTab, SECTION_GAP, chip_group, empty_state, form_cell, form_grid, loading_state,
+    module_tabs, page_shell, table_head, table_row, td, td_mono, td_muted, text_tooltip, th,
 };
 
 const API: &str = "/api/v1/cron";
@@ -1825,6 +1825,138 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
     let busy = state.busy;
     let loading = state.loading;
     let st_empty = state.clone();
+    let active_tab = signal(0_usize);
+    let panel_ref = element_ref();
+    let tab_bar = module_tabs(
+        nsh_core::t!("nav.cron"),
+        panel_ref,
+        [
+            ModuleTab::new(0_usize, nsh_core::t!("cron.tab_managed"))
+                .badge(move || jobs.with(Vec::len)),
+            ModuleTab::new(1_usize, nsh_core::t!("cron.raw_title")),
+        ],
+        move || Some(active_tab.get()),
+        move |next| active_tab.set(next),
+    );
+
+    let managed_card = card()
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(filter_bar)
+                        .child(status_badge(
+                            move || format!("{} {}", nsh_core::t!("cron.enabled"), enabled_count()),
+                            || Tone::Success,
+                        ))
+                        .child(status_badge(
+                            move || {
+                                format!("{} {}", nsh_core::t!("system2_abnormal"), abnormal_count())
+                            },
+                            move || {
+                                if abnormal_count() > 0 {
+                                    Tone::Danger
+                                } else {
+                                    Tone::Muted
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    actions()
+                        .child(when(
+                            move || busy.get(),
+                            || status_badge(nsh_core::t!("cron.loading_action"), || Tone::Warning),
+                        ))
+                        .child(button_primary(
+                            nsh_core::t!("cron.button_new").to_string(),
+                            move || st_new.clone().open_form(None),
+                        ))
+                        .child(button_secondary(
+                            nsh_core::t!("cron.button_refresh").to_string(),
+                            move || {
+                                let s = st_refresh.clone();
+                                spawn(load_cron(s));
+                            },
+                        )),
+                ),
+        )
+        .child(
+            scroll().horizontal().w_full().min_w(px(0.0)).child(
+                view()
+                    .w_full()
+                    .min_w(px(980.0))
+                    .flex_col()
+                    .child(
+                        table_head()
+                            .child(
+                                view()
+                                    .w(px(62.0))
+                                    .flex_none()
+                                    .child(th(nsh_core::t!("cron.th_state"))),
+                            )
+                            .child(
+                                view()
+                                    .w(px(150.0))
+                                    .flex_none()
+                                    .child(th(nsh_core::t!("cron.th_name"))),
+                            )
+                            .child(
+                                view()
+                                    .w(px(92.0))
+                                    .flex_none()
+                                    .child(th(nsh_core::t!("cron.th_kind"))),
+                            )
+                            .child(
+                                view()
+                                    .w(px(140.0))
+                                    .flex_none()
+                                    .child(th(nsh_core::t!("cron.th_schedule"))),
+                            )
+                            .child(
+                                view()
+                                    .w(px(135.0))
+                                    .flex_none()
+                                    .child(th(nsh_core::t!("cron.th_next"))),
+                            )
+                            .child(
+                                view()
+                                    .w(px(110.0))
+                                    .flex_none()
+                                    .child(th(nsh_core::t!("cron.th_last"))),
+                            )
+                            .child(th(nsh_core::t!("cron.th_actions"))),
+                    )
+                    .child(rows),
+            ),
+        )
+        .child(when(
+            move || loaded.get() && jobs.get().is_empty(),
+            move || {
+                let st = st_empty.clone();
+                empty_state(
+                    nsh_core::t!("cron.empty"),
+                    Some(nsh_core::t!("system3_cron_empty_desc").to_string()),
+                    Some(
+                        button_primary(nsh_core::t!("cron.button_new").to_string(), move || {
+                            st.clone().open_form(None)
+                        })
+                        .into_element(),
+                    ),
+                )
+            },
+        ));
+    let settings_card = cron_settings_card(state.clone());
 
     page_shell(
         view()
@@ -1844,143 +1976,29 @@ pub fn cron_page(state: CronState) -> impl IntoElement {
             .child(when(loading, || {
                 loading_state(nsh_core::t!("cron.loading"))
             }))
+            .child(tab_bar)
             .child(
-                card()
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(filter_bar)
-                                    .child(status_badge(
-                                        move || {
-                                            format!(
-                                                "{} {}",
-                                                nsh_core::t!("cron.enabled"),
-                                                enabled_count()
-                                            )
-                                        },
-                                        || Tone::Success,
-                                    ))
-                                    .child(status_badge(
-                                        move || {
-                                            format!(
-                                                "{} {}",
-                                                nsh_core::t!("system2_abnormal"),
-                                                abnormal_count()
-                                            )
-                                        },
-                                        move || {
-                                            if abnormal_count() > 0 {
-                                                Tone::Danger
-                                            } else {
-                                                Tone::Muted
-                                            }
-                                        },
-                                    )),
-                            )
-                            .child(
-                                actions()
-                                    .child(when(
-                                        move || busy.get(),
-                                        || {
-                                            status_badge(
-                                                nsh_core::t!("cron.loading_action"),
-                                                || Tone::Warning,
-                                            )
-                                        },
-                                    ))
-                                    .child(button_primary(
-                                        nsh_core::t!("cron.button_new").to_string(),
-                                        move || st_new.clone().open_form(None),
-                                    ))
-                                    .child(button_secondary(
-                                        nsh_core::t!("cron.button_refresh").to_string(),
-                                        move || {
-                                            let s = st_refresh.clone();
-                                            spawn(load_cron(s));
-                                        },
-                                    )),
-                            ),
-                    )
-                    .child(
-                        scroll().horizontal().w_full().min_w(px(0.0)).child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(12.0))
+                    .role(AccessibilityRole::TabPanel)
+                    .element_ref(&panel_ref)
+                    .child(when(
+                        move || active_tab.get() == 0,
+                        move || {
                             view()
                                 .w_full()
-                                .min_w(px(980.0))
+                                .min_w(px(0.0))
                                 .flex_col()
-                                .child(
-                                    table_head()
-                                        .child(
-                                            view()
-                                                .w(px(62.0))
-                                                .flex_none()
-                                                .child(th(nsh_core::t!("cron.th_state"))),
-                                        )
-                                        .child(
-                                            view()
-                                                .w(px(150.0))
-                                                .flex_none()
-                                                .child(th(nsh_core::t!("cron.th_name"))),
-                                        )
-                                        .child(
-                                            view()
-                                                .w(px(92.0))
-                                                .flex_none()
-                                                .child(th(nsh_core::t!("cron.th_kind"))),
-                                        )
-                                        .child(
-                                            view()
-                                                .w(px(140.0))
-                                                .flex_none()
-                                                .child(th(nsh_core::t!("cron.th_schedule"))),
-                                        )
-                                        .child(
-                                            view()
-                                                .w(px(135.0))
-                                                .flex_none()
-                                                .child(th(nsh_core::t!("cron.th_next"))),
-                                        )
-                                        .child(
-                                            view()
-                                                .w(px(110.0))
-                                                .flex_none()
-                                                .child(th(nsh_core::t!("cron.th_last"))),
-                                        )
-                                        .child(th(nsh_core::t!("cron.th_actions"))),
-                                )
-                                .child(rows),
-                        ),
-                    )
-                    .child(when(
-                        move || loaded.get() && jobs.get().is_empty(),
-                        move || {
-                            let st = st_empty.clone();
-                            empty_state(
-                                nsh_core::t!("cron.empty"),
-                                Some(nsh_core::t!("system3_cron_empty_desc").to_string()),
-                                Some(
-                                    button_primary(
-                                        nsh_core::t!("cron.button_new").to_string(),
-                                        move || st.clone().open_form(None),
-                                    )
-                                    .into_element(),
-                                ),
-                            )
+                                .gap(px(12.0))
+                                .child(managed_card.clone())
+                                .child(settings_card.clone())
                         },
-                    )),
-            )
-            .child(crontab)
-            .child(cron_settings_card(state.clone())),
+                    ))
+                    .child(when(move || active_tab.get() == 1, move || crontab.clone())),
+            ),
     )
 }
 

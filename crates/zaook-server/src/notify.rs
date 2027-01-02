@@ -250,7 +250,7 @@ impl NotifyConfig {
                         match db.secret_store().and_then(|s| config.decrypt_secrets(&s)) {
                             Ok(()) => {}
                             Err(e) => {
-                                tracing::warn!(error = %e, "failed to decrypt alerts.notify, using defaults");
+                                tracing::warn!(code = e.code(), "failed to decrypt alerts.notify, using defaults");
                                 return Self::default();
                             }
                         }
@@ -262,7 +262,7 @@ impl NotifyConfig {
                 tracing::warn!("invalid alerts.notify, using defaults");
             }
             Ok(None) => {}
-            Err(e) => tracing::warn!(error = %e, "failed to read alerts.notify, using defaults"),
+            Err(e) => tracing::warn!(code = e.code(), "failed to read alerts.notify, using defaults"),
         }
         Self::default()
     }
@@ -775,7 +775,7 @@ pub async fn suppression_reason(db: &Db, config: &NotifyConfig, ts: i64) -> Opti
         match db.count_alert_notifications_since(utc8_day_start(ts)).await {
             Ok(sent_today) if sent_today >= config.daily_limit => return Some("daily_limit"),
             Ok(_) => {}
-            Err(e) => tracing::warn!(error = %e, "failed to count daily alert notifications"),
+            Err(e) => tracing::warn!(code = e.code(), "failed to count daily alert notifications"),
         }
     }
     None
@@ -847,7 +847,7 @@ async fn dispatch_event(
     })
     .expect("serializable delivery summary");
     if let Err(e) = db.insert_alert_event(&event, sent, failed, &detail).await {
-        tracing::warn!(error = %e, "failed to record alert event");
+        tracing::warn!(code = e.code(), "failed to record alert event");
     }
 }
 

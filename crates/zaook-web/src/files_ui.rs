@@ -367,8 +367,9 @@ pub(super) fn copy_button(
 
 pub(super) fn inline_feedback(notice: Signal<Option<(Tone, String)>>) -> impl IntoElement {
     crate::command_ui::bridge_tone_message(notice);
+    let has_toast = use_context::<crate::command_ui::ToastState>().is_some();
     when(
-        move || notice.with(Option::is_some),
+        move || !has_toast && notice.with(Option::is_some),
         move || {
             inline_alert(
                 move || {

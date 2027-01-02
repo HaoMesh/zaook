@@ -102,10 +102,10 @@ fn walk(
     Ok(Some(dir))
 }
 
-fn existing_file(dir: &Directory, name: &OsStr) -> Result<bool, AppError> {
+fn existing_file(dir: &Directory, name: &OsStr) -> Result<Option<(u64, u64)>, AppError> {
     match lstat(&dir.child(name))? {
         Some(meta) if !meta.is_file() => Err(unsupported()),
-        meta => Ok(meta.is_some()),
+        meta => Ok(meta.map(|meta| (meta.dev(), meta.ino()))),
     }
 }
 
@@ -175,12 +175,13 @@ impl Created<'_> {
 fn write_members<'a>(
     mut input: impl Read,
     members: &'a [Member],
+    originals: Vec<Option<(u64, u64)>>,
     root: &Directory,
     created: &mut Created<'a>,
     result: &mut Extracted,
 ) -> Result<(), AppError> {
     let mut position = 0;
-    for item in members {
+    for (item, original) in members.iter().zip(originals) {
         let dir = walk(root, item.directory(), Some(&mut created.dirs))?.ok_or_else(unsupported)?;
         if item.dir {
             result.dirs += 1;
@@ -196,9 +197,11 @@ fn write_members<'a>(
         position = item.offset + item.size;
         out.set_permissions(Permissions::from_mode(item.mode))
             .map_err(io_error)?;
-        let replace = existing_file(&stage.dir, name)?;
-        stage.commit(name, replace)?;
-        if !replace {
+        if original.is_some() && existing_file(&stage.dir, name)? != original {
+            return Err(file_changed(&result.dest.join(&item.path)));
+        }
+        stage.commit(name, original.is_some())?;
+        if original.is_none() {
             created.files.push(&item.path);
         }
         result.files += 1;
@@ -252,16 +255,18 @@ pub fn extract(body: ExtractBody) -> Result<Extracted, AppError> {
         .map_err(io_error)?;
     let dest = fs::canonicalize(dest).map_err(io_error)?;
     let root = Directory::open(&dest).map_err(directory_error)?;
+    let mut originals = Vec::with_capacity(members.len());
     for item in &members {
         let target = dest.join(&item.path);
         if crate::diskscan::is_vault(&target) || !target.starts_with(&dest) {
             return Err(unsupported());
         }
-        if let Some(dir) = walk(&root, item.directory(), None)?
-            && !item.dir
-        {
-            existing_file(&dir, basename(&item.path)?)?;
-        }
+        let dir = walk(&root, item.directory(), None)?;
+        let original = match dir {
+            Some(dir) if !item.dir => existing_file(&dir, basename(&item.path)?)?,
+            _ => None,
+        };
+        originals.push(original);
     }
 
     let mut result = Extracted {
@@ -279,7 +284,7 @@ pub fn extract(body: ExtractBody) -> Result<Extracted, AppError> {
     } else {
         &mut archive
     };
-    if let Err(e) = write_members(input, &members, &root, &mut created, &mut result) {
+    if let Err(e) = write_members(input, &members, originals, &root, &mut created, &mut result) {
         created.rollback(&root);
         return Err(e);
     }

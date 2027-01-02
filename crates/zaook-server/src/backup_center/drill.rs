@@ -292,7 +292,7 @@ async fn audit(state: &AppState, actor: &str, ip: &str, report: &Report, started
     )
     .await
     {
-        tracing::error!(error=%e,"failed to audit backup drill");
+        tracing::error!(code = e.code(), job_id = report.job_id, "failed to audit backup drill");
     }
 }
 
@@ -436,7 +436,7 @@ pub(crate) fn spawn_drills(state: AppState) {
                     Ok(Err(e)) => {
                         tracing::warn!(code = e.code(), "scheduled backup drill unavailable")
                     }
-                    Err(e) => tracing::error!(error=%e,"backup drill worker failed"),
+                    Err(e) => tracing::error!(panicked = e.is_panic(), "backup drill worker failed"),
                 }
             }
             tokio::time::sleep(Duration::from_secs(60)).await;

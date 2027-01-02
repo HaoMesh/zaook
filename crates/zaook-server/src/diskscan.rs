@@ -398,8 +398,7 @@ impl ScanManager {
 }
 
 fn error(status: StatusCode, code: &'static str) -> AppError {
-    let key = format!("files.{code}");
-    AppError::api(status, code, rust_i18n::t!(key.as_str()).to_string())
+    AppError::localized(status, "files", code)
 }
 
 fn bad(code: &'static str) -> AppError {
@@ -413,10 +412,7 @@ fn io_error(e: io::Error) -> AppError {
         io::ErrorKind::PermissionDenied => error(StatusCode::FORBIDDEN, "permission_denied"),
         io::ErrorKind::NotADirectory => bad("not_directory"),
         io::ErrorKind::IsADirectory => bad("is_directory"),
-        _ => {
-            tracing::error!(error = %e, "filesystem operation failed");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "file_io_error")
-        }
+        _ => error(StatusCode::INTERNAL_SERVER_ERROR, "file_io_error"),
     }
 }
 
@@ -814,7 +810,7 @@ fn run_coordinator(
             result: None,
         },
         Ok(ScanOutcome::Failed(msg)) => {
-            tracing::error!(scan_id = %active.scan_id, error = %msg, "disk scan failed");
+            tracing::error!(scan_id = %active.scan_id, "disk scan failed");
             FinishedScan {
                 scan_id: active.scan_id.clone(),
                 root_path: active.root_path.clone(),
@@ -942,7 +938,7 @@ fn execute_scan(active: &Arc<ActiveScan>, root_path: PathBuf, root_dev: u64) -> 
                 if handles.is_empty() {
                     return ScanOutcome::Failed(format!("failed to spawn scan workers: {e}"));
                 }
-                tracing::warn!(error = %e, "spawning extra disk scan worker failed, continuing with fewer workers");
+                tracing::warn!(kind = ?e.kind(), "spawning extra disk scan worker failed, continuing with fewer workers");
                 break;
             }
         }

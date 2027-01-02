@@ -50,11 +50,20 @@ pub(crate) fn network_rates(sample: Option<&Sample>) -> (String, String) {
 }
 
 pub(crate) fn metrics_label(sample: Option<&Sample>, compact: bool) -> String {
+    if compact {
+        return format!(
+            "{} {} · {} {}",
+            t!("desktop_ui.widget_cpu"),
+            cpu_label(sample),
+            t!("desktop_ui.widget_memory"),
+            memory_label(sample, true)
+        );
+    }
     let (rx, tx) = network_rates(sample);
     t!(
         "desktop_ui.metrics",
         cpu = cpu_label(sample),
-        memory = memory_label(sample, compact),
+        memory = memory_label(sample, false),
         rx = rx,
         tx = tx
     )
@@ -70,28 +79,37 @@ pub(crate) fn metrics_badge(
     let status = monitor.status;
     let waiting = move || !connected.get() || latest.with(Option::is_none);
     let has_error = move || error.with(Option::is_some);
-    let badge = status_badge(
-        move || {
-            if has_error() {
-                t!("chrome6_desktop_monitor_failed")
-            } else if waiting() {
-                t!("chrome3_desktop_widget_waiting")
-            } else {
-                latest.with(|sample| metrics_label(sample.as_ref(), compact()))
-            }
-        },
-        move || {
-            if has_error() {
-                Tone::Danger
-            } else if waiting() {
-                Tone::Warning
-            } else {
-                latest.with(|sample| metrics_tone(sample.as_ref()))
-            }
-        },
-    )
-    .min_w(px(0.0))
-    .max_w_full();
+    let badge = button()
+        .flex_none()
+        .rounded(px(999.0))
+        .hover(|s| s.opacity(0.88))
+        .active(|s| s.opacity(0.78))
+        .accessibility_label(t!("nav.monitor"))
+        .on_press(|| crate::navigate("monitor"))
+        .child(
+            status_badge(
+                move || {
+                    if has_error() {
+                        t!("chrome6_desktop_monitor_failed")
+                    } else if waiting() {
+                        t!("chrome3_desktop_widget_waiting")
+                    } else {
+                        latest.with(|sample| metrics_label(sample.as_ref(), compact()))
+                    }
+                },
+                move || {
+                    if has_error() {
+                        Tone::Danger
+                    } else if waiting() {
+                        Tone::Warning
+                    } else {
+                        latest.with(|sample| metrics_tone(sample.as_ref()))
+                    }
+                },
+            )
+            .min_w(px(0.0))
+            .max_w_full(),
+        );
     crate::ui_layout::info_hover(
         badge,
         dynamic(move || {
@@ -102,14 +120,23 @@ pub(crate) fn metrics_badge(
                 return view()
                     .child(text(status.get()).text_color(move || theme().muted_foreground));
             }
-            let (cpu, memory, rx, tx, uptime) = latest.with(|sample| {
+            let (cpu, memory, rx, tx, load, uptime) = latest.with(|sample| {
                 let s = sample.as_ref();
                 let (rx, tx) = network_rates(s);
+                let load = s
+                    .map(|v| {
+                        format!(
+                            "{:.2} / {:.2} / {:.2}",
+                            v.load.one, v.load.five, v.load.fifteen
+                        )
+                    })
+                    .unwrap_or_else(|| t!("common.unknown"));
                 (
                     cpu_label(s),
                     memory_label(s, false),
                     rx,
                     tx,
+                    load,
                     s.map_or(0, |v| v.uptime_seconds),
                 )
             });
@@ -119,6 +146,7 @@ pub(crate) fn metrics_badge(
                 .gap(px(6.0))
                 .child(crate::ui::kv_row(t!("monitor.cpu_title"), cpu))
                 .child(crate::ui::kv_row(t!("monitor.mem_title"), memory))
+                .child(crate::ui::kv_row(t!("desktop_ui.widget_load"), load))
                 .child(crate::ui::kv_row(t!("network_ui.rx"), rx))
                 .child(crate::ui::kv_row(t!("network_ui.tx"), tx))
                 .child(crate::ui::kv_row(

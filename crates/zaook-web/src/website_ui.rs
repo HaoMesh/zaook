@@ -26,8 +26,8 @@ use crate::ui::{
     text_field,
 };
 use crate::ui_layout::{
-    action_group, empty_state, error_state, form_cell, form_grid, info_hover, loading_state,
-    page_shell, table_panel, td, td_muted, th, toolbar,
+    ModuleTab, action_group, empty_state, error_state, form_cell, form_grid, info_hover,
+    loading_state, module_tabs, page_shell, table_panel, td, td_muted, th, toolbar,
 };
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -108,7 +108,7 @@ pub struct WebsiteListData {
 /// sites share the "traditional" category (BT-panel style); adding a site there
 /// lets the user choose pure static or a PHP-FPM version.
 pub(crate) const WEBSITE_KINDS: [&str; 6] =
-    ["traditional", "node", "python", "go", "other", "proxy"];
+    ["traditional", "proxy", "node", "python", "go", "other"];
 
 /// 添加站点的创建方式：单个站点与每行一个域名的批量建站共用同一套表单与校验。
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1073,55 +1073,7 @@ fn kind_description(kind: &str) -> SharedString {
     SharedString::from(nsh_core::t!(key))
 }
 
-/// 单个站点类型页签：选中态仍由 `kind_filter` 持有，按下走 `select_kind` 的切换副作用。
-fn kind_tab(state: WebsiteState, kind: &'static str, count: usize) -> TabElement {
-    let active = state.kind_filter;
-    let label = if count > 0 {
-        format!("{} ({count})", kind_label(kind))
-    } else {
-        kind_label(kind).to_string()
-    };
-    tab()
-        .selected(move || active.get() == kind)
-        .accessibility_label(label.clone())
-        .on_press(move |_: &()| state.select_kind(kind))
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if active.get() == kind {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if active.get() == kind {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if active.get() == kind {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-}
-
-fn kind_tabs(state: WebsiteState) -> View {
+fn kind_tabs(state: WebsiteState, panel_ref: ElementRef) -> View {
     let active = state.kind_filter;
     let items = state.items;
     let visible = state.visible_kinds;
@@ -1215,34 +1167,37 @@ fn kind_tabs(state: WebsiteState) -> View {
         .child(
             view()
                 .w_full()
+                .min_w(px(0.0))
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .gap(px(8.0))
-                .child(dynamic(move || {
-                    let list = items.get();
+                .child(view().flex_1().min_w(px(0.0)).child(dynamic(move || {
                     let shown = visible.get();
-                    tabs()
-                        .orientation(Some(Axis::Horizontal))
-                        .accessibility_label(t!("website.field_kind"))
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .children(
-                            WEBSITE_KINDS
-                                .iter()
-                                .copied()
-                                .filter(move |kind| shown.iter().any(|k| k == *kind))
-                                .map(move |kind| {
-                                    let count = list
-                                        .iter()
+                    let entries = WEBSITE_KINDS
+                        .iter()
+                        .copied()
+                        .filter(|kind| shown.iter().any(|k| k == *kind))
+                        .map(|kind| {
+                            ModuleTab::new(kind, kind_label(kind)).badge(move || {
+                                items.with(|list| {
+                                    list.iter()
                                         .filter(|item| normalize_kind(&item.kind) == kind)
-                                        .count();
-                                    kind_tab(state, kind, count)
-                                }),
-                        )
-                }))
+                                        .count()
+                                })
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    module_tabs(
+                        t!("website.field_kind"),
+                        panel_ref,
+                        entries,
+                        move || {
+                            let current = active.get();
+                            WEBSITE_KINDS.iter().copied().find(|k| *k == current)
+                        },
+                        move |kind| state.select_kind(kind),
+                    )
+                })))
                 .child(category_settings),
         )
         .child(dynamic(move || {
@@ -1585,71 +1540,83 @@ fn body_view(state: WebsiteState) -> View {
             .child(rows),
     );
 
+    let panel_ref = element_ref();
     view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(12.0))
-        .child(kind_tabs(state))
-        .child(summary)
-        .child(nginx_strip)
-        .child(toolbar(
-            text_field(t!("website.search_placeholder"), state.search, move |v| {
-                state.search.set(v)
-            })
-            .w(px(210.0))
-            .max_w_full(),
-            action_group()
-                .max_w_full()
-                .child(button_secondary_state(
-                    move || {
-                        if state.nginx_busy.get() {
-                            t!("infra4_processing")
-                        } else {
-                            t!("website.nginx_test_btn")
-                        }
-                    },
-                    busy,
-                    move || state.nginx_action("test"),
+        .child(kind_tabs(state, panel_ref))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(12.0))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(summary)
+                .child(nginx_strip)
+                .child(toolbar(
+                    text_field(t!("website.search_placeholder"), state.search, move |v| {
+                        state.search.set(v)
+                    })
+                    .w(px(210.0))
+                    .max_w_full(),
+                    action_group()
+                        .max_w_full()
+                        .child(button_secondary_state(
+                            move || {
+                                if state.nginx_busy.get() {
+                                    t!("infra4_processing")
+                                } else {
+                                    t!("website.nginx_test_btn")
+                                }
+                            },
+                            busy,
+                            move || state.nginx_action("test"),
+                        ))
+                        .child(button_secondary_state(
+                            move || {
+                                if state.nginx_busy.get() {
+                                    t!("infra4_processing")
+                                } else {
+                                    t!("website.nginx_reload_btn")
+                                }
+                            },
+                            busy,
+                            move || state.ask_confirm(ConfirmAction::Reload),
+                        ))
+                        .child(button_secondary_state(
+                            move || {
+                                if loading.get() {
+                                    t!("website.loading")
+                                } else {
+                                    t!("common.refresh")
+                                }
+                            },
+                            busy,
+                            move || state.load(),
+                        ))
+                        .child(button_primary_state(
+                            move || {
+                                t!(
+                                    "website.create_for_kind",
+                                    kind = kind_label(&state.kind_filter.get())
+                                )
+                            },
+                            busy,
+                            move || state.open_create(),
+                        )),
                 ))
-                .child(button_secondary_state(
+                .child(when(
+                    move || error.get().is_some(),
                     move || {
-                        if state.nginx_busy.get() {
-                            t!("infra4_processing")
-                        } else {
-                            t!("website.nginx_reload_btn")
-                        }
+                        error_state(move || error.get().map(|e| e.to_string()).unwrap_or_default())
                     },
-                    busy,
-                    move || state.ask_confirm(ConfirmAction::Reload),
                 ))
-                .child(button_secondary_state(
-                    move || {
-                        if loading.get() {
-                            t!("website.loading")
-                        } else {
-                            t!("common.refresh")
-                        }
-                    },
-                    busy,
-                    move || state.load(),
-                ))
-                .child(button_primary_state(
-                    move || {
-                        t!(
-                            "website.create_for_kind",
-                            kind = kind_label(&state.kind_filter.get())
-                        )
-                    },
-                    busy,
-                    move || state.open_create(),
-                )),
-        ))
-        .child(when(
-            move || error.get().is_some(),
-            move || error_state(move || error.get().map(|e| e.to_string()).unwrap_or_default()),
-        ))
-        .child(table)
+                .child(table),
+        )
 }
 
 fn site_row(

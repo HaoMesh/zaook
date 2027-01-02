@@ -1,7 +1,7 @@
 //! One personal inbox per authenticated shell. Only fetch a count in the background.
 use std::time::Duration;
 
-use nsh_base::{button, tab, table, table_body, table_cell, table_row, tabs, theme};
+use nsh_base::{button, table, table_body, table_cell, table_row, theme};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -10,9 +10,10 @@ use crate::{
     hub_ui::{muted_text, stamp},
     icons::{Icon, ui_icon},
     pages::feedback::{busy_label, copy_button, labeled_icon_button, with_text_tooltip},
-    ui::{Tone, button_secondary_state, status_badge, tone_fg},
+    ui::{Tone, button_secondary_state, filter_chip, status_badge, tone_fg},
     ui_layout::{
-        action_group, empty_state, error_state, loading_state, page_shell, table_panel, toolbar,
+        action_group, chip_group, empty_state, error_state, loading_state, page_shell, table_panel,
+        toolbar,
     },
 };
 
@@ -73,51 +74,6 @@ impl Event {
             ("nav.section_system", None)
         }
     }
-}
-
-/// 过滤页签：与页面其余原生 `tabs()` 一致，选中态用主题主色。
-fn filter_tab(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::TabElement {
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
 }
 
 #[derive(Clone, Copy)]
@@ -379,18 +335,13 @@ impl Inbox {
         }
         self.load(self.only_unread.get_untracked(), false);
         let busy = move || self.pending.get();
-        let filter_tabs = tabs()
-            .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap(px(6.0))
-            .child(filter_tab(
+        let filter_tabs = chip_group()
+            .child(filter_chip(
                 t!("ops.filter_all"),
                 move || !self.only_unread.get(),
                 move || self.load(false, false),
             ))
-            .child(filter_tab(
+            .child(filter_chip(
                 t!("core6_events_unread_filter"),
                 move || self.only_unread.get(),
                 move || self.load(true, false),

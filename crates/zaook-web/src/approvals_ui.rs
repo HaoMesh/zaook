@@ -4,7 +4,7 @@ mod intercept;
 
 use std::time::Duration;
 
-use nsh_base::{AlertDialogResult, alert_dialog, tab, tabs, theme};
+use nsh_base::{AlertDialogResult, alert_dialog, theme};
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
 use serde_json::json;
@@ -18,8 +18,8 @@ use crate::{
         icon_button, inline_alert, mono_font, status_badge,
     },
     ui_layout::{
-        SECTION_GAP, action_group, empty_state, error_state, loading_state, page_shell,
-        table_panel, td_muted, toolbar,
+        ModuleTab, SECTION_GAP, action_group, empty_state, error_state, loading_state, module_tabs,
+        page_shell, table_panel, td_muted, toolbar,
     },
 };
 
@@ -1347,50 +1347,6 @@ fn content(st: State, wide: Memo<bool>) -> AnyElement {
     body.into_element()
 }
 
-fn view_tab(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::TabElement {
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-}
-
 fn approval_list(st: State, wide: Memo<bool>) -> View {
     view()
         .w_full()
@@ -1423,55 +1379,54 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
     let st = State::new();
     let rules = intercept::State::new();
     let show_rules = signal(false);
+    let panel_ref = element_ref();
     st.refresh();
     set_interval(Duration::from_secs(5), move || {
         if !show_rules.get_untracked() {
             st.poll();
         }
     });
-    let tabs = tabs()
-        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-        .accessibility_label(t!("pages.approvals.views_label"))
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0))
-        .child(view_tab(
-            t!("pages.approvals.requests"),
-            move || !show_rules.get(),
-            move || {
-                if show_rules.get_untracked() {
-                    show_rules.set(false);
-                    if !st.loading.get_untracked() && st.deciding.get_untracked().is_none() {
-                        st.refresh();
-                    }
+    let tabs = module_tabs(
+        t!("pages.approvals.views_label"),
+        panel_ref,
+        [
+            ModuleTab::new(false, t!("pages.approvals.requests")),
+            ModuleTab::new(true, t!("pages.approvals.rules")),
+        ],
+        move || Some(show_rules.get()),
+        move |next| {
+            if !next && show_rules.get_untracked() {
+                show_rules.set(false);
+                if !st.loading.get_untracked() && st.deciding.get_untracked().is_none() {
+                    st.refresh();
                 }
-            },
-        ))
-        .child(view_tab(
-            t!("pages.approvals.rules"),
-            move || show_rules.get(),
-            move || {
-                if !show_rules.get_untracked() {
-                    st.drop_confirm();
-                    show_rules.set(true);
-                    rules.refresh();
-                }
-            },
-        ));
+            } else if next && !show_rules.get_untracked() {
+                st.drop_confirm();
+                show_rules.set(true);
+                rules.refresh();
+            }
+        },
+    );
     let body = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
         .child(tabs)
-        .child(dynamic(move || {
-            if show_rules.get() {
-                rules.content(wide)
-            } else {
-                approval_list(st, wide)
-            }
-        }));
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(dynamic(move || {
+                    if show_rules.get() {
+                        rules.content(wide)
+                    } else {
+                        approval_list(st, wide)
+                    }
+                })),
+        );
     page_shell(body).child(rules.dialogs())
 }
 

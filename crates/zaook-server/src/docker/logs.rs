@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use rust_i18n::t;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, BufReader};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -23,49 +23,32 @@ pub(super) fn parse_tail(raw: Option<&str>, default: u32, min: u32) -> u32 {
         .clamp(min, 2000)
 }
 
-fn strip_eol(mut line: &str) -> &str {
-    if let Some(stripped) = line.strip_suffix('\n') {
-        line = stripped;
-    }
-    line.trim_end_matches('\r')
-}
-
-fn split_log_lines(text: &str) -> Vec<&str> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut parts: Vec<&str> = text.split('\n').collect();
-    if text.ends_with('\n') {
-        parts.pop();
-    }
-    parts.into_iter().map(strip_eol).collect()
-}
-
 pub(super) fn truncate_log_line(line: &str) -> String {
     if line.len() <= MAX_LOG_LINE_BYTES {
         return line.to_string();
     }
-    let mut end = MAX_LOG_LINE_BYTES;
-    while end > 0 && !line.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = line.floor_char_boundary(MAX_LOG_LINE_BYTES);
     format!("{}…", &line[..end])
 }
 
 pub(super) fn process_log_lines(text: &str, max_lines: usize) -> Vec<String> {
-    let mut lines = split_log_lines(text);
-    if lines.len() > max_lines {
-        lines.drain(..lines.len() - max_lines);
-    }
-    lines.into_iter().map(truncate_log_line).collect()
+    let mut lines: Vec<_> = text
+        .split_terminator('\n')
+        .rev()
+        .take(max_lines)
+        .map(|line| truncate_log_line(line.trim_end_matches('\r')))
+        .collect();
+    lines.reverse();
+    lines
 }
 
 async fn read_logs(bin: &OsStr, id: &str, tail: u32) -> Result<Vec<String>, AppError> {
     check_id(id)?;
-    let out = run(
+    let out = run_with_limit(
         command_with(bin, &["logs", "--tail", &tail.to_string(), id]),
         QUERY,
         Failure::Command,
+        8 * 1024 * 1024,
     )
     .await?;
     Ok(process_log_lines(&out.merged(), tail as usize))
@@ -198,21 +181,14 @@ async fn read_stream<R: AsyncRead + Unpin>(
 ) {
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
-    loop {
+    while let Ok(true) =
+        crate::syslog::read_log_line(&mut reader, &mut buf, MAX_LOG_LINE_BYTES + 4).await
+    {
+        let text = String::from_utf8_lossy(&buf);
+        let line = truncate_log_line(text.trim_end_matches('\r'));
         buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) => break,
-            Ok(_) => {
-                while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-                    buf.pop();
-                }
-                let text = String::from_utf8_lossy(&buf);
-                let line = truncate_log_line(&text);
-                if tx.send((stream, line)).await.is_err() {
-                    break;
-                }
-            }
-            Err(_) => break,
+        if tx.send((stream, line)).await.is_err() {
+            break;
         }
     }
 }

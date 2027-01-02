@@ -1284,7 +1284,7 @@ impl DnsProvider {
             _ => Ok(()),
         };
         if let Err(err) = result {
-            tracing::warn!(error = %err.public_message(), "failed to clean up ACME DNS record");
+            tracing::warn!(code = err.code(), "failed to clean up ACME DNS record");
         }
     }
 

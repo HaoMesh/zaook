@@ -530,8 +530,11 @@ pub struct RenewOutput {
 fn tool_available(program: &str) -> bool {
     Command::new(program)
         .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 async fn run_renew_tool(program: &str, args: &[&str], timeout_secs: u64) -> RenewOutput {
@@ -549,7 +552,7 @@ async fn run_renew_tool(program: &str, args: &[&str], timeout_secs: u64) -> Rene
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return RenewOutput {
@@ -560,43 +563,44 @@ async fn run_renew_tool(program: &str, args: &[&str], timeout_secs: u64) -> Rene
             };
         }
     };
-    let pid = child.id();
-    let wait = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
-        child.wait_with_output(),
-    )
-    .await;
+    const MAX_STDOUT_CHARS: usize = 131_072;
+    const MAX_STDERR_CHARS: usize = 32_768;
+    #[cfg(unix)]
+    let mut group = crate::ops::ChildProcessGroup::new(&child);
+    let stdout = child.stdout.take().expect("piped renewal stdout");
+    let stderr = child.stderr.take().expect("piped renewal stderr");
+    let wait = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+        let (stdout, stderr) = tokio::try_join!(
+            crate::ops::capture_log_text(stdout, MAX_STDOUT_CHARS),
+            crate::ops::capture_log_text(stderr, MAX_STDERR_CHARS),
+        )?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, stdout, stderr))
+    }).await;
     match wait {
-        Ok(Ok(out)) => RenewOutput {
-            ok: out.status.success(),
-            exit_code: out.status.code().unwrap_or(1),
-            stdout: String::from_utf8_lossy(&out.stdout)
-                .chars()
-                .take(131_072)
-                .collect(),
-            stderr: String::from_utf8_lossy(&out.stderr)
-                .chars()
-                .take(32_768)
-                .collect(),
-        },
+        Ok(Ok((status, mut stdout, mut stderr))) => {
+            #[cfg(unix)]
+            group.disarm();
+            if let Some((end, _)) = stdout.char_indices().nth(MAX_STDOUT_CHARS) {
+                stdout.truncate(end);
+            }
+            if let Some((end, _)) = stderr.char_indices().nth(MAX_STDERR_CHARS) {
+                stderr.truncate(end);
+            }
+            RenewOutput { ok: status.success(), exit_code: status.code().unwrap_or(1), stdout, stderr }
+        }
         Ok(Err(e)) => RenewOutput {
             ok: false,
             exit_code: 1,
             stdout: String::new(),
             stderr: format!("等待 {program} 结束失败：{e}"),
         },
-        Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = pid {
-                unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
-            }
-            RenewOutput {
-                ok: false,
-                exit_code: 124,
-                stdout: String::new(),
-                stderr: format!("续签命令超时（{timeout_secs} 秒）"),
-            }
-        }
+        Err(_) => RenewOutput {
+            ok: false,
+            exit_code: 124,
+            stdout: String::new(),
+            stderr: format!("续签命令超时（{timeout_secs} 秒）"),
+        },
     }
 }
 /// 没有可用客户端时返回 `ssl_renew_unavailable` 与明确原因。

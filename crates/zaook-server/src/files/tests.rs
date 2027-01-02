@@ -260,6 +260,10 @@ fn writes_preserve_mode_and_backup_exactly_the_hashed_version() {
     );
     assert_eq!(read(&path).unwrap().content, "新内容");
     assert_eq!(fs::read_dir(backup.parent().unwrap()).unwrap().count(), 1);
+    let base = read(&path).unwrap().sha256;
+    fs::remove_file(&path).unwrap();
+    rejected(save("stale", Some(base)), StatusCode::CONFLICT, "file_conflict");
+    assert!(!Path::new(&path).exists());
 }
 
 #[test]
@@ -464,6 +468,22 @@ fn recursive_copy_preserves_links_and_move_removes_source() {
     .unwrap();
     assert!(!dir.0.join("out/tree").exists());
     assert_eq!(fs::read(dir.path("dest/tree/sub/file")).unwrap(), b"data");
+}
+
+#[test]
+fn failed_recursive_copy_leaves_no_destination_tree() {
+    let dir = Temp::new();
+    mkdir(&dir.path("tree")).unwrap();
+    mkdir(&dir.path("out")).unwrap();
+    fs::write(dir.path("tree/file"), b"data").unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(dir.path("tree/socket")).unwrap();
+    rejected(
+        transfer(batch(vec![dir.path("tree")], dir.path("out")), Transfer::Copy),
+        StatusCode::BAD_REQUEST,
+        "not_regular_file",
+    );
+    assert_eq!(fs::read_dir(dir.path("out")).unwrap().count(), 0);
+    assert_eq!(fs::read(dir.path("tree/file")).unwrap(), b"data");
 }
 
 #[test]
@@ -924,6 +944,29 @@ async fn upload_rejects_non_file_targets_and_missing_parents() {
     }
     assert!(!dir.0.join("missing").exists());
     assert_eq!(fs::read(dir.path("file")).unwrap(), b"old");
+}
+
+#[tokio::test]
+async fn upload_rejects_a_replaced_target_after_confirmation() {
+    let dir = Temp::new();
+    let query = UploadQuery {
+        path: dir.path("payload"),
+        confirm: true,
+    };
+    fs::write(&query.path, "before").unwrap();
+    let stream = futures_util::stream::once(async {
+        let replacement = dir.path("replacement");
+        fs::write(&replacement, "concurrent").unwrap();
+        fs::rename(replacement, &query.path).unwrap();
+        Ok::<_, ()>(axum::body::Bytes::from_static(b"upload"))
+    });
+    rejected(
+        upload(&query, stream, 10).await,
+        StatusCode::CONFLICT,
+        "file_conflict",
+    );
+    assert_eq!(fs::read(&query.path).unwrap(), b"concurrent");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
 }
 
 #[tokio::test]

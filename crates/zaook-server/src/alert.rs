@@ -918,7 +918,7 @@ pub async fn dispatch_rule_events(db: &Db, events: Vec<RuleEvent>) {
     let notify_config = crate::notify::NotifyConfig::load(db).await;
     for event in events {
         if let Err(error) = dispatch_rule_event(db, &notify_config, event).await {
-            tracing::warn!(error = %error, "failed to dispatch alert rule event");
+            tracing::warn!(code = error.code(), "failed to dispatch alert rule event");
         }
     }
 }
@@ -1028,7 +1028,7 @@ async fn dispatch_rule_event(
     let failed = errors.len() as i64;
     if failed > 0 {
         tracing::warn!(
-            rule = %rule.name,
+            rule_id = rule.id,
             event = event_kind,
             failed,
             "alert rule notification failed"

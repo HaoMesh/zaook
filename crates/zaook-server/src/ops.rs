@@ -16,7 +16,10 @@ use std::{
 
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
 
 use crate::{api::AppState, error::AppError};
 
@@ -31,11 +34,61 @@ pub struct CmdOut {
     pub stderr: String,
 }
 
+// Once the retained prefix is full, keep draining so the child can exit.
+pub(crate) async fn capture_output(
+    mut reader: impl AsyncRead + Unpin,
+    bytes: &mut Vec<u8>,
+    limit: u64,
+) -> std::io::Result<()> {
+    (&mut reader).take(limit).read_to_end(bytes).await?;
+    if bytes.len() as u64 == limit {
+        tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn capture_log_text(
+    reader: impl AsyncRead + Unpin,
+    max_chars: usize,
+) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+    // UTF-8 characters occupy up to four bytes. The extra byte lets callers detect truncation.
+    capture_output(reader, &mut bytes, (4 * max_chars + 1) as u64).await?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
+}
+
+/// A child created with `process_group(0)`. Kill descendants if the operation is interrupted.
+#[cfg(unix)]
+pub(crate) struct ChildProcessGroup(Option<u32>);
+
+#[cfg(unix)]
+impl ChildProcessGroup {
+    pub(crate) fn new(child: &tokio::process::Child) -> Self {
+        Self(child.id())
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChildProcessGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: process_group(0) reserved a group for this child.
+            unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+        }
+    }
+}
+
 async fn run_cmd_with_input(
     program: &str,
     args: &[&str],
     input: Option<Vec<u8>>,
     timeout_secs: u64,
+    output_limit: u64,
 ) -> Result<CmdOut, AppError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -60,20 +113,32 @@ async fn run_cmd_with_input(
         }
         Err(e) => return Err(AppError::Internal(format!("spawn {program}: {e}"))),
     };
-    if let Some(bytes) = input
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        use tokio::io::AsyncWriteExt;
-        let _ = stdin.write_all(&bytes).await;
-        drop(stdin);
-    }
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
-        Ok(Ok(out)) => Ok(CmdOut {
-            missing: false,
-            ok: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-        }),
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let wait = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        let wait = async {
+            if let Some(bytes) = input
+                && let Some(mut stdin) = child.stdin.take()
+            {
+                let _ = stdin.write_all(&bytes).await;
+            }
+            child.wait().await
+        };
+        tokio::try_join!(
+            wait,
+            capture_output(stdout, &mut out, output_limit),
+            capture_output(stderr, &mut err, output_limit),
+        )
+    }).await;
+    match wait {
+        Ok(Ok((status, (), ()))) => {
+            let [stdout, stderr] = [out, err].map(|bytes| {
+                String::from_utf8(bytes)
+                    .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+            });
+            Ok(CmdOut { missing: false, ok: status.success(), stdout, stderr })
+        }
         Ok(Err(e)) => Err(AppError::Internal(format!("wait {program}: {e}"))),
         Err(_) => Err(AppError::api(
             StatusCode::REQUEST_TIMEOUT,
@@ -84,7 +149,7 @@ async fn run_cmd_with_input(
 }
 
 async fn run_cmd(program: &str, args: &[&str], timeout_secs: u64) -> Result<CmdOut, AppError> {
-    run_cmd_with_input(program, args, None, timeout_secs).await
+    run_cmd_with_input(program, args, None, timeout_secs, u64::MAX).await
 }
 
 fn now_unix() -> u64 {
@@ -1781,10 +1846,12 @@ pub async fn service_journal(unit: &str, lines: u32) -> Result<serde_json::Value
     }
     let n = lines.clamp(20, 500);
     let n_str = n.to_string();
-    let out = run_cmd(
+    let out = run_cmd_with_input(
         "journalctl",
         &["-u", unit, "-n", &n_str, "--no-pager", "-o", "short-iso"],
+        None,
         10,
+        4 * 1024 * 1024,
     )
     .await?;
     if out.missing {
@@ -1794,7 +1861,7 @@ pub async fn service_journal(unit: &str, lines: u32) -> Result<serde_json::Value
             rust_i18n::t!("ops.journal_unavailable").to_string(),
         ));
     }
-    let lines: Vec<String> = out.stdout.lines().map(|l| l.to_string()).collect();
+    let lines: Vec<&str> = out.stdout.lines().collect();
     Ok(serde_json::json!({
         "unit": unit,
         "lines": lines,
@@ -2360,7 +2427,7 @@ async fn write_crontab_raw(raw: &str) -> Result<(), AppError> {
     if !input.ends_with(b"\n") && !input.is_empty() {
         input.push(b'\n');
     }
-    let out = run_cmd_with_input("crontab", &["-"], Some(input), 10).await?;
+    let out = run_cmd_with_input("crontab", &["-"], Some(input), 10, u64::MAX).await?;
     if out.missing {
         return Err(AppError::api(
             StatusCode::PRECONDITION_FAILED,

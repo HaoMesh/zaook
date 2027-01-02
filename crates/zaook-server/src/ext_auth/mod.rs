@@ -573,7 +573,7 @@ async fn oidc_callback(
     let claims = match claims {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!("oidc exchange failed: {e}");
+            tracing::warn!(code = e.code(), "oidc exchange failed");
             let _ = write_audit(
                 &state.db,
                 "",
@@ -670,7 +670,7 @@ async fn ldap_login(
     let dn = match ldap::authenticate(&params, &username, &body.password).await {
         Ok(d) => d,
         Err(e) => {
-            tracing::warn!("ldap auth error: {e}");
+            tracing::warn!(code = e.code(), "ldap auth failed");
             return Err(AppError::api(
                 StatusCode::BAD_GATEWAY,
                 "ldap_unavailable",

@@ -107,7 +107,7 @@ async fn sync_while_enabled(
                     .max(super::DEFAULT_SYNC_INTERVAL_SEC)
         });
         if due && let Err(e) = sync_account(service, account.id).await {
-            tracing::warn!(account_id = account.id, error = %e, "mail sync failed");
+            tracing::warn!(account_id = account.id, code = e.code(), "mail sync failed");
         }
     }
     Ok(())

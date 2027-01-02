@@ -672,7 +672,7 @@ pub(crate) async fn auto_ban_login_failure(state: &AppState, ip: &str, failures:
             .await;
         }
         Ok(_) => {}
-        Err(err) => tracing::warn!(error = %err, ip, "auto ban plan failed"),
+        Err(err) => tracing::warn!(code = err.code(), "auto ban plan failed"),
     }
 }
 

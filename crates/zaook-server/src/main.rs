@@ -171,7 +171,7 @@ async fn main() {
             clap::error::ErrorKind::MissingRequiredArgument => "缺少必填参数",
             _ => "命令行参数错误",
         };
-        eprintln!("{reason}：\n{err}");
+        eprintln!("{reason}，请使用 --help 查看参数说明");
         std::process::exit(1);
     });
 
@@ -186,7 +186,7 @@ async fn main() {
         _ => "zaook-server failed",
     };
     if let Err(err) = run(cli).await {
-        eprintln!("{failure}: {err}");
+        eprintln!("{failure} [{}]", err.code());
         std::process::exit(1);
     }
 }
@@ -299,7 +299,7 @@ async fn run(cli: Cli) -> Result<(), AppError> {
                     if cfg!(debug_assertions) {
                         let db = Db::open_async(db_path.clone()).await?;
                         if db.ensure_dev_admin().await? {
-                            println!("开发环境已创建默认管理员：admin / passw0rd!");
+                            println!("开发环境已创建默认管理员 admin");
                         }
                     }
                     return Ok(());
@@ -384,11 +384,11 @@ async fn run(cli: Cli) -> Result<(), AppError> {
         "zaook-server booting"
     );
     if cfg!(debug_assertions) && db.ensure_dev_admin().await? {
-        info!("开发环境已创建默认管理员 admin（密码 passw0rd!），仅 debug 构建生效");
+        info!("开发环境已创建默认管理员 admin，仅 debug 构建生效");
     }
 
     let journal = db.journal_mode().await.unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "failed to read sqlite journal_mode during startup");
+        tracing::warn!(code = e.code(), "failed to read sqlite journal_mode during startup");
         "unknown".to_string()
     });
     info!(db_path = %cfg.storage.db_path.display(), journal_mode = %journal, "database ready");
@@ -437,8 +437,10 @@ async fn run(cli: Cli) -> Result<(), AppError> {
         .fallback(static_handler)
         .layer(CompressionLayer::new())
         .layer(cors)
-        .layer(TraceLayer::new_for_http());
-    // 放在 TraceLayer 外，避免将入口路径写入访问日志。
+        .layer(TraceLayer::new_for_http().make_span_with(|request: &axum::extract::Request| {
+            // WebSocket 请求可通过查询参数传递 Token。
+            tracing::debug_span!("request", method = %request.method(), version = ?request.version())
+        }));
     let app = zaook_server::panel_access::protect(app, &state);
 
     let listener = tokio::net::TcpListener::bind((bind_host.as_str(), bind_port))

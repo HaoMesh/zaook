@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::feedback::{busy_label, copyable_row, danger_confirm_button};
 use crate::{
+    command_ui::bridge_plain,
     ui::{
         ModalFrame, Tone, button_danger_outline, button_secondary_state, card, field_group,
         inline_alert, modal_frame, password_field, status_badge, text_field,
@@ -76,6 +77,7 @@ struct Form {
     confirm_open: Signal<bool>,
     busy: Signal<bool>,
     message: Signal<Option<(bool, String)>>,
+    notice: Signal<Option<SharedString>>,
 }
 
 impl Form {
@@ -134,10 +136,9 @@ impl Form {
                     self.proxied.set(data.proxied);
                     self.source.set(data.client_ip);
                     if save {
-                        self.message.set(Some((false, t!("settings.access_ok"))));
+                        self.notice.set(Some(t!("settings.access_ok").into()));
                     } else if refreshing {
-                        self.message
-                            .set(Some((false, t!("core5_access_refreshed"))));
+                        self.notice.set(Some(t!("core5_access_refreshed").into()));
                     }
                 }
                 Err(error) => self.message.set(Some((true, error))),
@@ -236,7 +237,9 @@ pub(super) fn access_card() -> View {
         confirm_open: signal(false),
         busy: signal(false),
         message: signal(None),
+        notice: signal(None),
     };
+    bridge_plain(form.notice, Tone::Success);
     form.request(false);
     let password = move |value: Signal<String>| {
         password_field("/…".into(), value, move |v| {

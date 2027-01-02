@@ -136,17 +136,13 @@ if (( SKIP_FRONTEND == 0 )); then
     die "前端构建失败（nsh package crates/zaook-web --target web）"
   fi
 
+  if [[ ! -f ".nsh/out/zaook/index.html" ]]; then
+    die "缺少前端产物 .nsh/out/zaook/index.html，前端构建可能未成功"
+  fi
+
   log "清空 crates/zaook-server/dist/（保留 .gitkeep）"
   mkdir -p crates/zaook-server/dist
-  find crates/zaook-server/dist -mindepth 1 ! -name '.gitkeep' -delete
-
-  if [[ ! -d ".nsh/out/zaook" ]]; then
-    die "前端产物目录不存在: .nsh/out/zaook，前端构建可能未成功"
-  fi
-
-  if [[ -z "$(find .nsh/out/zaook -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
-    die "前端产物目录为空: .nsh/out/zaook，前端构建可能未成功"
-  fi
+  find crates/zaook-server/dist -mindepth 1 ! -path 'crates/zaook-server/dist/.gitkeep' -delete
 
   log "拷贝前端产物: .nsh/out/zaook/* -> crates/zaook-server/dist/"
   cp -R .nsh/out/zaook/. crates/zaook-server/dist/

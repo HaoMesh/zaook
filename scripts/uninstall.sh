@@ -89,9 +89,14 @@ has_systemd() {
 
 stop_and_disable_service() {
   if has_systemd; then
-    log "检测到可用的 systemd，将停止并禁用服务 ${SERVICE_NAME}（若服务不存在会自动忽略）"
-    systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
-    systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
+    local load_state
+    load_state="$(systemctl show --property=LoadState --value "$SERVICE_NAME" 2>/dev/null || true)"
+    if [[ "$load_state" == "not-found" ]]; then
+      log "服务 ${SERVICE_NAME} 不存在"
+      return
+    fi
+    systemctl stop "$SERVICE_NAME" || die "停止服务 ${SERVICE_NAME} 失败"
+    systemctl disable "$SERVICE_NAME" || die "禁用服务 ${SERVICE_NAME} 失败"
     log "服务 ${SERVICE_NAME} 已停止并禁用"
   else
     warn "未检测到可用的 systemd（缺少 systemctl 或 /run/systemd/system 不存在），跳过停止/禁用服务"
@@ -109,7 +114,7 @@ remove_service_file() {
 
   if has_systemd; then
     log "重新加载 systemd 配置: systemctl daemon-reload"
-    systemctl daemon-reload 2>/dev/null || true
+    systemctl daemon-reload || die "重新加载 systemd 配置失败"
   else
     warn "systemd 不可用，跳过 systemctl daemon-reload"
   fi

@@ -450,12 +450,7 @@ fn create_manifest(path: &super::Path, bytes: &[u8]) -> Result<(), AppError> {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 conflict("回收站中已存在该隔离项，未覆盖。")
             } else {
-                tracing::error!(error = %e, "recycle manifest failed");
-                AppError::api(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "file_io_error",
-                    rust_i18n::t!("files.file_io_error").to_string(),
-                )
+                AppError::localized(StatusCode::INTERNAL_SERVER_ERROR, "files", "file_io_error")
             }
         })?;
     file.write_all(bytes)?;

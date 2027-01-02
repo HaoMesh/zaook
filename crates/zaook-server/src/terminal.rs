@@ -784,7 +784,7 @@ impl TerminalManager {
                     Ok(Some(code)) => code,
                     Ok(None) => stop_child(child.as_mut()),
                     Err(error) => {
-                        tracing::warn!(%error, "terminal PTY I/O failed");
+                        tracing::warn!(kind = ?error.kind(), "terminal PTY I/O failed");
                         stop_child(child.as_mut())
                     }
                 };
@@ -1117,7 +1117,7 @@ fn prune_old_recordings(dir: &Path, config: TerminalConfig, active: &HashSet<Str
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(error) => {
-            tracing::warn!(%error, path = %dir.display(), "failed to scan terminal recordings");
+            tracing::warn!(kind = ?error.kind(), "failed to scan terminal recordings");
             return;
         }
     };
@@ -1146,7 +1146,7 @@ fn prune_old_recordings(dir: &Path, config: TerminalConfig, active: &HashSet<Str
         if should_prune(config, index, modified, now) {
             let path = dir.join(name);
             if let Err(error) = fs::remove_file(&path) {
-                tracing::warn!(%error, path = %path.display(), "failed to delete terminal recording");
+                tracing::warn!(kind = ?error.kind(), "failed to delete terminal recording");
             }
         }
     }

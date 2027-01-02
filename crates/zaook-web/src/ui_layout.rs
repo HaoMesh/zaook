@@ -148,37 +148,7 @@ impl CopyAction {
                 toasts.push(message, tone);
             });
         }
-        when(
-            move || self.status.get() != CopyStatus::Idle,
-            move || {
-                let failed = move || self.status.get() == CopyStatus::Done(ClipboardWrite::Failed);
-                inline_alert(
-                    move || match self.status.get() {
-                        CopyStatus::Idle => String::new(),
-                        CopyStatus::Writing => nsh_core::t!("chrome5_copying"),
-                        CopyStatus::Done(ClipboardWrite::Written) => nsh_core::t!("chrome5_copied"),
-                        CopyStatus::Done(ClipboardWrite::Requested) => {
-                            nsh_core::t!("chrome5_copy_requested")
-                        }
-                        CopyStatus::Done(ClipboardWrite::Failed) => {
-                            nsh_core::t!("chrome5_copy_failed")
-                        }
-                    },
-                    move || match self.status.get() {
-                        CopyStatus::Done(ClipboardWrite::Written) => Tone::Success,
-                        CopyStatus::Done(ClipboardWrite::Failed) => Tone::Danger,
-                        _ => Tone::Info,
-                    },
-                )
-                .role(move || {
-                    if failed() {
-                        AccessibilityRole::Alert
-                    } else {
-                        AccessibilityRole::Status
-                    }
-                })
-            },
-        )
+        view()
     }
 }
 
@@ -521,53 +491,6 @@ pub fn side_nav_label(label: impl IntoReactive<SharedString> + 'static) -> View 
     )
 }
 
-/// 左侧导航项：选中态加粗 + 强调底色，未选中为次要文字色。
-pub fn side_nav_item(
-    label: impl IntoReactive<SharedString> + 'static,
-    active: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    button()
-        .w_full()
-        .h(px(32.0))
-        .relative()
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .rounded(px(6.0))
-        .bg(move || {
-            if active() {
-                tone_fg(Tone::Info).opacity(0.10)
-            } else {
-                theme().accent.opacity(0.0)
-            }
-        })
-        .hover(move |s| s.bg(move || tone_fg(Tone::Info).opacity(0.08)))
-        .on_press(on_press)
-        .child(when(active, move || {
-            view()
-                .absolute()
-                .left(px(0.0))
-                .top(px(6.0))
-                .bottom(px(6.0))
-                .w(px(2.0))
-                .rounded_full()
-                .bg(move || tone_fg(Tone::Info))
-        }))
-        .child(
-            text(label)
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if active() {
-                        tone_fg(Tone::Info)
-                    } else {
-                        theme().muted_foreground
-                    }
-                }),
-        )
-}
-
 // ---------------------------------------------------------------------------
 // 二级 Tab 栏与分组侧栏
 // ---------------------------------------------------------------------------
@@ -582,7 +505,6 @@ pub struct ModuleTab<T> {
 
 impl<T> ModuleTab<T> {
     /// 创建一个标签项：值用于选中比较与回调，标签支持响应式文本。
-    #[allow(dead_code)]
     pub fn new(value: T, label: impl IntoReactive<SharedString> + 'static) -> Self {
         Self {
             value,
@@ -612,7 +534,6 @@ impl<T> ModuleTab<T> {
 /// 基于原生 `tabs()` / `tab()`：支持键盘方向键、Home/End 与选中指示条；
 /// 容器单行横向滚动、不折行；每个标签通过 `accessibility_controls` 绑定到
 /// `panel`（调用方需将面板设为 `AccessibilityRole::TabPanel` 并挂同一 `ElementRef`）。
-#[allow(dead_code)]
 pub fn module_tabs<T>(
     accessibility_label: impl IntoReactive<SharedString> + 'static,
     panel: ElementRef,
@@ -753,7 +674,6 @@ pub struct SideNavEntry<T> {
 
 impl<T> SideNavEntry<T> {
     /// 创建一个侧栏导航项。
-    #[allow(dead_code)]
     pub fn new(value: T, label: impl IntoReactive<SharedString> + 'static) -> Self {
         Self {
             value,
@@ -786,7 +706,6 @@ pub struct SideNavGroup<T> {
 
 impl<T> SideNavGroup<T> {
     /// 创建一个带标题的分组；空分组不会渲染。
-    #[allow(dead_code)]
     pub fn new(
         label: impl IntoReactive<SharedString> + 'static,
         items: impl IntoIterator<Item = SideNavEntry<T>>,
@@ -799,7 +718,6 @@ impl<T> SideNavGroup<T> {
 }
 
 /// 分组侧栏原语：按组渲染 `side_nav_label` 与导航项，点击回调选中值。
-#[allow(dead_code)]
 pub fn grouped_side_nav<T>(
     groups: impl IntoIterator<Item = SideNavGroup<T>>,
     active: impl Fn() -> Option<T> + 'static,

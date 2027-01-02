@@ -23,9 +23,9 @@ use crate::{
         icon_button_danger, inline_alert, kv_row, modal_frame, status_badge, text_field,
     },
     ui_layout::{
-        PAGE_GAP, SECTION_GAP, action_group, chip_group, empty_state, error_state, form_cell,
-        form_grid, loading_state, page_shell, pagination_bar, section, table_head, table_panel,
-        table_row, td, td_mono, td_muted, text_tooltip, th, toolbar,
+        ModuleTab, PAGE_GAP, SECTION_GAP, action_group, chip_group, empty_state, error_state,
+        form_cell, form_grid, loading_state, module_tabs, page_shell, pagination_bar, section,
+        table_head, table_panel, table_row, td, td_mono, td_muted, text_tooltip, th, toolbar,
     },
 };
 
@@ -44,6 +44,7 @@ enum Tab {
 }
 
 impl Tab {
+    #[cfg(test)]
     fn is_inventory(self) -> bool {
         self == Self::Inventory
     }
@@ -2113,25 +2114,25 @@ pub(crate) fn page(wide: Memo<bool>) -> View {
     crate::command_ui::bridge_message_tone(st.notice);
     st.load_inventory_or_report(Tab::Inventory, 0);
     let busy = move || st.pending.get();
-    let tabs = chip_group()
-        .child(filter_chip(
-            t!("servers_ui.tab_inventory"),
-            move || st.tab.get().is_inventory(),
-            move || st.load_inventory_or_report(Tab::Inventory, 0),
-        ))
-        .child(filter_chip(
-            t!("servers_ui.tab_report"),
-            move || st.tab.get().is_report(),
-            move || st.load_inventory_or_report(Tab::Report, 0),
-        ))
-        .child(filter_chip(
-            t!("servers_ui.tab_servers"),
-            move || st.tab.get().is_servers(),
-            move || {
+    let panel_ref = element_ref();
+    let tabs = module_tabs(
+        t!("nav.resources"),
+        panel_ref,
+        [
+            ModuleTab::new(Tab::Inventory, t!("servers_ui.tab_inventory")),
+            ModuleTab::new(Tab::Report, t!("servers_ui.tab_report")),
+            ModuleTab::new(Tab::Servers, t!("servers_ui.tab_servers")),
+        ],
+        move || Some(st.tab.get()),
+        move |next| match next {
+            Tab::Inventory => st.load_inventory_or_report(Tab::Inventory, 0),
+            Tab::Report => st.load_inventory_or_report(Tab::Report, 0),
+            Tab::Servers => {
                 st.notice.set(None);
                 st.load_servers();
-            },
-        ));
+            }
+        },
+    );
     let actions = dynamic(move || match st.tab.get() {
         Tab::Report => action_group()
             .child(button_secondary_state(
@@ -2220,13 +2221,19 @@ pub(crate) fn page(wide: Memo<bool>) -> View {
             .min_w(px(0.0))
             .flex_col()
             .gap(px(PAGE_GAP))
-            .child(toolbar(tabs, actions))
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(view().flex_1().min_w(px(200.0)).child(tabs))
+                    .child(actions),
+            )
             .child(dynamic(move || st.error.get().map(error_state)))
-            .child(dynamic(move || {
-                st.notice
-                    .get()
-                    .map(|(msg, tone)| inline_alert(msg, move || tone))
-            }))
             .child(when(
                 move || {
                     busy()
@@ -2239,31 +2246,41 @@ pub(crate) fn page(wide: Memo<bool>) -> View {
                 },
                 || status_badge(t!("infra4_processing"), || Tone::Info),
             ))
-            .child(dynamic(move || match st.tab.get() {
-                Tab::Servers => st.servers.with(|items| st.servers_panel(items, wide.get())),
-                Tab::Report => {
-                    if let Some(panel) = st.digest.with(|d| d.as_ref().map(|d| st.report_panel(d)))
-                    {
-                        panel
-                    } else if busy() {
-                        loading_state(t!("core3_resources_report_loading"))
-                    } else {
-                        view()
-                    }
-                }
-                Tab::Inventory => {
-                    if let Some(panel) = st
-                        .inventory
-                        .with(|data| data.as_ref().map(|d| st.inventory_panel(d)))
-                    {
-                        panel
-                    } else if busy() {
-                        loading_state(t!("core3_resources_inventory_loading"))
-                    } else {
-                        view()
-                    }
-                }
-            }))
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .role(AccessibilityRole::TabPanel)
+                    .element_ref(&panel_ref)
+                    .child(dynamic(move || match st.tab.get() {
+                        Tab::Servers => {
+                            st.servers.with(|items| st.servers_panel(items, wide.get()))
+                        }
+                        Tab::Report => {
+                            if let Some(panel) =
+                                st.digest.with(|d| d.as_ref().map(|d| st.report_panel(d)))
+                            {
+                                panel
+                            } else if busy() {
+                                loading_state(t!("core3_resources_report_loading"))
+                            } else {
+                                view()
+                            }
+                        }
+                        Tab::Inventory => {
+                            if let Some(panel) = st
+                                .inventory
+                                .with(|data| data.as_ref().map(|d| st.inventory_panel(d)))
+                            {
+                                panel
+                            } else if busy() {
+                                loading_state(t!("core3_resources_inventory_loading"))
+                            } else {
+                                view()
+                            }
+                        }
+                    })),
+            )
             .child(dynamic(move || st.dialog.get().map(|d| st.server_modal(d)))),
     )
 }

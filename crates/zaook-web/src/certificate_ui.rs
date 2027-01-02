@@ -836,12 +836,6 @@ fn page_view(state: State) -> impl IntoElement {
         .gap(px(12.0))
         .child(toolbar(summary, actions))
         .child(dynamic(move || state.error.get().map(error_state)))
-        .child(dynamic(move || {
-            state
-                .notice
-                .get()
-                .map(|message| inline_alert(message, || Tone::Success))
-        }))
         .child(when(
             move || {
                 !state.loading.get() && state.error.get().is_none() && state.openssl.get().is_none()
@@ -1656,14 +1650,7 @@ fn modal(state: State, dialog: Dialog) -> impl IntoElement {
             .gap(px(8.0))
             .child(dynamic(move || {
                 if acme {
-                    if let Some(error) = state.acme_error.get() {
-                        Some(error_state(error))
-                    } else {
-                        state
-                            .acme_notice
-                            .get()
-                            .map(|message| inline_alert(message, || Tone::Success))
-                    }
+                    state.acme_error.get().map(error_state)
                 } else {
                     state.form_error.get().map(error_state)
                 }

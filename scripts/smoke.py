@@ -145,6 +145,14 @@ def main() -> int:
         print(f"未找到二进制：{binary}\n请先构建：cargo build --release -p zaook-server，或用 --binary 指定路径")
         return 2
 
+    if not 0 <= args.port <= 65535:
+        ap.error("--port 必须在 0 到 65535 之间")
+    if args.port:
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", args.port))
+            except OSError as exc:
+                ap.error(f"无法绑定端口 {args.port}：{exc}")
     port = args.port or free_port()
     temp = tempfile.mkdtemp(prefix="zaook-smoke-")
     data_dir = os.path.join(temp, "data")
@@ -153,16 +161,20 @@ def main() -> int:
     os.makedirs(work_dir, exist_ok=True)
     base = f"http://127.0.0.1:{port}/api/v1"
     log_path = os.path.join(temp, "server.log")
-    log_file = open(log_path, "wb")
-
-    proc = subprocess.Popen(
-        [binary, "--data-dir", data_dir, "--host", "127.0.0.1", "--port", str(port)],
-        stdout=log_file, stderr=subprocess.STDOUT, cwd=temp,
-    )
+    proc = None
     c = Client(base)
     try:
-        if not check("server starts and /health ok", wait_health(base), open(log_path).read()[-300:]):
+        with open(log_path, "wb") as log_file:
+            proc = subprocess.Popen(
+                [binary, "--data-dir", data_dir, "--host", "127.0.0.1", "--port", str(port)],
+                stdout=log_file, stderr=subprocess.STDOUT, cwd=temp,
+            )
+        if not wait_health(base) or proc.poll() is not None:
+            with open(log_path, "rb") as log_file:
+                log_file.seek(max(0, os.fstat(log_file.fileno()).st_size - 300))
+                check("server starts and /health ok", False, log_file.read().decode(errors="replace"))
             return 1
+        check("server starts and /health ok", True)
         health_status_ok(c, binary_version(binary))
 
         # ---- 安全响应头 ----
@@ -398,12 +410,13 @@ def main() -> int:
         check("session invalid after logout -> 401", code == 401, (code, js))
 
     finally:
-        try:
+        if proc is not None:
             proc.send_signal(signal.SIGTERM)
-            proc.wait(timeout=8)
-        except Exception:
-            proc.kill()
-        log_file.close()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
         if args.keep:
             print(f"临时目录保留：{temp}")
         else:

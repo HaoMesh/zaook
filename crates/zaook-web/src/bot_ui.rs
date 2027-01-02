@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use nsh_base::{
-    AlertDialogResult, SelectItem, alert_dialog, checkbox, number_input, tab, table_row, tabs,
-    theme, toggle, toggle_group,
+    AlertDialogResult, SelectItem, alert_dialog, checkbox, number_input, table_row, theme, toggle,
+    toggle_group,
 };
 use nsh_core::{prelude::*, t};
 use serde::{Deserialize, Serialize};
@@ -31,8 +31,9 @@ use crate::ui::{
     status_badge, text_field,
 };
 use crate::ui_layout::{
-    PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
-    loading_state, page_shell, section, table_panel, td, td_muted, text_tooltip, toolbar,
+    ModuleTab, PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
+    loading_state, module_tabs, page_shell, section, table_panel, td, td_muted, text_tooltip,
+    toolbar,
 };
 
 const BOTS: &str = "/api/v1/bots";
@@ -1742,51 +1743,6 @@ fn health_checks(catalog: &Catalog) -> Vec<(String, String)> {
         .collect()
 }
 
-/// One tab of a native tab list, styled from theme tokens only.
-fn view_tab(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::TabElement {
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-}
-
 /// One chip of a native toggle group: pressed state and label from the app,
 /// no look beyond theme tokens.
 fn toggle_chip(
@@ -2013,11 +1969,6 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
     let body = column()
         .gap(px(PAGE_GAP))
         .child(controls)
-        .child(dynamic(move || {
-            st.notice
-                .get()
-                .map(|notice| inline_alert(notice, || Tone::Success))
-        }))
         .child(when(
             move || st.loaded.get() && st.busy.get() && st.dialog.with(Option::is_none),
             || status_badge(t!("infra4_processing"), || Tone::Info),
@@ -2182,28 +2133,18 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
                 .child(td_muted(t!("platform6_bot_workspace_5"))),
         );
     }
-    let tabs = tabs()
-        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-        .accessibility_label(t!("pages.bots.views_label"))
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0))
-        .child(view_tab(
-            t!("platform6_bot_workspace_6"),
-            move || st.tab.get() == "work",
-            move || st.set_tab("work"),
-        ))
-        .child(view_tab(
-            t!("platform6_bot_memory_kind_label"),
-            move || st.tab.get() == "memory",
-            move || st.set_tab("memory"),
-        ))
-        .child(view_tab(
-            t!("platform6_bot_workspace_7"),
-            move || st.tab.get() == "triggers",
-            move || st.set_tab("triggers"),
-        ));
+    let panel_ref = element_ref();
+    let tabs = module_tabs(
+        t!("pages.bots.views_label"),
+        panel_ref,
+        [
+            ModuleTab::new("work", t!("platform6_bot_workspace_6")),
+            ModuleTab::new("memory", t!("platform6_bot_memory_kind_label")),
+            ModuleTab::new("triggers", t!("platform6_bot_workspace_7")),
+        ],
+        move || Some(st.tab.get()),
+        move |next| st.set_tab(next),
+    );
     let work_catalog = catalog.clone();
     let work_bot = bot.clone();
     let content = dynamic(move || match st.tab.get() {
@@ -2211,7 +2152,14 @@ fn workspace(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> Vie
         "triggers" => triggers_view(st, wide, &work_catalog).into_element(),
         _ => work_view(st, wide, &work_catalog, &work_bot).into_element(),
     });
-    body.child(tabs).child(content)
+    body.child(tabs).child(
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .role(AccessibilityRole::TabPanel)
+            .element_ref(&panel_ref)
+            .child(content),
+    )
 }
 
 fn work_view(st: Console, wide: Memo<bool>, catalog: &Catalog, bot: &Bot) -> View {

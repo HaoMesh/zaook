@@ -53,15 +53,15 @@ fn plan(body: &BatchRenameBody) -> Result<Vec<(Directory, Renamed)>, AppError> {
         if !targets.insert((key, &item.name)) {
             return Err(error(StatusCode::CONFLICT, "target_exists"));
         }
+        if !sources.insert((key, old.to_owned())) {
+            return Err(bad("bad_request"));
+        }
         let name = OsStr::new(&item.name);
         if old == name {
             continue;
         }
         if lstat(&dir.child(name))?.is_some() {
             return Err(error(StatusCode::CONFLICT, "target_exists"));
-        }
-        if !sources.insert((key, old.to_owned())) {
-            return Err(bad("bad_request"));
         }
         let to = from.with_file_name(name);
         crate::diskscan::guard_file_path(&to, false)?;
@@ -77,7 +77,7 @@ fn apply(plan: Vec<(Directory, Renamed)>) -> Result<BatchRenamed, AppError> {
         let from = dir.child(basename(&change.from)?);
         let to = dir.child(basename(&change.to)?);
         if let Err(err) = rename_new(&from, &to) {
-            tracing::error!(error = %err, path = %change.from.display(), "batch rename failed");
+            tracing::warn!(code = err.code(), completed = items.len(), "batch rename failed");
             return Err(AppError::api(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "batch_rename_failed",

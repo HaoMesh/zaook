@@ -77,7 +77,7 @@ impl HistoryConfig {
                 tracing::warn!("invalid metrics.history.config, using defaults");
             }
             Err(e) => {
-                tracing::warn!(error = %e, "failed to read metrics.history.config, using defaults")
+                tracing::warn!(code = e.code(), "failed to read metrics.history.config, using defaults")
             }
         }
         Self::default()

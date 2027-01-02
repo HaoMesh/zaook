@@ -60,7 +60,7 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?
         .map_err(|e| {
-            tracing::warn!(error = %e, "network collection failed");
+            tracing::warn!(kind = ?e.kind(), "network collection failed");
             AppError::api(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "network_read_failed",

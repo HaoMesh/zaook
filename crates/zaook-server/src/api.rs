@@ -1552,13 +1552,7 @@ pub async fn audit_logs(
 
 /// Fallback for unknown API routes so they return structured JSON, not the SPA page.
 pub async fn api_not_found() -> Response {
-    let body = Json(serde_json::json!({
-        "error": {
-            "code": "not_found",
-            "message": rust_i18n::t!("errors.not_found").to_string(),
-        }
-    }));
-    (StatusCode::NOT_FOUND, body).into_response()
+    AppError::localized(StatusCode::NOT_FOUND, "errors", "not_found").response()
 }
 
 // ---------------------------------------------------------------------------
@@ -2357,11 +2351,12 @@ pub async fn ws_service_journal_handler(
     Ok(ws.on_upgrade(move |socket| handle_journal_socket(socket, unit, lines, monitor)))
 }
 
-fn journal_frame(mut line: String) -> Message {
-    const MAX_BYTES: usize = 8192;
+const MAX_JOURNAL_LINE_BYTES: usize = 8192;
+
+fn journal_frame(mut line: String, truncated: bool) -> Message {
     line.retain(|c| c != '\r');
-    if line.len() > MAX_BYTES {
-        line.truncate(line.floor_char_boundary(MAX_BYTES));
+    if truncated || line.len() > MAX_JOURNAL_LINE_BYTES {
+        line.truncate(line.floor_char_boundary(MAX_JOURNAL_LINE_BYTES));
         line.push('…');
     }
     Message::Text(json!({"line": line}).to_string().into())
@@ -2373,7 +2368,8 @@ async fn handle_journal_socket(
     lines: Option<String>,
     mut monitor: WsSessionMonitor,
 ) {
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use crate::syslog::read_log_line;
+    use tokio::io::BufReader;
 
     let Some(mut command) = crate::ops::journal_follow_command(&unit, lines.as_deref()) else {
         let error =
@@ -2389,23 +2385,39 @@ async fn handle_journal_socket(
         return;
     };
 
-    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr")).lines();
+    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
     let (mut tx, mut rx) = socket.split();
     let forward = async {
+        const READ_LIMIT: usize = MAX_JOURNAL_LINE_BYTES * 2;
         let (mut out_open, mut err_open) = (true, true);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
         while out_open || err_open {
-            let (line, open) = tokio::select! {
-                line = stdout.next_line(), if out_open => (line, &mut out_open),
-                line = stderr.next_line(), if err_open => (line, &mut err_open),
+            let (result, line, open) = tokio::select! {
+                result = read_log_line(&mut stdout, &mut out, READ_LIMIT + 1), if out_open => {
+                    (result, &mut out, &mut out_open)
+                }
+                result = read_log_line(&mut stderr, &mut err, READ_LIMIT + 1), if err_open => {
+                    (result, &mut err, &mut err_open)
+                }
             };
-            match line {
-                Ok(Some(line)) => {
-                    if tx.send(journal_frame(line)).await.is_err() {
+            match result {
+                Ok(true) => {
+                    let truncated = line.len() > READ_LIMIT;
+                    let text = match std::str::from_utf8(line) {
+                        Ok(text) => text,
+                        Err(e) if truncated && e.error_len().is_none() => {
+                            std::str::from_utf8(&line[..e.valid_up_to()]).expect("valid UTF-8 prefix")
+                        }
+                        Err(_) => break,
+                    };
+                    let frame = journal_frame(text.to_owned(), truncated);
+                    line.clear();
+                    if tx.send(frame).await.is_err() {
                         break;
                     }
                 }
-                Ok(None) => *open = false,
+                Ok(false) => *open = false,
                 Err(_) => break,
             }
         }
@@ -2427,7 +2439,7 @@ async fn handle_journal_socket(
     }
     let _ = child.start_kill();
     if let Err(error) = child.wait().await {
-        tracing::warn!(%error, "failed to reap journalctl");
+        tracing::warn!(kind = ?error.kind(), "failed to reap journalctl");
     }
     let _ = tx.close().await;
 }
@@ -2553,22 +2565,26 @@ impl FileAccess {
         paths: &[String],
         manage: bool,
     ) -> Result<(), AppError> {
-        let action = if manage { "manage" } else { "read" };
         for path in paths {
-            if path.is_empty() {
-                continue;
-            }
-            crate::resource_scope::check_resource_access(
-                &self.state.db,
-                self.user_id,
-                &self.role,
-                "files",
-                path,
-                action,
-            )
-            .await?;
+            self.check_file_scope(path, manage).await?;
         }
         Ok(())
+    }
+
+    async fn check_file_scope(&self, path: &str, manage: bool) -> Result<(), AppError> {
+        if path.is_empty() {
+            return Ok(());
+        }
+        let action = if manage { "manage" } else { "read" };
+        crate::resource_scope::check_resource_access(
+            &self.state.db,
+            self.user_id,
+            &self.role,
+            "files",
+            path,
+            action,
+        )
+        .await
     }
 
     pub(crate) async fn run<T: Send + 'static>(
@@ -2643,7 +2659,7 @@ impl FileAccess {
         )
         .await
         {
-            tracing::error!(error = %e, action, "failed to audit request");
+            tracing::warn!(code = e.code(), action, "failed to audit request");
         }
         result
     }
@@ -3116,10 +3132,16 @@ pub async fn extract_files(
     payload: Result<Json<files::ExtractBody>, JsonRejection>,
 ) -> FileResponse<files::Extracted> {
     let body = json_body(payload)?;
+    access.check_file_scope(&body.path, true).await?;
+    let destination = body.dest.as_deref().or_else(|| {
+        std::path::Path::new(&body.path)
+            .parent()
+            .and_then(std::path::Path::to_str)
+    });
+    if let Some(destination) = destination {
+        access.check_file_scope(destination, true).await?;
+    }
     let target = body.path.clone();
-    access
-        .check_files_scope(std::slice::from_ref(&target), true)
-        .await?;
     let started = Instant::now();
     let tasks = access.state.tasks.clone();
     let task = tasks.start(
@@ -3204,8 +3226,7 @@ pub async fn cancel_disk_scan(
 // ---------------------------------------------------------------------------
 
 fn task_error(status: StatusCode, code: &'static str) -> AppError {
-    let key = format!("tasks.{code}");
-    AppError::api(status, code, rust_i18n::t!(key.as_str()).to_string())
+    AppError::localized(status, "tasks", code)
 }
 
 pub async fn list_tasks(access: FileAccess) -> FileResponse<crate::tasks::TaskList> {
@@ -3321,7 +3342,7 @@ pub async fn create_terminal_session(
             )
             .await
             {
-                tracing::error!(error = %e, "failed to audit terminal.create");
+                tracing::warn!(code = e.code(), "failed to audit terminal.create");
             }
             Ok(Json(ApiResponse { data: info }))
         }
@@ -3339,7 +3360,7 @@ pub async fn create_terminal_session(
             )
             .await
             {
-                tracing::error!(error = %e, "failed to audit terminal.create");
+                tracing::warn!(code = e.code(), "failed to audit terminal.create");
             }
             Err(err)
         }
@@ -3686,7 +3707,7 @@ impl FileAccess {
         )
         .await
         {
-            tracing::error!(error = %e, action, "failed to audit module request");
+            tracing::warn!(code = e.code(), action, "failed to audit module request");
         }
         Ok(Json(ApiResponse { data: result? }))
     }
@@ -3771,7 +3792,7 @@ mod tests {
     #[test]
     fn journal_frames_strip_cr_and_truncate_on_utf8_boundaries() {
         let line = |s: String| {
-            let Message::Text(frame) = journal_frame(s) else {
+            let Message::Text(frame) = journal_frame(s, false) else {
                 panic!("expected text frame");
             };
             serde_json::from_str::<Value>(&frame).unwrap()

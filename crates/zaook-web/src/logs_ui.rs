@@ -1,13 +1,13 @@
 //! 合并日志页：系统日志与审计日志通过有语义的标签切换。
-use nsh_base::{tab, tabs, theme};
-use nsh_core::{geometry::Axis, prelude::*, t};
+use nsh_base::theme;
+use nsh_core::{prelude::*, t};
 
 use crate::{
     modules_ui::ModulesState,
     pages::{AuditPageState, audit_logs_page},
     syslog_ui,
     ui::{Tone, button_secondary_state, status_badge},
-    ui_layout::{PAGE_PAD_X, PAGE_PAD_Y, action_group, empty_state},
+    ui_layout::{ModuleTab, PAGE_PAD_X, PAGE_PAD_Y, empty_state, module_tabs},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,51 +42,6 @@ pub fn logs_page(
     can_audit: Memo<bool>,
 ) -> impl IntoElement {
     logs_view(audit, wide, modules.module_enabled("syslog"), can_audit)
-}
-
-fn log_tab(
-    target: LogTab,
-    selected: impl Fn() -> bool + Copy + 'static,
-    panel: ElementRef,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    tab()
-        .h(px(28.0))
-        .px(px(12.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .accessibility_controls(Some(panel))
-        .on_press(move |_: &()| on_press())
-        .child(
-            text(target.label())
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
 }
 
 fn logs_view(
@@ -171,57 +126,43 @@ fn logs_view(
                 .min_w(px(0.0))
                 .px(px(PAGE_PAD_X))
                 .pt(px(PAGE_PAD_Y))
-                .child(
-                    action_group()
-                        .max_w_full()
-                        .child(when(
-                            move || current.get().is_some(),
-                            move || {
-                                tabs()
-                                    .orientation(Axis::Horizontal)
-                                    .flex_row()
-                                    .accessibility_label(t!("syslog.views_label"))
-                                    .child(when(
-                                        move || syslog_enabled.get(),
-                                        move || {
-                                            log_tab(
-                                                LogTab::System,
-                                                move || current.get() == Some(LogTab::System),
-                                                panel,
-                                                move || requested.set(LogTab::System),
-                                            )
-                                        },
-                                    ))
-                                    .child(when(
-                                        move || can_audit.get(),
-                                        move || {
-                                            log_tab(
-                                                LogTab::Audit,
-                                                move || current.get() == Some(LogTab::Audit),
-                                                panel,
-                                                move || requested.set(LogTab::Audit),
-                                            )
-                                        },
-                                    ))
-                            },
-                        ))
-                        .child(status_badge(
-                            move || {
-                                t!(
-                                    "core6_log_views",
-                                    count =
-                                        u8::from(syslog_enabled.get()) + u8::from(can_audit.get())
-                                )
-                            },
-                            move || {
-                                if current.get().is_some() {
-                                    Tone::Info
-                                } else {
-                                    Tone::Muted
-                                }
-                            },
-                        )),
-                ),
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(view().flex_1().min_w(px(0.0)).child(dynamic(move || {
+                    let mut items = Vec::new();
+                    if syslog_enabled.get() {
+                        items.push(ModuleTab::new(LogTab::System, LogTab::System.label()));
+                    }
+                    if can_audit.get() {
+                        items.push(ModuleTab::new(LogTab::Audit, LogTab::Audit.label()));
+                    }
+                    if items.is_empty() {
+                        return None;
+                    }
+                    Some(module_tabs(
+                        t!("syslog.views_label"),
+                        panel,
+                        items,
+                        move || current.get(),
+                        move |next| requested.set(next),
+                    ))
+                })))
+                .child(status_badge(
+                    move || {
+                        t!(
+                            "core6_log_views",
+                            count = u8::from(syslog_enabled.get()) + u8::from(can_audit.get())
+                        )
+                    },
+                    move || {
+                        if current.get().is_some() {
+                            Tone::Info
+                        } else {
+                            Tone::Muted
+                        }
+                    },
+                )),
         )
         .child(body)
 }

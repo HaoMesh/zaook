@@ -7,7 +7,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use nsh_base::{
     ColorPickerEvent, SliderValue, accordion, accordion_header, accordion_item, accordion_panel,
-    accordion_trigger, button, color_field, color_picker, slider, tab, tabs, theme,
+    accordion_trigger, button, color_field, color_picker, slider, theme,
 };
 use nsh_core::{prelude::*, storage::Storage, t};
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use crate::{
         button_secondary_state, card, field_group, inline_alert, modal_frame, status_badge,
         text_field,
     },
-    ui_layout::{self, action_group, form_cell, form_grid},
+    ui_layout::{self, ModuleTab, action_group, form_cell, form_grid, module_tabs},
 };
 
 const THEME_KEY: &str = "zaook.ui.theme_config";
@@ -315,15 +315,15 @@ pub const THEME_PRESETS: &[ThemePreset] = &[
             "#eceff4", "#2e3440", "#f8fafc", "#2e3440", "#ffffff", "#2e3440", "#4c6e94", "#ffffff",
             "#e5e9f0", "#2e3440", "#e5e9f0", "#4c566a", "#dfe7f0", "#37567a", "#b44c56", "#d8dee9",
             "#c4cddb", "#81a1c1", "#f4f6fa", "#3b4252", "#4c6e94", "#ffffff", "#e1e8f2", "#37567a",
-            "#d8dee9", "#81a1c1", "#4d7c4a", "#ffffff", "#9a6b25", "#ffffff", "#b5853b", "#5d687d",
+            "#d8dee9", "#81a1c1", "#4d7c4a", "#ffffff", "#92641e", "#ffffff", "#b5853b", "#5d687d",
             "#4c6e94", "#8a6584", "#4d7c4a", "#b0654a", "#99607b", "#477e87", "#b44c56",
         ],
         dark_tokens: [
             "#2e3440", "#eceff4", "#353c4a", "#eceff4", "#3b4252", "#eceff4", "#88c0d0", "#1f242d",
-            "#3b4252", "#eceff4", "#3b4252", "#9aa5b8", "#374557", "#88c0d0", "#df7f88", "#434c5e",
+            "#3b4252", "#eceff4", "#3b4252", "#9faac0", "#374557", "#88c0d0", "#e88c95", "#434c5e",
             "#4c566a", "#88c0d0", "#292e39", "#d8dee9", "#88c0d0", "#1f242d", "#354354", "#88c0d0",
-            "#3b4252", "#88c0d0", "#a3be8c", "#1f291c", "#ebcb8b", "#2e2410", "#ebcb8b", "#9aa5b8",
-            "#81a1c1", "#b48ead", "#a3be8c", "#d08770", "#c492aa", "#88c0d0", "#df7f88",
+            "#3b4252", "#88c0d0", "#a3be8c", "#1f291c", "#ebcb8b", "#2e2410", "#ebcb8b", "#9faac0",
+            "#81a1c1", "#b48ead", "#a3be8c", "#d08770", "#c492aa", "#88c0d0", "#e88c95",
         ],
     },
     ThemePreset {
@@ -331,20 +331,20 @@ pub const THEME_PRESETS: &[ThemePreset] = &[
         name: "Flexoki",
         tag: "纸墨高对比",
         light_preview: ["#f2f0e5", "#fffcf0", "#205ea6", "#dad8ce"],
-        dark_preview: ["#100f0f", "#1c1b1a", "#4385be", "#343331"],
+        dark_preview: ["#100f0f", "#1c1b1a", "#4c91cc", "#343331"],
         light_tokens: [
             "#f2f0e5", "#100f0f", "#fffcf0", "#100f0f", "#fffcf0", "#100f0f", "#205ea6", "#fffcf0",
             "#e6e4d9", "#100f0f", "#e6e4d9", "#5e5d59", "#e5edf2", "#1c4f8a", "#af3029", "#dad8ce",
             "#cecdc3", "#4385be", "#faf7eb", "#282726", "#205ea6", "#fffcf0", "#e8eef0", "#205ea6",
-            "#dad8ce", "#4385be", "#5c750a", "#fffcf0", "#a07600", "#fffcf0", "#ad8301", "#6f6e69",
+            "#dad8ce", "#4385be", "#5c750a", "#fffcf0", "#8f6700", "#fffcf0", "#ad8301", "#6f6e69",
             "#205ea6", "#5e409d", "#66800b", "#bc5215", "#a02f6f", "#24837b", "#af3029",
         ],
         dark_tokens: [
-            "#100f0f", "#cecdc3", "#1c1b1a", "#cecdc3", "#242321", "#cecdc3", "#4385be", "#100f0f",
-            "#282726", "#cecdc3", "#282726", "#878580", "#1b2936", "#89bce6", "#d14d41", "#343331",
-            "#403e3c", "#4385be", "#161514", "#b7b5ac", "#4385be", "#100f0f", "#1c2a37", "#7bb3e0",
-            "#2d2c2a", "#4385be", "#879a39", "#141908", "#d0a215", "#1f1703", "#d0a215", "#878580",
-            "#4385be", "#8b7ec8", "#879a39", "#da702c", "#ce5d97", "#3aa99f", "#d14d41",
+            "#100f0f", "#cecdc3", "#1c1b1a", "#cecdc3", "#242321", "#cecdc3", "#4c91cc", "#100f0f",
+            "#282726", "#cecdc3", "#282726", "#878580", "#1b2936", "#89bce6", "#df5d51", "#343331",
+            "#403e3c", "#4c91cc", "#161514", "#b7b5ac", "#4c91cc", "#100f0f", "#1c2a37", "#7bb3e0",
+            "#2d2c2a", "#4c91cc", "#879a39", "#141908", "#d0a215", "#1f1703", "#d0a215", "#878580",
+            "#4c91cc", "#8b7ec8", "#879a39", "#da702c", "#ce5d97", "#3aa99f", "#df5d51",
         ],
     },
     ThemePreset {
@@ -357,7 +357,7 @@ pub const THEME_PRESETS: &[ThemePreset] = &[
             "#eff1f5", "#4c4f69", "#fbfcfe", "#4c4f69", "#ffffff", "#4c4f69", "#1e66f5", "#ffffff",
             "#e6e9ef", "#4c4f69", "#e6e9ef", "#5c5f77", "#dfe8fc", "#1752c8", "#d20f39", "#ccd0da",
             "#bcc0cc", "#7287fd", "#e6e9ef", "#4c4f69", "#1e66f5", "#ffffff", "#dce5fb", "#1752c8",
-            "#ccd0da", "#7287fd", "#2d8627", "#ffffff", "#a8680a", "#ffffff", "#c87f14", "#6c6f85",
+            "#ccd0da", "#7287fd", "#297d23", "#ffffff", "#9c5f08", "#ffffff", "#c87f14", "#6c6f85",
             "#1e66f5", "#8839ef", "#40a02b", "#fe640b", "#ea76cb", "#179299", "#d20f39",
         ],
         dark_tokens: [
@@ -376,10 +376,10 @@ pub const THEME_PRESETS: &[ThemePreset] = &[
         dark_preview: ["#272e33", "#2d353b", "#a7c080", "#414b50"],
         light_tokens: [
             "#efebd4", "#3f4a50", "#fdf6e3", "#3f4a50", "#fffbef", "#3f4a50", "#357a5c", "#fdf6e3",
-            "#e6e2cc", "#3f4a50", "#e6e2cc", "#637073", "#e2ece4", "#2a634a", "#c94c4e", "#d8d3ba",
+            "#e6e2cc", "#3f4a50", "#e6e2cc", "#637073", "#e2ece4", "#2a634a", "#be4143", "#d8d3ba",
             "#c5c0a8", "#6aa888", "#f4f0d9", "#4a575e", "#357a5c", "#fdf6e3", "#e3ede4", "#2a634a",
-            "#dcd7be", "#6aa888", "#5c7a12", "#fdf6e3", "#9e6c0d", "#fdf6e3", "#b8841c", "#708089",
-            "#3a84b0", "#b55d87", "#6f8714", "#cc6b2c", "#a85b7c", "#358f74", "#c94c4e",
+            "#dcd7be", "#6aa888", "#5c7a12", "#fdf6e3", "#8f6008", "#fdf6e3", "#b8841c", "#708089",
+            "#3a84b0", "#b55d87", "#6f8714", "#cc6b2c", "#a85b7c", "#358f74", "#be4143",
         ],
         dark_tokens: [
             "#272e33", "#d3c6aa", "#2d353b", "#d3c6aa", "#343f44", "#d3c6aa", "#a7c080", "#1e2428",
@@ -399,13 +399,13 @@ pub const THEME_PRESETS: &[ThemePreset] = &[
             "#f2e5bc", "#3c3836", "#fbf1c7", "#3c3836", "#fdf6d9", "#3c3836", "#076678", "#fbf1c7",
             "#ebdbb2", "#3c3836", "#ebdbb2", "#665c54", "#e2e7dc", "#075766", "#b8251e", "#d5c4a1",
             "#bdae93", "#458588", "#f6eccb", "#504945", "#076678", "#fbf1c7", "#e3e8dc", "#075766",
-            "#d5c4a1", "#458588", "#636b0a", "#fbf1c7", "#9e6705", "#fbf1c7", "#b57614", "#7c6f64",
+            "#d5c4a1", "#458588", "#636b0a", "#fbf1c7", "#905d04", "#fbf1c7", "#b57614", "#7c6f64",
             "#076678", "#8f3f71", "#79740e", "#af3a03", "#9d4b7c", "#427b58", "#b8251e",
         ],
         dark_tokens: [
             "#1d2021", "#ebdbb2", "#282828", "#ebdbb2", "#32302f", "#ebdbb2", "#83a598", "#1d2021",
             "#32302f", "#ebdbb2", "#32302f", "#a89984", "#2e3b38", "#a9c5b9", "#ea6962", "#3c3836",
-            "#504945", "#83a598", "#222323", "#d5c4a1", "#83a598", "#1d2021", "#2d3a37", "#83a598",
+            "#504945", "#83a598", "#222323", "#d5c4a1", "#83a598", "#1d2021", "#2d3a37", "#8fb2a5",
             "#3c3836", "#83a598", "#a9b665", "#1d2014", "#d8a657", "#241b0c", "#d8a657", "#a89984",
             "#7daea3", "#d3869b", "#a9b665", "#e78a4e", "#d3869b", "#89b482", "#ea6962",
         ],
@@ -942,46 +942,6 @@ fn accordion_group(
         )
 }
 
-fn tab_button(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::TabElement {
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-}
-
 fn preset_title(preset: &ThemePreset) -> String {
     match preset.id {
         "primer" => t!("ui_theme.preset_primer"),
@@ -1126,6 +1086,7 @@ pub(super) fn ui_theme_card(
 ) -> View {
     let cfg = signal(load_config());
     let tab = signal(0_usize);
+    let panel_ref = element_ref();
     let expanded = signal(vec![
         SharedString::from("style"),
         SharedString::from("preset"),
@@ -1814,15 +1775,10 @@ pub(super) fn ui_theme_card(
         ))
     });
 
-    let tabs_list = {
-        let mut row = tabs()
-            .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap(px(6.0))
-            .accessibility_label(t!("settings.appearance_title"));
-        for (idx, key) in [
+    let tabs_list = module_tabs(
+        t!("settings.appearance_title"),
+        panel_ref,
+        [
             "ui_theme.tab_style",
             "ui_theme.tab_color",
             "ui_theme.tab_layout",
@@ -1832,16 +1788,10 @@ pub(super) fn ui_theme_card(
         ]
         .iter()
         .enumerate()
-        {
-            let key = *key;
-            row = row.child(tab_button(
-                t!(key),
-                move || tab.get() == idx,
-                move || tab.set(idx),
-            ));
-        }
-        row
-    };
+        .map(|(idx, key)| ModuleTab::new(idx, t!(*key))),
+        move || Some(tab.get()),
+        move |next| tab.set(next),
+    );
 
     card()
         .w_full()
@@ -1857,7 +1807,14 @@ pub(super) fn ui_theme_card(
                 .text_color(move || theme().muted_foreground),
         )
         .child(tabs_list)
-        .child(content)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(content),
+        )
         .child(crate::interaction::shortcut_settings())
         .child(when(
             move || saving.get(),

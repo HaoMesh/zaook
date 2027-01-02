@@ -455,7 +455,7 @@ impl Drop for Stage {
         if let Err(e) = fs::remove_dir_all(&self.0)
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::error!(error=%e,"certificate staging cleanup failed");
+            tracing::error!(kind = ?e.kind(), "certificate staging cleanup failed");
         }
     }
 }

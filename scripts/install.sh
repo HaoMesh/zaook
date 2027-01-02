@@ -378,13 +378,20 @@ fi
 
 if [[ "$PREFIX" != "/usr/local" ]]; then
   log "更新 systemd 单元中的二进制路径为：$BIN_PATH"
-  ESCAPED_BIN="${BIN_PATH//\\/\\\\}"
+  UNIT_BIN="${BIN_PATH//\\/\\\\}"
+  UNIT_BIN="${UNIT_BIN//\"/\\\"}"
+  UNIT_BIN="${UNIT_BIN//$'\n'/\\n}"
+  UNIT_BIN="${UNIT_BIN//%/%%}"
+  ESCAPED_BIN="${UNIT_BIN//\\/\\\\}"
   ESCAPED_BIN="${ESCAPED_BIN//&/\\&}"
   ESCAPED_BIN="${ESCAPED_BIN//|/\\|}"
-  if ! sed -i "s|/usr/local/bin/zaook-server|${ESCAPED_BIN}|g" "$UNIT_FILE"; then
+  if ! sed -i "s|^ExecStart=/usr/local/bin/zaook-server |ExecStart=\"${ESCAPED_BIN}\" |" "$UNIT_FILE"; then
     die "更新 systemd 单元中的二进制路径失败：$UNIT_FILE"
   fi
 fi
+
+# Record the installed paths before activating the service.
+write_install_env
 
 if [[ $SYSTEMD_AVAILABLE -eq 1 ]]; then
   log "准备重新加载 systemd 配置并启用 zaook.service..."
@@ -447,8 +454,6 @@ if [[ $SYSTEMD_AVAILABLE -eq 1 && $NO_START -eq 0 ]]; then
   HEALTH_JSON="$(curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/v1/health" 2>/dev/null || true)"
   HEALTH_VERSION="$(printf '%s\n' "$HEALTH_JSON" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
 fi
-
-write_install_env
 
 DISPLAY_VERSION="${HEALTH_VERSION:-${BIN_VERSION:-未知}}"
 IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"

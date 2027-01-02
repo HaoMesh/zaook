@@ -22,7 +22,6 @@ use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
-    io::AsyncReadExt,
     process::{Child, Command},
     time::timeout,
 };
@@ -31,6 +30,7 @@ use crate::{
     api::{ApiResponse, AppState, FileAccess},
     audit::sanitize_text,
     error::AppError,
+    ops::capture_output,
 };
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -97,8 +97,7 @@ struct Action {
 }
 
 fn error(status: StatusCode, code: &'static str) -> AppError {
-    let key = format!("docker.{code}");
-    AppError::api(status, code, t!(key.as_str()).to_string())
+    AppError::localized(status, "docker", code)
 }
 
 fn bad(code: &'static str) -> AppError {
@@ -242,33 +241,27 @@ impl Output {
     }
 }
 
-// 动作输出只用于短消息；超出保留量仍排空管道，不让 CLI 阻塞。
-async fn capture(
-    mut reader: impl AsyncReadExt + Unpin,
-    bytes: &mut Vec<u8>,
-    limit: u64,
-) -> io::Result<()> {
-    (&mut reader).take(limit).read_to_end(bytes).await?;
-    tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
-    Ok(())
+async fn run(cmd: Command, duration: Duration, failure: Failure) -> Result<Output, AppError> {
+    let limit = if duration >= ACTION { 64 * 1024 } else { u64::MAX };
+    run_with_limit(cmd, duration, failure, limit).await
 }
 
-async fn run(cmd: Command, duration: Duration, failure: Failure) -> Result<Output, AppError> {
+async fn run_with_limit(
+    cmd: Command,
+    duration: Duration,
+    failure: Failure,
+    limit: u64,
+) -> Result<Output, AppError> {
     let mut child = spawn(cmd)?;
     let out = child.stdout.take().expect("piped stdout");
     let err = child.stderr.take().expect("piped stderr");
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let limit = if duration >= ACTION {
-        64 * 1024
-    } else {
-        u64::MAX
-    };
     let result = timeout(duration, async {
         tokio::try_join!(
             child.wait(),
-            capture(out, &mut stdout, limit),
-            capture(err, &mut stderr, limit)
+            capture_output(out, &mut stdout, limit),
+            capture_output(err, &mut stderr, limit)
         )
     })
     .await;

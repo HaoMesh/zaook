@@ -1017,7 +1017,7 @@ pub async fn reconcile_interrupted_merges(db: &crate::db::Db) {
         })
         .await;
     if let Err(err) = result {
-        tracing::warn!(%err, "interrupted merge reconciliation failed");
+        tracing::warn!(code = err.code(), "interrupted merge reconciliation failed");
     }
 }
 

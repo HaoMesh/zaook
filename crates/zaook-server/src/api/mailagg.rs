@@ -137,7 +137,7 @@ async fn audited<T: Send + 'static>(
     )
     .await
     {
-        tracing::error!(error = %e, action, "failed to audit mailagg request");
+        tracing::warn!(code = e.code(), action, "failed to audit mailagg request");
     }
     result
 }

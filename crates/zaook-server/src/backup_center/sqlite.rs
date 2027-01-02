@@ -146,10 +146,13 @@ pub(super) fn restore(
     }
     for (i, item) in replacements.iter().enumerate() {
         if let Err(e) = item.install() {
+            let mut rollback_error = None;
             for installed in replacements[..i].iter().rev() {
-                installed.rollback()?;
+                if let Err(error) = installed.rollback() {
+                    rollback_error.get_or_insert(error);
+                }
             }
-            return Err(e.into());
+            return Err(rollback_error.unwrap_or(e).into());
         }
     }
     Ok(())

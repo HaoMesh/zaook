@@ -53,7 +53,7 @@ const DIRECT_STATE_PHRASES: [&str; 4] = [
     "默认允许所有入站",
 ];
 
-const FINDING_COLUMNS: &str = "id, user_id, code, title, severity, evidence, poe, status, first_seen_at, last_checked_at, retest_count, notes";
+const FINDING_COLUMNS: &str = "id, code, title, severity, evidence, poe, status, first_seen_at, last_checked_at, retest_count, notes";
 const RETEST_COLUMNS: &str = "id, finding_id, user_id, outcome, evidence, scan_id, created_at";
 const MAX_RETESTS_PER_FINDING: usize = 50;
 const MAX_NOTES_CHARS: usize = 2000;
@@ -88,8 +88,6 @@ pub(super) struct SecurityFinding {
 #[derive(Debug, Clone)]
 struct FindingRow {
     id: i64,
-    #[allow(dead_code)]
-    user_id: i64,
     code: String,
     title: String,
     severity: String,
@@ -139,17 +137,16 @@ pub(super) struct UpdateFindingInput {
 fn finding_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FindingRow> {
     Ok(FindingRow {
         id: row.get(0)?,
-        user_id: row.get(1)?,
-        code: row.get(2)?,
-        title: row.get(3)?,
-        severity: row.get(4)?,
-        evidence: row.get(5)?,
-        poe: row.get(6)?,
-        status: row.get(7)?,
-        first_seen_at: row.get(8)?,
-        last_checked_at: row.get(9)?,
-        retest_count: row.get(10)?,
-        notes: row.get(11)?,
+        code: row.get(1)?,
+        title: row.get(2)?,
+        severity: row.get(3)?,
+        evidence: row.get(4)?,
+        poe: row.get(5)?,
+        status: row.get(6)?,
+        first_seen_at: row.get(7)?,
+        last_checked_at: row.get(8)?,
+        retest_count: row.get(9)?,
+        notes: row.get(10)?,
     })
 }
 

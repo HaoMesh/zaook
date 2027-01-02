@@ -20,7 +20,9 @@ use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary_state, card,
     field_group, inline_alert, modal_frame, password_field, status_badge, text_field, tone_fg,
 };
-use crate::ui_layout::{self, action_group, empty_state, loading_state, page_shell};
+use crate::ui_layout::{
+    self, ModuleTab, action_group, empty_state, loading_state, module_tabs, page_shell,
+};
 use serde_json::json;
 
 pub(crate) mod charts;
@@ -4164,7 +4166,6 @@ fn alerts_modal(state: MonitorState) -> impl IntoElement {
     let save_state = state.clone();
     let cancel_state = state.clone();
     let notify_state = state.clone();
-    let notice = state.alert_notice;
 
     let mut recent_rows: Vec<View> = Vec::with_capacity(20);
     for i in 0..20 {
@@ -4268,9 +4269,6 @@ fn alerts_modal(state: MonitorState) -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().card_foreground),
         )
-        .child(dynamic(move || {
-            notice.get().map(|msg| inline_alert(msg, || Tone::Success))
-        }))
         .child(when(
             move || alerts.get().map(|a| a.recent.is_empty()).unwrap_or(true),
             move || {
@@ -5206,34 +5204,31 @@ fn page_tab(
         )
 }
 
-fn tab_bar(state: MonitorState, history_enabled: Memo<bool>) -> impl IntoElement {
+fn tab_bar(
+    state: MonitorState,
+    history_enabled: Memo<bool>,
+    panel_ref: ElementRef,
+) -> impl IntoElement {
     let current = state.tab;
-    let mut list = tabs()
-        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-        .accessibility_label(t!("monitor.tabs_label"))
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0));
-    let live = state.clone();
-    list = list.child(page_tab(
-        t!("monitor.tab_live"),
-        move || current.get().as_ref() == "live",
-        move || live.set_tab("live"),
-    ));
+    let mut items = vec![ModuleTab::new("live", t!("monitor.tab_live"))];
     if history_enabled.get() {
         for (key, label_key) in MONITOR_TABS.into_iter().skip(1) {
-            let click = state.clone();
-            list = list.child(page_tab(
-                t!(label_key),
-                move || current.get().as_ref() == key,
-                move || click.set_tab(key),
-            ));
+            items.push(ModuleTab::new(key, t!(label_key)));
         }
     }
-    list
+    module_tabs(
+        t!("monitor.tabs_label"),
+        panel_ref,
+        items,
+        move || {
+            let active = current.get();
+            MONITOR_TABS
+                .iter()
+                .map(|(k, _)| *k)
+                .find(|k| *k == active.as_ref())
+        },
+        move |key| state.set_tab(key),
+    )
 }
 
 fn rule_row(state: MonitorState, rule: AlertRuleItem) -> View {
@@ -5377,7 +5372,6 @@ fn rules_tab(state: MonitorState, _wide: Memo<bool>) -> View {
     let rules = state.rules;
     let loading = state.rules_loading;
     let error = state.rules_error;
-    let notice = state.rules_notice;
     view()
         .w_full()
         .min_w(px(0.0))
@@ -5441,15 +5435,6 @@ fn rules_tab(state: MonitorState, _wide: Memo<bool>) -> View {
                 inline_alert(
                     move || error.get().map(|e| e.to_string()).unwrap_or_default(),
                     || Tone::Danger,
-                )
-            },
-        ))
-        .child(when(
-            move || notice.get().is_some(),
-            move || {
-                inline_alert(
-                    move || notice.get().map(|e| e.to_string()).unwrap_or_default(),
-                    || Tone::Success,
                 )
             },
         ))
@@ -5613,7 +5598,6 @@ fn channels_tab(state: MonitorState, _wide: Memo<bool>) -> View {
     let channels = state.channels;
     let loading = state.channels_loading;
     let error = state.channels_error;
-    let notice = state.channels_notice;
     let result = state.channel_test_result;
     let result_ok = state.channel_test_ok;
     view()
@@ -5679,15 +5663,6 @@ fn channels_tab(state: MonitorState, _wide: Memo<bool>) -> View {
                 inline_alert(
                     move || error.get().map(|e| e.to_string()).unwrap_or_default(),
                     || Tone::Danger,
-                )
-            },
-        ))
-        .child(when(
-            move || notice.get().is_some(),
-            move || {
-                inline_alert(
-                    move || notice.get().map(|e| e.to_string()).unwrap_or_default(),
-                    || Tone::Success,
                 )
             },
         ))
@@ -6660,24 +6635,26 @@ fn daily_report_view(state: MonitorState, wide: Memo<bool>) -> View {
         ))
 }
 
-/// 告警通知中心：原生 `tabs()` 组织「告警列表 / 告警设置 / 告警日志」三视图。
+/// 告警通知中心：统一 `module_tabs` 组织「告警列表 / 告警设置 / 告警日志」三视图。
 fn alert_center_view(state: MonitorState, wide: Memo<bool>) -> View {
     let current = state.alert_center_tab;
-    let mut bar = tabs()
-        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-        .accessibility_label(t!("monitor.alert_center_label"))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0));
-    for (key, label_key) in ALERT_CENTER_TABS {
-        let click = state.clone();
-        bar = bar.child(page_tab(
-            t!(label_key),
-            move || current.get().as_ref() == key,
-            move || click.set_alert_center_tab(key),
-        ));
-    }
+    let panel_ref = element_ref();
+    let click = state.clone();
+    let bar = module_tabs(
+        t!("monitor.alert_center_label"),
+        panel_ref,
+        ALERT_CENTER_TABS
+            .into_iter()
+            .map(|(key, label_key)| ModuleTab::new(key, t!(label_key))),
+        move || {
+            let active = current.get();
+            ALERT_CENTER_TABS
+                .iter()
+                .map(|(k, _)| *k)
+                .find(|k| *k == active.as_ref())
+        },
+        move |key| click.set_alert_center_tab(key),
+    );
     let list_state = state.clone();
     let settings_state = state.clone();
     let logs_state = state.clone();
@@ -6687,11 +6664,18 @@ fn alert_center_view(state: MonitorState, wide: Memo<bool>) -> View {
         .flex_col()
         .gap(px(12.0))
         .child(bar)
-        .child(dynamic(move || match current.get().as_ref() {
-            "settings" => alert_settings_view(settings_state.clone(), wide).into_element(),
-            "logs" => alert_logs_view(logs_state.clone()).into_element(),
-            _ => alert_list_view(list_state.clone()).into_element(),
-        }))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(dynamic(move || match current.get().as_ref() {
+                    "settings" => alert_settings_view(settings_state.clone(), wide).into_element(),
+                    "logs" => alert_logs_view(logs_state.clone()).into_element(),
+                    _ => alert_list_view(list_state.clone()).into_element(),
+                })),
+        )
 }
 
 fn alert_list_view(state: MonitorState) -> View {
@@ -6703,7 +6687,6 @@ fn alert_list_view(state: MonitorState) -> View {
     let rules = state.rules;
     let events = state.events;
     let error = state.events_error;
-    let notice = state.events_notice;
     let loading = state.events_loading;
     view()
         .w_full()
@@ -6731,15 +6714,6 @@ fn alert_list_view(state: MonitorState) -> View {
                 inline_alert(
                     move || error.get().map(|e| e.to_string()).unwrap_or_default(),
                     || Tone::Danger,
-                )
-            },
-        ))
-        .child(when(
-            move || notice.get().is_some(),
-            move || {
-                inline_alert(
-                    move || notice.get().map(|e| e.to_string()).unwrap_or_default(),
-                    || Tone::Success,
                 )
             },
         ))
@@ -7063,117 +7037,151 @@ pub fn monitor_page_with_history(
                 )
             },
         ))
-        .child(dynamic(move || tab_bar(tab_state.clone(), history_enabled)))
-        .child(when(
-            move || tab.get().as_ref() == "live",
-            move || {
-                let open_state = live_state.clone();
-                let history_panel = live_state.clone();
-                let snapshots_state = live_state.clone();
-                view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(when(
-                        move || wide.get(),
-                        move || {
-                            view()
-                                .flex_col()
-                                .gap(px(12.0))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .flex_row()
-                                        .gap(px(12.0))
-                                        .items_start()
-                                        .child(cpu_card(latest))
-                                        .child(memory_card(latest)),
-                                )
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .flex_row()
-                                        .gap(px(12.0))
-                                        .items_start()
-                                        .child(trend_card(
-                                            latest,
-                                            cpu_hist,
-                                            "monitor.cpu_trend",
-                                            true,
-                                        ))
-                                        .child(trend_card(
-                                            latest,
-                                            mem_hist,
-                                            "monitor.mem_trend",
-                                            false,
-                                        )),
-                                )
-                        },
-                    ))
-                    .child(when(
-                        move || !wide.get(),
-                        move || {
-                            view()
-                                .flex_col()
-                                .gap(px(12.0))
-                                .child(cpu_card(latest))
-                                .child(memory_card(latest))
-                                .child(trend_card(latest, cpu_hist, "monitor.cpu_trend", true))
-                                .child(trend_card(latest, mem_hist, "monitor.mem_trend", false))
-                        },
-                    ))
-                    .child(when(
-                        move || history_enabled.get(),
-                        move || {
-                            let open_state = open_state.clone();
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .justify_end()
-                                .child(button_secondary_state(
-                                    t!("monitor.tab_alerts"),
-                                    || false,
-                                    {
-                                        let os = open_state.clone();
-                                        move || os.set_tab("alerts")
-                                    },
-                                ))
-                                .child(button_secondary_state(
-                                    t!("monitor.alerts_button"),
-                                    || false,
-                                    move || open_state.open_alert_modal(),
-                                ))
-                        },
-                    ))
-                    .child(when(
-                        move || history_enabled.get(),
-                        move || history_section(history_panel.clone()),
-                    ))
-                    .child(when(
-                        move || !history_enabled.get(),
-                        move || inline_alert(t!("monitor.monitor_disabled_hint"), || Tone::Warning),
-                    ))
-                    .child(when(
-                        move || history_enabled.get(),
-                        move || snapshots_card(snapshots_state.clone()),
-                    ))
-                    .child(gpu_card(wide))
-                    .child(disks_card(latest))
-                    .child(filesystems_card(latest))
-                    .child(networks_card(latest))
-            },
-        ))
-        .child(when(
-            move || tab.get().as_ref() == "daily",
-            move || daily_report_view(daily_state.clone(), wide),
-        ))
-        .child(when(
-            move || tab.get().as_ref() == "alerts",
-            move || alert_center_view(alert_center_state.clone(), wide),
-        ));
+        .child({
+            let panel_ref = element_ref();
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(12.0))
+                .child(dynamic(move || {
+                    tab_bar(tab_state.clone(), history_enabled, panel_ref)
+                }))
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(12.0))
+                        .role(AccessibilityRole::TabPanel)
+                        .element_ref(&panel_ref)
+                        .child(when(
+                            move || tab.get().as_ref() == "live",
+                            move || {
+                                let open_state = live_state.clone();
+                                let history_panel = live_state.clone();
+                                let snapshots_state = live_state.clone();
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex_col()
+                                    .gap(px(12.0))
+                                    .child(when(
+                                        move || wide.get(),
+                                        move || {
+                                            view()
+                                                .flex_col()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    view()
+                                                        .w_full()
+                                                        .min_w(px(0.0))
+                                                        .flex_row()
+                                                        .gap(px(12.0))
+                                                        .items_start()
+                                                        .child(cpu_card(latest))
+                                                        .child(memory_card(latest)),
+                                                )
+                                                .child(
+                                                    view()
+                                                        .w_full()
+                                                        .min_w(px(0.0))
+                                                        .flex_row()
+                                                        .gap(px(12.0))
+                                                        .items_start()
+                                                        .child(trend_card(
+                                                            latest,
+                                                            cpu_hist,
+                                                            "monitor.cpu_trend",
+                                                            true,
+                                                        ))
+                                                        .child(trend_card(
+                                                            latest,
+                                                            mem_hist,
+                                                            "monitor.mem_trend",
+                                                            false,
+                                                        )),
+                                                )
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || !wide.get(),
+                                        move || {
+                                            view()
+                                                .flex_col()
+                                                .gap(px(12.0))
+                                                .child(cpu_card(latest))
+                                                .child(memory_card(latest))
+                                                .child(trend_card(
+                                                    latest,
+                                                    cpu_hist,
+                                                    "monitor.cpu_trend",
+                                                    true,
+                                                ))
+                                                .child(trend_card(
+                                                    latest,
+                                                    mem_hist,
+                                                    "monitor.mem_trend",
+                                                    false,
+                                                ))
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || history_enabled.get(),
+                                        move || {
+                                            let open_state = open_state.clone();
+                                            view()
+                                                .w_full()
+                                                .flex_row()
+                                                .justify_end()
+                                                .child(button_secondary_state(
+                                                    t!("monitor.tab_alerts"),
+                                                    || false,
+                                                    {
+                                                        let os = open_state.clone();
+                                                        move || os.set_tab("alerts")
+                                                    },
+                                                ))
+                                                .child(button_secondary_state(
+                                                    t!("monitor.alerts_button"),
+                                                    || false,
+                                                    move || open_state.open_alert_modal(),
+                                                ))
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || history_enabled.get(),
+                                        move || history_section(history_panel.clone()),
+                                    ))
+                                    .child(when(
+                                        move || !history_enabled.get(),
+                                        move || {
+                                            inline_alert(
+                                                t!("monitor.monitor_disabled_hint"),
+                                                || Tone::Warning,
+                                            )
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || history_enabled.get(),
+                                        move || snapshots_card(snapshots_state.clone()),
+                                    ))
+                                    .child(gpu_card(wide))
+                                    .child(disks_card(latest))
+                                    .child(filesystems_card(latest))
+                                    .child(networks_card(latest))
+                            },
+                        ))
+                        .child(when(
+                            move || tab.get().as_ref() == "daily",
+                            move || daily_report_view(daily_state.clone(), wide),
+                        ))
+                        .child(when(
+                            move || tab.get().as_ref() == "alerts",
+                            move || alert_center_view(alert_center_state.clone(), wide),
+                        )),
+                )
+        });
 
     view()
         .w_full()

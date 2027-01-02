@@ -841,127 +841,76 @@ pub(super) enum Tab {
 }
 
 /// 编辑器的单个页签：选中态由 `tab` 持有，切换只影响下方面板内容。
-fn editor_tab(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> TabElement {
-    tab()
-        .selected(selected)
-        .accessibility_label(label.clone())
-        .on_press(move |_: &()| on_press())
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-}
-
 pub(super) fn editor_tabs(state: WebsiteState, ed: WebsiteEditor, initial: Tab) -> View {
     use Tab::*;
     let tab = signal(initial);
     let draft = ed.draft;
-    let fixed = [
-        (Ssl, t!("website.tab_ssl")),
-        (Rewrite, t!("website.rewrite")),
-        (Proxy, t!("website.tab_proxy")),
-        (DirAuth, t!("website.tab_dir_auth")),
-        (Logs, t!("website.logs")),
-        (Security, t!("website.tab_security")),
-        (Backup, t!("website.tab_backup")),
-    ];
+    let panel_ref = element_ref();
     stack()
+        .child(dynamic(move || {
+            let mut entries = vec![ModuleTab::new(Basic, t!("website.basic"))];
+            if is_runtime_kind(&ed.kind.get()) {
+                entries.push(ModuleTab::new(App, t!("website.app_tab")));
+            }
+            entries.extend([
+                ModuleTab::new(Ssl, t!("website.tab_ssl")),
+                ModuleTab::new(Rewrite, t!("website.rewrite")),
+                ModuleTab::new(Proxy, t!("website.tab_proxy")),
+                ModuleTab::new(DirAuth, t!("website.tab_dir_auth")),
+                ModuleTab::new(Logs, t!("website.logs")),
+                ModuleTab::new(Security, t!("website.tab_security")),
+                ModuleTab::new(Backup, t!("website.tab_backup")),
+            ]);
+            module_tabs(
+                t!("website.editor_hint"),
+                panel_ref,
+                entries,
+                move || Some(tab.get()),
+                move |next| tab.set(next),
+            )
+        }))
         .child(
-            tabs()
-                .orientation(Some(Axis::Horizontal))
-                .accessibility_label(t!("website.editor_hint"))
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap(px(6.0))
-                .child(editor_tab(
-                    t!("website.basic"),
-                    move || tab.get() == Basic,
-                    move || tab.set(Basic),
-                ))
-                .child(when(
-                    move || is_runtime_kind(&ed.kind.get()),
-                    move || {
-                        editor_tab(
-                            t!("website.app_tab"),
-                            move || tab.get() == App,
-                            move || tab.set(App),
-                        )
-                    },
-                ))
-                .children(fixed.into_iter().map(move |(key, label)| {
-                    editor_tab(label, move || tab.get() == key, move || tab.set(key))
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(dynamic(move || match tab.get() {
+                    Basic => basic_tab(state, ed).into_element(),
+                    Ssl => ssl_tab(state, ed).into_element(),
+                    Rewrite => sections(vec![
+                        group(
+                            "rewrite",
+                            t!("website.sub_rewrite"),
+                            view(),
+                            draft.rewrite_tab(),
+                        ),
+                        group(
+                            "hotlink",
+                            t!("website.hotlink"),
+                            view(),
+                            draft.hotlink_tab(),
+                        ),
+                    ])
+                    .into_element(),
+                    Proxy => sections(vec![
+                        group("proxy", t!("website.sub_proxy"), view(), draft.proxy_tab()),
+                        group(
+                            "redirect",
+                            t!("website.redirect"),
+                            view(),
+                            draft.redirect_tab(),
+                        ),
+                    ])
+                    .into_element(),
+                    DirAuth => dir_auth_tab(state, ed).into_element(),
+                    App if is_runtime_kind(&ed.kind.get()) => app_tab(state, ed).into_element(),
+                    App => basic_tab(state, ed).into_element(),
+                    Logs => logs_tab(ed).into_element(),
+                    Security => config_tab(ed).into_element(),
+                    Backup => backup_tab(ed).into_element(),
                 })),
         )
-        .child(dynamic(move || match tab.get() {
-            Basic => basic_tab(state, ed).into_element(),
-            Ssl => ssl_tab(state, ed).into_element(),
-            Rewrite => sections(vec![
-                group(
-                    "rewrite",
-                    t!("website.sub_rewrite"),
-                    view(),
-                    draft.rewrite_tab(),
-                ),
-                group(
-                    "hotlink",
-                    t!("website.hotlink"),
-                    view(),
-                    draft.hotlink_tab(),
-                ),
-            ])
-            .into_element(),
-            Proxy => sections(vec![
-                group("proxy", t!("website.sub_proxy"), view(), draft.proxy_tab()),
-                group(
-                    "redirect",
-                    t!("website.redirect"),
-                    view(),
-                    draft.redirect_tab(),
-                ),
-            ])
-            .into_element(),
-            DirAuth => dir_auth_tab(state, ed).into_element(),
-            App if is_runtime_kind(&ed.kind.get()) => app_tab(state, ed).into_element(),
-            App => basic_tab(state, ed).into_element(),
-            Logs => logs_tab(ed).into_element(),
-            Security => config_tab(ed).into_element(),
-            Backup => backup_tab(ed).into_element(),
-        }))
 }
 
 fn ssl_tab(state: WebsiteState, ed: WebsiteEditor) -> View {

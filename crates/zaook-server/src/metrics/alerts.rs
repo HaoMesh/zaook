@@ -69,7 +69,7 @@ impl AlertsConfig {
                 }
                 tracing::warn!("invalid alerts.config, using defaults");
             }
-            Err(e) => tracing::warn!(error = %e, "failed to read alerts.config, using defaults"),
+            Err(e) => tracing::warn!(code = e.code(), "failed to read alerts.config, using defaults"),
         }
         Self::default()
     }
@@ -267,7 +267,7 @@ impl MetricsHub {
         }
         match db.list_alert_rules().await {
             Ok(rules) => self.set_alert_rules(rules),
-            Err(error) => tracing::warn!(error = %error, "failed to load alert rules"),
+            Err(error) => tracing::warn!(code = error.code(), "failed to load alert rules"),
         }
     }
 
@@ -347,7 +347,7 @@ impl Cooldowns {
                 Ok(_) => {
                     self.0.insert(kind, ts);
                 }
-                Err(e) => tracing::warn!(error = %e, kind, "failed to audit system alert"),
+                Err(e) => tracing::warn!(code = e.code(), kind, "failed to audit system alert"),
             }
         }
     }

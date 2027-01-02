@@ -246,7 +246,7 @@ async fn write_tool_audit(
     )
     .await
     {
-        tracing::warn!(tool_id = %target, code = err.code(), "MCP 工具审计记录写入失败");
+        tracing::warn!(code = err.code(), "MCP 工具审计记录写入失败");
     }
 }
 
@@ -380,7 +380,7 @@ async fn handle_tools_call(
                     jsonrpc_err(id, ERR_INVALID_PARAMS, "当前凭据无权调用该工具")
                 }
                 _ => {
-                    tracing::error!(tool_id = %spec.id, error = %err, "MCP 只读工具执行失败");
+                    tracing::error!(tool_id = %spec.id, code = err.code(), "MCP 只读工具执行失败");
                     jsonrpc_err(id, ERR_INTERNAL, "内部错误")
                 }
             }

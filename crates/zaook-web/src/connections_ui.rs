@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use nsh_base::{
-    SelectItem, alert_dialog, collapsible, number_input, switch, tab, table, table_body,
-    table_cell, table_head, table_header, tabs, theme,
+    SelectItem, alert_dialog, collapsible, number_input, switch, table, table_body, table_cell,
+    table_head, table_header, theme,
 };
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
@@ -18,8 +18,9 @@ use crate::{
         password_field, status_badge, text_field,
     },
     ui_layout::{
-        PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
-        loading_state, page_shell, table_panel, td, td_muted, text_tooltip, th, toolbar,
+        ModuleTab, PAGE_GAP, SECTION_GAP, action_group, empty_state, error_state, form_cell,
+        form_grid, loading_state, module_tabs, page_shell, table_panel, td, td_muted, text_tooltip,
+        th, toolbar,
     },
     website_ui::feedback::{data_row, head_row},
 };
@@ -65,51 +66,6 @@ fn unit_choices() -> Vec<SelectItem> {
             SelectItem::new(value, key.map_or_else(|| value.to_owned(), |key| t!(key)))
         })
         .collect()
-}
-
-/// 服务类型过滤页签：选中态用主题主色，与页面其余原生 `tabs()` 一致。
-fn filter_tab(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::TabElement {
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
 }
 
 /// 额度数字输入：范围与整数校验留在 `Form::payload`，输入框只负责数字与步进。
@@ -504,41 +460,28 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
     };
     crate::command_ui::bridge_plain(state.notice, Tone::Success);
     state.refresh();
-    let filters = dynamic(move || {
-        let count = |kind: &'static str| {
-            state.data.with(|data| {
-                data.as_ref().map_or(0, |data| {
-                    if kind.is_empty() {
-                        data.items.len()
-                    } else {
-                        data.items.iter().filter(|item| item.kind == kind).count()
-                    }
+    let panel_ref = element_ref();
+    let filters = module_tabs(
+        t!("nav.connections"),
+        panel_ref,
+        std::iter::once(("", "platform6_connections_all"))
+            .chain(KINDS)
+            .map(|(kind, key)| {
+                ModuleTab::new(kind, t!(key)).badge(move || {
+                    state.data.with(|data| {
+                        data.as_ref().map_or(0, |data| {
+                            if kind.is_empty() {
+                                data.items.len()
+                            } else {
+                                data.items.iter().filter(|item| item.kind == kind).count()
+                            }
+                        })
+                    })
                 })
-            })
-        };
-        let loaded = state.data.with(Option::is_some);
-        let mut list = tabs()
-            .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-            .accessibility_label(t!("nav.connections"))
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0));
-        for (kind, key) in std::iter::once(("", "platform6_connections_all")).chain(KINDS) {
-            let title = t!(key);
-            let label = if loaded {
-                format!("{title} {}", count(kind))
-            } else {
-                title
-            };
-            list = list.child(filter_tab(
-                label,
-                move || state.filter.get() == kind,
-                move || state.filter.set(kind),
-            ));
-        }
-        list
-    });
+            }),
+        move || Some(state.filter.get()),
+        move |kind| state.filter.set(kind),
+    );
     let actions = action_group()
         .child(
             icon_button(
@@ -566,27 +509,22 @@ pub(crate) fn page(wide: Memo<bool>) -> impl IntoElement {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(PAGE_GAP))
-        .child(toolbar(
+        .child(toolbar(summary_badges(state), actions))
+        .child(filters)
+        .child(
             view()
                 .w_full()
                 .min_w(px(0.0))
                 .flex_col()
-                .gap(px(8.0))
-                .child(summary_badges(state))
-                .child(filters),
-            actions,
-        ))
-        .child(muted_text(t!("platform6_connections_page_3")))
-        .child(when(
-            move || state.dialog.get().is_none() && !state.error.with(String::is_empty),
-            move || error_state(move || state.error.get()),
-        ))
-        .child(dynamic(move || {
-            state
-                .notice
-                .get()
-                .map(|notice| inline_alert(notice, || Tone::Success))
-        }))
+                .gap(px(PAGE_GAP))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(muted_text(t!("platform6_connections_page_3")))
+                .child(when(
+                    move || state.dialog.get().is_none() && !state.error.with(String::is_empty),
+                    move || error_state(move || state.error.get()),
+                )),
+        )
         .child(when(
             move || {
                 state.busy.get()

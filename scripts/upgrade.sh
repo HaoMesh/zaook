@@ -143,7 +143,8 @@ restart_old_service_if_needed() {
 }
 
 rollback_and_exit() {
-  local reason="$1"
+  local reason="$1" status="${2:-1}"
+  trap '' INT TERM HUP
 
   warn "升级失败：${reason}"
   warn "开始自动回滚到升级前版本..."
@@ -165,8 +166,8 @@ rollback_and_exit() {
     if ! install -m 0644 "$UNIT_BACKUP" "$UNIT_FILE"; then
       warn "恢复旧 systemd 单元失败，请手动处理"
     fi
-  else
-    warn "未找到旧 systemd 单元备份，保留当前单元文件"
+  elif ! rm -f -- "$UNIT_FILE"; then
+    warn "删除升级期间安装的 systemd 单元失败，请手动处理"
   fi
 
   log "准备重新加载 systemd 配置..."
@@ -174,24 +175,36 @@ rollback_and_exit() {
     warn "systemctl daemon-reload 失败"
   fi
 
-  log "准备启动旧版本服务 zaook.service..."
-  if ! systemctl start zaook.service; then
-    warn "启动旧版本服务失败，请手动检查"
-  fi
+  restart_old_service_if_needed
 
   echo "[zaook-upgrade] 升级前数据备份目录：${BACKUP_DIR:-未创建}"
   echo "[zaook-upgrade] 请使用以下命令查看最近日志进行排查："
   echo "  journalctl -u zaook -n 50 --no-pager"
-  exit 1
+  exit "$status"
 }
 
 TMP_DIR=""
+NEEDS_RESTART=0
+NEEDS_ROLLBACK=0
 cleanup() {
   if [[ -n "${TMP_DIR:-}" && -d "${TMP_DIR:-}" ]]; then
     rm -rf -- "$TMP_DIR" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
+handle_interrupt() {
+  local status="$1"
+  trap '' INT TERM HUP
+  if (( NEEDS_ROLLBACK )); then
+    rollback_and_exit "升级被中断" "$status"
+  elif (( NEEDS_RESTART )); then
+    restart_old_service_if_needed
+  fi
+  exit "$status"
+}
+trap 'handle_interrupt 130' INT
+trap 'handle_interrupt 143' TERM
+trap 'handle_interrupt 129' HUP
 
 VERSION=""
 PACKAGE=""
@@ -382,7 +395,9 @@ WAS_ACTIVE=0
 if systemctl is-active --quiet zaook.service; then
   WAS_ACTIVE=1
   log "检测到 zaook.service 正在运行，准备停止服务..."
+  NEEDS_RESTART=1
   if ! systemctl stop zaook.service; then
+    restart_old_service_if_needed
     die "停止 zaook.service 失败，已中止升级"
   fi
   log "旧服务已停止"
@@ -392,6 +407,7 @@ fi
 
 log "准备创建升级前备份目录父目录：${BACKUP_BASE}"
 if ! install -d -m 0700 "$BACKUP_BASE"; then
+  restart_old_service_if_needed
   die "创建备份目录失败：$BACKUP_BASE"
 fi
 
@@ -452,6 +468,7 @@ if ! install -m 0755 "$BIN_PATH" "${BIN_PATH}.old"; then
   exit 1
 fi
 
+NEEDS_ROLLBACK=1
 log "准备安装新二进制：${PKG_DIR}/zaook-server -> ${BIN_PATH}"
 if ! install -m 0755 "${PKG_DIR}/zaook-server" "$BIN_PATH"; then
   rollback_and_exit "安装新二进制失败"
@@ -468,6 +485,19 @@ log "新二进制版本：${NEW_BIN_VERSION:-未知}"
 log "准备安装新 systemd 单元：${PKG_DIR}/zaook.service -> ${UNIT_FILE}"
 if ! install -m 0644 "${PKG_DIR}/zaook.service" "$UNIT_FILE"; then
   rollback_and_exit "安装新 systemd 单元失败"
+fi
+
+if [[ "$BIN_PATH" != "/usr/local/bin/zaook-server" ]]; then
+  UNIT_BIN="${BIN_PATH//\\/\\\\}"
+  UNIT_BIN="${UNIT_BIN//\"/\\\"}"
+  UNIT_BIN="${UNIT_BIN//$'\n'/\\n}"
+  UNIT_BIN="${UNIT_BIN//%/%%}"
+  ESCAPED_BIN="${UNIT_BIN//\\/\\\\}"
+  ESCAPED_BIN="${ESCAPED_BIN//&/\\&}"
+  ESCAPED_BIN="${ESCAPED_BIN//|/\\|}"
+  if ! sed -i "s|^ExecStart=/usr/local/bin/zaook-server |ExecStart=\"${ESCAPED_BIN}\" |" "$UNIT_FILE"; then
+    rollback_and_exit "更新 systemd 单元中的二进制路径失败"
+  fi
 fi
 
 log "准备重新加载 systemd 配置..."
@@ -507,6 +537,7 @@ if [[ $HEALTH_OK -ne 1 ]]; then
   warn "最后一次健康检查响应：${HEALTH_JSON:-无响应}"
   rollback_and_exit "升级后 20 秒内健康检查未通过（要求 data.status=ok、data.database=ok、data.version=${EXPECTED_HEALTH_VERSION}）"
 fi
+NEEDS_ROLLBACK=0 NEEDS_RESTART=0
 log "健康检查通过"
 
 echo "[zaook-upgrade] 升级完成"

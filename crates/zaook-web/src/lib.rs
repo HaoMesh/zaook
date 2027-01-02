@@ -1613,6 +1613,28 @@ fn topbar_account_menu(
                     )
             },
         ))
+        .child(
+            menu_item()
+                .app_class(menu_item_class)
+                .on_select(move || navigate("settings"))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            icons::icon(icons::Icon::Settings)
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(
+                            text(SharedString::from(nsh_core::t!("nav.settings")))
+                                .text_size(px(12.0))
+                                .text_color(move || theme().foreground),
+                        ),
+                ),
+        )
         .child(menu_separator().app_class("my-1 h-px bg-border"))
         .child(
             menu_item()
@@ -2037,8 +2059,8 @@ fn authed_shell(
                                         move || !desktop.get(),
                                         move || {
                                             button()
-                                                .w(px(30.0))
-                                                .h(px(30.0))
+                                                .w(px(34.0))
+                                                .h(px(34.0))
                                                 .flex_none()
                                                 .flex_row()
                                                 .items_center()
@@ -2065,34 +2087,52 @@ fn authed_shell(
                                                 )
                                         },
                                     ))
-                                    .child(
-                                        view()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                view()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .overflow_hidden()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .child(workspace_ui::tabbar(
-                                                        workspace,
-                                                        move |target| {
-                                                            navigate_to(
-                                                                target,
-                                                                active,
-                                                                mobile_open,
-                                                                current_url,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(workspace_ui::split_toggle(workspace)),
-                                    )
+                                    .child(when(
+                                        move || !desktop.get(),
+                                        move || {
+                                            text(move || SharedString::from(active.get().title()))
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().foreground)
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || desktop.get(),
+                                        move || {
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .overflow_hidden()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .child(workspace_ui::tabbar(
+                                                            workspace,
+                                                            move |target| {
+                                                                navigate_to(
+                                                                    target,
+                                                                    active,
+                                                                    mobile_open,
+                                                                    current_url,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(when(
+                                                    move || window().width.0 >= 1024.0,
+                                                    move || workspace_ui::split_toggle(workspace),
+                                                ))
+                                        },
+                                    ))
                                     .child(topbar(
                                         desktop,
                                         inbox,

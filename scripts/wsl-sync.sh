@@ -138,7 +138,7 @@ case "$SRC_REAL" in
     ;;
 esac
 
-if [ -e "$DST_REAL/.git" ]; then
+if [ -e "$DST_REAL/.git" ] || [ -L "$DST_REAL/.git" ]; then
   echo "wsl-sync: refusing to overwrite a git repository at DST: $DST_REAL" >&2
   exit 1
 fi
@@ -164,12 +164,13 @@ RSYNC_ARGS+=(
   --filter='P /.workbuddy/'
   --filter='P /zaook-*.md'
   --filter='P /dev-*.png'
-  --exclude='.git/'
+  --exclude='.git'
   --exclude='target/'
   --exclude='.nsh/'
   --exclude='.zaook-dev/'
   --exclude='.workbuddy/'
-  --exclude='dist/'
+  --include='/crates/zaook-server/dist/.gitkeep'
+  --exclude='/crates/zaook-server/dist/*'
   --exclude='dist-release/'
   --exclude='zaook-*.md'
   --exclude='*.swp'

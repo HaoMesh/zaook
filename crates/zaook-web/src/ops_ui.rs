@@ -2054,7 +2054,6 @@ pub fn ops_overlays(state: OpsState) -> View {
     let j_follow_err = state.journal_follow_error;
     let st_ucl = state.clone();
     let unit_open = state.unit_data;
-    let unit_notice = state.unit_notice;
     let st_draft = state.unit_draft;
     let st_pv = state.unit_preview_diff;
     let toast = state.toast;
@@ -2236,11 +2235,6 @@ pub fn ops_overlays(state: OpsState) -> View {
                 .min_h(px(0.0))
                 .flex_col()
                 .gap(px(10.0))
-                .child(dynamic(move || {
-                    unit_notice
-                        .get()
-                        .map(|message| inline_alert(message, || Tone::Success))
-                }))
                 .child(copyable_row(
                     nsh_core::t!("core5_ops_unit_path"),
                     move || {

@@ -6,8 +6,7 @@
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{self, Read, Write},
-    path::Path,
+    io::{self, Read, Seek, Write},
     time::Duration,
 };
 
@@ -1191,10 +1190,9 @@ fn webdav_put_once(
     agent: &Agent,
     uri: &str,
     auth: &str,
-    file_path: &Path,
+    file: File,
     size_bytes: u64,
 ) -> Result<u16, AppError> {
-    let file = File::open(file_path)?;
     let req = Request::builder()
         .method(Method::PUT)
         .uri(uri)
@@ -1211,7 +1209,7 @@ pub(super) fn webdav_put(
     cfg: &WebDavConfig,
     secret: &WebDavSecret,
     remote_key: &str,
-    file_path: &Path,
+    mut file: File,
     size_bytes: u64,
 ) -> Result<(), AppError> {
     let (base_url, _, _) = validate_http_url(&cfg.base_url, "WebDAV 地址")?;
@@ -1221,10 +1219,11 @@ pub(super) fn webdav_put(
     let uri = format!("{base_url}/{}", aws_uri_encode(&key, false));
     let agent = build_agent(TRANSFER_TIMEOUT);
 
-    let mut status = webdav_put_once(&agent, &uri, &auth, file_path, size_bytes)?;
+    let mut status = webdav_put_once(&agent, &uri, &auth, file.try_clone()?, size_bytes)?;
     if status == 404 || status == 409 {
         webdav_mkcol_parents(&agent, &base_url, &key, &auth);
-        status = webdav_put_once(&agent, &uri, &auth, file_path, size_bytes)?;
+        file.rewind()?;
+        status = webdav_put_once(&agent, &uri, &auth, file, size_bytes)?;
     }
     if !(200..300).contains(&status) {
         return Err(map_http_status(status));

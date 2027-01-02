@@ -2,7 +2,7 @@
 //! initialization and WAL settings must not run during backup or diagnostics.
 use std::{
     fs::{self, File},
-    io::{self, BufReader, Read, Write},
+    io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
@@ -27,6 +27,8 @@ use crate::{
 const DB_FILE: &str = "zaook.db";
 const CONFIG_FILE: &str = "config.toml";
 const MANIFEST: &str = "manifest.json";
+
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 
 mod keys;
 
@@ -61,7 +63,7 @@ struct Manifest {
 }
 
 // Hash exactly the bytes written, without loading a full database into memory.
-fn copy_hashed(mut source: File, mut dest: impl Write) -> io::Result<(u64, String)> {
+pub(crate) fn copy_hashed(mut source: impl Read, mut dest: impl Write) -> io::Result<(u64, String)> {
     let mut hash = Sha256::new();
     let mut size = 0;
     let mut buf = [0; 64 * 1024];
@@ -108,34 +110,48 @@ fn write_snapshot(source: &Path, config_path: &Path, output: &Path) -> Result<Ma
         )));
     }
     let snapshot = output.join(DB_FILE);
-    sqlite_snapshot(source, &snapshot)?;
-    let master_key_sha256 = keys::fingerprint(source, &snapshot)?;
-    let (db_size, db_sha256) = copy_hashed(File::open(&snapshot)?, io::sink())?;
-    let config_sha256 = if config_path.try_exists()? {
-        let (_, hash) = copy_hashed(
-            File::open(config_path)?,
-            private_file(&output.join(CONFIG_FILE))?,
-        )?;
-        Some(hash)
-    } else {
-        None
-    };
-    let manifest = Manifest {
-        format: 1,
-        panel_version: env!("CARGO_PKG_VERSION").into(),
-        created_at: now_unix(),
-        db_file: DB_FILE.into(),
-        db_size,
-        db_sha256,
-        config_file: config_sha256.as_ref().map(|_| CONFIG_FILE.into()),
-        config_sha256,
-        source_db_path: source.to_owned(),
-        master_key_sha256,
-    };
-    let bytes = serde_json::to_vec_pretty(&manifest)
-        .map_err(|e| AppError::Internal(format!("生成备份清单失败：{e}")))?;
-    private_file(&output.join(MANIFEST))?.write_all(&bytes)?;
-    Ok(manifest)
+    let config_output = output.join(CONFIG_FILE);
+    let manifest_output = output.join(MANIFEST);
+    let mut created = [None; 3];
+    let result = (|| {
+        sqlite_snapshot(source, &snapshot)?;
+        created[0] = Some(snapshot.as_path());
+        let master_key_sha256 = keys::fingerprint(source, &snapshot)?;
+        let (db_size, db_sha256) = copy_hashed(File::open(&snapshot)?, io::sink())?;
+        let config_sha256 = if config_path.try_exists()? {
+            let input = File::open(config_path)?;
+            let output = private_file(&config_output)?;
+            created[1] = Some(config_output.as_path());
+            let (_, hash) = copy_hashed(input, output)?;
+            Some(hash)
+        } else {
+            None
+        };
+        let manifest = Manifest {
+            format: 1,
+            panel_version: env!("CARGO_PKG_VERSION").into(),
+            created_at: now_unix(),
+            db_file: DB_FILE.into(),
+            db_size,
+            db_sha256,
+            config_file: config_sha256.as_ref().map(|_| CONFIG_FILE.into()),
+            config_sha256,
+            source_db_path: source.to_owned(),
+            master_key_sha256,
+        };
+        let bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| AppError::Internal(format!("生成备份清单失败：{e}")))?;
+        let mut file = private_file(&manifest_output)?;
+        created[2] = Some(manifest_output.as_path());
+        file.write_all(&bytes)?;
+        Ok(manifest)
+    })();
+    if result.is_err() {
+        for path in created.into_iter().rev().flatten() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    result
 }
 
 pub(crate) fn sqlite_snapshot(source: &Path, snapshot: &Path) -> Result<(), AppError> {
@@ -145,13 +161,16 @@ pub(crate) fn sqlite_snapshot(source: &Path, snapshot: &Path) -> Result<(), AppE
             | OpenFlags::from_bits_retain(rusqlite::ffi::SQLITE_OPEN_NOFOLLOW),
     )?;
     // Reserve the destination at 0600. Binding also handles quotes in its path.
-    private_file(snapshot)?;
     let filename = snapshot
         .to_str()
         .ok_or_else(|| AppError::Validation("备份路径必须为 UTF-8".into()))?;
-    db.execute("VACUUM INTO ?1", [filename]).map_err(|_| {
-        AppError::Validation("创建 SQLite 快照失败，请检查数据库完整性和磁盘空间".into())
-    })?;
+    private_file(snapshot)?;
+    if db.execute("VACUUM INTO ?1", [filename]).is_err() {
+        let _ = fs::remove_file(snapshot);
+        return Err(AppError::Validation(
+            "创建 SQLite 快照失败，请检查数据库完整性和磁盘空间".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -238,7 +257,7 @@ fn backup_file(path: &Path) -> Result<File, AppError> {
 
 fn read_manifest(from: &Path) -> Result<Manifest, AppError> {
     let file = backup_file(&from.join(MANIFEST))?;
-    let manifest: Manifest = serde_json::from_reader(BufReader::new(file))
+    let manifest: Manifest = serde_json::from_slice(&read_limited(file, MAX_MANIFEST_BYTES)?)
         .map_err(|_| AppError::Validation("无法解析备份清单 manifest.json".into()))?;
     if manifest.format != 1 {
         return Err(AppError::Validation("不支持的备份格式版本".into()));
@@ -251,6 +270,19 @@ fn read_manifest(from: &Path) -> Result<Manifest, AppError> {
         return Err(AppError::Validation("配置文件与校验值不匹配".into()));
     }
     Ok(manifest)
+}
+
+pub(crate) fn read_limited(file: File, limit: u64) -> Result<Vec<u8>, AppError> {
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Err(AppError::Validation("备份元数据超过大小限制".into()));
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(AppError::Validation("备份元数据超过大小限制".into()));
+    }
+    Ok(bytes)
 }
 
 #[derive(Serialize)]
@@ -382,6 +414,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 pub(crate) struct Replacement<'a> {
     target: &'a Path,
     temp: PathBuf,
+    temp_dir: PathBuf,
     previous: Option<PathBuf>,
 }
 
@@ -393,7 +426,18 @@ impl<'a> Replacement<'a> {
         size: Option<u64>,
         timestamp: i64,
     ) -> Result<Self, AppError> {
+        let invalid_snapshot = || {
+            AppError::Validation(format!(
+                "备份文件 SHA-256 或大小校验失败：{}",
+                source.display()
+            ))
+        };
         let input = backup_file(source)?;
+        if let Some(expected) = size
+            && input.metadata()?.len() != expected
+        {
+            return Err(invalid_snapshot());
+        }
         if target.is_symlink() {
             return Err(AppError::Validation("恢复目标不能是符号链接".into()));
         }
@@ -419,23 +463,18 @@ impl<'a> Replacement<'a> {
             .file_name()
             .ok_or_else(|| AppError::Validation("恢复目标文件名无效".into()))?;
         ensure_dir(parent_dir(target), 0o750)?;
-        let temp = target.with_file_name(format!(
-            ".{}.tmp-{}",
-            name.to_string_lossy(),
-            random_hex(12)
-        ));
-        let file = private_file(&temp)?;
+        let temp_dir = target.with_file_name(format!(".zaook-restore-{}", random_hex(12)));
+        fs::DirBuilder::new().mode(0o700).create(&temp_dir)?;
         let staged = Self {
             target,
-            temp,
+            temp: temp_dir.join(name),
+            temp_dir,
             previous,
         };
-        let (actual_size, actual_hash) = copy_hashed(input, file)?;
+        let limit = size.map_or(u64::MAX, |size| size.saturating_add(1));
+        let (actual_size, actual_hash) = copy_hashed(input.take(limit), private_file(&staged.temp)?)?;
         if actual_hash != sha256 || size.is_some_and(|expected| expected != actual_size) {
-            return Err(AppError::Validation(format!(
-                "备份文件 SHA-256 或大小校验失败：{}",
-                source.display()
-            )));
+            return Err(invalid_snapshot());
         }
         Ok(staged)
     }
@@ -463,7 +502,7 @@ impl<'a> Replacement<'a> {
 
 impl Drop for Replacement<'_> {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.temp);
+        let _ = fs::remove_dir_all(&self.temp_dir);
     }
 }
 
@@ -535,7 +574,7 @@ pub async fn restore(
     // Prepare and close the recovered DB before exposing it at the live path.
     // A bad schema or failed audit must never leave old tokens usable.
     {
-        let db = Db::open(&db_file.temp)?;
+        let db = Db::open_existing(&db_file.temp)?;
         db.delete_all_sessions().await?;
         let directory = from.canonicalize()?;
         let target = directory.file_name().unwrap_or_default().to_string_lossy();
@@ -556,6 +595,7 @@ pub async fn restore(
         .await?;
     }
 
+    retire_sidecars(&db_file.temp)?;
     retire_sidecars(db_path)?;
     db_file.install()?;
     if let Some(file) = &config
@@ -896,6 +936,24 @@ mod tests {
             fs::write(&key_path, key).unwrap();
         }
         restore(cfg, output, false).await.unwrap();
+    }
+
+    #[test]
+    fn failed_snapshot_can_be_retried_in_same_directory() {
+        let fixture = Fixture::new();
+        let cfg = &fixture.resolved;
+        drop(Db::open(&cfg.config.storage.db_path).unwrap());
+        let config = fs::read(&cfg.config_path).unwrap();
+        fs::remove_file(&cfg.config_path).unwrap();
+        fs::create_dir(&cfg.config_path).unwrap();
+
+        assert!(backup(cfg, &fixture.output).is_err());
+        assert!(fs::read_dir(&fixture.output).unwrap().next().is_none());
+
+        fs::remove_dir(&cfg.config_path).unwrap();
+        fs::write(&cfg.config_path, &config).unwrap();
+        backup(cfg, &fixture.output).unwrap();
+        assert_eq!(fs::read(fixture.output.join(CONFIG_FILE)).unwrap(), config);
     }
 
     #[tokio::test]

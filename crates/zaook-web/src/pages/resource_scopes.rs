@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::feedback::{busy_label, copy_button, danger_confirm_button, with_text_tooltip};
 use crate::{
+    command_ui::bridge_plain,
     ui::{
         ModalFrame, Tone, button_danger_outline, button_secondary_state, card, field_group,
         inline_alert, modal_frame, status_badge, text_field,
@@ -90,6 +91,7 @@ struct Form {
     new_manage: Signal<bool>,
     busy: Signal<bool>,
     message: Signal<Option<(Tone, String)>>,
+    notice: Signal<Option<SharedString>>,
 }
 
 impl Form {
@@ -215,8 +217,7 @@ impl Form {
             match result {
                 Ok(_) => {
                     self.confirm_open.set(false);
-                    self.message
-                        .set(Some((Tone::Success, t!("settings.scope_ok"))));
+                    self.notice.set(Some(t!("settings.scope_ok").into()));
                 }
                 Err(error) => self.message.set(Some((Tone::Danger, error))),
             }
@@ -330,7 +331,9 @@ pub(super) fn scopes_card() -> View {
         new_manage: signal(false),
         busy: signal(false),
         message: signal(None),
+        notice: signal(None),
     };
+    bridge_plain(form.notice, Tone::Success);
     form.load_users();
     card()
         .w_full()

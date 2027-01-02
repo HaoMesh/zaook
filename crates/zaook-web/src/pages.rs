@@ -2,25 +2,26 @@
 
 use std::rc::Rc;
 
-use nsh_base::{avatar, theme, toggle};
+use nsh_base::{SelectItem, avatar, select, theme, toggle};
 use nsh_core::prelude::*;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
     AUDIT_ACTIONS, AuditLogItem, HealthData, SessionItem, SystemInfoData, ThemeMode,
-    icons::Icon,
+    command_ui::bridge_plain,
+    icons::{Icon, ui_icon},
     monitor::MonitorState,
     rbac_ui::{RoleItem, SettingsRbacState, api_keys_card, can, login_logs_card, roles_card},
     ui::{
         self, ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
-        button_secondary_state, card, field_group, filter_chip, inline_alert, kv_row, modal_frame,
+        button_secondary_state, card, field_group, inline_alert, kv_row, modal_frame,
         password_field, status_badge, text_field,
     },
     ui_layout::{
-        action_group, chip_group, empty_state, error_state, form_cell, form_grid, loading_state,
-        page_shell, pagination_bar, side_nav_item, side_nav_width, split_content, split_layout,
-        table_head, table_panel, table_row, td, td_muted, th, toolbar,
+        SideNavEntry, SideNavGroup, action_group, empty_state, error_state, form_cell, form_grid,
+        grouped_side_nav, loading_state, page_shell, pagination_bar, side_nav_width, split_content,
+        split_layout, table_head, table_panel, table_row, td, td_muted, th, toolbar,
     },
 };
 
@@ -717,6 +718,7 @@ struct CheckData {
 #[derive(Clone)]
 struct MaintState {
     msg: Signal<Option<(bool, SharedString)>>,
+    notice: Signal<Option<SharedString>>,
     backups: Signal<Vec<BackupItem>>,
     busy: Signal<bool>,
     check_ok: Signal<Option<bool>>,
@@ -725,8 +727,11 @@ struct MaintState {
 
 impl MaintState {
     fn new() -> Self {
+        let notice = signal(None);
+        bridge_plain(notice, Tone::Success);
         Self {
             msg: signal(None),
+            notice,
             backups: signal(Vec::new()),
             busy: signal(false),
             check_ok: signal(None),
@@ -773,8 +778,7 @@ fn load_backups(st: MaintState, refresh: bool) {
             Ok(data) => {
                 st.backups.set(data.items);
                 if refresh {
-                    st.msg
-                        .set(Some((false, t!("core5_maint_refreshed").into())));
+                    st.notice.set(Some(t!("core5_maint_refreshed").into()));
                 }
             }
             Err(e) => st.msg.set(Some((true, SharedString::from(e)))),
@@ -793,10 +797,10 @@ fn create_backup(st: MaintState) {
         match crate::api_post_authed::<BackupCreateData>("/api/v1/system/backups", &json!({})).await
         {
             Ok(data) => {
-                st.msg.set(Some((
-                    false,
-                    SharedString::from(t!("settings.maint_backup_created", name = data.name)),
-                )));
+                st.notice.set(Some(SharedString::from(t!(
+                    "settings.maint_backup_created",
+                    name = data.name
+                ))));
                 match crate::api_get_authed::<BackupListData>("/api/v1/system/backups").await {
                     Ok(list) => st.backups.set(list.items),
                     Err(e) => st.msg.set(Some((
@@ -1090,74 +1094,115 @@ mod status_row;
 pub(crate) mod theme_settings;
 
 struct SettingsTab {
+    id: usize,
     key: &'static str,
     permission: Option<&'static str>,
 }
 
-static SETTINGS_TABS: [SettingsTab; 15] = [
-    SettingsTab {
-        key: "settings.appearance_title",
-        permission: None,
+struct SettingsGroup {
+    label_key: &'static str,
+    tabs: &'static [SettingsTab],
+}
+
+static SETTINGS_GROUPS: [SettingsGroup; 4] = [
+    SettingsGroup {
+        label_key: "settings.group_general",
+        tabs: &[
+            SettingsTab {
+                id: 0,
+                key: "settings.appearance_title",
+                permission: None,
+            },
+            SettingsTab {
+                id: 1,
+                key: "settings.runtime_title",
+                permission: None,
+            },
+            SettingsTab {
+                id: 14,
+                key: "panel_entry.title",
+                permission: Some("settings.manage"),
+            },
+            SettingsTab {
+                id: 9,
+                key: "settings.maint_title",
+                permission: None,
+            },
+        ],
     },
-    SettingsTab {
-        key: "settings.runtime_title",
-        permission: None,
+    SettingsGroup {
+        label_key: "settings.group_personal",
+        tabs: &[
+            SettingsTab {
+                id: 3,
+                key: "settings.account_title",
+                permission: None,
+            },
+            SettingsTab {
+                id: 2,
+                key: "settings.password_title",
+                permission: None,
+            },
+            SettingsTab {
+                id: 7,
+                key: "settings.sessions_title",
+                permission: None,
+            },
+        ],
     },
-    SettingsTab {
-        key: "settings.password_title",
-        permission: None,
+    SettingsGroup {
+        label_key: "settings.group_access",
+        tabs: &[
+            SettingsTab {
+                id: 4,
+                key: "settings.users_title",
+                permission: Some("users.manage"),
+            },
+            SettingsTab {
+                id: 5,
+                key: "rbac.roles_title",
+                permission: Some("users.manage"),
+            },
+            SettingsTab {
+                id: 11,
+                key: "settings.scope_title",
+                permission: Some("users.manage"),
+            },
+            SettingsTab {
+                id: 6,
+                key: "rbac.api_keys_title",
+                permission: Some("users.manage"),
+            },
+        ],
     },
-    SettingsTab {
-        key: "settings.account_title",
-        permission: None,
-    },
-    SettingsTab {
-        key: "settings.users_title",
-        permission: Some("users.manage"),
-    },
-    SettingsTab {
-        key: "rbac.roles_title",
-        permission: Some("users.manage"),
-    },
-    SettingsTab {
-        key: "rbac.api_keys_title",
-        permission: Some("users.manage"),
-    },
-    SettingsTab {
-        key: "settings.sessions_title",
-        permission: None,
-    },
-    SettingsTab {
-        key: "rbac.login_logs_title",
-        permission: Some("sessions.manage"),
-    },
-    SettingsTab {
-        key: "settings.maint_title",
-        permission: None,
-    },
-    SettingsTab {
-        key: "settings.access_title",
-        permission: Some("settings.manage"),
-    },
-    SettingsTab {
-        key: "settings.scope_title",
-        permission: Some("users.manage"),
-    },
-    SettingsTab {
-        key: "settings.ext_auth_title",
-        permission: Some("settings.manage"),
-    },
-    SettingsTab {
-        key: "settings.security_title",
-        permission: Some("settings.manage"),
-    },
-    SettingsTab {
-        key: "panel_entry.title",
-        permission: Some("settings.manage"),
+    SettingsGroup {
+        label_key: "settings.group_security",
+        tabs: &[
+            SettingsTab {
+                id: 13,
+                key: "settings.security_title",
+                permission: Some("settings.manage"),
+            },
+            SettingsTab {
+                id: 10,
+                key: "settings.access_title",
+                permission: Some("settings.manage"),
+            },
+            SettingsTab {
+                id: 12,
+                key: "settings.ext_auth_title",
+                permission: Some("settings.manage"),
+            },
+            SettingsTab {
+                id: 8,
+                key: "rbac.login_logs_title",
+                permission: Some("sessions.manage"),
+            },
+        ],
     },
 ];
 
-/// 设置页：左侧分区导航 + 右侧内容区，右侧内容填满剩余宽度。
+/// 设置页：左侧 4 分组导航 + 右侧内容区，窄屏折叠为分组下拉选择器。
 #[allow(clippy::too_many_arguments)]
 pub fn settings_page(
     theme_mode: Signal<ThemeMode>,
@@ -1186,50 +1231,91 @@ pub fn settings_page(
     let body_account = account.clone();
     let body_sessions = sessions.clone();
 
-    let build_nav = move |horizontal: bool| -> View {
-        let mut nav = if horizontal {
-            view()
+    let build_grouped_nav = move || -> View {
+        view().w_full().min_w(px(0.0)).child(dynamic(move || {
+            let groups = SETTINGS_GROUPS
+                .iter()
+                .map(|group| {
+                    let entries = group
+                        .tabs
+                        .iter()
+                        .filter(|tab| {
+                            tab.permission
+                                .is_none_or(|permission| can(permissions, permission)())
+                        })
+                        .map(|tab| {
+                            SideNavEntry::new(tab.id, SharedString::from(nsh_core::t!(tab.key)))
+                        })
+                        .collect::<Vec<_>>();
+                    SideNavGroup::new(SharedString::from(nsh_core::t!(group.label_key)), entries)
+                })
+                .collect::<Vec<_>>();
+            grouped_side_nav(
+                groups,
+                move || Some(section.get()),
+                move |next| section.set(next),
+            )
+        }))
+    };
+
+    let build_narrow_nav = move || -> View {
+        view().w_full().min_w(px(0.0)).child(dynamic(move || {
+            let mut items = Vec::new();
+            for group in &SETTINGS_GROUPS {
+                let group_label = nsh_core::t!(group.label_key);
+                for tab in group.tabs {
+                    if tab
+                        .permission
+                        .is_none_or(|permission| can(permissions, permission)())
+                    {
+                        items.push(SelectItem::new(
+                            tab.id.to_string(),
+                            format!("{group_label} · {}", nsh_core::t!(tab.key)),
+                        ));
+                    }
+                }
+            }
+            let titles = items.clone();
+            let trigger = view()
                 .w_full()
                 .min_w(px(0.0))
+                .h(px(32.0))
+                .px(px(10.0))
                 .flex_row()
                 .items_center()
-                .flex_wrap()
-                .gap(px(6.0))
-        } else {
-            view().w_full().min_w(px(0.0)).flex_col().gap(px(2.0))
-        };
-        for (idx, tab) in SETTINGS_TABS.iter().enumerate() {
-            let key = tab.key;
-            let allowed = tab
-                .permission
-                .map(|permission| can(permissions, permission));
-            if horizontal {
-                let chip = move || {
-                    filter_chip(
-                        nsh_core::t!(key).to_string(),
-                        move || section.get() == idx,
-                        move || section.set(idx),
-                    )
-                };
-                nav = match allowed {
-                    Some(allowed) => nav.child(when(allowed, chip)),
-                    None => nav.child(chip()),
-                };
-            } else {
-                let item = move || {
-                    side_nav_item(
-                        SharedString::from(nsh_core::t!(key)),
-                        move || section.get() == idx,
-                        move || section.set(idx),
-                    )
-                };
-                nav = match allowed {
-                    Some(allowed) => nav.child(when(allowed, item)),
-                    None => nav.child(item()),
-                };
-            }
-        }
-        nav
+                .justify_between()
+                .gap(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || theme().input)
+                .bg(move || theme().background)
+                .child(td(move || {
+                    let current = section.get().to_string();
+                    titles
+                        .iter()
+                        .find(|item| item.value.as_ref() == current.as_str())
+                        .map(|item| item.title.to_string())
+                        .unwrap_or(current)
+                }))
+                .child(
+                    ui_icon(Icon::ChevronDown, 14.0).text_color(move || theme().muted_foreground),
+                );
+            select()
+                .w_full()
+                .accessibility_label(nsh_core::t!("nav.settings"))
+                .items(items)
+                .trigger(trigger)
+                .popup_class("rounded-md border border-border bg-card p-1")
+                .item_class(
+                    "rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent selected:bg-muted",
+                )
+                .value(move || section.get().to_string())
+                .on_change(move |picked: &Option<SharedString>| {
+                    if let Some(next) = picked.as_ref().and_then(|v| v.parse::<usize>().ok()) {
+                        section.set(next);
+                    }
+                })
+        }))
     };
 
     let render_content = move || -> AnyElement {
@@ -1271,7 +1357,7 @@ pub fn settings_page(
         if wide.get() {
             split_layout(
                 side_nav_width(),
-                build_nav(false),
+                build_grouped_nav(),
                 split_content(render_content()),
             )
             .into_element()
@@ -1287,12 +1373,12 @@ pub fn settings_page(
                     view()
                         .w_full()
                         .flex_none()
-                        .px(px(10.0))
+                        .px(px(12.0))
                         .py(px(8.0))
                         .bg(move || theme().card)
                         .border_b_1()
                         .border_color(move || theme().border)
-                        .child(build_nav(true)),
+                        .child(build_narrow_nav()),
                 )
                 .child(split_content(render_content()))
                 .into_element()
@@ -2743,16 +2829,57 @@ pub fn audit_logs_page(state: AuditPageState) -> impl IntoElement {
             .flex_col()
             .gap(px(12.0))
             .child(toolbar(
-                chip_group().children(AUDIT_ACTIONS.iter().enumerate().map(
-                    move |(idx, (_, key))| {
-                        let loader = filter_loader.clone();
-                        filter_chip(
-                            nsh_core::t!(*key),
-                            move || action.get() == idx,
-                            move || loader(idx, 1),
-                        )
-                    },
-                )),
+                {
+                    let items: Vec<SelectItem> = AUDIT_ACTIONS
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (_, key))| SelectItem::new(idx.to_string(), nsh_core::t!(*key)))
+                        .collect();
+                    let titles = items.clone();
+                    let trigger = view()
+                        .w(px(220.0))
+                        .h(px(30.0))
+                        .px(px(10.0))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(move || theme().input)
+                        .bg(move || theme().background)
+                        .child(td(move || {
+                            let current = action.get().to_string();
+                            titles
+                                .iter()
+                                .find(|item| item.value.as_ref() == current.as_str())
+                                .map(|item| item.title.to_string())
+                                .unwrap_or(current)
+                        }))
+                        .child(
+                            ui_icon(Icon::ChevronDown, 14.0)
+                                .text_color(move || theme().muted_foreground),
+                        );
+                    view().w(px(220.0)).child(
+                        select()
+                            .w_full()
+                            .accessibility_label(nsh_core::t!("audit.col_action"))
+                            .items(items)
+                            .trigger(trigger)
+                            .popup_class("rounded-md border border-border bg-card p-1")
+                            .item_class(
+                                "rounded-md px-2 py-1.5 hover:bg-accent focus:bg-accent selected:bg-muted",
+                            )
+                            .value(move || action.get().to_string())
+                            .on_change(move |picked: &Option<SharedString>| {
+                                if let Some(idx) =
+                                    picked.as_ref().and_then(|v| v.parse::<usize>().ok())
+                                {
+                                    (filter_loader)(idx, 1);
+                                }
+                            }),
+                    )
+                },
                 action_group().child({
                     let loader = refresh_loader.clone();
                     button_secondary_state(

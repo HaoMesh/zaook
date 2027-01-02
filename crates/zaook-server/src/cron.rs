@@ -5,6 +5,7 @@
 //! `cron_run_logs`，记录 stdout / stderr / 退出码 / 耗时 / 触发者，并写审计日志。
 
 use std::{
+    borrow::Cow,
     fs,
     mem::MaybeUninit,
     path::{Path, PathBuf},
@@ -143,11 +144,6 @@ pub struct LogList {
     pub items: Vec<CronRunLog>,
 }
 
-struct JobRow {
-    params_json: String,
-    job: ManagedJob,
-}
-
 // ---------------------------------------------------------------------------
 // 持久化
 // ---------------------------------------------------------------------------
@@ -161,33 +157,35 @@ fn open_conn(state: &AppState) -> Result<Connection, AppError> {
     Ok(conn)
 }
 
-fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
+fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedJob> {
     let name: String = row.get("name")?;
     let schedule: String = row.get("schedule")?;
     let params_json: String = row.get("params_json")?;
     let params = serde_json::from_str(&params_json).unwrap_or_default();
-    let timeout_secs = row.get::<_, i64>("timeout_secs")? as u32;
+    let timeout_secs = row.get::<_, i64>("timeout_secs")?;
+    let timeout_secs = if timeout_secs <= 0 {
+        DEFAULT_TIMEOUT
+    } else {
+        timeout_secs.min(i64::from(MAX_TIMEOUT)) as u32
+    };
     let created_at: i64 = row.get("created_at")?;
     let updated_at: i64 = row.get("updated_at")?;
     let last_run_at: Option<i64> = row.get("last_run_at")?;
-    let anchor = last_run_at.unwrap_or(created_at);
-    Ok(JobRow {
-        params_json,
-        job: ManagedJob {
-            id: row.get("id")?,
-            kind: row.get("kind")?,
-            name,
-            schedule: schedule.clone(),
-            enabled: row.get::<_, i64>("enabled")? != 0,
-            params,
-            timeout_secs,
-            last_status: row.get("last_status")?,
-            last_run_at,
-            last_run_id: row.get("last_run_id")?,
-            next_run_at: next_run_after(&schedule, anchor),
-            created_at,
-            updated_at,
-        },
+    let next_run_at = next_run_after(&schedule, last_run_at.unwrap_or(created_at));
+    Ok(ManagedJob {
+        id: row.get("id")?,
+        kind: row.get("kind")?,
+        name,
+        schedule,
+        enabled: row.get::<_, i64>("enabled")? != 0,
+        params,
+        timeout_secs,
+        last_status: row.get("last_status")?,
+        last_run_at,
+        last_run_id: row.get("last_run_id")?,
+        next_run_at,
+        created_at,
+        updated_at,
     })
 }
 
@@ -214,7 +212,7 @@ fn query_jobs(conn: &Connection) -> Result<Vec<ManagedJob>, AppError> {
     let rows = stmt.query_map([], row_to_job)?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(row?.job);
+        out.push(row?);
     }
     Ok(out)
 }
@@ -226,8 +224,7 @@ fn query_job(conn: &Connection, id: i64) -> Result<Option<ManagedJob>, AppError>
             params![id],
             row_to_job,
         )
-        .optional()?
-        .map(|r| r.job))
+        .optional()?)
 }
 
 fn query_log(conn: &Connection, id: i64) -> Result<Option<CronRunLog>, AppError> {
@@ -273,6 +270,8 @@ fn finish_log(conn: &Connection, run_id: i64, outcome: &RunOutcome) -> Result<()
         .saturating_sub(started_at)
         .saturating_mul(1000)
         .max(outcome.duration_ms);
+    let stdout = cap_text(&outcome.stdout, MAX_STDOUT);
+    let stderr = cap_text(&outcome.stderr, MAX_STDERR);
     conn.execute(
         "UPDATE cron_run_logs SET finished_at = ?2, status = ?3, exit_code = ?4, \
          stdout = ?5, stderr = ?6, duration_ms = ?7 WHERE id = ?1",
@@ -281,20 +280,19 @@ fn finish_log(conn: &Connection, run_id: i64, outcome: &RunOutcome) -> Result<()
             finished_at,
             outcome.status,
             outcome.exit_code,
-            cap_text(&outcome.stdout, MAX_STDOUT),
-            cap_text(&outcome.stderr, MAX_STDERR),
+            stdout.as_ref(),
+            stderr.as_ref(),
             duration_ms,
         ],
     )?;
     Ok(())
 }
 
-fn cap_text(raw: &str, max_chars: usize) -> String {
-    let capped: String = raw.chars().take(max_chars).collect();
-    if raw.chars().count() > max_chars {
-        format!("{capped}\n…（输出已截断）")
+fn cap_text(raw: &str, max_chars: usize) -> Cow<'_, str> {
+    if let Some((end, _)) = raw.char_indices().nth(max_chars) {
+        Cow::Owned(format!("{}\n…（输出已截断）", &raw[..end]))
     } else {
-        capped
+        Cow::Borrowed(raw)
     }
 }
 
@@ -622,47 +620,25 @@ fn parse_field_value(token: &str, names: &[&str], min: u32) -> Option<u32> {
         .map(|idx| idx as u32 + min)
 }
 
-fn parse_field(field: &str, min: u32, max: u32, names: &[&str]) -> Vec<u32> {
-    const MONTHS: &[&str] = &[
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-    ];
-    const WEEKDAYS: &[&str] = &["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
-    let names = if names.is_empty() {
-        if min == 0 && max == 59 {
-            &[]
-        } else if min == 1 && max == 12 {
-            MONTHS
-        } else {
-            WEEKDAYS
-        }
-    } else {
-        names
-    };
-    let mut out = Vec::new();
+// Called after validate_cron_fields checks field syntax, step size and bounds.
+fn parse_field(field: &str, min: u32, max: u32, names: &[&str]) -> Option<Vec<u32>> {
+    let mut selected = [false; 60];
     for item in field.split(',') {
         let (base, step) = item.split_once('/').unwrap_or((item, "1"));
-        let step = step.parse::<u32>().unwrap_or(1).max(1);
-        let mut start = min;
-        let mut end = max;
-        if base == "*" {
-            // 保持全范围
-        } else if let Some((a, b)) = base.split_once('-') {
-            start = parse_field_value(a, names, min).unwrap_or(min);
-            end = parse_field_value(b, names, min).unwrap_or(max);
+        let step = step.parse::<usize>().ok()?;
+        let (start, end) = if base == "*" {
+            (min, max)
+        } else if let Some((start, end)) = base.split_once('-') {
+            (parse_field_value(start, names, min)?, parse_field_value(end, names, min)?)
         } else {
-            start = parse_field_value(base, names, min).unwrap_or(min);
-            end = if item.contains('/') { max } else { start };
-        }
-        let mut value = start;
-        while value <= end {
-            if !out.contains(&value) {
-                out.push(value);
-            }
-            value = value.saturating_add(step);
+            let value = parse_field_value(base, names, min)?;
+            (value, value)
+        };
+        for value in (start..=end).step_by(step) {
+            selected[value as usize] = true;
         }
     }
-    out.sort_unstable();
-    out
+    Some((min..=max).filter(|&value| selected[value as usize]).collect())
 }
 
 fn unix_to_local(ts: i64) -> (i64, i64, i64, i64, i64, i64) {
@@ -687,7 +663,7 @@ fn unix_to_local(ts: i64) -> (i64, i64, i64, i64, i64, i64) {
 
 fn local_to_unix(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> Option<i64> {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = (year - 1900) as i32;
+    tm.tm_year = (year - 1900).try_into().ok()?;
     tm.tm_mon = (month - 1) as i32;
     tm.tm_mday = day as i32;
     tm.tm_hour = hour as i32;
@@ -696,7 +672,13 @@ fn local_to_unix(year: i64, month: i64, day: i64, hour: i64, minute: i64) -> Opt
     tm.tm_isdst = -1;
     // SAFETY: tm 各字段已正确初始化，mktime 按本地时区规范化。
     let ts = unsafe { libc::mktime(&mut tm) };
-    if ts == -1 { None } else { Some(ts as i64) }
+    (ts != -1
+        && i64::from(tm.tm_year) + 1900 == year
+        && i64::from(tm.tm_mon) + 1 == month
+        && i64::from(tm.tm_mday) == day
+        && i64::from(tm.tm_hour) == hour
+        && i64::from(tm.tm_min) == minute)
+        .then_some(ts as i64)
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -706,19 +688,6 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
-}
-
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// 计算 cron 表达式在 `after` 之后的下一执行时间（按服务器本地时区）。
@@ -731,32 +700,45 @@ pub fn next_run_after(schedule: &str, after: i64) -> Option<i64> {
     if fields.len() != 5 || ops::validate_cron_fields(expr).is_err() {
         return None;
     }
-    let minutes = parse_field(fields[0], 0, 59, &[]);
-    let hours = parse_field(fields[1], 0, 23, &[]);
-    let days = parse_field(fields[2], 1, 31, &[]);
-    let months = parse_field(fields[3], 1, 12, &[]);
-    let weekdays = parse_field(fields[4], 0, 7, &[])
-        .into_iter()
-        .map(|d| if d == 7 { 0 } else { d })
-        .collect::<Vec<_>>();
-    let (y, m, d, _, _, _) = unix_to_local(after);
-    let start_day = days_from_civil(y, m, d);
-    for offset in 0..=800 {
-        let (cy, cm, cd) = civil_from_days(start_day + offset);
-        if !months.contains(&(cm as u32)) || !days.contains(&(cd as u32)) {
-            continue;
-        }
-        let day_base = local_to_unix(cy, cm, cd, 0, 0)?;
-        let (_, _, _, _, _, wday) = unix_to_local(day_base + 3600);
-        if !weekdays.contains(&(wday as u32)) {
-            continue;
-        }
-        for &hour in &hours {
-            for &minute in &minutes {
-                if let Some(ts) = local_to_unix(cy, cm, cd, hour as i64, minute as i64)
-                    && ts > after
-                {
-                    return Some(ts);
+    const MONTHS: &[&str] = &[
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    const WEEKDAYS: &[&str] = &["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+    let minutes = parse_field(fields[0], 0, 59, &[])?;
+    let hours = parse_field(fields[1], 0, 23, &[])?;
+    let days = parse_field(fields[2], 1, 31, &[])?;
+    let months = parse_field(fields[3], 1, 12, MONTHS)?;
+    let weekdays = parse_field(fields[4], 0, 7, WEEKDAYS)?;
+    let (year, month, day, _, _, _) = unix_to_local(after);
+    // Dates and weekdays repeat every 400 Gregorian years.
+    for cy in year..=year + 400 {
+        for cm in months.iter().copied().map(i64::from) {
+            if (cy, cm) < (year, month) {
+                continue;
+            }
+            let month_start = days_from_civil(cy, cm, 1);
+            let next_month = if cm == 12 {
+                days_from_civil(cy + 1, 1, 1)
+            } else {
+                days_from_civil(cy, cm + 1, 1)
+            };
+            for cd in days.iter().copied().map(i64::from) {
+                let date = month_start + cd - 1;
+                if date >= next_month || (cy, cm, cd) < (year, month, day) {
+                    continue;
+                }
+                let weekday = (date + 4).rem_euclid(7) as u32;
+                if !weekdays.contains(&weekday) && !(weekday == 0 && weekdays.contains(&7)) {
+                    continue;
+                }
+                for &hour in &hours {
+                    for &minute in &minutes {
+                        if let Some(ts) = local_to_unix(cy, cm, cd, hour.into(), minute.into())
+                            && ts > after
+                        {
+                            return Some(ts);
+                        }
+                    }
                 }
             }
         }
@@ -815,38 +797,51 @@ async fn execute_shell(state: &AppState, job: &ManagedJob) -> RunOutcome {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => return RunOutcome::failed(format!("启动 shell 失败：{e}"), started),
     };
-    let pid = child.id();
-    let wait = tokio::time::timeout(
-        Duration::from_secs(job.timeout_secs as u64),
-        child.wait_with_output(),
-    )
+    #[cfg(unix)]
+    let mut group = crate::ops::ChildProcessGroup::new(&child);
+    let stdout = child.stdout.take().expect("piped shell stdout");
+    let stderr = child.stderr.take().expect("piped shell stderr");
+    let wait = tokio::time::timeout(Duration::from_secs(u64::from(job.timeout_secs)), async {
+        let (stdout, stderr) = tokio::try_join!(
+            crate::ops::capture_log_text(stdout, MAX_STDOUT),
+            crate::ops::capture_log_text(stderr, MAX_STDERR),
+        )?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, stdout, stderr))
+    })
     .await;
+    if !matches!(&wait, Ok(Ok(_))) {
+        #[cfg(unix)]
+        drop(group);
+        // Tokio reaps the child on drop even if it has not exited yet.
+        let _ = child.start_kill();
+    } else {
+        #[cfg(unix)]
+        {
+            group.disarm();
+        }
+    }
     match wait {
-        Ok(Ok(out)) => {
-            let status = if out.status.success() {
+        Ok(Ok((exit, stdout, stderr))) => {
+            let status = if exit.success() {
                 "success"
             } else {
                 "failed"
             };
             RunOutcome {
                 status,
-                exit_code: out.status.code(),
-                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                exit_code: exit.code(),
+                stdout,
+                stderr,
                 duration_ms: started.elapsed().as_millis() as i64,
             }
         }
         Ok(Err(e)) => RunOutcome::failed(format!("等待 shell 结束失败：{e}"), started),
         Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = pid {
-                // SAFETY: 子进程已通过 process_group(0) 放入独立进程组。
-                unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
-            }
             RunOutcome {
                 status: "timeout",
                 exit_code: None,
@@ -939,21 +934,42 @@ pub async fn run_job(
     job_id: i64,
     triggered_by: &str,
 ) -> Result<CronRunLog, AppError> {
-    let job = {
-        let conn = open_conn(state)?;
-        query_job(&conn, job_id)?.ok_or_else(|| {
-            AppError::api(
-                StatusCode::NOT_FOUND,
-                "cron_job_not_found",
-                "计划任务不存在",
-            )
-        })?
-    };
-    let started = Instant::now();
-    let conn = open_conn(state)?;
-    let run_id = insert_log(&conn, job.id, triggered_by)?;
-    drop(conn);
+    let (job, run_id) = begin_run(state, job_id, triggered_by, false)?.ok_or_else(|| {
+        AppError::api(
+            StatusCode::NOT_FOUND,
+            "cron_job_not_found",
+            "计划任务不存在",
+        )
+    })?;
+    execute_run(state, job, run_id, triggered_by).await
+}
 
+fn begin_run(
+    state: &AppState,
+    job_id: i64,
+    triggered_by: &str,
+    scheduled: bool,
+) -> Result<Option<(ManagedJob, i64)>, AppError> {
+    let mut conn = open_conn(state)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let Some(job) = query_job(&tx, job_id)? else {
+        return Ok(None);
+    };
+    if scheduled && !is_due(&job, now_unix()) {
+        return Ok(None);
+    }
+    let run_id = insert_log(&tx, job.id, triggered_by)?;
+    tx.commit()?;
+    Ok(Some((job, run_id)))
+}
+
+async fn execute_run(
+    state: &AppState,
+    job: ManagedJob,
+    run_id: i64,
+    triggered_by: &str,
+) -> Result<CronRunLog, AppError> {
+    let started = Instant::now();
     let outcome = match job.kind.as_str() {
         "shell" => execute_shell(state, &job).await,
         "backup" => execute_backup(state, &job).await,
@@ -961,15 +977,20 @@ pub async fn run_job(
         _ => RunOutcome::failed("不支持的任务类型", started),
     };
 
-    let conn = open_conn(state)?;
-    finish_log(&conn, run_id, &outcome)?;
-    conn.execute(
-        "UPDATE cron_jobs SET last_status = ?2, last_run_at = ?3, last_run_id = ?4 WHERE id = ?1",
-        params![job.id, outcome.status, now_unix(), run_id],
-    )?;
-    let log = query_log(&conn, run_id)?
-        .ok_or_else(|| AppError::Internal("cron run log disappeared after insert".into()))?;
-    drop(conn);
+    let log = {
+        let mut conn = open_conn(state)?;
+        let tx = conn.transaction()?;
+        finish_log(&tx, run_id, &outcome)?;
+        tx.execute(
+            "UPDATE cron_jobs SET last_status = ?2, last_run_at = ?3, last_run_id = ?4
+             WHERE id = ?1 AND (last_run_id IS NULL OR last_run_id < ?4)",
+            params![job.id, outcome.status, now_unix(), run_id],
+        )?;
+        let log = query_log(&tx, run_id)?
+            .ok_or_else(|| AppError::Internal("cron run log disappeared after insert".into()))?;
+        tx.commit()?;
+        log
+    };
 
     let _ = write_audit(
         &state.db,
@@ -1004,36 +1025,73 @@ pub async fn list_jobs(state: &AppState) -> Result<Vec<ManagedJob>, AppError> {
         .map_err(|e| AppError::Internal(format!("list cron jobs: {e}")))?
 }
 
+fn is_due(job: &ManagedJob, now: i64) -> bool {
+    job.enabled && job.next_run_at.is_some_and(|next| next <= now)
+}
+
 async fn due_jobs(state: &AppState) -> Result<Vec<ManagedJob>, AppError> {
     let now = now_unix();
     Ok(list_jobs(state)
         .await?
         .into_iter()
-        .filter(|job| {
-            job.enabled
-                && job
-                    .next_run_at
-                    .is_some_and(|next| next <= now && next >= job.last_run_at.unwrap_or(0))
-        })
+        .filter(|job| is_due(job, now))
         .collect())
 }
 
 /// 面板内调度器：每 15 秒检查到期任务，逐条执行并记入执行日志。
 pub fn start_scheduler(state: AppState) {
+    // Reconcile before the HTTP server can start any new runs.
+    let recovered = open_conn(&state).and_then(|mut conn| {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "WITH interrupted AS (
+                 SELECT job_id, MAX(id) AS run_id FROM cron_run_logs
+                 WHERE status = 'running' GROUP BY job_id
+             )
+             UPDATE cron_jobs SET last_status = 'failed', last_run_id = interrupted.run_id,
+                 last_run_at = cron_run_logs.started_at
+             FROM interrupted JOIN cron_run_logs ON cron_run_logs.id = interrupted.run_id
+             WHERE cron_jobs.id = interrupted.job_id
+               AND (cron_jobs.last_run_id IS NULL OR cron_jobs.last_run_id < interrupted.run_id)",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE cron_run_logs
+             SET status = 'failed', finished_at = MAX(started_at, ?1),
+                 duration_ms = MAX(0, ?1 - started_at) * 1000, stderr = ?2
+             WHERE status = 'running'",
+            params![now_unix(), "服务重启导致任务结果未知，请操作者核对后决定是否重试"],
+        )?;
+        tx.commit()?;
+        Ok(())
+    });
+    if let Err(error) = recovered {
+        tracing::warn!(code = error.code(), "cron run recovery failed");
+    }
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(15),
             Duration::from_secs(15),
         );
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
             match due_jobs(&state).await {
                 Ok(jobs) => {
                     for job in jobs {
-                        let _ = run_job(&state, job.id, "schedule").await;
+                        let result = match begin_run(&state, job.id, "schedule", true) {
+                            Ok(Some((job, run_id))) => {
+                                execute_run(&state, job, run_id, "schedule").await.map(|_| ())
+                            }
+                            Ok(None) => continue,
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = result {
+                            tracing::warn!(code = error.code(), job_id = job.id, "scheduled cron run failed");
+                        }
                     }
                 }
-                Err(e) => tracing::warn!(error = %e, "cron scheduler failed to load jobs"),
+                Err(e) => tracing::warn!(code = e.code(), "cron scheduler failed to load jobs"),
             }
         }
     });
@@ -1183,16 +1241,17 @@ pub(crate) async fn delete_job_handler(
     let started = Instant::now();
     let s = state.clone();
     let job = tokio::task::spawn_blocking(move || -> Result<ManagedJob, AppError> {
-        let conn = open_conn(&s)?;
-        let job = query_job(&conn, id)?.ok_or_else(|| {
+        let mut conn = open_conn(&s)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let job = query_job(&tx, id)?.ok_or_else(|| {
             AppError::api(
                 StatusCode::NOT_FOUND,
                 "cron_job_not_found",
                 "计划任务不存在",
             )
         })?;
-        conn.execute("DELETE FROM cron_run_logs WHERE job_id = ?1", params![id])?;
-        conn.execute("DELETE FROM cron_jobs WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM cron_jobs WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(job)
     })
     .await
@@ -1264,7 +1323,10 @@ pub(crate) async fn run_job_handler(
     let auth = authenticate(&state, &headers, &Method::POST).await?;
     let id = parse_id(&id)?;
     let actor = format!("manual:{}", auth.username);
-    let log = run_job(&state, id, &actor).await?;
+    // Let an accepted manual run finish and persist its log if the client disconnects.
+    let log = tokio::spawn(async move { run_job(&state, id, &actor).await })
+        .await
+        .map_err(|err| AppError::Internal(format!("cron run: {err}")))??;
     Ok(Json(ApiResponse { data: log }))
 }
 
@@ -1386,6 +1448,12 @@ mod tests {
         );
         assert_eq!(next_run_after("@reboot", base), None);
         assert_eq!(next_run_after("0 0 31 2 *", base), None);
+        let leap_day = local_to_unix(2096, 2, 29, 12, 0).unwrap();
+        assert_eq!(
+            next_run_after("0 12 29 feb *", leap_day),
+            local_to_unix(2104, 2, 29, 12, 0)
+        );
+        assert_eq!(next_run_after("0 0 4294967295 * *", base), None);
     }
 
     #[test]
@@ -1425,6 +1493,17 @@ mod tests {
         let out = cap_text(&raw, MAX_STDOUT);
         assert!(out.contains("输出已截断"));
         assert_eq!(cap_text("short", MAX_STDOUT), "short");
+    }
+
+    #[tokio::test]
+    async fn capture_drains_output_past_the_log_limit() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(8);
+        let output = "🌿".repeat(20);
+        let send = async move { writer.write_all(output.as_bytes()).await };
+        let (_, retained) = tokio::try_join!(send, ops::capture_log_text(reader, 3)).unwrap();
+        assert_eq!(cap_text(&retained, 3), "🌿🌿🌿\n…（输出已截断）");
     }
 
     #[test]

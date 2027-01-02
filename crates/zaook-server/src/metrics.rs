@@ -891,7 +891,7 @@ impl PendingRecord {
                 .record_metric_with_retention(point, self.retention_secs)
                 .await
             {
-                tracing::warn!(error = %e, "failed to persist metric sample");
+                tracing::warn!(code = e.code(), "failed to persist metric sample");
             }
         } else {
             tracing::warn!(
@@ -908,7 +908,7 @@ impl PendingRecord {
                 )
                 .await
         {
-            tracing::warn!(error = %e, "failed to persist process snapshots");
+            tracing::warn!(code = e.code(), "failed to persist process snapshots");
         }
         cooldowns.notify(db, self.ts, self.active).await;
         crate::notify::spawn_dispatch(db.clone(), self.notify, self.events);
@@ -978,8 +978,8 @@ pub fn spawn_collector_managed(
                                         })
                                         .collect();
                                     record.snapshots = snapshots;
-                                    if let Err(e) = tx.try_send(record) {
-                                        tracing::warn!(error = %e, "skipping metric persistence");
+                                    if tx.try_send(record).is_err() {
+                                        tracing::warn!("skipping metric persistence");
                                     }
                                 }
                             }

@@ -243,7 +243,7 @@ pub(super) fn restore(
     }
     let container = parent.child(format!(".zaook-restore-{}", random_hex(12)).as_ref());
     fs::DirBuilder::new().mode(0o700).create(&container)?;
-    let guard = StagingGuard(container.clone());
+    let mut guard = StagingGuard(container.clone());
     let private = Directory::open(&container)?;
     let candidate = private.child("root".as_ref());
     let nodes = materialize(staging, manifest, &candidate, false)?;
@@ -261,7 +261,7 @@ pub(super) fn restore(
     if let Err(e) = publish() {
         if exchange(&candidate, &target).is_err() {
             // Preserve the old tree for manual recovery instead of deleting it.
-            std::mem::forget(guard);
+            guard.0.clear();
             return Err(invalid(
                 "backup_website_rollback",
                 "站点回滚失败，原目录已保留，请使用恢复前快照",

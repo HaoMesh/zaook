@@ -39,8 +39,7 @@ pub use upload::{UPLOAD_LIMIT, UploadQuery, Uploaded, upload};
 const TEXT_LIMIT: u64 = 2 * 1024 * 1024;
 
 fn error(status: StatusCode, code: &'static str) -> AppError {
-    let key = format!("files.{code}");
-    AppError::api(status, code, rust_i18n::t!(key.as_str()).to_string())
+    AppError::localized(status, "files", code)
 }
 
 fn bad(code: &'static str) -> AppError {
@@ -54,10 +53,7 @@ fn io_error(e: io::Error) -> AppError {
         io::ErrorKind::PermissionDenied => error(StatusCode::FORBIDDEN, "permission_denied"),
         io::ErrorKind::NotADirectory => bad("not_directory"),
         io::ErrorKind::IsADirectory => bad("is_directory"),
-        _ => {
-            tracing::error!(error = %e, "filesystem operation failed");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "file_io_error")
-        }
+        _ => error(StatusCode::INTERNAL_SERVER_ERROR, "file_io_error"),
     }
 }
 
@@ -269,7 +265,11 @@ pub fn list(query: ListQuery) -> Result<FileList, AppError> {
         }
         let Some(meta) = lstat(&child)? else { continue };
         if matches(name, meta.is_dir()) {
-            entries.push(entry(child, &meta)?);
+            match entry(child, &meta) {
+                Ok(item) => entries.push(item),
+                Err(e) if e.code() == "file_not_found" => continue,
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(query.paginate(path, entries))
@@ -439,7 +439,12 @@ fn backup(path: &Path, dir: &Path, base: Option<&str>) -> Result<PathBuf, AppErr
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let target = dir.join(format!("{ts}-{}.bak", basename(path)?.to_string_lossy()));
+    let name = basename(path)?.to_string_lossy();
+    let prefix = format!("{ts}-");
+    let suffix = ".bak";
+    let max_name = 255 - prefix.len() - suffix.len();
+    let end = name.floor_char_boundary(max_name);
+    let target = dir.join(format!("{prefix}{}{suffix}", &name[..end]));
     fs::create_dir_all(dir).map_err(io_error)?;
     create_new(&target, |out| {
         if let Some(expected) = base {
@@ -468,47 +473,53 @@ fn backup(path: &Path, dir: &Path, base: Option<&str>) -> Result<PathBuf, AppErr
 pub fn write(body: WriteBody, data_dir: &Path) -> Result<Value, AppError> {
     confirm(body.confirm)?;
     let path = checked_path(&body.path)?;
-    basename(&path)?;
+    let name = basename(&path)?;
     // 避免两个面板请求同时通过相同的 base_sha256 校验。
     static WRITES: Mutex<()> = Mutex::new(());
     let _guard = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    let original = lstat(&path)?;
-    let backup_path = if let Some(meta) = &original {
+    let parent = fs::canonicalize(path.parent().unwrap()).map_err(io_error)?;
+    let dir = Directory::open(&parent).map_err(io_error)?;
+    let target = dir.child(name);
+    crate::diskscan::guard_file_path(&target, false)?;
+    let original = lstat(&target)?;
+    if let Some(meta) = &original {
         regular(meta)?;
-        Some(backup(
-            &path,
+    } else if body.base_sha256.is_some() {
+        return Err(error(StatusCode::CONFLICT, "file_conflict"));
+    }
+    let tmp = format!(".zaook-{}", random_hex(16));
+    let (staged, mut file) = StagedFile::new(dir, &tmp)?;
+    file.write_all(body.content.as_bytes()).map_err(io_error)?;
+    let permissions = match &original {
+        Some(meta) => {
+            std::os::unix::fs::fchown(&file, Some(meta.uid()), Some(meta.gid())).map_err(io_error)?;
+            meta.permissions()
+        }
+        None => Permissions::from_mode(0o644),
+    };
+    file.set_permissions(permissions).map_err(io_error)?;
+    file.sync_all().map_err(io_error)?;
+    let backup_path = if let Some(old) = &original {
+        let backup_path = backup(
+            &target,
             &data_dir.join("backups/files"),
             body.base_sha256.as_deref(),
-        )?)
-    } else {
-        None
-    };
-    let tmp = path.with_file_name(format!(".zaook-{}", random_hex(16)));
-    create_new(&tmp, |file| {
-        file.write_all(body.content.as_bytes()).map_err(io_error)?;
-        let permissions = match &original {
-            Some(meta) => {
-                std::os::unix::fs::fchown(&*file, Some(meta.uid()), Some(meta.gid()))
-                    .map_err(io_error)?;
-                meta.permissions()
-            }
-            None => Permissions::from_mode(0o644),
-        };
-        file.set_permissions(permissions).map_err(io_error)?;
-        file.sync_all().map_err(io_error)?;
-        if let Some(old) = &original {
-            if !lstat(&path)?.is_some_and(|current| {
-                Stamp::from(&current) == Stamp::from(old)
-                    && current.ctime() == old.ctime()
-                    && current.ctime_nsec() == old.ctime_nsec()
-            }) {
+        )?;
+        let commit = lstat(&target).and_then(|current| {
+            if !current.is_some_and(|current| same_version(&current, old)) {
                 return Err(error(StatusCode::CONFLICT, "file_conflict"));
             }
-            fs::rename(&tmp, &path).map_err(io_error)
-        } else {
-            rename_new(&tmp, &path)
+            staged.commit(name, true)
+        });
+        if let Err(err) = commit {
+            let _ = fs::remove_file(backup_path);
+            return Err(err);
         }
-    })?;
+        Some(backup_path)
+    } else {
+        staged.commit(name, false)?;
+        None
+    };
     Ok(
         json!({"ok": true, "path": path, "sha256": sha256_hex(&body.content), "backup_path": backup_path}),
     )
@@ -630,6 +641,12 @@ impl From<&Metadata> for Stamp {
     }
 }
 
+fn same_version(current: &Metadata, old: &Metadata) -> bool {
+    Stamp::from(current) == Stamp::from(old)
+        && current.ctime() == old.ctime()
+        && current.ctime_nsec() == old.ctime_nsec()
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeleteItem {
     pub path: String,
@@ -709,12 +726,17 @@ pub fn delete(body: DeleteBody) -> Result<(), AppError> {
         return Err(bad("invalid_path"));
     }
     let mut checked = Vec::with_capacity(body.items.len());
+    let mut seen = HashSet::with_capacity(body.items.len());
     for item in body.items {
         let path = checked_path(&item.path)?;
         // 不允许对根目录或末尾为 .. 的目录执行递归删除。
-        basename(&path)?;
+        let name = basename(&path)?;
         crate::diskscan::guard_file_path(&path, true)?;
         verify_item(&path, item.stamp, body.recursive)?;
+        let parent = fs::metadata(path.parent().unwrap()).map_err(io_error)?;
+        if !seen.insert((parent.dev(), parent.ino(), name.to_owned())) {
+            return Err(bad("bad_request"));
+        }
         checked.push((path, item.stamp));
     }
     for (path, stamp) in checked {
@@ -798,6 +820,22 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
+fn copy_into(from: &Path, to: &Path) -> Result<(), AppError> {
+    if !fs::symlink_metadata(from).map_err(io_error)?.is_dir() {
+        return copy_tree(from, to);
+    }
+    // Publish a directory only after the entire tree has been copied.
+    let stage = to.with_file_name(format!(".zaook-copy-{}", random_hex(16)));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage)
+        .map_err(io_error)?;
+    let tree = stage.join("tree");
+    let result = copy_tree(from, &tree).and_then(|()| rename_new(&tree, to));
+    let _ = fs::remove_dir_all(stage);
+    result
+}
+
 pub fn transfer(body: TransferBody, op: Transfer) -> Result<(), AppError> {
     confirm(body.confirm)?;
     let dest = checked_path(&body.dest_dir)?;
@@ -811,13 +849,14 @@ pub fn transfer(body: TransferBody, op: Transfer) -> Result<(), AppError> {
     // 只解析已存在的目录，避免经软链别名把目录复制到自己里面。
     let dest = fs::canonicalize(dest).map_err(io_error)?;
     crate::diskscan::guard_file_path(&dest, false)?;
+    let directory = Directory::open(&dest).map_err(io_error)?;
     let mut names = HashSet::new();
     let mut plan = Vec::with_capacity(body.sources.len());
     for raw in &body.sources {
         let source = checked_path(raw)?;
         crate::diskscan::guard_file_path(&source, true)?;
         let name = basename(&source)?;
-        let target = dest.join(name);
+        let target = directory.child(name);
         crate::diskscan::guard_file_path(&target, false)?;
         if !names.insert(name.to_owned()) || lstat(&target)?.is_some() {
             return Err(error(StatusCode::CONFLICT, "target_exists"));
@@ -836,13 +875,8 @@ pub fn transfer(body: TransferBody, op: Transfer) -> Result<(), AppError> {
     }
     for (source, target) in plan {
         match op {
-            Transfer::Copy => copy_tree(&source, &target)?,
-            Transfer::Move => {
-                if lstat(&target)?.is_some() {
-                    return Err(error(StatusCode::CONFLICT, "target_exists"));
-                }
-                fs::rename(source, target).map_err(move_error)?;
-            }
+            Transfer::Copy => copy_into(&source, &target)?,
+            Transfer::Move => rename_new(&source, &target)?,
         }
     }
     Ok(())
@@ -898,7 +932,7 @@ impl Archive {
     pub fn write(self, out: impl Write) -> Result<(), AppError> {
         let mut gzip = GzEncoder::new(out, Compression::fast());
         for path in self.roots {
-            append_tar(&mut gzip, &path, Path::new(basename(&path)?))?;
+            append_tar(&mut gzip, &path, &path, Path::new(basename(&path)?))?;
         }
         gzip.write_all(&[0; 1024]).map_err(io_error)?;
         gzip.finish().map_err(io_error)?;
@@ -948,12 +982,26 @@ fn pad_tar(out: &mut impl Write, len: u64) -> io::Result<()> {
     out.write_all(&[0; 512][..padding as usize])
 }
 
-fn append_tar(out: &mut impl Write, path: &Path, relative: &Path) -> Result<(), AppError> {
-    let meta = fs::symlink_metadata(path).map_err(io_error)?;
+fn append_tar(
+    out: &mut impl Write,
+    path: &Path,
+    display_path: &Path,
+    relative: &Path,
+) -> Result<(), AppError> {
+    let mut meta = fs::symlink_metadata(path).map_err(io_error)?;
     let mut link = PathBuf::new();
+    let mut file = None;
+    let mut directory = None;
     let (flag, size) = if meta.is_file() {
+        let (opened, opened_meta) = open_file(path)?;
+        file = Some(opened);
+        meta = opened_meta;
         (b'0', meta.size())
     } else if meta.is_dir() {
+        let opened = Directory::open(path).map_err(io_error)?;
+        crate::diskscan::guard_file_path(&fs::canonicalize(opened.path()).map_err(io_error)?, true)?;
+        meta = opened.0.metadata().map_err(io_error)?;
+        directory = Some(opened);
         (b'5', 0)
     } else if meta.is_symlink() {
         link = fs::read_link(path).map_err(io_error)?;
@@ -974,15 +1022,21 @@ fn append_tar(out: &mut impl Write, path: &Path, relative: &Path) -> Result<(), 
         }
     }
     out.write_all(&tar_header(name, &meta, flag, size, target))?;
-    if meta.is_dir() {
-        for child in fs::read_dir(path).map_err(io_error)? {
+    if let Some(dir) = directory {
+        for child in fs::read_dir(dir.path()).map_err(io_error)? {
             let child = child.map_err(io_error)?;
-            append_tar(out, &child.path(), &relative.join(child.file_name()))?;
+            let name = child.file_name();
+            append_tar(
+                out,
+                &child.path(),
+                &display_path.join(&name),
+                &relative.join(name),
+            )?;
         }
-    } else if meta.is_file() {
-        let mut input = open_file(path)?.0.take(size);
+    } else if let Some(file) = file {
+        let mut input = file.take(size);
         if io::copy(&mut input, out)? != size {
-            return Err(file_changed(path));
+            return Err(file_changed(display_path));
         }
         pad_tar(out, size)?;
     }

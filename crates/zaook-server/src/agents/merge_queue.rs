@@ -461,7 +461,7 @@ impl MergeQueue {
         if let Err(err) =
             store::update_merge_job(&self.db, job.id, "gating", None, None, false).await
         {
-            tracing::warn!(job_id = job.id, %err, "merge claim failed");
+            tracing::warn!(job_id = job.id, code = err.code(), "merge claim failed");
             return;
         }
         self.broadcast(room.id, "merge", json!({"id": job.id, "status": "gating"}));
@@ -549,7 +549,7 @@ impl MergeQueue {
             store::update_merge_job(&self.db, job.id, "merging", Some(&gate_text), None, false)
                 .await
         {
-            tracing::error!(job_id = job.id, %err, "cannot persist merge gate result");
+            tracing::error!(job_id = job.id, code = err.code(), "cannot persist merge gate result");
             return;
         }
         self.broadcast(room.id, "merge", json!({"id": job.id, "status": "merging"}));
@@ -649,7 +649,7 @@ impl MergeQueue {
         match result {
             Ok(done) => self.broadcast(room_id, "merge", json!(done)),
             Err(err) => {
-                tracing::error!(job_id, %err, "cannot persist merge failure");
+                tracing::error!(job_id, code = err.code(), "cannot persist merge failure");
                 return;
             }
         }

@@ -132,16 +132,6 @@ enum DecodedTarget {
     WebDav(WebDavConfig, WebDavSecret),
 }
 
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.0);
-        }
-    }
-}
-
 fn ensure_enabled_module(state: &AppState) -> Result<(), AppError> {
     if !state.modules.is_enabled("backups") {
         return Err(AppError::forbidden(
@@ -690,7 +680,7 @@ async fn test_target(
     )
     .await
     {
-        tracing::error!(error = %e, "failed to audit backup target test");
+        tracing::error!(code = e.code(), target_id = id, "failed to audit backup target test");
     }
     Ok(Json(ApiResponse { data: res }))
 }
@@ -746,15 +736,15 @@ async fn upload_backup(
         }
         let decoded = decode_target(&state, &target_row)?;
         let path = safe_archive_path(&state.config.storage.db_path, &job.filename)?;
-        let (size_bytes, sha256) = hash_file(&path)?;
+        let mut file = open_archive(&path)?;
+        let (size_bytes, sha256) = hash_archive(&mut file)?;
         let remote_key = protocol::remote_key_for(target_prefix(&decoded), &job.filename);
         match decoded {
             DecodedTarget::S3(cfg, sec) => {
-                let file = backup_file(&path)?;
                 protocol::s3_put(&cfg, &sec, &remote_key, file, size_bytes, &sha256)?;
             }
             DecodedTarget::WebDav(cfg, sec) => {
-                protocol::webdav_put(&cfg, &sec, &remote_key, &path, size_bytes)?;
+                protocol::webdav_put(&cfg, &sec, &remote_key, file, size_bytes)?;
             }
         }
         let uploaded_at = now_unix();
@@ -833,15 +823,23 @@ async fn fetch_object(
         let root = center_root(&state.config.storage.db_path)?;
         let ts = now_unix();
         let temp_path = root.join(format!(".remote-fetch-{}.tmp", random_hex(12)));
-        let _guard = TempFileGuard(temp_path.clone());
         let mut temp_file = private_file(&temp_path)?;
+        let _guard = TempFileGuard(temp_path.clone());
         let (size_bytes, sha256) = match decoded {
-            DecodedTarget::S3(cfg, sec) => {
-                protocol::s3_get(&cfg, &sec, &remote_key, &mut temp_file, MAX_ARCHIVE_BYTES)?
-            }
-            DecodedTarget::WebDav(cfg, sec) => {
-                protocol::webdav_get(&cfg, &sec, &remote_key, &mut temp_file, MAX_ARCHIVE_BYTES)?
-            }
+            DecodedTarget::S3(cfg, sec) => protocol::s3_get(
+                &cfg,
+                &sec,
+                &remote_key,
+                &mut temp_file,
+                MAX_COMPRESSED_ARCHIVE_BYTES,
+            )?,
+            DecodedTarget::WebDav(cfg, sec) => protocol::webdav_get(
+                &cfg,
+                &sec,
+                &remote_key,
+                &mut temp_file,
+                MAX_COMPRESSED_ARCHIVE_BYTES,
+            )?,
         };
         drop(temp_file);
 
@@ -863,7 +861,7 @@ async fn fetch_object(
             ));
         }
 
-        let (kind, job_target_id) = match archive_manifest(&temp_path) {
+        let (kind, job_target_id) = match open_archive(&temp_path).and_then(archive_manifest) {
             Ok((manifest, _)) => (manifest.kind, manifest.target_id),
             Err(_) => ("system".to_string(), String::new()),
         };
@@ -899,9 +897,8 @@ async fn fetch_object(
             finished_at: Some(now_unix()),
             note: format!("远程拉取：{target_name}"),
         };
-        let mut saved = job;
-        saved.id = insert_job(&conn, &saved)?;
-        let mut view = view_for(&state, saved)?;
+        let dest = root.join(&job.filename);
+        let mut view = save_archive(&conn, job, &dest)?;
         view.download_url = format!("/api/v1/backups/{}/download", view.job.id);
         Ok(view)
     })

@@ -130,6 +130,10 @@ fn scan(mut query: FindQuery, max_entries: u64, timeout: Duration) -> Result<Fin
         }
         let size = if meta.is_dir() { 0 } else { meta.len() };
         if query.matches(&name, &meta, size) {
+            if result.items.len() == limit {
+                result.truncated = true;
+                break;
+            }
             result.items.push(Found {
                 name,
                 path: path.clone(),
@@ -137,10 +141,6 @@ fn scan(mut query: FindQuery, max_entries: u64, timeout: Duration) -> Result<Fin
                 size,
                 mtime_ms: mtime_ms(&meta),
             });
-            if result.items.len() == limit {
-                result.truncated = true;
-                break;
-            }
         }
         if meta.is_dir()
             && let Ok(dir) = Directory::open(&parent.child(path.file_name().unwrap()))
@@ -180,4 +180,12 @@ fn scan_stops_on_each_budget_even_when_no_name_matches() {
     .unwrap();
     assert!(result.truncated);
     assert_eq!(result.items.len(), 200);
+    let result = find(FindQuery {
+        q: String::new(),
+        limit: Some(201),
+        ..query()
+    })
+    .unwrap();
+    assert!(!result.truncated);
+    assert_eq!(result.items.len(), 201);
 }

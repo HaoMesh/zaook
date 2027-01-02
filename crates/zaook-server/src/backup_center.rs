@@ -7,7 +7,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, Read, Seek, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Instant,
@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     api::{ApiResponse, AppState, FileAccess, stream_download},
     auth::{now_unix, random_hex},
-    backup,
+    backup::{self, MAX_MANIFEST_BYTES},
     config::{ResolvedConfig, ensure_dir, parent_dir, private_file},
     error::AppError,
     website::{self, Website, WebsitePaths, load_website},
@@ -44,12 +44,13 @@ mod site;
 mod sqlite;
 
 const MAX_ENTRIES: usize = 1500;
-const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 
 const KINDS: [&str; 3] = ["system", "website", "database"];
 const TAR_BLOCK: usize = 512;
 const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+// The on-disk gzip may include tar headers, padding and compression overhead.
+const MAX_COMPRESSED_ARCHIVE_BYTES: u64 = MAX_ARCHIVE_BYTES + 16 * 1024 * 1024;
 const NOTE_MAX: usize = 200;
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -376,19 +377,25 @@ fn hash_file(path: &Path) -> Result<(u64, String), AppError> {
     hash_reader(backup_file(path)?)
 }
 
-fn hash_reader(mut file: impl Read) -> Result<(u64, String), AppError> {
-    let mut hash = Sha256::new();
-    let mut size = 0u64;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-        size += n as u64;
+fn hash_reader(file: impl Read) -> Result<(u64, String), AppError> {
+    Ok(backup::copy_hashed(file, io::sink())?)
+}
+
+fn open_archive(path: &Path) -> Result<File, AppError> {
+    let file = backup_file(path)?;
+    if file.metadata()?.len() > MAX_COMPRESSED_ARCHIVE_BYTES {
+        return Err(invalid("backup_too_large", "备份归档大小超过限制"));
     }
-    Ok((size, hex::encode(hash.finalize())))
+    Ok(file)
+}
+
+fn hash_archive(file: &mut File) -> Result<(u64, String), AppError> {
+    let (size, digest) = hash_reader((&mut *file).take(MAX_COMPRESSED_ARCHIVE_BYTES + 1))?;
+    if size > MAX_COMPRESSED_ARCHIVE_BYTES {
+        return Err(invalid("backup_too_large", "备份归档大小超过限制"));
+    }
+    file.rewind()?;
+    Ok((size, digest))
 }
 
 fn backup_file(path: &Path) -> Result<File, AppError> {
@@ -401,6 +408,14 @@ fn backup_file(path: &Path) -> Result<File, AppError> {
         return Err(not_found());
     }
     Ok(file)
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 struct StagingGuard(PathBuf);
@@ -437,6 +452,28 @@ pub(crate) fn safe_archive_path(db_path: &Path, filename: &str) -> Result<PathBu
         return Err(not_found());
     }
     Ok(path)
+}
+
+fn unlink_archive(root: &Path, filename: &str) -> Result<(), AppError> {
+    if !backup::valid_name(filename) {
+        return Err(not_found());
+    }
+    let path = root.join(filename);
+    match path.symlink_metadata() {
+        Ok(_) => {
+            let canonical = path.canonicalize().map_err(|_| not_found())?;
+            if canonical != path || canonical.parent() != Some(root) {
+                return Err(not_found());
+            }
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
 }
 
 fn write_octal(slot: &mut [u8], value: u64) -> io::Result<()> {
@@ -559,7 +596,11 @@ impl EntrySource {
     }
 
     fn from_file(name: String, path: PathBuf) -> Result<Self, AppError> {
-        let (size, sha256) = hash_file(&path)?;
+        let file = backup_file(&path)?;
+        if file.metadata()?.len() > MAX_ENTRY_BYTES {
+            return Err(AppError::Validation("备份文件超过单条目大小限制".into()));
+        }
+        let (size, sha256) = hash_reader(file.take(MAX_ENTRY_BYTES + 1))?;
         if size > MAX_ENTRY_BYTES {
             return Err(AppError::Validation("备份文件超过单条目大小限制".into()));
         }
@@ -585,7 +626,15 @@ fn write_archive(
     dest: &Path,
     manifest: &CenterManifest,
     entries: &[EntrySource],
-) -> Result<(u64, String), AppError> {
+) -> Result<u64, AppError> {
+    let manifest_bytes = serde_json::to_vec(manifest)
+        .map_err(|e| AppError::Internal(format!("生成备份清单失败：{e}")))?;
+    if entries.len() > MAX_ENTRIES
+        || manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES
+        || entries.iter().map(|e| e.size).sum::<u64>() > MAX_ARCHIVE_BYTES
+    {
+        return Err(AppError::Validation("备份数量或大小超出限制".into()));
+    }
     let temp = dest.with_file_name(format!(
         ".{}.tmp-{}",
         dest.file_name()
@@ -593,51 +642,30 @@ fn write_archive(
             .to_string_lossy(),
         random_hex(10)
     ));
-    let result = (|| -> Result<(u64, String), AppError> {
-        let file = private_file(&temp)?;
-        let mut gz = GzEncoder::new(file, Compression::fast());
-        let manifest_bytes = serde_json::to_vec(manifest)
-            .map_err(|e| AppError::Internal(format!("生成备份清单失败：{e}")))?;
-        if entries.len() > MAX_ENTRIES
-            || manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES
-            || entries.iter().map(|e| e.size).sum::<u64>() > MAX_ARCHIVE_BYTES
-        {
-            return Err(AppError::Validation("备份数量或大小超出限制".into()));
-        }
-        write_tar_entry(
-            &mut gz,
-            "manifest.json",
-            manifest_bytes.as_slice(),
-            manifest_bytes.len() as u64,
-        )?;
-        for entry in entries {
-            match (&entry.bytes, &entry.file) {
-                (Some(bytes), _) => {
-                    write_tar_entry(&mut gz, &entry.name, bytes.as_slice(), entry.size)?;
-                }
-                (_, Some(path)) => {
-                    write_tar_entry(&mut gz, &entry.name, backup_file(path)?, entry.size)?;
-                }
-                (None, None) => return Err(AppError::Internal("备份条目没有内容".into())),
+    let file = private_file(&temp)?;
+    let temp = TempFileGuard(temp);
+    let mut gz = GzEncoder::new(file, Compression::fast());
+    write_tar_entry(
+        &mut gz,
+        "manifest.json",
+        manifest_bytes.as_slice(),
+        manifest_bytes.len() as u64,
+    )?;
+    for entry in entries {
+        match (&entry.bytes, &entry.file) {
+            (Some(bytes), _) => {
+                write_tar_entry(&mut gz, &entry.name, bytes.as_slice(), entry.size)?;
             }
-        }
-        gz.write_all(&[0u8; TAR_BLOCK * 2])?;
-        gz.finish()?;
-        hash_file(&temp)
-    })();
-    match result {
-        Ok(ok) => {
-            if let Err(e) = fs::rename(&temp, dest) {
-                let _ = fs::remove_file(&temp);
-                return Err(e.into());
+            (_, Some(path)) => {
+                write_tar_entry(&mut gz, &entry.name, backup_file(path)?, entry.size)?;
             }
-            Ok(ok)
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&temp);
-            Err(err)
+            (None, None) => return Err(AppError::Internal("备份条目没有内容".into())),
         }
     }
+    gz.write_all(&[0u8; TAR_BLOCK * 2])?;
+    let size = gz.finish()?.metadata()?.len();
+    fs::hard_link(&temp.0, dest)?;
+    Ok(size)
 }
 
 fn read_next_header<R: Read>(src: &mut R) -> io::Result<Option<(String, u64)>> {
@@ -683,9 +711,8 @@ fn read_manifest_from<R: Read>(src: &mut R) -> Result<CenterManifest, AppError> 
     Ok(manifest)
 }
 
-fn archive_manifest(path: &Path) -> Result<(CenterManifest, Option<String>), AppError> {
-    let file = backup_file(path)?;
-    let mut gz = GzDecoder::new(BufReader::new(file));
+fn archive_manifest(input: impl Read) -> Result<(CenterManifest, Option<String>), AppError> {
+    let mut gz = GzDecoder::new(input.take(MAX_COMPRESSED_ARCHIVE_BYTES + 1));
     let manifest = read_manifest_from(&mut gz)?;
     let fingerprint = if manifest.kind == "system" {
         // The writer always puts the system snapshot manifest first, before the DB.
@@ -710,14 +737,11 @@ fn archive_manifest(path: &Path) -> Result<(CenterManifest, Option<String>), App
     Ok((manifest, fingerprint))
 }
 
-fn extract_archive(path: &Path, dest: &Path) -> Result<CenterManifest, AppError> {
-    ensure_dir(dest, 0o700)?;
-    extract_from(backup_file(path)?, dest)
-}
-
 fn extract_from(input: impl Read, dest: &Path) -> Result<CenterManifest, AppError> {
     use std::io::BufRead;
-    let mut gz = flate2::bufread::GzDecoder::new(BufReader::new(input));
+    let mut gz = flate2::bufread::GzDecoder::new(BufReader::new(
+        input.take(MAX_COMPRESSED_ARCHIVE_BYTES + 1),
+    ));
     let manifest = read_manifest_from(&mut gz)?;
     let meta: BTreeMap<&str, &EntryMeta> = manifest
         .entries
@@ -726,6 +750,7 @@ fn extract_from(input: impl Read, dest: &Path) -> Result<CenterManifest, AppErro
         .collect();
     let mut total = 0u64;
     let mut seen = std::collections::BTreeSet::new();
+    let mut buf = [0u8; 64 * 1024];
     loop {
         let Some((name, size)) = read_next_header(&mut gz)
             .map_err(|e| AppError::Validation(format!("归档解析失败：{e}")))?
@@ -754,7 +779,6 @@ fn extract_from(input: impl Read, dest: &Path) -> Result<CenterManifest, AppErro
         let mut out = private_file(&out_path)?;
         let mut hash = Sha256::new();
         let mut remaining = size;
-        let mut buf = [0u8; 64 * 1024];
         while remaining > 0 {
             let want = remaining.min(buf.len() as u64) as usize;
             let n = gz
@@ -784,6 +808,7 @@ fn extract_from(input: impl Read, dest: &Path) -> Result<CenterManifest, AppErro
     if trailer.iter().any(|&b| b != 0)
         || gz.read(&mut [0])? != 0
         || !gz.get_mut().fill_buf()?.is_empty()
+        || gz.get_ref().get_ref().limit() == 0
     {
         return Err(AppError::Validation("归档尾部损坏".into()));
     }
@@ -850,31 +875,52 @@ fn payloads_for_target(
     Ok((entries, sqlite_files))
 }
 
-fn view_for(state: &AppState, job: BackupJob) -> Result<BackupJobView, AppError> {
-    let conn = open_conn(state)?;
+fn save_archive(
+    conn: &Connection,
+    mut job: BackupJob,
+    archive: &Path,
+) -> Result<BackupJobView, AppError> {
+    job.id = match insert_job(conn, &job) {
+        Ok(id) => id,
+        Err(err) => {
+            if let Err(cleanup) = fs::remove_file(archive)
+                && cleanup.kind() != io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    kind = ?cleanup.kind(),
+                    "failed to remove unregistered backup archive"
+                );
+            }
+            return Err(err);
+        }
+    };
+    Ok(view_for(conn, job))
+}
+
+fn view_for(conn: &Connection, job: BackupJob) -> BackupJobView {
     let target_name = match job.kind.as_str() {
         "system" => rust_i18n::t!("backups.kind_system").to_string(),
         "website" => job
             .target_id
             .parse::<i64>()
             .ok()
-            .and_then(|id| load_website(&conn, id).ok().flatten())
+            .and_then(|id| load_website(conn, id).ok().flatten())
             .map(|site| site.name)
             .unwrap_or_else(|| job.target_id.clone()),
         "database" => job
             .target_id
             .parse::<i64>()
             .ok()
-            .and_then(|id| load_db_instance(&conn, id).ok().flatten())
+            .and_then(|id| load_db_instance(conn, id).ok().flatten())
             .map(|db| db.name)
             .unwrap_or_else(|| job.target_id.clone()),
         _ => job.target_id.clone(),
     };
-    Ok(BackupJobView {
+    BackupJobView {
         job,
         target_name,
         download_url: String::new(),
-    })
+    }
 }
 
 /// 供计划任务调用：按给定类型与目标创建备份并持久化备份记录。
@@ -931,44 +977,37 @@ fn build_backup(
     let staging = root.join(format!(".stage-{}", random_hex(12)));
     fs::DirBuilder::new().mode(0o700).create(&staging)?;
     let _guard = StagingGuard(staging.clone());
-    let outcome = (|| -> Result<BackupJob, AppError> {
-        let (entries, sqlite_files) = payloads_for_target(state, resolved_target, &staging)?;
-        if kind == "database" && entries.len() == 1 {
-            return Err(invalid(
-                "backup_no_databases",
-                "没有可备份的数据库，请检查实例及账号权限",
-            ));
-        }
-        let created_at = now_unix();
-        let manifest = CenterManifest {
-            format: 1,
-            kind: kind.to_string(),
-            target_id: target_id.to_string(),
-            panel_version: env!("CARGO_PKG_VERSION").into(),
-            created_at,
-            entries: entries.iter().map(EntrySource::meta).collect(),
-            sqlite_files,
-        };
-        let (size_bytes, _) = write_archive(&dest, &manifest, &entries)?;
-        let mut job = BackupJob {
-            id: 0,
-            kind: kind.to_string(),
-            target_id: target_id.to_string(),
-            name: name.to_string(),
-            filename,
-            size_bytes,
-            status: "completed".into(),
-            created_at,
-            finished_at: Some(now_unix()),
-            note: note.to_string(),
-        };
-        job.id = insert_job(&conn, &job)?;
-        Ok(job)
-    })();
-    if outcome.is_err() {
-        let _ = fs::remove_file(&dest);
+    let (entries, sqlite_files) = payloads_for_target(state, resolved_target, &staging)?;
+    if kind == "database" && entries.len() == 1 {
+        return Err(invalid(
+            "backup_no_databases",
+            "没有可备份的数据库，请检查实例及账号权限",
+        ));
     }
-    view_for(state, outcome?)
+    let created_at = now_unix();
+    let manifest = CenterManifest {
+        format: 1,
+        kind: kind.to_string(),
+        target_id: target_id.to_string(),
+        panel_version: env!("CARGO_PKG_VERSION").into(),
+        created_at,
+        entries: entries.iter().map(EntrySource::meta).collect(),
+        sqlite_files,
+    };
+    let size_bytes = write_archive(&dest, &manifest, &entries)?;
+    let job = BackupJob {
+        id: 0,
+        kind: kind.to_string(),
+        target_id: target_id.to_string(),
+        name: name.to_string(),
+        filename,
+        size_bytes,
+        status: "completed".into(),
+        created_at,
+        finished_at: Some(now_unix()),
+        note: note.to_string(),
+    };
+    save_archive(&conn, job, &dest)
 }
 
 // ---------------------------------------------------------------------------
@@ -984,10 +1023,8 @@ fn archived_site(staging: &Path, id: i64) -> Result<Website, AppError> {
         updated_at: i64,
     }
     let file = backup_file(&staging.join("website.json"))?;
-    if file.metadata()?.len() > MAX_MANIFEST_BYTES {
-        return Err(AppError::Validation("站点配置过大".into()));
-    }
-    let snapshot: SiteBackup = serde_json::from_reader(BufReader::new(file))
+    let bytes = backup::read_limited(file, MAX_MANIFEST_BYTES)?;
+    let snapshot: SiteBackup = serde_json::from_slice(&bytes)
         .map_err(|_| AppError::Validation("无法解析站点配置".into()))?;
     if snapshot.input.id != id {
         return Err(AppError::Validation("站点备份与目标不匹配".into()));
@@ -1003,7 +1040,7 @@ fn archived_site(staging: &Path, id: i64) -> Result<Website, AppError> {
 async fn perform_restore(
     state: AppState,
     job: BackupJob,
-    archive: PathBuf,
+    archive: File,
     restore_config: bool,
     paths: WebsitePaths,
 ) -> Result<RestoreResult, AppError> {
@@ -1012,7 +1049,7 @@ async fn perform_restore(
     fs::DirBuilder::new().mode(0o700).create(&staging)?;
     let _guard = StagingGuard(staging.clone());
 
-    let manifest = extract_archive(&archive, &staging)?;
+    let manifest = extract_from(archive, &staging)?;
     if manifest.kind != job.kind || manifest.target_id != job.target_id {
         return Err(AppError::Validation(
             "归档与备份记录的类型或目标不一致".into(),
@@ -1026,10 +1063,11 @@ async fn perform_restore(
 
     match job.kind.as_str() {
         "system" => {
-            let existing = list_jobs(&conn)?;
-            let active_system = existing
-                .iter()
-                .any(|row| row.kind == "system" && row.status == "completed");
+            let active_system: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM backup_jobs WHERE kind = 'system' AND status = 'completed')",
+                [],
+                |row| row.get(0),
+            )?;
             if active_system {
                 let snap =
                     build_backup(&state, "system", "", &rollback_name, "恢复前自动快照", None)?;
@@ -1086,8 +1124,9 @@ async fn perform_restore(
             })?;
         }
         "database" => {
-            let bytes = fs::read(staging.join("database.json"))
-                .map_err(|e| AppError::Validation(format!("数据库实例配置缺失：{e}")))?;
+            let file = backup_file(&staging.join("database.json"))
+                .map_err(|_| AppError::Validation("数据库实例配置缺失".into()))?;
+            let bytes = backup::read_limited(file, MAX_MANIFEST_BYTES)?;
             let instance: DbInstanceSnapshot = serde_json::from_slice(&bytes)
                 .map_err(|_| AppError::Validation("无法解析数据库实例配置".into()))?;
             let id = parse_id(job.target_id.clone())?;
@@ -1152,7 +1191,7 @@ pub(crate) async fn list(
             if !kind.is_empty() && job.kind != kind {
                 continue;
             }
-            let mut view = view_for(&state, job)?;
+            let mut view = view_for(&conn, job);
             view.download_url = format!("/api/v1/backups/{}/download", view.job.id);
             views.push(view);
         }
@@ -1175,9 +1214,11 @@ pub(crate) async fn detail(
         let conn = open_conn(&state)?;
         let job = get_job(&conn, id)?.ok_or_else(not_found)?;
         let path = safe_archive_path(&state.config.storage.db_path, &job.filename)?;
-        let (manifest, key_fingerprint) = archive_manifest(&path)?;
-        let (_, sha256) = hash_file(&path)?;
-        let mut view = view_for(&state, job)?;
+        let mut file = open_archive(&path)?;
+        let (manifest, key_fingerprint) = archive_manifest(&mut file)?;
+        file.rewind()?;
+        let (_, sha256) = hash_archive(&mut file)?;
+        let mut view = view_for(&conn, job);
         view.download_url = format!("/api/v1/backups/{}/download", view.job.id);
         Ok(BackupDetail {
             view,
@@ -1279,15 +1320,16 @@ pub(crate) async fn restore(
     }
     let id = parse_id(id)?;
     let state = access.state.clone();
-    let (job, path, digest) = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+    let (job, archive, digest) = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
         let conn = open_conn(&state)?;
         let job = get_job(&conn, id)?.ok_or_else(not_found)?;
         if job.status != "completed" {
             return Err(invalid("backup_not_ready", "该备份尚未完成，无法恢复"));
         }
         let path = safe_archive_path(&state.config.storage.db_path, &job.filename)?;
-        let (_, digest) = hash_file(&path)?;
-        Ok((job, path, digest))
+        let mut archive = open_archive(&path)?;
+        let (_, digest) = hash_archive(&mut archive)?;
+        Ok((job, archive, digest))
     })
     .await
     .map_err(|e| AppError::Internal(format!("prepare restore: {e}")))??;
@@ -1303,7 +1345,7 @@ pub(crate) async fn restore(
         tokio::runtime::Handle::current().block_on(perform_restore(
             worker_state,
             worker_job,
-            path,
+            archive,
             restore_config,
             paths,
         ))
@@ -1347,20 +1389,7 @@ pub(crate) async fn remove(
     let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
         let conn = open_conn(&state)?;
         let root = center_root(&state.config.storage.db_path)?;
-        if !backup::valid_name(&job.filename) {
-            return Err(not_found());
-        }
-        let path = root.join(&job.filename);
-        if path.symlink_metadata().is_ok() {
-            let canonical = path.canonicalize().map_err(|_| not_found())?;
-            if canonical != path || canonical.parent() != Some(root.as_path()) {
-                return Err(not_found());
-            }
-            match fs::remove_file(&path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-        }
+        unlink_archive(&root, &job.filename)?;
         delete_job(&conn, id)?;
         Ok(())
     })
@@ -1508,11 +1537,12 @@ mod tests {
             entries: entries.iter().map(EntrySource::meta).collect(),
             sqlite_files: BTreeMap::new(),
         };
-        let (size, digest) = write_archive(&archive, &manifest, &entries).unwrap();
-        assert!(size > 0 && digest.len() == 64);
-        assert_eq!(archive_manifest(&archive).unwrap().0.entries.len(), 2);
+        write_archive(&archive, &manifest, &entries).unwrap();
+        let file = open_archive(&archive).unwrap();
+        assert_eq!(archive_manifest(file).unwrap().0.entries.len(), 2);
         let staging = dir.join("out");
-        let parsed = extract_archive(&archive, &staging).unwrap();
+        fs::create_dir(&staging).unwrap();
+        let parsed = extract_from(open_archive(&archive).unwrap(), &staging).unwrap();
         assert_eq!(parsed.entries.len(), 2);
         assert_eq!(fs::read(staging.join("hello.txt")).unwrap(), b"hello world");
         assert_eq!(
@@ -1524,7 +1554,9 @@ mod tests {
         let pos = raw.len() / 3;
         raw[pos] ^= 0x01;
         fs::write(&archive, raw).unwrap();
-        assert!(extract_archive(&archive, &dir.join("bad")).is_err());
+        let bad = dir.join("bad");
+        fs::create_dir(&bad).unwrap();
+        assert!(extract_from(open_archive(&archive).unwrap(), &bad).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1550,7 +1582,8 @@ mod tests {
         };
         write_archive(&archive, &manifest, &entries).unwrap();
         let staging = dir.join("stage");
-        let parsed = extract_archive(&archive, &staging).unwrap();
+        fs::create_dir(&staging).unwrap();
+        let parsed = extract_from(open_archive(&archive).unwrap(), &staging).unwrap();
         assert!(site::rehearse(&staging, &parsed).is_err());
         assert!(!dir.join("outside").exists());
         File::options()
@@ -1559,7 +1592,9 @@ mod tests {
             .unwrap()
             .write_all(b"unverified trailing data")
             .unwrap();
-        assert!(extract_archive(&archive, &dir.join("second")).is_err());
+        let second = dir.join("second");
+        fs::create_dir(&second).unwrap();
+        assert!(extract_from(open_archive(&archive).unwrap(), &second).is_err());
     }
 
     #[test]

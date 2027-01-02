@@ -2,7 +2,7 @@
 //! （无法识别时为空）。级别按名称精确匹配，不包含更严重的其它级别。
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     env,
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
@@ -20,7 +20,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 
 use crate::{
     api::{ApiResponse, AppState, FileAccess},
@@ -32,6 +32,31 @@ const LEVELS: [&str; 8] = [
     "emerg", "alert", "crit", "err", "warning", "notice", "info", "debug",
 ];
 const TAIL_BYTES: u64 = 512 * 1024;
+const MAX_JOURNAL_RECORD_BYTES: usize = 64 * 1024;
+const MAX_LOG_FILES: usize = 100;
+
+// Keep a bounded prefix and consume the entire record. The caller clears `line`
+// after receiving it so a pending read can resume across `select!` calls.
+pub(crate) async fn read_log_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<bool> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let length = newline.unwrap_or(available.len());
+        let keep = length.min(limit.saturating_sub(line.len()));
+        line.extend_from_slice(&available[..keep]);
+        reader.consume(length + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return Ok(true);
+        }
+    }
+}
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -128,8 +153,6 @@ struct LogFile {
     name: String,
     size: u64,
     modified: i64,
-    #[serde(skip)]
-    modified_ns: i64,
 }
 
 #[derive(Serialize)]
@@ -190,18 +213,25 @@ fn open_log(path: &Path) -> Result<(File, u64), AppError> {
 
 fn list_files(path: &Path) -> io::Result<(Vec<LogFile>, String)> {
     let dir = LogDir::open(path)?;
-    let mut files: Vec<_> = dir
-        .files()?
-        .map(|(name, _, meta)| LogFile {
-            name,
-            size: meta.len(),
-            modified: meta.mtime(),
-            modified_ns: meta.mtime_nsec(),
-        })
-        .collect();
-    files.sort_unstable_by_key(|file| std::cmp::Reverse((file.modified, file.modified_ns)));
-    files.truncate(100);
-    Ok((files, path.display().to_string()))
+    let mut newest = BTreeMap::new();
+    for (index, (name, _, meta)) in dir.files()?.enumerate() {
+        let modified = meta.mtime();
+        newest.insert(
+            (modified, meta.mtime_nsec(), index),
+            LogFile {
+                name,
+                size: meta.len(),
+                modified,
+            },
+        );
+        if newest.len() > MAX_LOG_FILES {
+            newest.pop_first();
+        }
+    }
+    Ok((
+        newest.into_values().rev().collect(),
+        path.display().to_string(),
+    ))
 }
 
 fn discover(paths: &SyslogPaths) -> Sources {
@@ -307,11 +337,18 @@ struct Filter {
 
 impl Filter {
     fn matches(&self, level: &str, message: &str, unit: &str) -> bool {
-        (self.level == "all" || self.level == level)
-            && (self.unit.is_empty() || unit.to_lowercase() == self.unit)
+        if self.level != "all" && self.level != level {
+            return false;
+        }
+        let unit = if self.unit.is_empty() && self.needle.is_empty() {
+            String::new()
+        } else {
+            unit.to_lowercase()
+        };
+        (self.unit.is_empty() || unit == self.unit)
             && (self.needle.is_empty()
-                || message.to_lowercase().contains(&self.needle)
-                || unit.to_lowercase().contains(&self.needle))
+                || unit.contains(&self.needle)
+                || message.to_lowercase().contains(&self.needle))
     }
 
     fn matches_file_time(&self, line: &str) -> bool {
@@ -518,18 +555,23 @@ async fn journal_logs(
     let mut matches = Matches::default();
     let mut raw = Vec::new();
     let mut scanned = 0usize;
+    let mut last_cursor = String::new();
     // 从最新向更早逐行扫描（受 -n 上限约束）；游标绑定真实日志条目，追加写入不会产生重复或跳行。
-    while reader
-        .read_until(b'\n', &mut raw)
+    while read_log_line(&mut reader, &mut raw, MAX_JOURNAL_RECORD_BYTES + 1)
         .await
         .map_err(|_| journal_error())?
-        != 0
     {
         scanned += 1;
-        if let Some(line) = parse_journal(&raw) {
-            if cursor.is_some_and(|c| !line.cursor.is_empty() && c == line.cursor) {
-                raw.clear();
+        let line = (raw.len() <= MAX_JOURNAL_RECORD_BYTES)
+            .then(|| parse_journal(&raw))
+            .flatten();
+        raw.clear();
+        if let Some(line) = line {
+            if cursor == Some(line.cursor.as_str()) {
                 continue;
+            }
+            if valid_cursor(&line.cursor) {
+                last_cursor.clone_from(&line.cursor);
             }
             if filter.matches(line.level, &line.message, &line.unit) {
                 matches.total += 1;
@@ -538,22 +580,21 @@ async fn journal_logs(
                 }
             }
         }
-        raw.clear();
     }
     if !child.wait().await.map_err(|_| journal_error())?.success() {
         return Err(journal_error());
     }
     // journalctl --reverse 输出新→旧；页面按旧→新展示。
     matches.lines.make_contiguous().reverse();
-    matches.next_cursor = (matches.total > filter.limit || scanned >= fetch)
-        .then(|| {
-            matches
-                .lines
-                .front()
-                .map(|line| line.cursor.clone())
-                .filter(|c| !c.is_empty())
+    matches.next_cursor = if matches.total > filter.limit {
+        matches.lines.front().and_then(|line| {
+            valid_cursor(&line.cursor).then(|| line.cursor.clone())
         })
-        .flatten();
+    } else if scanned >= fetch {
+        (!last_cursor.is_empty()).then_some(last_cursor)
+    } else {
+        None
+    };
     Ok(matches)
 }
 
@@ -642,25 +683,32 @@ fn file_logs(
     let (path, _) = dir.checked(name).ok_or_else(invalid_file)?;
     let (mut file, len) = open_log(&path)?;
     let end = cursor.unwrap_or(len).min(len);
-    let start = end.saturating_sub(TAIL_BYTES.min(end));
-    file.seek(SeekFrom::Start(start))
+    let start = end.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start.saturating_sub(1)))
         .map_err(|_| read_error())?;
+    let partial_start = if start > 0 {
+        let mut previous = [0];
+        file.read_exact(&mut previous).map_err(|_| read_error())?;
+        previous[0] != b'\n'
+    } else {
+        false
+    };
     let mut bytes = vec![0; (end - start) as usize];
     file.read_exact(&mut bytes).map_err(|_| read_error())?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<(u64, &str)> = Vec::new();
-    let mut pos = start;
-    for piece in text.split_inclusive('\n') {
-        let line = piece.trim_end_matches('\n').trim_end_matches('\r');
-        lines.push((pos, line));
-        pos += piece.len() as u64;
-    }
-    // 非零偏移的首行可能不完整，不能把半行当作记录。
-    if start > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
+
     let mut matches = Matches::default();
-    for (line_offset, line) in lines.iter().rev() {
+    let mut offset = end;
+    let mut oldest_line = None;
+    let mut oldest_match = None;
+    // 游标始终按原始字节计算，无效 UTF-8 只影响展示文本。
+    for piece in bytes.split_inclusive(|&byte| byte == b'\n').rev() {
+        offset -= piece.len() as u64;
+        if offset == start && partial_start {
+            break;
+        }
+        oldest_line = Some(offset);
+        let text = String::from_utf8_lossy(piece);
+        let line = text.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             continue;
         }
@@ -674,30 +722,26 @@ fn file_logs(
         }
         matches.total += 1;
         if matches.lines.len() < filter.limit {
+            oldest_match = Some(offset);
             matches.lines.push_front(LogLine {
                 time: Value::from(file_time(line)),
                 level,
                 unit: String::new(),
-                message: (*line).to_owned(),
-                cursor: line_offset.to_string(),
+                message: line.to_owned(),
+                cursor: offset.to_string(),
             });
         }
     }
-    matches.next_cursor = (matches.total > filter.limit || start > 0)
-        .then(|| {
-            matches
-                .lines
-                .front()
-                .filter(|line| {
-                    line.cursor
-                        .as_bytes()
-                        .first()
-                        .is_some_and(u8::is_ascii_digit)
-                })
-                .map(|line| line.cursor.clone())
-                .filter(|cursor| cursor.parse::<u64>().unwrap_or(0) > 0)
-        })
-        .flatten();
+    let next_offset = if matches.total > filter.limit {
+        oldest_match
+    } else if start > 0 {
+        oldest_line
+    } else {
+        None
+    };
+    matches.next_cursor = next_offset
+        .filter(|&offset| offset > 0 && offset < end)
+        .map(|offset| offset.to_string());
     Ok(matches)
 }
 
@@ -931,6 +975,36 @@ mod tests {
         assert_eq!(older.lines[0].message, "2026-01-01T00:00:03Z app line-3");
         assert_eq!(older.lines[2].message, "2026-01-01T00:00:05Z app line-5");
         assert!(older.next_cursor.is_some());
+    }
+
+    #[tokio::test]
+    async fn file_cursor_counts_invalid_utf8_as_original_bytes() {
+        let tmp = Temp::new();
+        fs::write(tmp.paths().dir.join("sample"), b"first\xff\nsecond\n").unwrap();
+        let first = run_query(tmp.paths(), params("source=file&name=sample&lines=1"))
+            .await
+            .unwrap();
+        assert_eq!(first.next_cursor.as_deref(), Some("7"));
+        let mut p = params("source=file&name=sample&lines=1");
+        p.cursor = first.next_cursor;
+        let older = run_query(tmp.paths(), p).await.unwrap();
+        assert_eq!(older.lines.len(), 1);
+        assert_eq!(older.lines[0].message, "first�");
+    }
+
+    #[tokio::test]
+    async fn bounded_line_read_consumes_oversized_records() {
+        let mut reader = BufReader::with_capacity(2, &b"abcdef\n\nxyz"[..]);
+        let mut line = Vec::new();
+        assert!(read_log_line(&mut reader, &mut line, 3).await.unwrap());
+        assert_eq!(line.as_slice(), b"abc");
+        line.clear();
+        assert!(read_log_line(&mut reader, &mut line, 3).await.unwrap());
+        assert!(line.is_empty());
+        assert!(read_log_line(&mut reader, &mut line, 3).await.unwrap());
+        assert_eq!(line.as_slice(), b"xyz");
+        line.clear();
+        assert!(!read_log_line(&mut reader, &mut line, 3).await.unwrap());
     }
 
     #[test]

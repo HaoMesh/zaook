@@ -113,7 +113,8 @@ done
 # Always restart the backend so the running process uses the freshly built binary.
 systemctl restart zaook-dev-server
 if [ "$nsh_needs_restart" -eq 1 ]; then
-  echo "[wsl-dev] restarting zaook-dev-nsh..."
+  echo "[wsl-dev] refreshing NSH translation cache and restarting zaook-dev-nsh..."
+  rm -f "$ROOT/crates/zaook-web/.nsh/rust-describe/translations.json"
   systemctl restart zaook-dev-nsh
 fi
 for unit in zaook-dev-nsh nginx; do

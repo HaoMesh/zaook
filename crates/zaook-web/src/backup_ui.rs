@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use nsh_base::{
-    SelectItem, alert_dialog, tab, table, table_body, table_cell, table_head, table_header,
-    table_row, tabs, theme, toggle, toggle_group,
+    SelectItem, alert_dialog, table, table_body, table_cell, table_head, table_header, table_row,
+    theme, toggle, toggle_group,
 };
 use nsh_core::prelude::*;
 use serde::Deserialize;
@@ -17,8 +17,8 @@ use crate::ui::{
     icon_button_danger, inline_alert, modal_frame, status_badge, text_field,
 };
 use crate::ui_layout::{
-    SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid, loading_state,
-    page_shell, table_panel, td, td_muted, th, toolbar,
+    ModuleTab, SECTION_GAP, action_group, empty_state, error_state, form_cell, form_grid,
+    loading_state, module_tabs, page_shell, table_panel, td, td_muted, th, toolbar,
 };
 
 use crate::website_ui::feedback::{copyable, danger_confirm, tip, with_tip};
@@ -547,82 +547,27 @@ fn page_view(state: BackupState) -> View {
 
 fn alerts(error: Message, notice: Message) -> impl IntoElement {
     crate::command_ui::bridge_plain(notice, crate::ui::Tone::Success);
-    dynamic(move || {
-        if let Some(e) = error.get() {
-            Some(error_state(e))
-        } else {
-            notice.get().map(|msg| inline_alert(msg, || Tone::Success))
-        }
-    })
-}
-
-/// 原生 tab：选中态、键盘行为与读屏语义都由 `tab()` / `tabs()` 提供。
-fn view_tab(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::TabElement {
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
+    dynamic(move || error.get().map(error_state))
 }
 
 fn body_view(state: BackupState) -> View {
     let disabled = move || state.loading.get() || state.busy.get() || read_only();
-    let tab_bar = tabs()
-        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-        .accessibility_label(nsh_core::t!("backups.tabs_label"))
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0))
-        .child(view_tab(
-            nsh_core::t!("backups.tab_backups").to_string(),
-            move || state.tab.get() == Tab::Backups,
-            move || state.tab.set(Tab::Backups),
-        ))
-        .child(view_tab(
-            nsh_core::t!("backups.tab_targets").to_string(),
-            move || state.tab.get() == Tab::Targets,
-            move || {
-                state.tab.set(Tab::Targets);
+    let panel_ref = element_ref();
+    let tab_bar = module_tabs(
+        nsh_core::t!("backups.tabs_label"),
+        panel_ref,
+        [
+            ModuleTab::new(Tab::Backups, nsh_core::t!("backups.tab_backups")),
+            ModuleTab::new(Tab::Targets, nsh_core::t!("backups.tab_targets")),
+        ],
+        move || Some(state.tab.get()),
+        move |next| {
+            state.tab.set(next);
+            if next == Tab::Targets {
                 state.load_remote_targets();
-            },
-        ));
+            }
+        },
+    );
     let chips: [(&'static str, &'static str); 4] = [
         ("", "backups.filter_all"),
         ("system", "backups.kind_system"),
@@ -912,45 +857,60 @@ fn body_view(state: BackupState) -> View {
         .min_w(px(0.0))
         .flex_col()
         .gap(px(SECTION_GAP))
-        .child(toolbar(
-            tab_bar,
-            dynamic(move || {
-                (state.tab.get() == Tab::Targets).then(|| {
-                    action_group()
-                        .child(button_secondary_state(
-                            move || {
-                                if state.remote_loading.get() {
-                                    nsh_core::t!("infra3_targets_loading")
-                                } else {
-                                    nsh_core::t!("common.refresh")
-                                }
-                            },
-                            move || state.remote_loading.get() || state.busy.get(),
-                            move || state.load_remote_targets(),
-                        ))
-                        .child(button_primary_state(
-                            nsh_core::t!("backups.target_create"),
-                            move || state.remote_loading.get() || state.busy.get() || read_only(),
-                            move || {
-                                state.dialog.set(Some(Dialog::TargetForm(
-                                    targets::TargetForm::new_create(),
-                                )))
-                            },
-                        ))
-                })
-            }),
-        ))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(view().flex_1().min_w(px(0.0)).child(tab_bar))
+                .child(dynamic(move || {
+                    (state.tab.get() == Tab::Targets).then(|| {
+                        action_group()
+                            .child(button_secondary_state(
+                                move || {
+                                    if state.remote_loading.get() {
+                                        nsh_core::t!("infra3_targets_loading")
+                                    } else {
+                                        nsh_core::t!("common.refresh")
+                                    }
+                                },
+                                move || state.remote_loading.get() || state.busy.get(),
+                                move || state.load_remote_targets(),
+                            ))
+                            .child(button_primary_state(
+                                nsh_core::t!("backups.target_create"),
+                                move || {
+                                    state.remote_loading.get() || state.busy.get() || read_only()
+                                },
+                                move || {
+                                    state.dialog.set(Some(Dialog::TargetForm(
+                                        targets::TargetForm::new_create(),
+                                    )))
+                                },
+                            ))
+                    })
+                })),
+        )
         .child(when(
             move || state.busy.get() && state.dialog.with(Option::is_none),
             || loading_state(nsh_core::t!("infra4_processing")),
         ))
-        .child(dynamic(move || {
-            if state.tab.get() == Tab::Targets {
-                targets::targets_view(state).into_element()
-            } else {
-                local_content.clone().into_element()
-            }
-        }))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(dynamic(move || {
+                    if state.tab.get() == Tab::Targets {
+                        targets::targets_view(state).into_element()
+                    } else {
+                        local_content.clone().into_element()
+                    }
+                })),
+        )
 }
 
 fn backup_row(state: BackupState, job: BackupJob) -> impl IntoElement {

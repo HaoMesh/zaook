@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use nsh_base::{TabElement, alert_dialog, button, progress, tab, tabs, theme};
-use nsh_core::{geometry::Axis, prelude::*};
+use nsh_base::{alert_dialog, button, progress, theme};
+use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -21,7 +21,9 @@ use crate::ui::{
     ModalFrame, Tone, button_danger_outline, button_secondary_state, card, inline_alert,
     modal_frame, status_badge, tone_fg,
 };
-use crate::ui_layout::{action_group, empty_state, error_state, loading_state, text_tooltip};
+use crate::ui_layout::{
+    ModuleTab, action_group, empty_state, error_state, loading_state, module_tabs, text_tooltip,
+};
 
 /// 轮询间隔：4 秒
 const POLL_INTERVAL: Duration = Duration::from_secs(4);
@@ -915,88 +917,30 @@ pub fn task_center(compact: impl Fn() -> bool + 'static) -> impl IntoElement {
         ))
 }
 
-/// 页签：与其余原生 `tabs()` 一致，选中态用主题主色，可带计数徽标。
-fn box_tab(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    badge: impl Fn() -> Option<usize> + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> TabElement {
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
-        .h(px(28.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-        .child(when(
-            move || badge().is_some_and(|count| count > 0),
-            move || status_badge(move || badge().unwrap_or(0).to_string(), || Tone::Warning),
-        ))
-}
-
 /// 消息盒子主体：三个原生页签切换任务列表 / 消息列表 / 执行日志。
 fn render_message_box(st: TaskCenterState) -> View {
-    let tab_bar = tabs()
-        .orientation(Some(Axis::Horizontal))
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0))
-        .child(box_tab(
-            t!("task_ui.tab_tasks"),
-            move || st.active_tab.get() == BoxTab::Tasks,
-            move || Some(st.running_count.get()),
-            move || st.select_tab(BoxTab::Tasks),
-        ))
-        .child(box_tab(
-            t!("task_ui.tab_messages"),
-            move || st.active_tab.get() == BoxTab::Messages,
-            move || {
-                if crate::hub_ui::permitted("bots.read") {
-                    Some(st.messages.unread.get() as usize)
-                } else {
-                    None
-                }
-            },
-            move || st.select_tab(BoxTab::Messages),
-        ))
-        .child(box_tab(
-            t!("task_ui.tab_logs"),
-            move || st.active_tab.get() == BoxTab::Logs,
-            move || None,
-            move || st.select_tab(BoxTab::Logs),
-        ));
+    let panel_ref = element_ref();
+    let tab_bar = module_tabs(
+        t!("task_ui.message_box_title"),
+        panel_ref,
+        [
+            ModuleTab::new(BoxTab::Tasks, t!("task_ui.tab_tasks"))
+                .badge(move || st.running_count.get())
+                .badge_tone(Tone::Warning),
+            ModuleTab::new(BoxTab::Messages, t!("task_ui.tab_messages"))
+                .badge(move || {
+                    if crate::hub_ui::permitted("bots.read") {
+                        st.messages.unread.get() as usize
+                    } else {
+                        0
+                    }
+                })
+                .badge_tone(Tone::Warning),
+            ModuleTab::new(BoxTab::Logs, t!("task_ui.tab_logs")),
+        ],
+        move || Some(st.active_tab.get()),
+        move |next| st.select_tab(next),
+    );
 
     view()
         .w_full()
@@ -1004,18 +948,27 @@ fn render_message_box(st: TaskCenterState) -> View {
         .flex_col()
         .gap(px(10.0))
         .child(tab_bar)
-        .child(when(
-            move || st.active_tab.get() == BoxTab::Tasks,
-            move || render_task_panel_content(st),
-        ))
-        .child(when(
-            move || st.active_tab.get() == BoxTab::Messages,
-            move || render_messages(st.messages),
-        ))
-        .child(when(
-            move || st.active_tab.get() == BoxTab::Logs,
-            move || render_task_logs(st),
-        ))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(10.0))
+                .role(AccessibilityRole::TabPanel)
+                .element_ref(&panel_ref)
+                .child(when(
+                    move || st.active_tab.get() == BoxTab::Tasks,
+                    move || render_task_panel_content(st),
+                ))
+                .child(when(
+                    move || st.active_tab.get() == BoxTab::Messages,
+                    move || render_messages(st.messages),
+                ))
+                .child(when(
+                    move || st.active_tab.get() == BoxTab::Logs,
+                    move || render_task_logs(st),
+                )),
+        )
 }
 
 /// 渲染「任务列表」内容：队列健康态、失败提示、进度与取消/查看日志动作。

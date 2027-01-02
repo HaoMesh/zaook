@@ -13,9 +13,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use nsh_base::text_view::PartStyle;
-use nsh_base::{
-    DataTableColumn, DataTableStyles, alert_dialog, tab, tabs, theme, toggle, toggle_group,
-};
+use nsh_base::{DataTableColumn, DataTableStyles, alert_dialog, theme, toggle, toggle_group};
+#[allow(unused_imports)]
+use nsh_base::{tab, tabs};
 use nsh_core::element::StyleRefinement;
 use nsh_core::{prelude::*, t};
 use serde::Deserialize;
@@ -33,7 +33,7 @@ use crate::ui::{
 };
 // text_tooltip 由子模块经 `use super::*` 使用。
 #[allow(unused_imports)]
-use crate::ui_layout::{page_shell, text_tooltip};
+use crate::ui_layout::{ModuleTab, module_tabs, page_shell, text_tooltip};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(8);
 
@@ -469,6 +469,7 @@ pub(super) fn dt_styles() -> DataTableStyles {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // 预留 Tab 与其视图，当前导航入口未全部启用
 pub(super) enum DockerTab {
     Overview,
     AppStore,
@@ -1521,26 +1522,43 @@ fn status_bar(state: DockerState) -> View {
         )
 }
 
-/// 宝塔式顶部快捷入口：能落地的直接切到对应分页，无后端能力的切到明确说明页。
+/// 顶部快捷入口：只保留有真实能力的跳转动作，无空壳占位页。
 fn quick_actions(state: DockerState) -> View {
-    let items: [(DockerTab, &'static str); 5] = [
-        (DockerTab::AppStore, "docker_ui.action_one_click_app"),
-        (DockerTab::Websites, "docker_ui.action_quick_site"),
-        (DockerTab::Containers, "docker_ui.action_container_manage"),
-        (DockerTab::Compose, "docker_ui.action_compose_manage"),
-        (DockerTab::Settings, "docker_ui.action_install"),
-    ];
-    let mut row = view()
+    let st_containers = state.clone();
+    let st_compose = state.clone();
+    let st_images = state;
+    let row = view()
         .w_full()
         .min_w(px(0.0))
         .flex_row()
         .items_center()
         .flex_wrap()
-        .gap(px(8.0));
-    for (target, key) in items {
-        let st = state.clone();
-        row = row.child(small_btn(t!(key), || false, move || st.select_tab(target)));
-    }
+        .gap(px(8.0))
+        .child(small_btn(
+            t!("docker_ui.action_container_manage"),
+            || false,
+            move || st_containers.select_tab(DockerTab::Containers),
+        ))
+        .child(small_btn(
+            t!("docker_ui.action_compose_manage"),
+            || false,
+            move || st_compose.select_tab(DockerTab::Compose),
+        ))
+        .child(small_btn(
+            t!("docker_ui.tab_local_images"),
+            || false,
+            move || st_images.select_tab(DockerTab::LocalImages),
+        ))
+        .child(small_btn(
+            t!("nav.apps"),
+            || false,
+            || crate::navigate("apps"),
+        ))
+        .child(small_btn(
+            t!("nav.website"),
+            || false,
+            || crate::navigate("website"),
+        ));
     card()
         .w_full()
         .min_w(px(0.0))
@@ -1558,83 +1576,25 @@ fn quick_actions(state: DockerState) -> View {
         .child(row)
 }
 
-/// 原生页签：选中态、键盘行为与读屏语义由 `tab()` / `tabs()` 提供。
-fn view_tab(
-    label: String,
-    selected: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> nsh_base::TabElement {
-    tab()
-        .selected(selected)
-        .on_press(move |_: &()| on_press())
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().border
-            }
-        })
-        .bg(move || {
-            if selected() {
-                theme().primary
-            } else {
-                theme().background
-            }
-        })
-        .hover(|s| s.opacity(0.9))
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if selected() {
-                        theme().primary_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        )
-}
-
-fn tab_chips(state: DockerState) -> impl IntoElement {
+fn tab_chips(state: DockerState, panel_ref: ElementRef) -> impl IntoElement {
     let tab_sig = state.tab;
-    let items: [(DockerTab, &'static str); 11] = [
+    let items: [(DockerTab, &'static str); 6] = [
         (DockerTab::Overview, "docker_ui.tab_overview"),
-        (DockerTab::AppStore, "docker_ui.tab_app_store"),
-        (DockerTab::Websites, "docker_ui.tab_websites"),
         (DockerTab::Containers, "docker_ui.tab_containers"),
-        (DockerTab::RemoteImages, "docker_ui.tab_remote_images"),
-        (DockerTab::LocalImages, "docker_ui.tab_local_images"),
         (DockerTab::Compose, "docker_ui.tab_compose"),
+        (DockerTab::LocalImages, "docker_ui.tab_local_images"),
         (DockerTab::Networks, "docker_ui.tab_networks"),
         (DockerTab::Volumes, "docker_ui.tab_volumes"),
-        (DockerTab::Registry, "docker_ui.tab_registry"),
-        (DockerTab::Settings, "docker_ui.tab_settings"),
     ];
-    let mut bar = tabs()
-        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-        .accessibility_label(t!("docker_ui.tabs_label"))
-        .w_full()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0));
-    for (target, key) in items {
-        let st = state.clone();
-        bar = bar.child(view_tab(
-            t!(key),
-            move || tab_sig.get() == target,
-            move || st.select_tab(target),
-        ));
-    }
-    bar
+    module_tabs(
+        t!("docker_ui.tabs_label"),
+        panel_ref,
+        items
+            .into_iter()
+            .map(|(target, key)| ModuleTab::new(target, t!(key))),
+        move || Some(tab_sig.get()),
+        move |target| state.select_tab(target),
+    )
 }
 
 fn unavailable_card(state: DockerState) -> View {
@@ -1808,6 +1768,7 @@ pub(crate) fn page_with_state(state: DockerState) -> View {
                 .child(when(
                     move || summary.get().is_some_and(|s| s.available),
                     move || {
+                        let panel_ref = element_ref();
                         view()
                             .w_full()
                             .min_w(px(0.0))
@@ -1815,39 +1776,44 @@ pub(crate) fn page_with_state(state: DockerState) -> View {
                             .gap(px(12.0))
                             .child(status_bar(st_bar.clone()))
                             .child(quick_actions(st_body.clone()))
-                            .child(tab_chips(st_body.clone()))
+                            .child(tab_chips(st_body.clone(), panel_ref))
                             .child({
                                 let body = st_body.clone();
-                                dynamic(move || match tab.get() {
-                                    DockerTab::Overview => {
-                                        overview::overview_view(body.clone()).into_element()
-                                    }
-                                    DockerTab::AppStore
-                                    | DockerTab::Websites
-                                    | DockerTab::RemoteImages
-                                    | DockerTab::Registry => {
-                                        overview::unsupported_view(body.clone(), tab.get())
-                                            .into_element()
-                                    }
-                                    DockerTab::Containers => {
-                                        containers::tab_view(body.clone()).into_element()
-                                    }
-                                    DockerTab::LocalImages => {
-                                        resources::images_view(body.clone()).into_element()
-                                    }
-                                    DockerTab::Compose => {
-                                        compose::tab_view(body.clone()).into_element()
-                                    }
-                                    DockerTab::Networks => {
-                                        resources::networks_view(body.clone()).into_element()
-                                    }
-                                    DockerTab::Volumes => {
-                                        resources::volumes_view(body.clone()).into_element()
-                                    }
-                                    DockerTab::Settings => {
-                                        overview::settings_view(body.clone()).into_element()
-                                    }
-                                })
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .role(AccessibilityRole::TabPanel)
+                                    .element_ref(&panel_ref)
+                                    .child(dynamic(move || match tab.get() {
+                                        DockerTab::Overview => {
+                                            overview::overview_view(body.clone()).into_element()
+                                        }
+                                        DockerTab::AppStore
+                                        | DockerTab::Websites
+                                        | DockerTab::RemoteImages
+                                        | DockerTab::Registry => {
+                                            overview::unsupported_view(body.clone(), tab.get())
+                                                .into_element()
+                                        }
+                                        DockerTab::Containers => {
+                                            containers::tab_view(body.clone()).into_element()
+                                        }
+                                        DockerTab::LocalImages => {
+                                            resources::images_view(body.clone()).into_element()
+                                        }
+                                        DockerTab::Compose => {
+                                            compose::tab_view(body.clone()).into_element()
+                                        }
+                                        DockerTab::Networks => {
+                                            resources::networks_view(body.clone()).into_element()
+                                        }
+                                        DockerTab::Volumes => {
+                                            resources::volumes_view(body.clone()).into_element()
+                                        }
+                                        DockerTab::Settings => {
+                                            overview::settings_view(body.clone()).into_element()
+                                        }
+                                    }))
                             })
                     },
                 ))
