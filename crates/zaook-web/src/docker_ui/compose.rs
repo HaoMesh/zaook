@@ -1479,7 +1479,10 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
             let ed_tabs = ed.clone();
             let backups = i.backups;
 
-            let title = t!("docker_ui.editor_title", project = project.get().to_string());
+            let title = t!(
+                "docker_ui.editor_title",
+                project = project.get().to_string()
+            );
 
             let panel_header = view()
                 .w_full()
@@ -1541,16 +1544,14 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
                         )
                         .child(
                             text(move || {
-                                let hash: String =
-                                    sha256.with(|s| s.chars().take(12).collect());
+                                let hash: String = sha256.with(|s| s.chars().take(12).collect());
                                 let hash_disp = if hash.is_empty() {
                                     t!("common.unknown")
                                 } else {
                                     hash
                                 };
-                                let lines = draft.with(|d| {
-                                    if d.is_empty() { 0 } else { d.lines().count() }
-                                });
+                                let lines = draft
+                                    .with(|d| if d.is_empty() { 0 } else { d.lines().count() });
                                 t!(
                                     "docker_ui.editor_meta",
                                     hash = hash_disp,
@@ -1635,70 +1636,67 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
                 .child(diff_panel(ed.clone()))
                 .child(backups_panel(state.clone(), ed.clone()));
 
-            let footer = view()
-                .w_full()
-                .min_w(px(0.0))
-                .child(
-                    when(
-                        move || discard_confirm.get(),
-                        move || {
-                            let ed_d = ed_discard.clone();
-                            view()
-                                .w_full()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(inline_alert(t!("docker_ui.editor_unsaved_warn"), || {
-                                    Tone::Warning
-                                }))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .justify_end()
-                                        .flex_wrap()
-                                        .gap(px(8.0))
-                                        .child(button_secondary(
-                                            t!("docker_ui.editor_continue_edit"),
-                                            move || {
-                                                discard_confirm.set(false);
-                                                pending_switch_path.set(None);
-                                            },
-                                        ))
-                                        .child(button_danger(
-                                            t!("docker_ui.editor_discard_back"),
-                                            move || ed_d.confirm_discard(),
-                                        )),
-                                )
-                        },
-                    )
-                    .otherwise(move || {
-                        let ed_c = ed_close_btn.clone();
-                        let ed_sv = ed_save_btn.clone();
+            let footer = view().w_full().min_w(px(0.0)).child(
+                when(
+                    move || discard_confirm.get(),
+                    move || {
+                        let ed_d = ed_discard.clone();
                         view()
                             .w_full()
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .flex_wrap()
+                            .flex_col()
                             .gap(px(8.0))
-                            .child(button_secondary_state(
-                                t!("docker_ui.editor_back"),
-                                move || saving.get(),
-                                move || ed_c.request_close(),
-                            ))
-                            .child(button_primary_state(
-                                move || {
-                                    if saving.get() {
-                                        t!("docker_ui.editor_saving")
-                                    } else {
-                                        t!("docker_ui.editor_save")
-                                    }
-                                },
-                                move || loading.get() || saving.get(),
-                                move || ed_sv.save(),
-                            ))
-                    }),
-                );
+                            .child(inline_alert(t!("docker_ui.editor_unsaved_warn"), || {
+                                Tone::Warning
+                            }))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .justify_end()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .child(button_secondary(
+                                        t!("docker_ui.editor_continue_edit"),
+                                        move || {
+                                            discard_confirm.set(false);
+                                            pending_switch_path.set(None);
+                                        },
+                                    ))
+                                    .child(button_danger(
+                                        t!("docker_ui.editor_discard_back"),
+                                        move || ed_d.confirm_discard(),
+                                    )),
+                            )
+                    },
+                )
+                .otherwise(move || {
+                    let ed_c = ed_close_btn.clone();
+                    let ed_sv = ed_save_btn.clone();
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .child(button_secondary_state(
+                            t!("docker_ui.editor_back"),
+                            move || saving.get(),
+                            move || ed_c.request_close(),
+                        ))
+                        .child(button_primary_state(
+                            move || {
+                                if saving.get() {
+                                    t!("docker_ui.editor_saving")
+                                } else {
+                                    t!("docker_ui.editor_save")
+                                }
+                            },
+                            move || loading.get() || saving.get(),
+                            move || ed_sv.save(),
+                        ))
+                }),
+            );
 
             let tabs = move || {
                 vec![
@@ -1739,14 +1737,7 @@ pub(super) fn editor_overlay(state: DockerState) -> AnyElement {
 
             let on_close: Rc<dyn Fn()> = Rc::new(move || ed_close_esc.request_close());
             let frame = ModalTabsFrame::new(
-                title,
-                900.0,
-                640.0,
-                on_close,
-                tabs,
-                selected,
-                on_select,
-                panel,
+                title, 900.0, 640.0, on_close, tabs, selected, on_select, panel,
             )
             .nav_width(164.0)
             .panel_header(panel_header)

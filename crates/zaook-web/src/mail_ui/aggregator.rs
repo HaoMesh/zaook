@@ -1494,8 +1494,6 @@ fn account_switcher(state: AggState) -> View {
                 return view().child(label(t("platform3_mailagg_loading_accounts")));
             }
             return view()
-                .w_full()
-                .min_w(px(0.0))
                 .flex_row()
                 .flex_wrap()
                 .items_center()
@@ -1539,8 +1537,6 @@ fn account_switcher(state: AggState) -> View {
             ))
     });
     view()
-        .w_full()
-        .min_w(px(0.0))
         .flex_row()
         .flex_wrap()
         .items_center()
@@ -1668,13 +1664,7 @@ fn mail_visibility(compact: bool, selected: bool) -> ColumnVisibility {
 
 fn summary_badges(state: AggState, scope: AggScope) -> AnyElement {
     dynamic(move || {
-        let mut row = view()
-            .w_full()
-            .min_w(px(0.0))
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0));
+        let mut row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
         match scope {
             AggScope::Drafts => {
                 let count = state.drafts.with(Vec::len);
@@ -1746,8 +1736,10 @@ fn toolbar_left(state: AggState, scope: AggScope) -> View {
     view()
         .flex_1()
         .min_w(px(0.0))
-        .flex_col()
-        .gap(px(4.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
         .child(account_switcher(state))
         .child(summary_badges(state, scope))
 }
@@ -1761,13 +1753,25 @@ fn mailbox_body(state: AggState, scope: AggScope) -> View {
         .flex_1()
         .flex_col()
         .gap(px(SECTION_GAP))
-        .child(toolbar(
-            toolbar_left(state, scope),
-            action_group()
+        .child(dynamic(move || {
+            let left = toolbar_left(state, scope);
+            let right = action_group()
                 .flex_none()
                 .child(refresh_button(state))
-                .child(compose_button(state)),
-        ))
+                .child(compose_button(state));
+            if compact.get() {
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(left)
+                    .child(view().w_full().flex_row().justify_end().child(right))
+                    .into_element()
+            } else {
+                toolbar(left, right).into_element()
+            }
+        }))
         .child(alerts(state.error, state.notice))
         .child(
             view()
@@ -1869,6 +1873,8 @@ fn message_list(state: AggState, compact: Memo<bool>) -> View {
         .min_h(px(0.0))
         .overflow_hidden()
         .flex_col()
+        .border_r_1()
+        .border_color(move || theme().border)
         .child(
             view()
                 .w_full()
@@ -2426,12 +2432,7 @@ fn draft_row(state: AggState, d: Draft) -> nsh_base::TableRowElement {
                 )
                 .child(downloads),
         )
-        .child(
-            table_cell()
-                .w(px(240.0))
-                .flex_none()
-                .child(td_muted(to)),
-        )
+        .child(table_cell().w(px(240.0)).flex_none().child(td_muted(to)))
         .child(
             table_cell()
                 .w(px(148.0))
@@ -2577,12 +2578,7 @@ fn outbox_row(state: AggState, item: OutboxItem) -> nsh_base::TableRowElement {
         subject_cell = subject_cell.child(label(last_error));
     }
     data_row()
-        .child(
-            table_cell()
-                .w(px(220.0))
-                .flex_none()
-                .child(td(to)),
-        )
+        .child(table_cell().w(px(220.0)).flex_none().child(td(to)))
         .child(subject_cell)
         .child(
             table_cell()
@@ -2720,11 +2716,7 @@ fn account_row(state: AggState, acc: Account) -> nsh_base::TableRowElement {
     let edit_acc = acc.clone();
     let delete_name = acc.name.clone();
     let title = name;
-    let mut sync_cell = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(3.0));
+    let mut sync_cell = view().w_full().min_w(px(0.0)).flex_col().gap(px(3.0));
     if !last_error.is_empty() {
         sync_cell = sync_cell
             .child(status_badge(t("mailagg_ui.sync_error"), || Tone::Danger))
@@ -2759,22 +2751,20 @@ fn account_row(state: AggState, acc: Account) -> nsh_base::TableRowElement {
                     &nsh_core::t!("platform5_email_address"),
                 )),
         )
-        .child(
-            table_cell().w(px(110.0)).flex_none().child(status_badge(
+        .child(table_cell().w(px(110.0)).flex_none().child(status_badge(
+            if provider_empty {
+                "-".to_string()
+            } else {
+                provider
+            },
+            move || {
                 if provider_empty {
-                    "-".to_string()
+                    Tone::Muted
                 } else {
-                    provider
-                },
-                move || {
-                    if provider_empty {
-                        Tone::Muted
-                    } else {
-                        Tone::Info
-                    }
-                },
-            )),
-        )
+                    Tone::Info
+                }
+            },
+        )))
         .child(
             table_cell()
                 .w(px(220.0))

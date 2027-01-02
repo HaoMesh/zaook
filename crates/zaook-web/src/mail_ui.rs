@@ -497,12 +497,18 @@ fn alerts(error: Message, notice: Message) -> impl IntoElement {
 
 fn component_badge(name: String, info: ComponentStatus) -> View {
     if info.available {
-        let label = if info.version.is_empty() {
+        let version = info
+            .version
+            .split('(')
+            .next()
+            .unwrap_or(&info.version)
+            .trim();
+        let label = if version.is_empty() {
             nsh_core::t!("mail.available", name = name)
-        } else if info.version.starts_with(&name) {
-            info.version.clone()
+        } else if version.starts_with(&name) {
+            version.to_string()
         } else {
-            format!("{name} {}", info.version)
+            format!("{name} {version}")
         };
         status_badge(label, || Tone::Success)
     } else {
@@ -590,9 +596,11 @@ fn domains_table(state: MailState, wide: Signal<bool>) -> View {
                         })
                         .collect();
                     table_body()
-                        .children(items.iter().zip(counts).map(|(domain, count)| {
-                            domain_row(state, domain, count, wide.get())
-                        }))
+                        .children(
+                            items.iter().zip(counts).map(|(domain, count)| {
+                                domain_row(state, domain, count, wide.get())
+                            }),
+                        )
                         .into_element()
                 })
             })),
@@ -727,8 +735,11 @@ fn body_view(state: MailState) -> View {
         [
             ModuleTab::new(LocalMailTab::Domains, nsh_core::t!("mail.virtual_domains"))
                 .badge(move || state.domains.with(Vec::len)),
-            ModuleTab::new(LocalMailTab::Mailboxes, nsh_core::t!("mail.local_mailboxes"))
-                .badge(move || state.mailboxes.with(Vec::len)),
+            ModuleTab::new(
+                LocalMailTab::Mailboxes,
+                nsh_core::t!("mail.local_mailboxes"),
+            )
+            .badge(move || state.mailboxes.with(Vec::len)),
         ],
         move || Some(tab.get()),
         move |next| tab.set(next),

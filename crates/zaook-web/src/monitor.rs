@@ -4491,109 +4491,109 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                     .items_center()
                     .gap(px(10.0))
                     .child(switch_row(
-                            t!("monitor.notify_recovery").to_string(),
-                            recovery,
-                            || false,
-                        ))
-                        .child(status_badge(
-                            move || {
-                                if recovery.get() {
-                                    t!("monitor.notify_recovery_on").to_string()
-                                } else {
-                                    t!("monitor.notify_recovery_off").to_string()
-                                }
-                            },
-                            move || {
-                                if recovery.get() {
-                                    Tone::Success
-                                } else {
-                                    Tone::Muted
-                                }
-                            },
-                        )),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_start()
-                        .gap(px(10.0))
-                        .child(view().flex_1().min_w(px(0.0)).child(number_field(
-                            t!("monitor.notify_duration").to_string(),
-                            duration,
-                            || false,
-                            None,
-                        )))
-                        .child(view().flex_1().min_w(px(0.0)).child(number_field(
-                            t!("monitor.notify_repeat").to_string(),
-                            repeat,
-                            || false,
-                            None,
-                        ))),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(switch_row(
-                            t!("monitor.notify_quiet").to_string(),
-                            quiet_enabled,
-                            || false,
-                        ))
-                        .child(status_badge(
-                            move || {
-                                if quiet_enabled.get() {
-                                    t!("monitor.notify_quiet_on").to_string()
-                                } else {
-                                    t!("monitor.notify_quiet_off").to_string()
-                                }
-                            },
-                            move || {
-                                if quiet_enabled.get() {
-                                    Tone::Success
-                                } else {
-                                    Tone::Muted
-                                }
-                            },
-                        )),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_start()
-                        .gap(px(10.0))
-                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
-                            t!("monitor.notify_quiet_start").to_string(),
-                            text_field("23:00".to_string(), quiet_start, move |value| {
-                                quiet_start.set(value)
-                            }),
-                            None,
-                        )))
-                        .child(view().flex_1().min_w(px(0.0)).child(field_group(
-                            t!("monitor.notify_quiet_end").to_string(),
-                            text_field("07:00".to_string(), quiet_end, move |value| {
-                                quiet_end.set(value)
-                            }),
-                            None,
-                        )))
-                        .child(view().flex_1().min_w(px(0.0)).child(number_field(
-                            t!("monitor.notify_daily_limit").to_string(),
-                            daily_limit,
-                            || false,
-                            None,
-                        ))),
-                )
-                .child(
-                    text(t!("monitor.notify_rules_hint"))
-                        .text_size(px(11.0))
-                        .text_color(move || theme().muted_foreground),
-                )
+                        t!("monitor.notify_recovery").to_string(),
+                        recovery,
+                        || false,
+                    ))
+                    .child(status_badge(
+                        move || {
+                            if recovery.get() {
+                                t!("monitor.notify_recovery_on").to_string()
+                            } else {
+                                t!("monitor.notify_recovery_off").to_string()
+                            }
+                        },
+                        move || {
+                            if recovery.get() {
+                                Tone::Success
+                            } else {
+                                Tone::Muted
+                            }
+                        },
+                    )),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(view().flex_1().min_w(px(0.0)).child(number_field(
+                        t!("monitor.notify_duration").to_string(),
+                        duration,
+                        || false,
+                        None,
+                    )))
+                    .child(view().flex_1().min_w(px(0.0)).child(number_field(
+                        t!("monitor.notify_repeat").to_string(),
+                        repeat,
+                        || false,
+                        None,
+                    ))),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(switch_row(
+                        t!("monitor.notify_quiet").to_string(),
+                        quiet_enabled,
+                        || false,
+                    ))
+                    .child(status_badge(
+                        move || {
+                            if quiet_enabled.get() {
+                                t!("monitor.notify_quiet_on").to_string()
+                            } else {
+                                t!("monitor.notify_quiet_off").to_string()
+                            }
+                        },
+                        move || {
+                            if quiet_enabled.get() {
+                                Tone::Success
+                            } else {
+                                Tone::Muted
+                            }
+                        },
+                    )),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                        t!("monitor.notify_quiet_start").to_string(),
+                        text_field("23:00".to_string(), quiet_start, move |value| {
+                            quiet_start.set(value)
+                        }),
+                        None,
+                    )))
+                    .child(view().flex_1().min_w(px(0.0)).child(field_group(
+                        t!("monitor.notify_quiet_end").to_string(),
+                        text_field("07:00".to_string(), quiet_end, move |value| {
+                            quiet_end.set(value)
+                        }),
+                        None,
+                    )))
+                    .child(view().flex_1().min_w(px(0.0)).child(number_field(
+                        t!("monitor.notify_daily_limit").to_string(),
+                        daily_limit,
+                        || false,
+                        None,
+                    ))),
+            )
+            .child(
+                text(t!("monitor.notify_rules_hint"))
+                    .text_size(px(11.0))
+                    .text_color(move || theme().muted_foreground),
+            )
     };
 
     let channels_panel = move || {
@@ -4652,96 +4652,96 @@ fn notify_modal(state: MonitorState) -> impl IntoElement {
                     .rounded(px(10.0))
                     .border_1()
                     .border_color(move || theme().border)
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    text(t!("monitor.notify_form_title"))
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || theme().foreground),
-                                )
-                                .child(when(
-                                    move || editing.get() >= 0,
-                                    move || {
-                                        status_badge(t!("monitor.notify_editing"), || Tone::Warning)
-                                    },
-                                )),
-                        )
-                        .child(field_group(
-                            t!("monitor.notify_channel_name").to_string(),
-                            text_field(
-                                t!("core6_monitor_notify_name_hint"),
-                                form_name,
-                                move |value| form_name.set(value),
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                text(t!("monitor.notify_form_title"))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().foreground),
                             )
-                            .readonly(blocked),
-                            None,
-                        ))
-                        .child(field_group(
+                            .child(when(
+                                move || editing.get() >= 0,
+                                move || {
+                                    status_badge(t!("monitor.notify_editing"), || Tone::Warning)
+                                },
+                            )),
+                    )
+                    .child(field_group(
+                        t!("monitor.notify_channel_name").to_string(),
+                        text_field(
+                            t!("core6_monitor_notify_name_hint"),
+                            form_name,
+                            move |value| form_name.set(value),
+                        )
+                        .readonly(blocked),
+                        None,
+                    ))
+                    .child(field_group(
+                        t!("monitor.notify_channel_kind").to_string(),
+                        choice_field(
                             t!("monitor.notify_channel_kind").to_string(),
-                            choice_field(
-                                t!("monitor.notify_channel_kind").to_string(),
-                                kind_items,
-                                move || SharedString::from(form_kind.get()),
-                                move |picked: SharedString| form_kind.set(picked.to_string()),
-                            ),
-                            None,
-                        ))
-                        .child(field_group(
-                            t!("monitor.notify_channel_url").to_string(),
-                            text_field("https://...".to_string(), form_url, move |value| {
-                                form_url.set(value)
-                            }),
-                            Some(t!("monitor.notify_channel_url_hint").to_string()),
-                        ))
-                        .child(field_group(
-                            t!("monitor.notify_channel_token").to_string(),
-                            text_field("token / key".to_string(), form_token, move |value| {
-                                form_token.set(value)
-                            }),
-                            None,
-                        ))
-                        .child(field_group(
-                            t!("monitor.notify_channel_target").to_string(),
-                            text_field(
-                                "-100123456 / topic".to_string(),
-                                form_target,
-                                move |value| form_target.set(value),
-                            ),
-                            None,
-                        ))
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(button_primary_state(
-                                    t!("monitor.notify_save_channel"),
-                                    blocked,
-                                    move || save_form_state.notify_save_channel(),
-                                ))
-                                .child(button_secondary_state(
-                                    busy_label(
-                                        t!("monitor.notify_test_draft"),
-                                        t!("core5_testing"),
-                                        move || testing.get(),
-                                    ),
-                                    blocked,
-                                    move || draft_test_state.notify_test_draft(),
-                                ))
-                                .child(button_secondary_state(
-                                    t!("monitor.notify_reset_form"),
-                                    move || saving.get(),
-                                    move || reset_state.notify_reset_form(),
-                                )),
+                            kind_items,
+                            move || SharedString::from(form_kind.get()),
+                            move |picked: SharedString| form_kind.set(picked.to_string()),
                         ),
-                )
+                        None,
+                    ))
+                    .child(field_group(
+                        t!("monitor.notify_channel_url").to_string(),
+                        text_field("https://...".to_string(), form_url, move |value| {
+                            form_url.set(value)
+                        }),
+                        Some(t!("monitor.notify_channel_url_hint").to_string()),
+                    ))
+                    .child(field_group(
+                        t!("monitor.notify_channel_token").to_string(),
+                        text_field("token / key".to_string(), form_token, move |value| {
+                            form_token.set(value)
+                        }),
+                        None,
+                    ))
+                    .child(field_group(
+                        t!("monitor.notify_channel_target").to_string(),
+                        text_field(
+                            "-100123456 / topic".to_string(),
+                            form_target,
+                            move |value| form_target.set(value),
+                        ),
+                        None,
+                    ))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(button_primary_state(
+                                t!("monitor.notify_save_channel"),
+                                blocked,
+                                move || save_form_state.notify_save_channel(),
+                            ))
+                            .child(button_secondary_state(
+                                busy_label(
+                                    t!("monitor.notify_test_draft"),
+                                    t!("core5_testing"),
+                                    move || testing.get(),
+                                ),
+                                blocked,
+                                move || draft_test_state.notify_test_draft(),
+                            ))
+                            .child(button_secondary_state(
+                                t!("monitor.notify_reset_form"),
+                                move || saving.get(),
+                                move || reset_state.notify_reset_form(),
+                            )),
+                    ),
+            )
     };
 
     let events_panel = move || {
@@ -6053,16 +6053,11 @@ fn snapshot_pct_cell(width: f32, label_key: &'static str, value: f64) -> impl In
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(charts::meter(
-                            t!(label_key),
-                            move || value.clamp(0.0, 100.0),
-                            5.0,
-                        )),
-                )
+                .child(view().flex_1().min_w(px(0.0)).child(charts::meter(
+                    t!(label_key),
+                    move || value.clamp(0.0, 100.0),
+                    5.0,
+                )))
                 .child(
                     view()
                         .w(px(44.0))
@@ -6135,10 +6130,9 @@ fn snapshot_proc_row(proc_info: SnapshotProcRow) -> impl IntoElement {
                                 .min_w(px(0.0))
                                 .child(ui_layout::td_mono(pid_text.clone())),
                         )
-                        .child(copy_button(
-                            t!("monitor.snapshots_copy_pid"),
-                            move || SharedString::from(pid_text.clone()),
-                        )),
+                        .child(copy_button(t!("monitor.snapshots_copy_pid"), move || {
+                            SharedString::from(pid_text.clone())
+                        })),
                 ),
         )
         .child(snapshot_pct_cell(
@@ -6163,17 +6157,14 @@ fn snapshot_proc_row(proc_info: SnapshotProcRow) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(4.0))
-                        .child(
-                            with_text_tooltip(ui_layout::td_mono(cmd_display), cmd_tip).flex_1(),
-                        )
+                        .child(with_text_tooltip(ui_layout::td_mono(cmd_display), cmd_tip).flex_1())
                         .child(when(
                             move || has_cmd,
                             move || {
                                 let value = cmd_copy.clone();
-                                copy_button(
-                                    t!("monitor.snapshots_copy_command"),
-                                    move || SharedString::from(value.clone()),
-                                )
+                                copy_button(t!("monitor.snapshots_copy_command"), move || {
+                                    SharedString::from(value.clone())
+                                })
                             },
                         )),
                 ),
@@ -6322,13 +6313,11 @@ fn snapshots_card(state: MonitorState) -> View {
                     .flex_col()
                     .gap(px(8.0))
                     .child(
-                        scroll().horizontal().w_full().min_w(px(0.0)).child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(chips),
-                        ),
+                        scroll()
+                            .horizontal()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .child(view().flex_row().items_center().gap(px(6.0)).child(chips)),
                     )
                     .child(dynamic(move || {
                         let point = selected_point.get()?;
@@ -6424,10 +6413,8 @@ fn snapshots_card(state: MonitorState) -> View {
                                             .min_w(px(0.0))
                                             .h(px(SNAPSHOT_TABLE_H))
                                             .child(dynamic(move || {
-                                                let mut body = table_body()
-                                                    .w_full()
-                                                    .min_w(px(0.0))
-                                                    .flex_col();
+                                                let mut body =
+                                                    table_body().w_full().min_w(px(0.0)).flex_col();
                                                 let Some(point) = selected_point.get() else {
                                                     return view()
                                                         .w_full()
@@ -6436,13 +6423,9 @@ fn snapshots_card(state: MonitorState) -> View {
                                                 };
                                                 let mut procs = point.procs;
                                                 if sort_cpu.get() {
-                                                    procs.sort_by(|a, b| {
-                                                        b.cpu.total_cmp(&a.cpu)
-                                                    });
+                                                    procs.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
                                                 } else {
-                                                    procs.sort_by(|a, b| {
-                                                        b.mem.total_cmp(&a.mem)
-                                                    });
+                                                    procs.sort_by(|a, b| b.mem.total_cmp(&a.mem));
                                                 }
                                                 if procs.is_empty() {
                                                     body = body.child(
@@ -7014,33 +6997,26 @@ fn daily_io_table(latest: Signal<Option<Sample>>) -> View {
                                             .w(px(120.0))
                                             .flex_none()
                                             .overflow_hidden()
-                                            .child(ui_layout::th(t!(
-                                                "monitor.daily_io_col_read"
-                                            ))),
+                                            .child(ui_layout::th(t!("monitor.daily_io_col_read"))),
                                     )
                                     .child(
                                         table_head()
                                             .w(px(120.0))
                                             .flex_none()
                                             .overflow_hidden()
-                                            .child(ui_layout::th(t!(
-                                                "monitor.daily_io_col_write"
-                                            ))),
+                                            .child(ui_layout::th(t!("monitor.daily_io_col_write"))),
                                     )
                                     .child(
                                         table_head()
                                             .w(px(180.0))
                                             .flex_none()
                                             .overflow_hidden()
-                                            .child(ui_layout::th(t!(
-                                                "monitor.daily_io_col_total"
-                                            ))),
+                                            .child(ui_layout::th(t!("monitor.daily_io_col_total"))),
                                     ),
                             ),
                         )
                         .child(dynamic(move || {
-                            let mut body =
-                                table_body().w_full().min_w(px(0.0)).flex_col();
+                            let mut body = table_body().w_full().min_w(px(0.0)).flex_col();
                             let mut count = 0_usize;
                             if let Some(sample) = latest.get() {
                                 for disk in sample.disks {
@@ -7081,9 +7057,7 @@ fn daily_io_table(latest: Signal<Option<Sample>>) -> View {
                                         .min_w(px(0.0))
                                         .px(px(12.0))
                                         .py(px(16.0))
-                                        .child(ui_layout::td_muted(t!(
-                                            "monitor.daily_io_empty"
-                                        ))),
+                                        .child(ui_layout::td_muted(t!("monitor.daily_io_empty"))),
                                 );
                             }
                             view().w_full().min_w(px(0.0)).child(body)

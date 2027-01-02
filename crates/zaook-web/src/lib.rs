@@ -1413,7 +1413,9 @@ fn bottom_status_bar(
                 .overflow_hidden()
                 .flex_row()
                 .items_center()
-                .child(desktop_ui::topbar::metrics_badge(&monitor, move || compact.get())),
+                .child(desktop_ui::topbar::metrics_badge(&monitor, move || {
+                    compact.get()
+                })),
         )
         .child(ui_layout::info_hover(
             status_badge(

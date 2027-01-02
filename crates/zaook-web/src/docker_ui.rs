@@ -1145,7 +1145,11 @@ impl DockerState {
         if parts.is_empty() {
             String::new()
         } else {
-            t!("docker_ui.prune_options_suffix", options = parts.join(" · ")).to_string()
+            t!(
+                "docker_ui.prune_options_suffix",
+                options = parts.join(" · ")
+            )
+            .to_string()
         }
     }
 
@@ -1445,7 +1449,11 @@ impl DockerState {
                         data.message
                     };
                     let msg = if is_prune && !data.reclaimed.trim().is_empty() {
-                        format!("{} · {}", msg, t!("docker_ui.prune_reclaimed", size = data.reclaimed))
+                        format!(
+                            "{} · {}",
+                            msg,
+                            t!("docker_ui.prune_reclaimed", size = data.reclaimed)
+                        )
                     } else {
                         msg
                     };

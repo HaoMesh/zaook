@@ -1,7 +1,6 @@
 //! 消息盒子与后台任务中心：任务列表 / 消息列表 / 执行日志三页签，
 //! 轮询 `/api/v1/tasks` 进度，支持取消、清空、队列异常恢复与实时日志查看。
 
-
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;

@@ -811,13 +811,7 @@ where
                 .min_w(px(0.0))
                 .flex_1()
                 .min_h(px(0.0))
-                .child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .p(px(8.0))
-                        .child(list),
-                ),
+                .child(view().w_full().min_w(px(0.0)).p(px(8.0)).child(list)),
         )
 }
 

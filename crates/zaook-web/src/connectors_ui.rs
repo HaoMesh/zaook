@@ -171,7 +171,14 @@ fn connector_category_key(category: &str, id: &str) -> &'static str {
     };
     if has(&["ops", "operation", "运维"]) {
         "ops"
-    } else if has(&["backup", "data_protection", "data-protection", "data", "数据", "备份"]) {
+    } else if has(&[
+        "backup",
+        "data_protection",
+        "data-protection",
+        "data",
+        "数据",
+        "备份",
+    ]) {
         "backup"
     } else if has(&["app", "应用"]) {
         "apps"
@@ -396,9 +403,11 @@ fn tool_row(st: State, tool_key: String, tool: Tool) -> View {
     let params_control = if params_count == 0 {
         td_muted(t!("platform6_connectors_params_empty")).into_element()
     } else {
-        button_secondary_state(params_label, || false, move || {
-            st.toggle_param(toggle_key.clone())
-        })
+        button_secondary_state(
+            params_label,
+            || false,
+            move || st.toggle_param(toggle_key.clone()),
+        )
         .into_element()
     };
 
@@ -419,18 +428,14 @@ fn tool_row(st: State, tool_key: String, tool: Tool) -> View {
         .child(copyable_value(tool.id.clone(), &t!("platform5_tool_id")));
     if !description.is_empty() {
         tool_cell = tool_cell.child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .child(
-                    text(SharedString::from(description.clone()))
-                        .w_full()
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(move || theme().muted_foreground)
-                        .tooltip(text_tooltip(description)),
-                ),
+            view().w_full().min_w(px(0.0)).overflow_hidden().child(
+                text(SharedString::from(description.clone()))
+                    .w_full()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(move || theme().muted_foreground)
+                    .tooltip(text_tooltip(description)),
+            ),
         );
     }
 
@@ -477,25 +482,22 @@ fn tool_row(st: State, tool_key: String, tool: Tool) -> View {
                 .child(status_badge(approval_label, move || approval_tone)),
         )
         .child(
-            table_cell()
-                .w(px(150.0))
-                .flex_none()
-                .child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .child(permission_chip),
-                        )
-                        .child(availability_dot(available)),
-                ),
+            table_cell().w(px(150.0)).flex_none().child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(permission_chip),
+                    )
+                    .child(availability_dot(available)),
+            ),
         )
         .child(
             table_cell()
@@ -524,13 +526,10 @@ fn tool_row(st: State, tool_key: String, tool: Tool) -> View {
                         .flex_col()
                         .gap(px(6.0))
                         .child(
-                            text(t!(
-                                "platform6_connectors_tool_row_2",
-                                count = params_count
-                            ))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || theme().muted_foreground),
+                            text(t!("platform6_connectors_tool_row_2", count = params_count))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().muted_foreground),
                         )
                         .children(tool.parameters.iter().map(param_row)),
                 ),
@@ -695,9 +694,7 @@ fn connector_card(st: State, connector: Connector) -> impl IntoElement {
                                         table_head()
                                             .w(px(150.0))
                                             .flex_none()
-                                            .child(th(t!(
-                                                "platform6_connectors_col_permission"
-                                            ))),
+                                            .child(th(t!("platform6_connectors_col_permission"))),
                                     )
                                     .child(
                                         table_head()
@@ -708,16 +705,12 @@ fn connector_card(st: State, connector: Connector) -> impl IntoElement {
                                     ),
                             ),
                         )
-                        .child(
-                            table_body()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .flex_col()
-                                .children(tools.into_iter().map(move |tool| {
-                                    let key = format!("{row_id}::{}", tool.id);
-                                    tool_row(st, key, tool)
-                                })),
-                        ),
+                        .child(table_body().w_full().min_w(px(0.0)).flex_col().children(
+                            tools.into_iter().map(move |tool| {
+                                let key = format!("{row_id}::{}", tool.id);
+                                tool_row(st, key, tool)
+                            }),
+                        )),
                 ),
         );
     }
@@ -822,16 +815,14 @@ fn filter_bar(st: State) -> View {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    view().flex_1().min_w(px(180.0)).child(text_field(
-                        t!("platform6_connectors_filter_search"),
-                        st.query,
-                        move |value| {
-                            st.query.set(value.clone());
-                            st.expand_query_matches(&value);
-                        },
-                    )),
-                )
+                .child(view().flex_1().min_w(px(180.0)).child(text_field(
+                    t!("platform6_connectors_filter_search"),
+                    st.query,
+                    move |value| {
+                        st.query.set(value.clone());
+                        st.expand_query_matches(&value);
+                    },
+                )))
                 .child(button_secondary_state(
                     t!("platform6_connectors_clear_filters"),
                     clear_disabled,

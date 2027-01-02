@@ -3791,7 +3791,7 @@ mailagg_ui:
   body_plain: "纯文本正文"
   attachments: "附件"
   attachment_download: "下载附件"
-  plain_only_hint: "首版仅支持纯文本读信；HTML 邮件自动降级为纯文本，不渲染网页或远程图片。"
+  plain_only_hint: "仅支持纯文本读信，不渲染网页或远程图片。"
   mark_read: "标为已读"
   mark_unread: "标为未读"
   star: "星标"

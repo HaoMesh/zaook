@@ -196,32 +196,24 @@ fn disk_usage_row(state: DockerState, item: DiskUsageItem) -> View {
     }
 
     table_row()
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(120.0))
-                .child(td(type_label)),
-        )
+        .child(view().flex_1().min_w(px(120.0)).child(td(type_label)))
         .child(view().w(px(120.0)).flex_none().child(td_muted(count)))
         .child(view().w(px(120.0)).flex_none().child(td_muted(size)))
         .child(
-            view()
-                .w(px(140.0))
-                .flex_none()
-                .child(
-                    text(reclaimable_text)
-                        .max_w_full()
-                        .truncate()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || {
-                            if reclaimable_empty {
-                                theme().muted_foreground
-                            } else {
-                                tone_fg(Tone::Warning)
-                            }
-                        }),
-                ),
+            view().w(px(140.0)).flex_none().child(
+                text(reclaimable_text)
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if reclaimable_empty {
+                            theme().muted_foreground
+                        } else {
+                            tone_fg(Tone::Warning)
+                        }
+                    }),
+            ),
         )
         .child(action_cell)
 }

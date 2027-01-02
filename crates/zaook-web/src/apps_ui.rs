@@ -17,9 +17,9 @@ use crate::hub_ui::{copyable_value, danger_confirmation, permitted as allowed, w
 use crate::icons::{Icon, ui_icon};
 use crate::modules_ui::ModulesState;
 use crate::ui::{
-    ModalFrame, ModalTabsFrame, Tone, button_primary_state, button_secondary, button_secondary_state,
-    field_group, filter_chip, inline_alert, kv_row, modal_frame, modal_tabs_frame, password_field,
-    status_badge, text_field, tone_fg,
+    ModalFrame, ModalTabsFrame, Tone, button_primary_state, button_secondary,
+    button_secondary_state, field_group, filter_chip, inline_alert, kv_row, modal_frame,
+    modal_tabs_frame, password_field, status_badge, text_field, tone_fg,
 };
 use crate::ui_layout::{ModuleTab, empty_state, loading_state};
 
@@ -2389,8 +2389,11 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
     let install = VersionPicker::new(modes, false);
     let update = VersionPicker::new(update_modes(&detail), true);
     let plan_error = state.inner.plan_error;
-    let panel = view().w_full().min_w(px(0.0)).flex_col().child(dynamic(
-        move || {
+    let panel = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .child(dynamic(move || {
             let app = &detail.app;
             let tab = detail_tab.get();
             match tab {
@@ -2408,8 +2411,7 @@ fn detail_modal(state: AppsState, detail: Rc<AppDetailView>) -> impl IntoElement
                 }),
                 _ => detail_overview_tab(&state, &detail, &install),
             }
-        },
-    ));
+        }));
 
     let panel_header = view()
         .w_full()
