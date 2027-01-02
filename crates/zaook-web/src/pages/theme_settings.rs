@@ -7,7 +7,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use nsh_base::{
     ColorPickerEvent, SliderValue, accordion, accordion_header, accordion_item, accordion_panel,
-    accordion_trigger, color_field, color_picker, slider, tab, tabs, theme,
+    accordion_trigger, button, color_field, color_picker, slider, tab, tabs, theme,
 };
 use nsh_core::{prelude::*, storage::Storage, t};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ use crate::{
     command_ui::bridge_message_tone,
     icons::{Icon, ui_icon},
     ui::{
-        self, ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
+        ModalFrame, Tone, button_danger_outline, button_primary_state, button_secondary,
         button_secondary_state, card, field_group, inline_alert, modal_frame, status_badge,
         text_field,
     },
@@ -26,6 +26,18 @@ use crate::{
 
 const THEME_KEY: &str = "zaook.ui.theme_config";
 const SCHEMA: u32 = 1;
+const FONT_MONO: &str = "Consolas, 'Cascadia Mono', 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, 'Liberation Mono', 'Courier New', monospace";
+const DEFAULT_SIDEBAR_COLOR: &str = "#fafafa";
+/// 旧版单色主色键：仅用于读取旧配置时迁移为跟随当前主题预设。
+const LEGACY_ACCENT_KEYS: [&str; 7] = [
+    "baota-green",
+    "forest-green",
+    "emerald-green",
+    "violet",
+    "sky-blue",
+    "sakura-pink",
+    "dark-gold",
+];
 
 thread_local! {
     /// 避免 App 每次重绘都重复下发相同的主题 Token。
@@ -41,6 +53,8 @@ pub(crate) struct ThemeConfig {
     pub mode: String,
     #[serde(default = "default_style")]
     pub style: String,
+    #[serde(default = "default_preset")]
+    pub preset: String,
     #[serde(default = "default_accent")]
     pub accent: String,
     #[serde(default = "default_custom_primary")]
@@ -99,7 +113,10 @@ fn default_style() -> String {
     "default".into()
 }
 fn default_accent() -> String {
-    "baota-green".into()
+    "preset".into()
+}
+fn default_preset() -> String {
+    DEFAULT_THEME_PRESET.into()
 }
 fn default_custom_primary() -> String {
     "#20a53a".into()
@@ -126,7 +143,7 @@ fn default_fixed_width() -> u32 {
     1280
 }
 fn default_sidebar_color() -> String {
-    "#fafafa".into()
+    DEFAULT_SIDEBAR_COLOR.into()
 }
 fn default_sidebar_opacity() -> u32 {
     100
@@ -159,6 +176,7 @@ impl Default for ThemeConfig {
             schema: SCHEMA,
             mode: default_mode(),
             style: default_style(),
+            preset: default_preset(),
             accent: default_accent(),
             custom_primary: default_custom_primary(),
             home_status_style: default_home_status_style(),
@@ -186,15 +204,212 @@ impl Default for ThemeConfig {
     }
 }
 
-const ACCENTS: [(&str, &str); 8] = [
-    ("baota-green", "#20a53a"),
-    ("forest-green", "#15803d"),
-    ("emerald-green", "#059669"),
-    ("violet", "#7c3aed"),
-    ("sky-blue", "#0284c7"),
-    ("sakura-pink", "#db2777"),
-    ("dark-gold", "#b45309"),
-    ("custom", ""),
+pub const DEFAULT_THEME_PRESET: &str = "primer";
+
+/// 全部主题共享的 39 个 cssVars Token 键（顺序与各预设 `light_tokens` / `dark_tokens` 一致）。
+pub const TOKEN_KEYS: [&str; 39] = [
+    "background",
+    "foreground",
+    "card",
+    "card-foreground",
+    "popover",
+    "popover-foreground",
+    "primary",
+    "primary-foreground",
+    "secondary",
+    "secondary-foreground",
+    "muted",
+    "muted-foreground",
+    "accent",
+    "accent-foreground",
+    "destructive",
+    "border",
+    "input",
+    "ring",
+    "sidebar",
+    "sidebar-foreground",
+    "sidebar-primary",
+    "sidebar-primary-foreground",
+    "sidebar-accent",
+    "sidebar-accent-foreground",
+    "sidebar-border",
+    "sidebar-ring",
+    "success",
+    "success-foreground",
+    "warning",
+    "warning-foreground",
+    "folder",
+    "file",
+    "file-text",
+    "file-code",
+    "file-image",
+    "file-archive",
+    "file-video",
+    "file-audio",
+    "file-pdf",
+];
+
+/// 主题预设：一套 Light/Dark 完整 Token 映射与预览色板。
+#[derive(Clone, Copy, Debug)]
+pub struct ThemePreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub tag: &'static str,
+    pub light_preview: [&'static str; 4],
+    pub dark_preview: [&'static str; 4],
+    pub light_tokens: [&'static str; 39],
+    pub dark_tokens: [&'static str; 39],
+}
+
+impl ThemePreset {
+    /// 按 Token 键读取当前预设 Light/Dark 的精确色值。
+    pub fn token(&self, dark: bool, key: &str) -> Option<&'static str> {
+        let index = TOKEN_KEYS.iter().position(|name| *name == key)?;
+        Some(if dark {
+            self.dark_tokens[index]
+        } else {
+            self.light_tokens[index]
+        })
+    }
+
+    /// 按 Token 键顺序迭代当前预设 Light/Dark 的完整映射。
+    pub fn tokens(&self, dark: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let values = if dark {
+            &self.dark_tokens
+        } else {
+            &self.light_tokens
+        };
+        TOKEN_KEYS.into_iter().zip(values.iter().copied())
+    }
+}
+
+pub const THEME_PRESETS: &[ThemePreset] = &[
+    ThemePreset {
+        id: "primer",
+        name: "GitHub Primer",
+        tag: "默认 · 中性标准",
+        light_preview: ["#f6f8fa", "#ffffff", "#0969da", "#d1d9e0"],
+        dark_preview: ["#0d1117", "#151b23", "#4493f8", "#30363d"],
+        light_tokens: [
+            "#f6f8fa", "#1f2328", "#ffffff", "#1f2328", "#ffffff", "#1f2328", "#0969da", "#ffffff",
+            "#eef1f4", "#1f2328", "#eef1f4", "#59636e", "#eaf3ff", "#0550ae", "#cf222e", "#d1d9e0",
+            "#bfc8d2", "#54aeff", "#ffffff", "#32383f", "#0969da", "#ffffff", "#edf4ff", "#0550ae",
+            "#d1d9e0", "#54aeff", "#1a7f37", "#ffffff", "#9a6700", "#ffffff", "#c68a1a", "#59636e",
+            "#0969da", "#8250df", "#1a7f37", "#bc4c00", "#bf3989", "#0b7a8c", "#cf222e",
+        ],
+        dark_tokens: [
+            "#0d1117", "#e6edf3", "#151b23", "#e6edf3", "#1c2128", "#e6edf3", "#4493f8", "#0a1019",
+            "#21262d", "#e6edf3", "#21262d", "#8d96a0", "#162439", "#79c0ff", "#f85149", "#30363d",
+            "#3d444d", "#4493f8", "#10151d", "#c9d1d9", "#4493f8", "#0a1019", "#162439", "#79c0ff",
+            "#262c36", "#4493f8", "#3fb950", "#041f0b", "#d29922", "#1f1402", "#e3b341", "#8d96a0",
+            "#58a6ff", "#bc8cff", "#3fb950", "#f0883e", "#f778ba", "#39c5cf", "#f85149",
+        ],
+    },
+    ThemePreset {
+        id: "nord",
+        name: "Nord",
+        tag: "极地冷灰",
+        light_preview: ["#eceff4", "#f8fafc", "#4c6e94", "#d8dee9"],
+        dark_preview: ["#2e3440", "#353c4a", "#88c0d0", "#434c5e"],
+        light_tokens: [
+            "#eceff4", "#2e3440", "#f8fafc", "#2e3440", "#ffffff", "#2e3440", "#4c6e94", "#ffffff",
+            "#e5e9f0", "#2e3440", "#e5e9f0", "#4c566a", "#dfe7f0", "#37567a", "#b44c56", "#d8dee9",
+            "#c4cddb", "#81a1c1", "#f4f6fa", "#3b4252", "#4c6e94", "#ffffff", "#e1e8f2", "#37567a",
+            "#d8dee9", "#81a1c1", "#4d7c4a", "#ffffff", "#9a6b25", "#ffffff", "#b5853b", "#5d687d",
+            "#4c6e94", "#8a6584", "#4d7c4a", "#b0654a", "#99607b", "#477e87", "#b44c56",
+        ],
+        dark_tokens: [
+            "#2e3440", "#eceff4", "#353c4a", "#eceff4", "#3b4252", "#eceff4", "#88c0d0", "#1f242d",
+            "#3b4252", "#eceff4", "#3b4252", "#9aa5b8", "#374557", "#88c0d0", "#df7f88", "#434c5e",
+            "#4c566a", "#88c0d0", "#292e39", "#d8dee9", "#88c0d0", "#1f242d", "#354354", "#88c0d0",
+            "#3b4252", "#88c0d0", "#a3be8c", "#1f291c", "#ebcb8b", "#2e2410", "#ebcb8b", "#9aa5b8",
+            "#81a1c1", "#b48ead", "#a3be8c", "#d08770", "#c492aa", "#88c0d0", "#df7f88",
+        ],
+    },
+    ThemePreset {
+        id: "flexoki",
+        name: "Flexoki",
+        tag: "纸墨高对比",
+        light_preview: ["#f2f0e5", "#fffcf0", "#205ea6", "#dad8ce"],
+        dark_preview: ["#100f0f", "#1c1b1a", "#4385be", "#343331"],
+        light_tokens: [
+            "#f2f0e5", "#100f0f", "#fffcf0", "#100f0f", "#fffcf0", "#100f0f", "#205ea6", "#fffcf0",
+            "#e6e4d9", "#100f0f", "#e6e4d9", "#5e5d59", "#e5edf2", "#1c4f8a", "#af3029", "#dad8ce",
+            "#cecdc3", "#4385be", "#faf7eb", "#282726", "#205ea6", "#fffcf0", "#e8eef0", "#205ea6",
+            "#dad8ce", "#4385be", "#5c750a", "#fffcf0", "#a07600", "#fffcf0", "#ad8301", "#6f6e69",
+            "#205ea6", "#5e409d", "#66800b", "#bc5215", "#a02f6f", "#24837b", "#af3029",
+        ],
+        dark_tokens: [
+            "#100f0f", "#cecdc3", "#1c1b1a", "#cecdc3", "#242321", "#cecdc3", "#4385be", "#100f0f",
+            "#282726", "#cecdc3", "#282726", "#878580", "#1b2936", "#89bce6", "#d14d41", "#343331",
+            "#403e3c", "#4385be", "#161514", "#b7b5ac", "#4385be", "#100f0f", "#1c2a37", "#7bb3e0",
+            "#2d2c2a", "#4385be", "#879a39", "#141908", "#d0a215", "#1f1703", "#d0a215", "#878580",
+            "#4385be", "#8b7ec8", "#879a39", "#da702c", "#ce5d97", "#3aa99f", "#d14d41",
+        ],
+    },
+    ThemePreset {
+        id: "catppuccin",
+        name: "Catppuccin",
+        tag: "现代柔和",
+        light_preview: ["#eff1f5", "#fbfcfe", "#1e66f5", "#ccd0da"],
+        dark_preview: ["#181825", "#1e1e2e", "#89b4fa", "#313244"],
+        light_tokens: [
+            "#eff1f5", "#4c4f69", "#fbfcfe", "#4c4f69", "#ffffff", "#4c4f69", "#1e66f5", "#ffffff",
+            "#e6e9ef", "#4c4f69", "#e6e9ef", "#5c5f77", "#dfe8fc", "#1752c8", "#d20f39", "#ccd0da",
+            "#bcc0cc", "#7287fd", "#e6e9ef", "#4c4f69", "#1e66f5", "#ffffff", "#dce5fb", "#1752c8",
+            "#ccd0da", "#7287fd", "#2d8627", "#ffffff", "#a8680a", "#ffffff", "#c87f14", "#6c6f85",
+            "#1e66f5", "#8839ef", "#40a02b", "#fe640b", "#ea76cb", "#179299", "#d20f39",
+        ],
+        dark_tokens: [
+            "#181825", "#cdd6f4", "#1e1e2e", "#cdd6f4", "#262638", "#cdd6f4", "#89b4fa", "#11111b",
+            "#2a2b3d", "#cdd6f4", "#2a2b3d", "#a6adc8", "#25314d", "#b4d0fb", "#f38ba8", "#313244",
+            "#45475a", "#89b4fa", "#141420", "#bac2de", "#89b4fa", "#11111b", "#232e47", "#89b4fa",
+            "#2b2c3d", "#89b4fa", "#a6e3a1", "#111f14", "#f9e2af", "#241c0a", "#f9e2af", "#a6adc8",
+            "#89b4fa", "#cba6f7", "#a6e3a1", "#fab387", "#f5c2e7", "#94e2d5", "#f38ba8",
+        ],
+    },
+    ThemePreset {
+        id: "everforest",
+        name: "Everforest",
+        tag: "苔藓护眼",
+        light_preview: ["#efebd4", "#fdf6e3", "#357a5c", "#d8d3ba"],
+        dark_preview: ["#272e33", "#2d353b", "#a7c080", "#414b50"],
+        light_tokens: [
+            "#efebd4", "#3f4a50", "#fdf6e3", "#3f4a50", "#fffbef", "#3f4a50", "#357a5c", "#fdf6e3",
+            "#e6e2cc", "#3f4a50", "#e6e2cc", "#637073", "#e2ece4", "#2a634a", "#c94c4e", "#d8d3ba",
+            "#c5c0a8", "#6aa888", "#f4f0d9", "#4a575e", "#357a5c", "#fdf6e3", "#e3ede4", "#2a634a",
+            "#dcd7be", "#6aa888", "#5c7a12", "#fdf6e3", "#9e6c0d", "#fdf6e3", "#b8841c", "#708089",
+            "#3a84b0", "#b55d87", "#6f8714", "#cc6b2c", "#a85b7c", "#358f74", "#c94c4e",
+        ],
+        dark_tokens: [
+            "#272e33", "#d3c6aa", "#2d353b", "#d3c6aa", "#343f44", "#d3c6aa", "#a7c080", "#1e2428",
+            "#374145", "#d3c6aa", "#374145", "#9da9a0", "#38453c", "#b9d194", "#e67e80", "#414b50",
+            "#4f585e", "#a7c080", "#232a2e", "#bec5b2", "#a7c080", "#1e2428", "#344239", "#a7c080",
+            "#3a4449", "#a7c080", "#83c092", "#1a261e", "#dbbc7f", "#292111", "#dbbc7f", "#9da9a0",
+            "#7fbbb3", "#d699b6", "#a7c080", "#e69875", "#d699b6", "#83c092", "#e67e80",
+        ],
+    },
+    ThemePreset {
+        id: "gruvbox",
+        name: "Gruvbox",
+        tag: "复古暖炭",
+        light_preview: ["#f2e5bc", "#fbf1c7", "#076678", "#d5c4a1"],
+        dark_preview: ["#1d2021", "#282828", "#83a598", "#3c3836"],
+        light_tokens: [
+            "#f2e5bc", "#3c3836", "#fbf1c7", "#3c3836", "#fdf6d9", "#3c3836", "#076678", "#fbf1c7",
+            "#ebdbb2", "#3c3836", "#ebdbb2", "#665c54", "#e2e7dc", "#075766", "#b8251e", "#d5c4a1",
+            "#bdae93", "#458588", "#f6eccb", "#504945", "#076678", "#fbf1c7", "#e3e8dc", "#075766",
+            "#d5c4a1", "#458588", "#636b0a", "#fbf1c7", "#9e6705", "#fbf1c7", "#b57614", "#7c6f64",
+            "#076678", "#8f3f71", "#79740e", "#af3a03", "#9d4b7c", "#427b58", "#b8251e",
+        ],
+        dark_tokens: [
+            "#1d2021", "#ebdbb2", "#282828", "#ebdbb2", "#32302f", "#ebdbb2", "#83a598", "#1d2021",
+            "#32302f", "#ebdbb2", "#32302f", "#a89984", "#2e3b38", "#a9c5b9", "#ea6962", "#3c3836",
+            "#504945", "#83a598", "#222323", "#d5c4a1", "#83a598", "#1d2021", "#2d3a37", "#83a598",
+            "#3c3836", "#83a598", "#a9b665", "#1d2014", "#d8a657", "#241b0c", "#d8a657", "#a89984",
+            "#7daea3", "#d3869b", "#a9b665", "#e78a4e", "#d3869b", "#89b482", "#ea6962",
+        ],
+    },
 ];
 
 const RADII: [(&str, &str); 5] = [
@@ -228,6 +443,15 @@ fn rgba(hex: &str, alpha: u32) -> String {
     format!("rgba({r}, {g}, {b}, {:.2})", alpha as f32 / 100.0)
 }
 
+/// alpha 为 100 时保留原始 Hex，避免默认态被 rgba 近似色替换。
+fn with_alpha(hex: &str, alpha: u32) -> String {
+    if alpha >= 100 {
+        hex.to_string()
+    } else {
+        rgba(hex, alpha)
+    }
+}
+
 /// 主色上文字的对比色：按相对亮度选择浅色或深色。
 fn foreground_for(hex: &str) -> &'static str {
     let hex = hex.trim_start_matches('#');
@@ -239,15 +463,63 @@ fn foreground_for(hex: &str) -> &'static str {
     if luma > 0.62 { "#111827" } else { "#ffffff" }
 }
 
-fn primary_of(cfg: &ThemeConfig) -> String {
-    let preset = ACCENTS
+pub(crate) fn preset_of(cfg: &ThemeConfig) -> &'static ThemePreset {
+    THEME_PRESETS
         .iter()
-        .find(|(k, _)| *k == cfg.accent)
-        .map(|(_, v)| *v);
-    match (cfg.accent.as_str(), preset) {
-        ("custom", _) => cfg.custom_primary.clone(),
-        (_, Some(hex)) if !hex.is_empty() => hex.to_string(),
-        _ => default_custom_primary(),
+        .find(|preset| preset.id == cfg.preset)
+        .unwrap_or(&THEME_PRESETS[0])
+}
+
+fn primary_of(cfg: &ThemeConfig) -> String {
+    if cfg.accent == "custom" {
+        cfg.custom_primary.clone()
+    } else {
+        preset_of(cfg)
+            .token(false, "primary")
+            .unwrap_or("#0969da")
+            .to_string()
+    }
+}
+
+/// 旧版单色主色键迁移为跟随当前主题预设的主色。
+fn normalize_config(mut cfg: ThemeConfig) -> ThemeConfig {
+    if LEGACY_ACCENT_KEYS.contains(&cfg.accent.as_str()) {
+        cfg.accent = default_accent();
+    }
+    cfg
+}
+
+/// 在主题预设 Token 上叠加用户自定义项（透明度、自定义主色、侧栏色）。
+fn resolve_token(
+    cfg: &ThemeConfig,
+    key: &str,
+    base: &str,
+    custom_primary: Option<&str>,
+    custom_primary_fg: Option<&str>,
+) -> String {
+    if let Some(primary) = custom_primary {
+        match key {
+            "primary" | "ring" | "sidebar-primary" | "sidebar-ring" => return primary.to_string(),
+            "primary-foreground" | "sidebar-primary-foreground" => {
+                return custom_primary_fg.unwrap_or("#ffffff").to_string();
+            }
+            _ => {}
+        }
+    }
+    match key {
+        "background" => with_alpha(base, cfg.bg_opacity),
+        "card" => with_alpha(base, cfg.content_opacity),
+        "sidebar" => {
+            if cfg
+                .sidebar_color
+                .eq_ignore_ascii_case(DEFAULT_SIDEBAR_COLOR)
+            {
+                with_alpha(base, cfg.sidebar_opacity)
+            } else {
+                with_alpha(&cfg.sidebar_color, cfg.sidebar_opacity)
+            }
+        }
+        _ => base.to_string(),
     }
 }
 
@@ -287,10 +559,11 @@ pub(crate) fn validate(cfg: &ThemeConfig) -> Result<(), String> {
     check_choice("mode", &cfg.mode, &["system", "light", "dark"])?;
     check_choice("style", &cfg.style, &["default", "compact", "flat"])?;
     check_choice(
-        "accent",
-        &cfg.accent,
-        &ACCENTS.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+        "preset",
+        &cfg.preset,
+        &THEME_PRESETS.iter().map(|p| p.id).collect::<Vec<_>>(),
     )?;
+    check_choice("accent", &cfg.accent, &["preset", "custom"])?;
     check_hex("custom_primary", &cfg.custom_primary)?;
     check_choice(
         "home_status_style",
@@ -331,6 +604,7 @@ pub(crate) fn validate(cfg: &ThemeConfig) -> Result<(), String> {
 pub(crate) fn load_config() -> ThemeConfig {
     Storage::get_item(THEME_KEY)
         .and_then(|raw| serde_json::from_str::<ThemeConfig>(&raw).ok())
+        .map(normalize_config)
         .filter(|cfg| validate(cfg).is_ok())
         .unwrap_or_default()
 }
@@ -345,29 +619,45 @@ pub(crate) fn save_config(cfg: &ThemeConfig) -> Result<(), String> {
 pub(crate) fn parse_import(raw: &str) -> Result<ThemeConfig, String> {
     let cfg: ThemeConfig = serde_json::from_str(raw)
         .map_err(|e| t!("ui_theme.invalid_json", detail = e.to_string()))?;
+    let cfg = normalize_config(cfg);
     validate(&cfg)?;
     Ok(cfg)
 }
 
-/// 由配置生成 NSH 主题 Token JSON（shadcn cssVars 格式）。
+/// 由配置生成 NSH 主题 Token JSON（shadcn cssVars 格式，含 39 个 Token 的完整 Light/Dark 映射）。
 pub(crate) fn theme_tokens_json(cfg: &ThemeConfig) -> String {
-    let primary = primary_of(cfg);
-    let fg = foreground_for(&primary);
+    let preset = preset_of(cfg);
     let radius = RADII
         .iter()
         .find(|(k, _)| *k == cfg.radius)
         .map(|(_, v)| *v)
         .unwrap_or("0.625rem");
-    let bg_light = rgba("#ffffff", cfg.bg_opacity);
-    let bg_dark = rgba("#18181b", cfg.bg_opacity);
-    let card_light = rgba("#ffffff", cfg.content_opacity);
-    let card_dark = rgba("#27272a", cfg.content_opacity);
-    let sidebar = rgba(&cfg.sidebar_color, cfg.sidebar_opacity);
-    let shadow = rgba(&cfg.shadow_color, cfg.shadow_opacity);
     let radius = if cfg.style == "flat" { "0rem" } else { radius };
-    format!(
-        r#"{{"cssVars":{{"theme":{{"radius":"{radius}"}},"light":{{"primary":"{primary}","primary-foreground":"{fg}","ring":"{primary}","sidebar-primary":"{primary}","sidebar-primary-foreground":"{fg}","sidebar-ring":"{primary}","background":"{bg_light}","card":"{card_light}","sidebar":"{sidebar}","zaook-shadow":"{shadow}"}},"dark":{{"primary":"{primary}","primary-foreground":"{fg}","ring":"{primary}","sidebar-primary":"{primary}","sidebar-primary-foreground":"{fg}","sidebar-ring":"{primary}","background":"{bg_dark}","card":"{card_dark}","zaook-shadow":"{shadow}"}}}}}}"#
-    )
+    let shadow = with_alpha(&cfg.shadow_color, cfg.shadow_opacity);
+    let custom_primary_owned = (cfg.accent == "custom").then(|| primary_of(cfg));
+    let custom_primary = custom_primary_owned.as_deref();
+    let custom_primary_fg = custom_primary.map(foreground_for);
+    let mut light = serde_json::Map::new();
+    let mut dark = serde_json::Map::new();
+    for ((key, light_base), (_, dark_base)) in preset.tokens(false).zip(preset.tokens(true)) {
+        let light_value = resolve_token(cfg, key, light_base, custom_primary, custom_primary_fg);
+        let dark_value = resolve_token(cfg, key, dark_base, custom_primary, custom_primary_fg);
+        light.insert(key.to_string(), serde_json::Value::String(light_value));
+        dark.insert(key.to_string(), serde_json::Value::String(dark_value));
+    }
+    light.insert(
+        "zaook-shadow".into(),
+        serde_json::Value::String(shadow.clone()),
+    );
+    dark.insert("zaook-shadow".into(), serde_json::Value::String(shadow));
+    serde_json::json!({
+        "cssVars": {
+            "theme": { "radius": radius, "font-mono": FONT_MONO },
+            "light": light,
+            "dark": dark,
+        }
+    })
+    .to_string()
 }
 
 /// 应用 Token（幂等），由 `configure_scrollbars()` 在启动与保存时调用。
@@ -692,17 +982,113 @@ fn tab_button(
         )
 }
 
-fn accent_title(key: &str) -> String {
-    match key {
-        "baota-green" => t!("ui_theme.accent_baota_green"),
-        "forest-green" => t!("ui_theme.accent_forest_green"),
-        "emerald-green" => t!("ui_theme.accent_emerald_green"),
-        "violet" => t!("ui_theme.accent_violet"),
-        "sky-blue" => t!("ui_theme.accent_sky_blue"),
-        "sakura-pink" => t!("ui_theme.accent_sakura_pink"),
-        "dark-gold" => t!("ui_theme.accent_dark_gold"),
-        _ => t!("ui_theme.accent_custom"),
+fn preset_title(preset: &ThemePreset) -> String {
+    match preset.id {
+        "primer" => t!("ui_theme.preset_primer"),
+        "nord" => t!("ui_theme.preset_nord"),
+        "flexoki" => t!("ui_theme.preset_flexoki"),
+        "catppuccin" => t!("ui_theme.preset_catppuccin"),
+        "everforest" => t!("ui_theme.preset_everforest"),
+        "gruvbox" => t!("ui_theme.preset_gruvbox"),
+        _ => preset.name.to_string(),
     }
+}
+
+fn preset_tag(preset: &ThemePreset) -> String {
+    match preset.id {
+        "primer" => t!("ui_theme.preset_primer_tag"),
+        "nord" => t!("ui_theme.preset_nord_tag"),
+        "flexoki" => t!("ui_theme.preset_flexoki_tag"),
+        "catppuccin" => t!("ui_theme.preset_catppuccin_tag"),
+        "everforest" => t!("ui_theme.preset_everforest_tag"),
+        "gruvbox" => t!("ui_theme.preset_gruvbox_tag"),
+        _ => preset.tag.to_string(),
+    }
+}
+
+fn preset_swatch(light_hex: &'static str, dark_hex: &'static str) -> View {
+    view()
+        .flex_1()
+        .h(px(14.0))
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(move || theme().border.opacity(0.6))
+        .bg(move || {
+            let hex = if dark() { dark_hex } else { light_hex };
+            Hsla::parse_hex(hex).unwrap_or_else(|_| {
+                if dark() {
+                    theme().border.dark
+                } else {
+                    theme().border.light
+                }
+            })
+        })
+}
+
+fn preset_card(
+    preset: &'static ThemePreset,
+    selected: bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let name = preset_title(preset);
+    let tag = preset_tag(preset);
+    let accessibility_name = name.clone();
+    let mut swatches = view().w_full().flex_row().items_center().gap(px(4.0));
+    for index in 0..4 {
+        swatches = swatches.child(preset_swatch(
+            preset.light_preview[index],
+            preset.dark_preview[index],
+        ));
+    }
+    button()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .items_start()
+        .gap(px(6.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .bg(move || theme().background)
+        .border_1()
+        .border_color(move || {
+            if selected {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .hover(move |s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.85))
+        .accessibility_label(accessibility_name)
+        .on_press(on_press)
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    text(name)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    ui_icon(Icon::Check, 14.0)
+                        .text_color(move || theme().primary)
+                        .opacity(if selected { 1.0 } else { 0.0 }),
+                ),
+        )
+        .child(
+            text(tag)
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(swatches)
+        .into_element()
 }
 
 fn download_json(cfg: &ThemeConfig) {
@@ -742,7 +1128,7 @@ pub(super) fn ui_theme_card(
     let tab = signal(0_usize);
     let expanded = signal(vec![
         SharedString::from("style"),
-        SharedString::from("accent"),
+        SharedString::from("preset"),
     ]);
     let import_text = signal(String::new());
     let export_text = signal(String::new());
@@ -878,60 +1264,108 @@ pub(super) fn ui_theme_card(
                 .into_element()
         }
         1 => {
-            let mut palette = form_grid();
-            for (key, hex) in ACCENTS {
-                let selected = cfg.with(|c| c.accent == key);
-                palette = palette.child(form_cell(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            ui::button_secondary_state(
-                                accent_title(key),
-                                move || false,
-                                move || {
-                                    let mut next = cfg.get_untracked();
-                                    next.accent = key.to_string();
-                                    commit(next);
-                                },
-                            )
-                            .border_color(move || {
-                                if selected {
-                                    theme().primary
-                                } else {
-                                    theme().border
-                                }
-                            }),
-                        )
-                        .child(view().w(px(10.0)).h(px(10.0)).rounded_full().bg(move || {
-                            if key == "custom" {
-                                if dark() {
-                                    theme().primary.dark
-                                } else {
-                                    theme().primary.light
-                                }
-                            } else {
-                                Hsla::parse_hex(hex).unwrap_or_else(|_| {
-                                    if dark() {
-                                        theme().primary.dark
-                                    } else {
-                                        theme().primary.light
-                                    }
-                                })
-                            }
-                        })),
-                ));
+            let mut presets = form_grid();
+            for preset in THEME_PRESETS {
+                let selected = cfg.with(|c| c.preset == preset.id);
+                presets = presets.child(form_cell(preset_card(preset, selected, move || {
+                    let mut next = cfg.get_untracked();
+                    if next.preset != preset.id {
+                        next.preset = preset.id.to_string();
+                        commit(next);
+                    }
+                })));
             }
+            let custom_primary_active = cfg.with(|c| c.accent == "custom");
             accordion()
                 .multiple(true)
                 .value(expanded)
                 .on_change(move |next: &Vec<SharedString>| expanded.set(next.clone()))
                 .child(accordion_group(
                     expanded,
-                    "accent",
-                    t!("ui_theme.section_accent"),
-                    view().w_full().flex_col().gap(px(8.0)).child(palette),
+                    "preset",
+                    t!("ui_theme.section_preset"),
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(presets)
+                        .child(
+                            text(t!("ui_theme.preset_hint"))
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                ))
+                .child(accordion_group(
+                    expanded,
+                    "custom_primary",
+                    t!("ui_theme.section_custom_primary"),
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(
+                                    button_secondary_state(
+                                        t!("ui_theme.custom_primary_follow"),
+                                        move || false,
+                                        move || {
+                                            let mut next = cfg.get_untracked();
+                                            if next.accent != "preset" {
+                                                next.accent = default_accent();
+                                                commit(next);
+                                            }
+                                        },
+                                    )
+                                    .border_color(move || {
+                                        if custom_primary_active {
+                                            theme().border
+                                        } else {
+                                            theme().primary
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    button_secondary_state(
+                                        t!("ui_theme.custom_primary_use"),
+                                        move || false,
+                                        move || {
+                                            let mut next = cfg.get_untracked();
+                                            if next.accent != "custom" {
+                                                next.accent = "custom".into();
+                                                commit(next);
+                                            }
+                                        },
+                                    )
+                                    .border_color(move || {
+                                        if custom_primary_active {
+                                            theme().primary
+                                        } else {
+                                            theme().border
+                                        }
+                                    }),
+                                ),
+                        )
+                        .child(color_row(
+                            t!("ui_theme.custom_primary"),
+                            move || cfg.with(|c| c.custom_primary.clone()),
+                            move |v| {
+                                let mut next = cfg.get_untracked();
+                                next.custom_primary = v;
+                                next.accent = "custom".into();
+                                commit(next);
+                            },
+                        ))
+                        .child(
+                            text(t!("ui_theme.custom_primary_hint"))
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground),
+                        ),
                 ))
                 .child(accordion_group(
                     expanded,
@@ -941,15 +1375,6 @@ pub(super) fn ui_theme_card(
                         .w_full()
                         .flex_col()
                         .gap(px(8.0))
-                        .child(color_row(
-                            t!("ui_theme.custom_primary"),
-                            move || cfg.with(|c| c.custom_primary.clone()),
-                            move |v| {
-                                let mut next = cfg.get_untracked();
-                                next.custom_primary = v;
-                                commit(next);
-                            },
-                        ))
                         .child(color_row(
                             t!("ui_theme.sidebar_color"),
                             move || cfg.with(|c| c.sidebar_color.clone()),
@@ -1465,11 +1890,15 @@ mod tests {
         crate::with_page_owner(|| {
             let cfg = ThemeConfig::default();
             assert!(validate(&cfg).is_ok());
-            assert_eq!(primary_of(&cfg), "#20a53a");
+            assert_eq!(cfg.preset, "primer");
+            assert_eq!(primary_of(&cfg), "#0969da");
             let json = theme_tokens_json(&cfg);
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(value["cssVars"]["theme"]["radius"], "0.625rem");
-            assert_eq!(value["cssVars"]["light"]["primary"], "#20a53a");
+            assert_eq!(value["cssVars"]["light"]["primary"], "#0969da");
+            assert_eq!(value["cssVars"]["dark"]["background"], "#0d1117");
+            assert_eq!(value["cssVars"]["light"].as_object().unwrap().len(), 40);
+            assert_eq!(value["cssVars"]["dark"].as_object().unwrap().len(), 40);
         });
     }
 
@@ -1482,10 +1911,15 @@ mod tests {
             bad.radius = "huge".into();
             assert!(parse_import(&serde_json::to_string(&bad).unwrap()).is_err());
             let mut ok = ThemeConfig::default();
-            ok.accent = "violet".into();
+            ok.preset = "nord".into();
             ok.radius = "large".into();
             let parsed = parse_import(&serde_json::to_string(&ok).unwrap()).unwrap();
-            assert_eq!(parsed.accent, "violet");
+            assert_eq!(parsed.preset, "nord");
+            assert_eq!(primary_of(&parsed), "#4c6e94");
+            let mut custom = ThemeConfig::default();
+            custom.accent = "custom".into();
+            custom.custom_primary = "#7c3aed".into();
+            let parsed = parse_import(&serde_json::to_string(&custom).unwrap()).unwrap();
             assert_eq!(primary_of(&parsed), "#7c3aed");
         });
     }

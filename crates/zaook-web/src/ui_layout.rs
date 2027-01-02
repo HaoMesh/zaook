@@ -5,12 +5,13 @@
 //! 所有颜色来自 `theme()` 语义 Token，不写颜色字面量。
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use nsh_base::{
-    ToolbarElement, ToolbarGroupElement, TooltipElement, button, theme, toolbar as native_toolbar,
-    toolbar_group as native_toolbar_group, tooltip,
+    ToolbarElement, ToolbarGroupElement, TooltipElement, button, tab, tabs, theme,
+    toolbar as native_toolbar, toolbar_group as native_toolbar_group, tooltip,
 };
-use nsh_core::prelude::*;
+use nsh_core::{AccessibilityCurrent, geometry::Axis, prelude::*};
 
 use crate::icons::Icon;
 use crate::ui::{Tone, icon_button, inline_alert, status_badge, tone_dot, tone_fg};
@@ -231,6 +232,8 @@ pub const TABLE_ROW_H: f32 = 44.0;
 /// 左侧分栏导航默认宽度。
 #[allow(dead_code)]
 pub const SIDE_NAV_W: f32 = 208.0;
+/// 模块二级 Tab 栏高度（含底部 1px 分隔线）。
+pub const MODULE_TABS_H: f32 = 36.0;
 
 // ---------------------------------------------------------------------------
 // 页面骨架
@@ -563,6 +566,365 @@ pub fn side_nav_item(
                     }
                 }),
         )
+}
+
+// ---------------------------------------------------------------------------
+// 二级 Tab 栏与分组侧栏
+// ---------------------------------------------------------------------------
+
+/// 模块二级 Tab 项（配合 [`module_tabs`] 使用）。
+pub struct ModuleTab<T> {
+    value: T,
+    label: Reactive<SharedString>,
+    badge: Option<Reactive<usize>>,
+    badge_tone: Tone,
+}
+
+impl<T> ModuleTab<T> {
+    /// 创建一个标签项：值用于选中比较与回调，标签支持响应式文本。
+    #[allow(dead_code)]
+    pub fn new(value: T, label: impl IntoReactive<SharedString> + 'static) -> Self {
+        Self {
+            value,
+            label: label.into_reactive(),
+            badge: None,
+            badge_tone: Tone::Muted,
+        }
+    }
+
+    /// 尾部计数角标（为 0 时隐藏），支持响应式计数。
+    #[allow(dead_code)]
+    pub fn badge(mut self, count: impl IntoReactive<usize> + 'static) -> Self {
+        self.badge = Some(count.into_reactive());
+        self
+    }
+
+    /// 计数角标的语义色：`Warning` / `Danger` 会额外显示状态圆点。
+    #[allow(dead_code)]
+    pub fn badge_tone(mut self, tone: Tone) -> Self {
+        self.badge_tone = tone;
+        self
+    }
+}
+
+/// 统一的 36px 底线型二级 Tab 栏。
+///
+/// 基于原生 `tabs()` / `tab()`：支持键盘方向键、Home/End 与选中指示条；
+/// 容器单行横向滚动、不折行；每个标签通过 `accessibility_controls` 绑定到
+/// `panel`（调用方需将面板设为 `AccessibilityRole::TabPanel` 并挂同一 `ElementRef`）。
+#[allow(dead_code)]
+pub fn module_tabs<T>(
+    accessibility_label: impl IntoReactive<SharedString> + 'static,
+    panel: ElementRef,
+    items: impl IntoIterator<Item = ModuleTab<T>>,
+    selected: impl Fn() -> Option<T> + 'static,
+    on_select: impl Fn(T) + 'static,
+) -> View
+where
+    T: Clone + PartialEq + 'static,
+{
+    let accessibility_label = accessibility_label.into_reactive();
+    let selected: Rc<dyn Fn() -> Option<T>> = Rc::new(selected);
+    let on_select: Rc<dyn Fn(T)> = Rc::new(on_select);
+
+    let mut list = tabs()
+        .orientation(Some(Axis::Horizontal))
+        .accessibility_label(move || Some(accessibility_label.get()))
+        .relative()
+        .flex_row()
+        .items_center()
+        .flex_none()
+        .h_full()
+        .indicator_style(|s| {
+            s.bottom(px(0.0))
+                .h(px(2.0))
+                .rounded(px(1.0))
+                .bg(move || theme().primary)
+        });
+
+    for item in items {
+        let ModuleTab {
+            value,
+            label,
+            badge,
+            badge_tone,
+        } = item;
+        let is_selected = {
+            let selected = Rc::clone(&selected);
+            let value = value.clone();
+            Rc::new(move || selected().as_ref() == Some(&value))
+        };
+        let state = Rc::clone(&is_selected);
+        let weight = Rc::clone(&is_selected);
+        let color = Rc::clone(&is_selected);
+        let on_press = Rc::clone(&on_select);
+
+        let mut tab_item = tab()
+            .selected(move || state())
+            .accessibility_controls(Some(panel))
+            .on_press(move |_: &()| on_press(value.clone()))
+            .h_full()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(12.0))
+            .hover(move |s| s.bg(move || theme().accent.opacity(0.35)))
+            .child(
+                text(label)
+                    .whitespace_nowrap()
+                    .text_size(px(12.5))
+                    .style_with(move |s| {
+                        s.font_weight(if weight() {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                    })
+                    .text_color(move || {
+                        if color() {
+                            theme().foreground
+                        } else {
+                            theme().muted_foreground
+                        }
+                    })
+                    .hover(move |s| s.text_color(move || theme().foreground)),
+            );
+
+        if let Some(badge) = badge {
+            let badge_check = badge.clone();
+            tab_item = tab_item.child(when(
+                move || badge_check.get() > 0,
+                move || {
+                    let count = badge.clone();
+                    let dot = matches!(badge_tone, Tone::Warning | Tone::Danger);
+                    view()
+                        .flex_none()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(when(dot, move || {
+                            view()
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded(px(999.0))
+                                .bg(move || tone_fg(badge_tone))
+                        }))
+                        .child(
+                            text(move || count.get().to_string())
+                                .font_family(crate::ui::mono_font)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().muted_foreground),
+                        )
+                },
+            ));
+        }
+        list = list.child(tab_item);
+    }
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .h(px(MODULE_TABS_H))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .overflow_hidden()
+        .border_b_1()
+        .border_color(move || theme().border)
+        .child(
+            scroll()
+                .horizontal()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .child(list),
+        )
+}
+
+/// 分组侧栏项（配合 [`grouped_side_nav`] 使用）。
+pub struct SideNavEntry<T> {
+    value: T,
+    label: Reactive<SharedString>,
+    badge: Option<Reactive<usize>>,
+    badge_tone: Tone,
+}
+
+impl<T> SideNavEntry<T> {
+    /// 创建一个侧栏导航项。
+    #[allow(dead_code)]
+    pub fn new(value: T, label: impl IntoReactive<SharedString> + 'static) -> Self {
+        Self {
+            value,
+            label: label.into_reactive(),
+            badge: None,
+            badge_tone: Tone::Info,
+        }
+    }
+
+    /// 尾部计数徽章（为 0 时隐藏），支持响应式计数。
+    #[allow(dead_code)]
+    pub fn badge(mut self, count: impl IntoReactive<usize> + 'static) -> Self {
+        self.badge = Some(count.into_reactive());
+        self
+    }
+
+    /// 计数徽章的语义色（默认 `Info`，待办提醒可用 `Warning`）。
+    #[allow(dead_code)]
+    pub fn badge_tone(mut self, tone: Tone) -> Self {
+        self.badge_tone = tone;
+        self
+    }
+}
+
+/// 分组侧栏（如设置页的 4 组导航）：标题分组 + 选中高亮 + 可选计数徽章。
+pub struct SideNavGroup<T> {
+    label: Reactive<SharedString>,
+    items: Vec<SideNavEntry<T>>,
+}
+
+impl<T> SideNavGroup<T> {
+    /// 创建一个带标题的分组；空分组不会渲染。
+    #[allow(dead_code)]
+    pub fn new(
+        label: impl IntoReactive<SharedString> + 'static,
+        items: impl IntoIterator<Item = SideNavEntry<T>>,
+    ) -> Self {
+        Self {
+            label: label.into_reactive(),
+            items: items.into_iter().collect(),
+        }
+    }
+}
+
+/// 分组侧栏原语：按组渲染 `side_nav_label` 与导航项，点击回调选中值。
+#[allow(dead_code)]
+pub fn grouped_side_nav<T>(
+    groups: impl IntoIterator<Item = SideNavGroup<T>>,
+    active: impl Fn() -> Option<T> + 'static,
+    on_select: impl Fn(T) + 'static,
+) -> View
+where
+    T: Clone + PartialEq + 'static,
+{
+    let active: Rc<dyn Fn() -> Option<T>> = Rc::new(active);
+    let on_select: Rc<dyn Fn(T)> = Rc::new(on_select);
+    let mut nav = view().w_full().min_w(px(0.0)).flex_col().gap(px(2.0));
+
+    for group in groups {
+        if group.items.is_empty() {
+            continue;
+        }
+        let mut section = view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_col()
+            .gap(px(2.0))
+            .child(side_nav_label(group.label));
+
+        for entry in group.items {
+            let SideNavEntry {
+                value,
+                label,
+                badge,
+                badge_tone,
+            } = entry;
+            let is_active = {
+                let active = Rc::clone(&active);
+                let value = value.clone();
+                Rc::new(move || active().as_ref() == Some(&value))
+            };
+            let bg_active = Rc::clone(&is_active);
+            let text_active = Rc::clone(&is_active);
+            let bar_active = Rc::clone(&is_active);
+            let a11y_active = Rc::clone(&is_active);
+            let on_press = Rc::clone(&on_select);
+
+            let mut item_button = button()
+                .w_full()
+                .h(px(32.0))
+                .relative()
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .rounded(px(6.0))
+                .bg(move || {
+                    if bg_active() {
+                        tone_fg(Tone::Info).opacity(0.10)
+                    } else {
+                        theme().accent.opacity(0.0)
+                    }
+                })
+                .hover(move |s| s.bg(move || tone_fg(Tone::Info).opacity(0.08)))
+                .accessibility_state(move || AccessibilityState {
+                    current: a11y_active().then_some(AccessibilityCurrent::Page),
+                    ..Default::default()
+                })
+                .on_press(move || on_press(value.clone()))
+                .child(when(
+                    move || bar_active(),
+                    move || {
+                        view()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(6.0))
+                            .bottom(px(6.0))
+                            .w(px(2.0))
+                            .rounded_full()
+                            .bg(move || tone_fg(Tone::Info))
+                    },
+                ))
+                .child(
+                    text(label)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if text_active() {
+                                tone_fg(Tone::Info)
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                );
+
+            if let Some(badge) = badge {
+                let badge_check = badge.clone();
+                item_button = item_button.child(when(
+                    move || badge_check.get() > 0,
+                    move || {
+                        let count = badge.clone();
+                        view()
+                            .flex_none()
+                            .min_w(px(18.0))
+                            .h(px(18.0))
+                            .px(px(5.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(999.0))
+                            .bg(move || tone_fg(badge_tone).opacity(0.14))
+                            .child(
+                                text(move || count.get().to_string())
+                                    .font_family(crate::ui::mono_font)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || tone_fg(badge_tone)),
+                            )
+                    },
+                ));
+            }
+
+            section = section.child(item_button);
+        }
+        nav = nav.child(section);
+    }
+    nav
 }
 
 // ---------------------------------------------------------------------------
@@ -967,6 +1329,119 @@ mod tests {
                 .any(|s| s.width.0 == 1280.0 - SIDE_NAV_W - PAGE_PAD_X * 2.0)
         );
         node_for(&items, "NAV ITEM");
+    }
+
+    fn has_role(items: &[MountItem], id: NodeId, role: AccessibilityRole) -> bool {
+        items.iter().rev().any(|item| match item {
+            MountItem::ViewProps { id: node, props } => {
+                *node == id && props.accessibility.role == role
+            }
+            _ => false,
+        })
+    }
+
+    fn tab_node_for(items: &[MountItem], label: &str) -> NodeId {
+        let text = node_for(items, label);
+        ancestors(items, text)
+            .into_iter()
+            .find(|id| has_role(items, *id, AccessibilityRole::Tab))
+            .unwrap_or_else(|| panic!("missing tab for: {label}"))
+    }
+
+    fn tab_selected(items: &[MountItem], id: NodeId) -> bool {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id: node, props } if *node == id => {
+                    Some(props.accessibility.state.selected)
+                }
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    fn tab_controls(items: &[MountItem], id: NodeId) -> Vec<NodeId> {
+        items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id: node, props } if *node == id => {
+                    Some(props.accessibility.controls.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[component]
+    fn ModuleTabsSurface() -> impl IntoElement {
+        let selected = signal(0_usize);
+        let panel = element_ref();
+        view()
+            .flex_col()
+            .child(module_tabs(
+                "Module views",
+                panel,
+                vec![
+                    ModuleTab::new(0_usize, "Overview"),
+                    ModuleTab::new(1_usize, "Containers")
+                        .badge(move || 2_usize)
+                        .badge_tone(Tone::Warning),
+                ],
+                move || Some(selected.get()),
+                move |next| selected.set(next),
+            ))
+            .child(
+                view()
+                    .role(AccessibilityRole::TabPanel)
+                    .element_ref(&panel)
+                    .child(text("PANEL BODY")),
+            )
+    }
+
+    #[test]
+    fn module_tabs_marks_selected_tab_and_binds_the_tab_panel() {
+        let mut core = new_core();
+        core.mount_root(&Root::new::<ModuleTabsSurface>(|| ()));
+        let items = core.commit().unwrap().items;
+
+        assert!(items.iter().any(|item| matches!(
+            item,
+            MountItem::ViewProps { props, .. }
+                if props.accessibility.role == AccessibilityRole::Tablist
+                    && props.accessibility.orientation == Some(Axis::Horizontal)
+                    && props.accessibility.label.as_deref() == Some("Module views")
+        )));
+
+        let panel = {
+            let text = node_for(&items, "PANEL BODY");
+            ancestors(&items, text)
+                .into_iter()
+                .find(|id| has_role(&items, *id, AccessibilityRole::TabPanel))
+                .expect("tab panel")
+        };
+        let overview = tab_node_for(&items, "Overview");
+        let containers = tab_node_for(&items, "Containers");
+        assert!(tab_selected(&items, overview));
+        assert!(!tab_selected(&items, containers));
+        assert_eq!(tab_controls(&items, overview), vec![panel]);
+        assert_eq!(tab_controls(&items, containers), vec![panel]);
+        node_for(&items, "2");
+    }
+
+    #[test]
+    fn module_tabs_press_moves_selection_to_the_pressed_tab() {
+        let mut core = new_core();
+        core.mount_root(&Root::new::<ModuleTabsSurface>(|| ()));
+        let mut items = core.commit().unwrap().items;
+        let overview = tab_node_for(&items, "Overview");
+        let containers = tab_node_for(&items, "Containers");
+
+        core.component_event(containers, EventKind::Press, &EventPayload::None);
+        items.extend(core.commit().map(|batch| batch.items).unwrap_or_default());
+        assert!(!tab_selected(&items, overview));
+        assert!(tab_selected(&items, containers));
     }
 
     #[component]

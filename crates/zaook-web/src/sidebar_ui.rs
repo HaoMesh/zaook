@@ -16,7 +16,7 @@ use nsh_core::{AccessibilityCurrent, prelude::*};
 use crate::Page;
 use crate::icons::{Icon, icon, icon_sized};
 use crate::modules_ui::ModulesState;
-use crate::ui::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH, Tone, status_badge};
+use crate::ui::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_WIDTH};
 use crate::ui_layout::{CopyAction, text_tooltip};
 
 // ---------------------------------------------------------------------------
@@ -74,21 +74,36 @@ pub(crate) struct NavSection {
     pub entries: &'static [NavEntry],
 }
 
-pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
+pub(crate) const NAV_LAYOUT: [NavSection; 5] = [
     NavSection {
-        label_key: "nav.section_core",
+        label_key: "nav.section_ops",
         entries: &[
             NavEntry::Leaf(Page::Overview),
+            NavEntry::Leaf(Page::Website),
+            NavEntry::Leaf(Page::Database),
+            NavEntry::Leaf(Page::Docker),
+            NavEntry::Leaf(Page::Files),
+            NavEntry::Leaf(Page::Terminal),
             NavEntry::Leaf(Page::Monitor),
-            NavEntry::Leaf(Page::HealthCenter),
-            NavEntry::Leaf(Page::Resources),
-            NavEntry::Leaf(Page::Events),
+            NavEntry::Leaf(Page::Cron),
+        ],
+    },
+    NavSection {
+        label_key: "nav.section_system",
+        entries: &[
+            NavEntry::Leaf(Page::Firewall),
+            NavEntry::Leaf(Page::Ssh),
+            NavEntry::Leaf(Page::Certificate),
+            NavEntry::Leaf(Page::Services),
+            NavEntry::Leaf(Page::Processes),
+            NavEntry::Leaf(Page::Logs),
+            NavEntry::Leaf(Page::Backups),
+            NavEntry::Leaf(Page::Ftp),
         ],
     },
     NavSection {
         label_key: "nav.section_workspace",
         entries: &[
-            NavEntry::Leaf(Page::Connections),
             NavEntry::Leaf(Page::Bots),
             NavEntry::Leaf(Page::Approvals),
             NavEntry::Group(NavGroup {
@@ -115,46 +130,24 @@ pub(crate) const NAV_LAYOUT: [NavSection; 7] = [
                     Page::MailLocal,
                 ],
             }),
+            NavEntry::Leaf(Page::Connections),
         ],
     },
     NavSection {
-        label_key: "nav.section_system",
+        label_key: "nav.section_insights",
         entries: &[
-            NavEntry::Leaf(Page::Terminal),
-            NavEntry::Leaf(Page::Files),
-            NavEntry::Leaf(Page::Processes),
-            NavEntry::Leaf(Page::Services),
-            NavEntry::Leaf(Page::Cron),
-        ],
-    },
-    NavSection {
-        label_key: "nav.section_apps",
-        entries: &[
-            NavEntry::Leaf(Page::Docker),
-            NavEntry::Leaf(Page::Website),
-            NavEntry::Leaf(Page::Certificate),
-            NavEntry::Leaf(Page::Database),
-            NavEntry::Leaf(Page::Ftp),
-        ],
-    },
-    NavSection {
-        label_key: "nav.section_security",
-        entries: &[NavEntry::Leaf(Page::Firewall), NavEntry::Leaf(Page::Ssh)],
-    },
-    NavSection {
-        label_key: "nav.section_maint",
-        entries: &[
-            NavEntry::Leaf(Page::Logs),
-            NavEntry::Leaf(Page::Backups),
-            NavEntry::Leaf(Page::Toolbox),
+            NavEntry::Leaf(Page::HealthCenter),
+            NavEntry::Leaf(Page::Resources),
+            NavEntry::Leaf(Page::Events),
         ],
     },
     NavSection {
         label_key: "nav.section_platform",
         entries: &[
+            NavEntry::Leaf(Page::Apps),
+            NavEntry::Leaf(Page::Toolbox),
             NavEntry::Leaf(Page::Connectors),
             NavEntry::Leaf(Page::Channels),
-            NavEntry::Leaf(Page::Apps),
             NavEntry::Leaf(Page::Settings),
         ],
     },
@@ -259,34 +252,28 @@ fn brand_logo() -> View {
 
 fn section_heading(
     label: String,
-    count: usize,
+    is_first: bool,
     is_rail: impl Fn() -> bool + Copy + 'static,
 ) -> View {
-    let tooltip_label = nsh_core::t!(
-        "chrome6_sidebar_section_count",
-        section = label.as_str(),
-        count = count
-    );
     view()
-        .tooltip(text_tooltip(tooltip_label))
         .h(move || px(if is_rail() { 0.0 } else { 30.0 }))
         .mt(px(6.0))
         .overflow_hidden()
         .px(px(12.0))
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap(px(6.0))
         .child(when(
             move || !is_rail(),
             move || {
                 view()
                     .w_full()
+                    .h_full()
                     .min_w(px(0.0))
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
+                    .when(!is_first, |v| {
+                        v.border_t_1().border_color(move || theme().sidebar_border)
+                    })
                     .child(
                         text(label.clone())
                             .min_w(px(0.0))
@@ -296,7 +283,6 @@ fn section_heading(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(move || theme().muted_foreground),
                     )
-                    .child(status_badge(count.to_string(), || Tone::Info).flex_none())
             },
         ))
 }
@@ -728,6 +714,7 @@ pub(crate) fn sidebar_panel(
     };
     let nav_body = dynamic(move || {
         let mut nav_children: Vec<AnyElement> = Vec::new();
+        let mut first_visible_section = true;
         for section in NAV_LAYOUT {
             let visible_entries: Vec<NavEntry> = section
                 .entries
@@ -746,21 +733,15 @@ pub(crate) fn sidebar_panel(
             if visible_entries.is_empty() {
                 continue;
             }
-            let visible_count: usize = visible_entries
-                .iter()
-                .map(|entry| match entry {
-                    NavEntry::Leaf(_) => 1,
-                    NavEntry::Group(group) => group
-                        .children
-                        .iter()
-                        .filter(|page| modules.is_page_enabled(page.slug()))
-                        .count(),
-                })
-                .sum();
             nav_children.push(
-                section_heading(nsh_core::t!(section.label_key), visible_count, is_rail)
-                    .into_element(),
+                section_heading(
+                    nsh_core::t!(section.label_key),
+                    first_visible_section,
+                    is_rail,
+                )
+                .into_element(),
             );
+            first_visible_section = false;
             for entry in visible_entries {
                 match entry {
                     NavEntry::Leaf(page) => {
@@ -900,48 +881,107 @@ mod tests {
     fn layout_covers_every_page_once_and_derives_group() {
         let all = nav_all_pages();
         let unique: std::collections::BTreeSet<Page> = all.iter().copied().collect();
+        assert_eq!(all.len(), 39, "all 39 pages are present in NAV_LAYOUT");
         assert_eq!(all.len(), unique.len(), "every page appears exactly once");
-        for page in [
-            Page::HealthCenter,
-            Page::Resources,
-            Page::Events,
-            Page::Channels,
-            Page::Connections,
-            Page::Bots,
-            Page::Approvals,
-            Page::Connectors,
-        ] {
-            assert!(unique.contains(&page));
-        }
+        assert_eq!(
+            all,
+            vec![
+                Page::Overview,
+                Page::Website,
+                Page::Database,
+                Page::Docker,
+                Page::Files,
+                Page::Terminal,
+                Page::Monitor,
+                Page::Cron,
+                Page::Firewall,
+                Page::Ssh,
+                Page::Certificate,
+                Page::Services,
+                Page::Processes,
+                Page::Logs,
+                Page::Backups,
+                Page::Ftp,
+                Page::Bots,
+                Page::Approvals,
+                Page::AgentRooms,
+                Page::AgentMerges,
+                Page::AgentRepos,
+                Page::AgentProviders,
+                Page::AgentSettings,
+                Page::MailInbox,
+                Page::MailDrafts,
+                Page::MailOutbox,
+                Page::MailSent,
+                Page::MailTrash,
+                Page::MailAccounts,
+                Page::MailLocal,
+                Page::Connections,
+                Page::HealthCenter,
+                Page::Resources,
+                Page::Events,
+                Page::Apps,
+                Page::Toolbox,
+                Page::Connectors,
+                Page::Channels,
+                Page::Settings,
+            ],
+            "pages follow the 5-group nav order"
+        );
 
-        let workspace = NAV_LAYOUT
-            .iter()
-            .find(|section| section.label_key == "nav.section_workspace")
-            .expect("workspace nav section");
+        assert_eq!(NAV_LAYOUT.len(), 5, "nav has exactly 5 groups");
+        assert_eq!(
+            NAV_LAYOUT
+                .iter()
+                .map(|section| section.label_key)
+                .collect::<Vec<_>>(),
+            vec![
+                "nav.section_ops",
+                "nav.section_system",
+                "nav.section_workspace",
+                "nav.section_insights",
+                "nav.section_platform",
+            ]
+        );
+        assert_eq!(
+            NAV_LAYOUT
+                .iter()
+                .map(|section| section.entries.len())
+                .collect::<Vec<_>>(),
+            vec![8, 8, 5, 3, 5]
+        );
+
+        let workspace = &NAV_LAYOUT[2];
         assert_eq!(workspace.entries.len(), 5);
+        assert!(matches!(workspace.entries[0], NavEntry::Leaf(Page::Bots)));
         assert!(matches!(
-            workspace.entries[0],
-            NavEntry::Leaf(Page::Connections)
-        ));
-        assert!(matches!(workspace.entries[1], NavEntry::Leaf(Page::Bots)));
-        assert!(matches!(
-            workspace.entries[2],
+            workspace.entries[1],
             NavEntry::Leaf(Page::Approvals)
         ));
         assert!(matches!(
-            workspace.entries[3],
+            workspace.entries[2],
             NavEntry::Group(NavGroup {
                 id: NavGroupId::Agents,
                 ..
             })
         ));
         assert!(matches!(
-            workspace.entries[4],
+            workspace.entries[3],
             NavEntry::Group(NavGroup {
                 id: NavGroupId::Mail,
                 ..
             })
         ));
+        assert!(matches!(
+            workspace.entries[4],
+            NavEntry::Leaf(Page::Connections)
+        ));
+        if let NavEntry::Group(agents) = workspace.entries[2] {
+            assert_eq!(agents.children.len(), 5);
+        }
+        if let NavEntry::Group(mail) = workspace.entries[3] {
+            assert_eq!(mail.children.len(), 7);
+        }
 
         for section in NAV_LAYOUT {
             for entry in section.entries {
@@ -1028,9 +1068,18 @@ mod tests {
             .rev()
             .find_map(|item| match item {
                 MountItem::Text { id, text, .. } if text.text.contains(needle) => Some(*id),
+                MountItem::ViewProps { id, props, .. }
+                    if props
+                        .accessibility
+                        .label
+                        .as_deref()
+                        .is_some_and(|v| v.contains(needle)) =>
+                {
+                    Some(*id)
+                }
                 _ => None,
             })
-            .unwrap_or_else(|| panic!("text {needle:?} should be rendered"));
+            .unwrap_or_else(|| panic!("target {needle:?} should be rendered"));
         while !core.listens(node, EventKind::Press) {
             node = items
                 .iter()
@@ -1073,6 +1122,12 @@ mod tests {
 
     #[test]
     fn sidebar_interaction_expands_group_and_auto_closes_on_leaf_navigation() {
+        crate::with_page_owner(|| {
+            sidebar_interaction_expands_group_and_auto_closes_on_leaf_navigation_inner()
+        });
+    }
+
+    fn sidebar_interaction_expands_group_and_auto_closes_on_leaf_navigation_inner() {
         let size = Size::new(Points(1280.0), Points(800.0));
         let mut core = Core::new(ApproxTextEngine, size);
         core.set_environment(Environment {
@@ -1082,40 +1137,45 @@ mod tests {
         });
         core.mount_root(&Root::new::<SidebarSurface>(|| ()));
 
+        let mail = nsh_core::t!("nav.mail");
+        let agents = nsh_core::t!("nav.agents");
+        let sent = nsh_core::t!("nav.mail_sent");
+        let rooms = nsh_core::t!("nav.agent_rooms");
+        let terminal = nsh_core::t!("nav.terminal");
         let mut seen = core.commit().unwrap().items;
         assert_eq!(OPEN_GROUP_SNAPSHOT.with(std::cell::Cell::get), None);
-        assert_eq!(trigger_expanded(&seen, "nav.mail"), Some(false));
-        assert!(!has_text(&seen, "nav.mail_sent"));
+        assert_eq!(trigger_expanded(&seen, &mail), Some(false));
+        assert!(!has_text(&seen, &sent));
 
         // 点击「邮局」的手风琴 trigger 展开子菜单。
-        let mail_trigger = press_target(&core, &seen, "nav.mail");
+        let mail_trigger = press_target(&core, &seen, &mail);
         core.component_event(mail_trigger, EventKind::Press, &EventPayload::None);
         seen.extend(core.commit().unwrap().items);
         assert_eq!(
             OPEN_GROUP_SNAPSHOT.with(std::cell::Cell::get),
             Some(NavGroupId::Mail)
         );
-        assert_eq!(trigger_expanded(&seen, "nav.mail"), Some(true));
-        assert_eq!(trigger_expanded(&seen, "nav.agents"), Some(false));
-        assert!(has_text(&seen, "nav.mail_sent"));
-        assert!(!has_text(&seen, "nav.agent_rooms"));
+        assert_eq!(trigger_expanded(&seen, &mail), Some(true));
+        assert_eq!(trigger_expanded(&seen, &agents), Some(false));
+        assert!(has_text(&seen, &sent));
+        assert!(!has_text(&seen, &rooms));
 
         // 点击子页「已发送」：邮局保持展开。
-        let sent_btn = press_target(&core, &seen, "nav.mail_sent");
+        let sent_btn = press_target(&core, &seen, &sent);
         core.component_event(sent_btn, EventKind::Press, &EventPayload::None);
         seen.extend(core.commit().unwrap().items);
         assert_eq!(
             OPEN_GROUP_SNAPSHOT.with(std::cell::Cell::get),
             Some(NavGroupId::Mail)
         );
-        assert_eq!(trigger_expanded(&seen, "nav.mail"), Some(true));
+        assert_eq!(trigger_expanded(&seen, &mail), Some(true));
 
         // 点击叶子页「终端」：邮局不再活跃，自动收起。
-        let term_btn = press_target(&core, &seen, "nav.terminal");
+        let term_btn = press_target(&core, &seen, &terminal);
         core.component_event(term_btn, EventKind::Press, &EventPayload::None);
         seen.extend(core.commit().unwrap().items);
         assert_eq!(OPEN_GROUP_SNAPSHOT.with(std::cell::Cell::get), None);
-        assert_eq!(trigger_expanded(&seen, "nav.mail"), Some(false));
-        assert!(has_text(&seen, "nav.terminal"));
+        assert_eq!(trigger_expanded(&seen, &mail), Some(false));
+        assert!(has_text(&seen, &terminal));
     }
 }

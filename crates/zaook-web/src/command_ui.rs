@@ -359,14 +359,15 @@ fn build_items_for_size(
 /// 结果项来源分组的文案 key；来源 / 类型标签统一使用信息色。
 fn command_section(slug: &str) -> &'static str {
     match slug {
-        "terminal" | "files" | "processes" | "services" | "cron" => "nav.section_system",
-        "docker" | "website" | "certificate" | "database" | "ftp" => "nav.section_apps",
-        "firewall" | "ssh" => "nav.section_security",
-        "logs" | "backups" | "toolbox" => "nav.section_maint",
-        "connectors" | "channels" | "apps" | "settings" => "nav.section_platform",
+        "overview" | "website" | "database" | "docker" | "files" | "terminal" | "monitor"
+        | "cron" => "nav.section_ops",
+        "firewall" | "ssh" | "certificate" | "services" | "processes" | "logs" | "backups"
+        | "ftp" => "nav.section_system",
+        "health" | "resources" | "events" => "nav.section_insights",
+        "apps" | "toolbox" | "connectors" | "channels" | "settings" => "nav.section_platform",
         "connections" | "bots" | "approvals" => "nav.section_workspace",
         slug if slug.starts_with("agents/") || slug.starts_with("mail/") => "nav.section_workspace",
-        _ => "nav.section_core",
+        _ => "nav.section_ops",
     }
 }
 

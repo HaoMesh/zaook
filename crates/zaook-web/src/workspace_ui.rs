@@ -280,6 +280,21 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                     .gap(px(6.0))
                     .px(px(9.0))
                     .rounded(px(7.0))
+                    .border_1()
+                    .border_color(move || {
+                        if selected() {
+                            theme().border
+                        } else {
+                            AdaptiveColor::TRANSPARENT
+                        }
+                    })
+                    .bg(move || {
+                        if selected() {
+                            theme().card
+                        } else {
+                            AdaptiveColor::TRANSPARENT
+                        }
+                    })
                     .hover(|s| s.bg(move || theme().accent.opacity(0.65)))
                     .focus_visible(|s| s.bg(move || theme().accent))
                     .tooltip(text_tooltip(move || {
@@ -372,40 +387,46 @@ pub(super) fn tabbar(state: WorkspaceState, on_select: impl Fn(Page) + Copy + 's
                 .h(px(28.0))
                 .child(tabs_row),
         )
-        .child(
-            button()
-                .h(px(26.0))
-                .w(px(26.0))
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.0))
-                .hover(|s| s.bg(move || theme().accent))
-                .focus_visible(|s| s.bg(move || theme().accent))
-                .accessibility_label(move || Some(new_tab_label.get()))
-                .tooltip(text_tooltip(new_tab_label))
-                .on_press(move || {
-                    if let Some(toasts) = toasts
-                        && untracked(full)
-                    {
-                        let previous = new_tab.tabs.with_untracked(|tabs| tabs[0].page);
-                        toasts.push(
-                            nsh_core::t!("chrome5_workspace_tab_replaced", page = previous.title()),
-                            Tone::Warning,
-                        );
-                    }
-                    new_tab.new_tab();
-                    on_select(Page::Overview);
-                })
-                .child(text("+").text_size(px(15.0)).text_color(move || {
-                    if full() {
-                        tone_fg(Tone::Warning)
-                    } else {
-                        theme().foreground
-                    }
-                })),
-        )
+        .child(when(
+            move || new_tab.tabs.with(|tabs| tabs.len()) > 1,
+            move || {
+                button()
+                    .h(px(26.0))
+                    .w(px(26.0))
+                    .flex_none()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .hover(|s| s.bg(move || theme().accent))
+                    .focus_visible(|s| s.bg(move || theme().accent))
+                    .accessibility_label(move || Some(new_tab_label.get()))
+                    .tooltip(text_tooltip(new_tab_label))
+                    .on_press(move || {
+                        if let Some(toasts) = toasts
+                            && untracked(full)
+                        {
+                            let previous = new_tab.tabs.with_untracked(|tabs| tabs[0].page);
+                            toasts.push(
+                                nsh_core::t!(
+                                    "chrome5_workspace_tab_replaced",
+                                    page = previous.title()
+                                ),
+                                Tone::Warning,
+                            );
+                        }
+                        new_tab.new_tab();
+                        on_select(Page::Overview);
+                    })
+                    .child(text("+").text_size(px(15.0)).text_color(move || {
+                        if full() {
+                            tone_fg(Tone::Warning)
+                        } else {
+                            theme().foreground
+                        }
+                    }))
+            },
+        ))
 }
 
 /// 合并顶栏右侧的分屏开关（图标按钮，激活时高亮并显示语义状态标签）。

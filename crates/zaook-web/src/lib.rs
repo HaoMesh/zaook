@@ -1225,6 +1225,32 @@ fn theme_icon(mode: Signal<ThemeMode>) -> AnyElement {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopbarTier {
+    S,
+    M,
+    L,
+    Xl,
+}
+
+impl TopbarTier {
+    fn shows_status(self) -> bool {
+        matches!(self, Self::L | Self::Xl)
+    }
+
+    fn shows_full_metrics(self) -> bool {
+        matches!(self, Self::Xl)
+    }
+
+    fn shows_username(self) -> bool {
+        matches!(self, Self::L | Self::Xl)
+    }
+
+    fn shows_deploy(self) -> bool {
+        !matches!(self, Self::S)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn topbar(
     desktop: Memo<bool>,
@@ -1242,7 +1268,7 @@ fn topbar(
     deploy_open: Signal<bool>,
 ) -> View {
     monitor.ensure_connected();
-    let compact = computed(move || {
+    let content_width = computed(move || {
         let sidebar_w = if desktop.get() {
             if collapsed.get() {
                 SIDEBAR_COLLAPSED_WIDTH
@@ -1252,19 +1278,45 @@ fn topbar(
         } else {
             0.0
         };
-        window().width.0 - sidebar_w < 900.0
+        window().width.0 - sidebar_w
     });
+    let tier = computed(move || {
+        if !desktop.get() {
+            return TopbarTier::S;
+        }
+        let width = content_width.get();
+        if width >= 1160.0 {
+            TopbarTier::Xl
+        } else if width >= 900.0 {
+            TopbarTier::L
+        } else if width >= 680.0 {
+            TopbarTier::M
+        } else {
+            TopbarTier::S
+        }
+    });
+    let account_compact = computed(move || !tier.get().shows_username());
+    let palette_capsule = on_open_palette.clone();
+    let palette_button = on_open_palette;
+
     view()
         .flex_none()
         .flex_row()
         .items_center()
         .gap(px(6.0))
+        // 1. 实时指标胶囊
         .child(when(
-            move || !compact.get(),
-            move || desktop_ui::topbar::metrics_badge(&monitor, || true).into_element(),
+            move || tier.get().shows_status(),
+            move || {
+                desktop_ui::topbar::metrics_badge(&monitor, move || {
+                    !tier.get().shows_full_metrics()
+                })
+                .into_element()
+            },
         ))
+        // 2. 系统健康胶囊
         .child(when(
-            move || desktop.get() && !compact.get(),
+            move || tier.get().shows_status(),
             move || {
                 ui_layout::info_hover(
                     status_badge(
@@ -1296,28 +1348,111 @@ fn topbar(
                 )
             },
         ))
+        // 视觉分隔线：只读态势区与可点击操作区
+        .child(when(
+            move || tier.get().shows_status(),
+            move || {
+                view()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .flex_none()
+                    .bg(move || theme().border)
+            },
+        ))
+        // 3. 命令面板：XL 显示搜索触发胶囊，其余档位折叠为图标按钮
+        .child(when(
+            move || tier.get() == TopbarTier::Xl,
+            move || {
+                let open = palette_capsule.clone();
+                let label = nsh_core::t!("command_palette.open");
+                let tooltip_label = SharedString::from(label.clone());
+                button()
+                    .h(px(30.0))
+                    .w(px(160.0))
+                    .flex_none()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(move || theme().background)
+                    .hover(move |s| s.bg(move || theme().accent))
+                    .active(|s| s.opacity(0.85))
+                    .accessibility_label(label)
+                    .tooltip(ui_layout::text_tooltip(tooltip_label))
+                    .on_press(move || open())
+                    .child(
+                        icons::icon(icons::Icon::Search)
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(
+                        text(SharedString::from(nsh_core::t!(
+                            "command_palette.placeholder"
+                        )))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(move || theme().muted_foreground),
+                    )
+                    .child(
+                        view()
+                            .flex_none()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(move || theme().muted)
+                            .child(
+                                text(SharedString::from(key_label("mod+k")))
+                                    .text_size(px(10.5))
+                                    .text_color(move || theme().muted_foreground),
+                            ),
+                    )
+            },
+        ))
+        .child(when(
+            move || tier.get() != TopbarTier::Xl,
+            move || {
+                let open = palette_button.clone();
+                topbar_action(
+                    nsh_core::t!("command_palette.open"),
+                    move || open(),
+                    icons::icon(icons::Icon::Search)
+                        .w(px(15.0))
+                        .h(px(15.0))
+                        .text_color(move || theme().foreground)
+                        .into_element(),
+                )
+            },
+        ))
+        // 4. 快捷部署（S 档收进命令面板/账户菜单）
+        .child(when(
+            move || tier.get().shows_deploy(),
+            move || {
+                topbar_action(
+                    nsh_core::t!("deploy.title"),
+                    move || deploy_open.set(true),
+                    icons::icon(icons::Icon::Plus)
+                        .w(px(15.0))
+                        .h(px(15.0))
+                        .text_color(move || theme().foreground)
+                        .into_element(),
+                )
+            },
+        ))
+        // 5. 后台任务中心
+        .child(task_ui::task_center(|| true))
+        // 6. 站内通知
         .child(inbox.button())
-        .child(topbar_action(
-            nsh_core::t!("deploy.title"),
-            move || deploy_open.set(true),
-            icons::icon(icons::Icon::Plus)
-                .w(px(15.0))
-                .h(px(15.0))
-                .text_color(move || theme().foreground)
-                .into_element(),
-        ))
-        .child(task_ui::task_center(move || compact.get()))
-        .child(topbar_action(
-            nsh_core::t!("command_palette.open"),
-            move || on_open_palette(),
-            icons::icon(icons::Icon::Search)
-                .w(px(15.0))
-                .h(px(15.0))
-                .text_color(move || theme().foreground)
-                .into_element(),
-        ))
+        // 7. 账户菜单
         .child(topbar_account_menu(
-            compact,
+            account_compact,
             desktop,
             desk,
             theme_mode,
@@ -1334,6 +1469,7 @@ fn topbar_action(
     on_press: impl Fn() + 'static,
     glyph: AnyElement,
 ) -> impl IntoElement {
+    let tooltip_label = SharedString::from(label.clone());
     button()
         .h(px(30.0))
         .w(px(30.0))
@@ -1348,6 +1484,7 @@ fn topbar_action(
         .hover(move |s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.85))
         .accessibility_label(label)
+        .tooltip(ui_layout::text_tooltip(tooltip_label))
         .on_press(on_press)
         .child(glyph)
 }
@@ -1387,6 +1524,7 @@ fn topbar_account_menu(
         .hover(move |s| s.bg(move || theme().accent))
         .active(|s| s.opacity(0.85))
         .accessibility_label(nsh_core::t!("nav.account_menu"))
+        .tooltip(ui_layout::text_tooltip(nsh_core::t!("nav.account_menu")))
         .child(
             view()
                 .w(px(20.0))
@@ -1909,6 +2047,9 @@ fn authed_shell(
                                                 .border_1()
                                                 .border_color(move || theme().border)
                                                 .accessibility_label(nsh_core::t!("nav.expand"))
+                                                .tooltip(ui_layout::text_tooltip(nsh_core::t!(
+                                                    "nav.expand"
+                                                )))
                                                 .accessibility_controls(drawer_ref)
                                                 .accessibility_state(move || AccessibilityState {
                                                     expanded: Some(
